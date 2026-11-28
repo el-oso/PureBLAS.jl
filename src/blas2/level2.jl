@@ -5203,6 +5203,9 @@ function _trsv!(up::Bool, tr::Bool, cj::Bool, unit::Bool, n::Integer, A, x, incx
             return up ? (@noinline _trsv_fused8!(vt, unit, ni, A, x)) :
                 (@noinline _trsv_fused8!(vf, unit, ni, A, x))
         end
+        # The per-column kernel `_trsv_blk!` takes at these sizes, called directly: through
+        # `_trsv_any!` a small solve also paid that general body's prologue.
+        ni <= _TRI_NB && return @noinline _trsv_simd!(up, tr, unit, ni, A, x)
     end
     return _trsv_any!(up, tr, cj, unit, n, A, x, incx)
 end
