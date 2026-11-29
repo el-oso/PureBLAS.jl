@@ -5205,10 +5205,18 @@ function _trsv!(up::Bool, tr::Bool, cj::Bool, unit::Bool, n::Integer, A, x, incx
         end
         # The per-column kernel `_trsv_blk!` takes at these sizes, called directly: through
         # `_trsv_any!` a small solve also paid that general body's prologue.
-        ni <= _TRI_NB && return @noinline _trsv_simd!(up, tr, unit, ni, A, x)
+        if ni <= _TRI_NB
+            vt = Val(true); vf = Val(false)
+            return up ? (tr ? _trsv_simd_sh!(vt, vt, unit, ni, A, x) : _trsv_simd_sh!(vt, vf, unit, ni, A, x)) :
+                (tr ? _trsv_simd_sh!(vf, vt, unit, ni, A, x) : _trsv_simd_sh!(vf, vf, unit, ni, A, x))
+        end
     end
     return _trsv_any!(up, tr, cj, unit, n, A, x, incx)
 end
+
+# One out-of-line body per triangle and transpose, so each shape's sweep compiles on its own.
+@noinline _trsv_simd_sh!(::Val{UP}, ::Val{TR}, unit::Bool, n::Int, A, x) where {UP, TR} =
+    _trsv_simd!(UP, TR, unit, n, A, x)
 
 @noinline function _trsv_any!(up::Bool, tr::Bool, cj::Bool, unit::Bool, n::Integer, A, x, incx::Integer)
     if _l2v_simd_ok(A, x, incx)
