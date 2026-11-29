@@ -4686,6 +4686,15 @@ end
 # `UP` is a type parameter so each triangle compiles as its own body: compiled standalone with a runtime
 # `up`, both sweeps shared one body and the register allocator spilled a loop bound inside an 8-FMA panel
 # loop.
+# The 8×8 diagonal block of an N-form panel, solved by `_trsv_reg!` on the block at `dp` (leading
+# dimension `lda`) and the 8 entries of x at `xo`. Its chain is serial with the panel sweep, which
+# is why it is held in registers rather than walked through memory.
+@inline function _trsv_reg_tri8!(::Val{UP}, unit::Bool, dp::Ptr{T}, lda::Int, xo::Ptr{T}) where {UP, T}
+    blk = PtrMatrix{T}(dp, 8, 8, lda)
+    return unit ? _trsv_reg!(Val(8), Val(UP), Val(false), Val(true), blk, xo) :
+        _trsv_reg!(Val(8), Val(UP), Val(false), Val(false), blk, xo)
+end
+
 @inline function _trsv_fused8!(::Val{UP}, unit::Bool, n::Int, A, x) where {UP}
     up = UP
     T = eltype(A); W = _vwidth(T); V = Vec{W, T}; sz = sizeof(T)
@@ -4695,13 +4704,17 @@ end
             hi = n
             @inbounds while hi > 0
                 lo = max(1, hi - 7)
-                for j in hi:-1:lo                 # F×F triangle: chain is F, not n
-                    cp = Ap + (j - 1) * lda * sz
-                    xj = unit ? unsafe_load(xp, j) :
-                        unsafe_load(xp, j) / unsafe_load(cp + (j - 1) * sz)
-                    unsafe_store!(xp, xj, j)
-                    for i in lo:(j - 1)
-                        unsafe_store!(xp, unsafe_load(xp, i) - xj * unsafe_load(cp, i), i)
+                if hi - lo + 1 == 8               # full panel: x held in registers (see `_trsvt_regtri`)
+                    _trsv_reg_tri8!(Val(true), unit, Ap + ((lo - 1) * lda + lo - 1) * sz, lda, xp + (lo - 1) * sz)
+                else
+                    for j in hi:-1:lo             # F×F triangle: chain is F, not n
+                        cp = Ap + (j - 1) * lda * sz
+                        xj = unit ? unsafe_load(xp, j) :
+                            unsafe_load(xp, j) / unsafe_load(cp + (j - 1) * sz)
+                        unsafe_store!(xp, xj, j)
+                        for i in lo:(j - 1)
+                            unsafe_store!(xp, unsafe_load(xp, i) - xj * unsafe_load(cp, i), i)
+                        end
                     end
                 end
                 top = lo - 1
@@ -4753,13 +4766,17 @@ end
             lo = 1
             @inbounds while lo <= n
                 hi = min(n, lo + 7)
-                for j in lo:hi
-                    cp = Ap + (j - 1) * lda * sz
-                    xj = unit ? unsafe_load(xp, j) :
-                        unsafe_load(xp, j) / unsafe_load(cp + (j - 1) * sz)
-                    unsafe_store!(xp, xj, j)
-                    for i in (j + 1):hi
-                        unsafe_store!(xp, unsafe_load(xp, i) - xj * unsafe_load(cp, i), i)
+                if hi - lo + 1 == 8
+                    _trsv_reg_tri8!(Val(false), unit, Ap + ((lo - 1) * lda + lo - 1) * sz, lda, xp + (lo - 1) * sz)
+                else
+                    for j in lo:hi
+                        cp = Ap + (j - 1) * lda * sz
+                        xj = unit ? unsafe_load(xp, j) :
+                            unsafe_load(xp, j) / unsafe_load(cp + (j - 1) * sz)
+                        unsafe_store!(xp, xj, j)
+                        for i in (j + 1):hi
+                            unsafe_store!(xp, unsafe_load(xp, i) - xj * unsafe_load(cp, i), i)
+                        end
                     end
                 end
                 rest = n - hi
