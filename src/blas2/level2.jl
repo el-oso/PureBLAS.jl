@@ -4849,14 +4849,10 @@ end
     # swept and swaps the off-diagonal load's indices, nothing else. Measured against `_trsv_simd!`
     # (Zen4, n=8/11/12, median of Chairmarks samples): worst cell 1.26 at U/T/unit n=8, best 5.01,
     # and every one of the 24 cells is above 1.
-    # ONLY the register kernel is routed here. Sending 12 < n ≤ NB to `_trsv_fused8!` was tried and
-    # REVERTED: fused8 is shape-DEPENDENT at those sizes — it wins L/unit (1.35 at n=32) but LOSES
-    # U/non-unit (0.887 at n=32, 0.945 at 48, 0.984 at 64), and getrs issues exactly one of each, so the
-    # average looked positive while the gate went DOWN on all three boxes at n=32 (1.080→1.025 Zen4,
-    # 1.408→1.351 Zen3, 1.091→0.969 Zen5). A per-shape table beats an end-to-end average when the caller
-    # uses more than one shape.
     # `_trsv!` routes those sizes to `_trsv_reg_n!`, and the fused L,T and N panel sweeps to their
-    # kernels, before calling this body; neither reaches here.
+    # kernels, before calling this body; neither reaches here. A routing change at these sizes must be
+    # timed per shape: getrs issues one L,unit and one U,non-unit solve, so an end-to-end average
+    # can hide a loss on one of them.
     # trsv-T (forward/back substitution by dots): unblocked wins only at small n (n≤_TRI_T_UNB); above
     # that, blocking offloads the O(n²) off-diagonal to gemv-T and wins (fleet-measured). See _TRI_T_UNB.
     (n <= NB || (tr && n <= _fh_tri_t_unb())) && return _trsv_simd!(up, tr, unit, n, A, x)
@@ -5236,11 +5232,14 @@ function _trsv!(up::Bool, tr::Bool, cj::Bool, unit::Bool, n::Integer, A, x, incx
             return reg ? (@noinline _trsv_fused8_t!(up, unit, ni, A, x, vt)) :
                 (@noinline _trsv_fused8_t!(up, unit, ni, A, x, vf))
         end
-        # N forms above the per-column size (`_TRI_NB`, where `_trsv_blk!` takes `_trsv_simd!`): the
-        # fused F=8 panel sweep (`_trsv_fused8!`) replaces the blocked diagonal-solve + tall-scatter
-        # structure entirely. Measured vs the blocked path it supersedes, Zen4 upper/N/non-unit F64:
-        # n=256 1.01×, 512 1.06×, 1024 1.14×, 2048 1.07×, 4096 1.00×.
-        if !tr && ni > _TRI_NB
+        # N forms above the register kernel's size: the fused F=8 panel sweep (`_trsv_fused8!`), with
+        # each full panel's diagonal block solved in registers. It replaces both the per-column kernel
+        # and the blocked diagonal-solve + tall-scatter structure. Measured vs the per-column kernel,
+        # Zen4 F64, fused/per-column time at n=17 / 32 / 64:
+        #   L,unit 0.40 / 0.28 / 0.30   L,non-unit 0.47 / 0.37 / 0.37
+        #   U,unit 0.76 / 0.78 / 0.75   U,non-unit 0.91 / 0.76 / 0.78
+        # and vs the blocked path, upper/N/non-unit: n=256 1.01×, 512 1.06×, 1024 1.14×, 2048 1.07×.
+        if !tr
             vt = Val(true); vf = Val(false)
             return up ? (@noinline _trsv_fused8!(vt, unit, ni, A, x)) :
                 (@noinline _trsv_fused8!(vf, unit, ni, A, x))
