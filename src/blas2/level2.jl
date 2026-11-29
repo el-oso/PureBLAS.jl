@@ -4714,6 +4714,16 @@ end
                         b2 = V(-unsafe_load(xp, lo + 2)); b3 = V(-unsafe_load(xp, lo + 3))
                         b4 = V(-unsafe_load(xp, lo + 4)); b5 = V(-unsafe_load(xp, lo + 5))
                         b6 = V(-unsafe_load(xp, lo + 6)); b7 = V(-unsafe_load(xp, lo + 7))
+                        # Same last-W-rows vector as the L,N sweep below.
+                        ov = top > W && !iszero(top % W)
+                        tv = zero(V)
+                        if ov
+                            o = (top - W) * sz; tv = vload(V, xp + o)
+                            tv = muladd(b0, vload(V, c0 + o), tv); tv = muladd(b1, vload(V, c1 + o), tv)
+                            tv = muladd(b2, vload(V, c2 + o), tv); tv = muladd(b3, vload(V, c3 + o), tv)
+                            tv = muladd(b4, vload(V, c4 + o), tv); tv = muladd(b5, vload(V, c5 + o), tv)
+                            tv = muladd(b6, vload(V, c6 + o), tv); tv = muladd(b7, vload(V, c7 + o), tv)
+                        end
                         i = 0
                         @_line_aligned while i + W <= top
                             o = i * sz; acc = vload(V, xp + o)
@@ -4723,6 +4733,7 @@ end
                             acc = muladd(b6, vload(V, c6 + o), acc); acc = muladd(b7, vload(V, c7 + o), acc)
                             vstore(acc, xp + o); i += W
                         end
+                        ov && (vstore(tv, xp + (top - W) * sz); i = top)
                         @inbounds while i < top
                             s = unsafe_load(xp, i + 1)
                             for k in lo:hi
@@ -4762,6 +4773,19 @@ end
                         b4 = V(-unsafe_load(xp, lo + 4)); b5 = V(-unsafe_load(xp, lo + 5))
                         b6 = V(-unsafe_load(xp, lo + 6)); b7 = V(-unsafe_load(xp, lo + 7))
                         yp = xp + hi * sz
+                        # Rows past the last full vector: one vector over the LAST W rows, read before the
+                        # loop overwrites the rows it shares with the loop's final vector and stored after.
+                        # Both compute those rows from the same inputs in the same order, so the overlap is
+                        # written twice with one value. Rows under W fall to the scalar loop below.
+                        ov = rest > W && !iszero(rest % W)
+                        tv = zero(V)
+                        if ov
+                            o = (rest - W) * sz; tv = vload(V, yp + o)
+                            tv = muladd(b0, vload(V, c0 + o), tv); tv = muladd(b1, vload(V, c1 + o), tv)
+                            tv = muladd(b2, vload(V, c2 + o), tv); tv = muladd(b3, vload(V, c3 + o), tv)
+                            tv = muladd(b4, vload(V, c4 + o), tv); tv = muladd(b5, vload(V, c5 + o), tv)
+                            tv = muladd(b6, vload(V, c6 + o), tv); tv = muladd(b7, vload(V, c7 + o), tv)
+                        end
                         i = 0
                         @_line_aligned while i + W <= rest
                             o = i * sz; acc = vload(V, yp + o)
@@ -4771,6 +4795,7 @@ end
                             acc = muladd(b6, vload(V, c6 + o), acc); acc = muladd(b7, vload(V, c7 + o), acc)
                             vstore(acc, yp + o); i += W
                         end
+                        ov && (vstore(tv, yp + (rest - W) * sz); i = rest)
                         @inbounds while i < rest
                             s = unsafe_load(yp, i + 1)
                             for k in lo:hi
