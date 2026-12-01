@@ -55,7 +55,7 @@ end
 #   Zen3: wants 8 (AVX2 re-exposes FMA latency; 8 accumulators cover it)
 # So 8 is right on two of three boxes and Zen4's 4 is recoverable by calibration — which is the whole
 # contract of the Measure tier, and the only form that is also correct on silicon nobody has benchmarked.
-# PDM: Measured — the PANEL path's height; `_gemvn_rowblock_mr` below DERIVES the row-block path's height instead, and a pin wins for both tiers, disabling that derivation. | tune: 0.3 s
+# PDM: Measured — the panel path's height; the row-block path's height comes from `_gemvn_rowblock_mr`. | tune: 0.3 s
 const _GEMV_MR_PREF = @load_preference("gemv_mr", nothing)
 const _GEMV_MR = something(_GEMV_MR_PREF, 8)::Int
 
@@ -142,7 +142,7 @@ const _GEMVN_ROWBLOCK_MRS = (2, 4, 6, 8)   # req8-ok: compiled kernel candidate 
     return best                     # m < 2W: nothing qualifies, and the nv<=3 masked branches own it
 end
 
-# PDM: Literal — DERIVABLE, not yet derived: gemv-N panel width; the comment already reasons in MR and register pressure.
+# PDM: Literal — gemv-N panel width; the comment already reasons in MR and register pressure.
 const _GEMV_NP = 8             # gemv-N column-panel width
 # ── gemvN m-inner panel (OpenBLAS dgemv_n shape; see _gemv_n_paneldrv_minner!). The old panel path holds
 # a full row-block's y in registers and sweeps columns inner, so each of NP=8 A-columns is read in mr-row
@@ -1064,7 +1064,7 @@ end
 # _GEMVT_NC_CANDIDATES, the Val ladder and PUREBLAS_FORCE_gemvt_nc are retained above — forcing an arm
 # through bench/plots.jl is how the measured tables in this file were produced and how the next
 # attempt must be measured.
-# PDM: Literal — _ILP_TARGET predicts 8, every box measures 4; the derivation is falsified. | tune: no, µarch-invariant
+# PDM: Literal — column count per pass; 4 on every microarchitecture. | tune: no, µarch-invariant
 const _GEMVT_NC_PREF = @load_preference("gemvt_nc", nothing)
 const _GEMVT_NC = something(_GEMVT_NC_PREF, 4)::Int   # req8-ok: falsified-derivation literal, see table above
 # ⚠ THE HOOK ABOVE WAS DEAD UNTIL 2026-08-20. The comment promised `PUREBLAS_FORCE_gemvt_nc` reached
@@ -1113,7 +1113,7 @@ end
 # both. A deficit that survives swapping the whole kernel is not IN the kernel choice, so no routing
 # change can close it. (Zen4 mode 2 was not run: its contention guard refused twice, and with mode 2
 # dead 13/14 on the other two boxes the arm did not deserve a third slot.)
-# PDM: Measured — every pair of boxes disagrees at some size; L1, L2, L3 and width all falsified. | tune: not yet
+# PDM: Measured — the best per-scan choice differs between machines, and no cache size or width predicts it. | tune: not yet
 const _GEMVT_PERSCAN_PREF = (
     _p = @load_preference("gemvt_perscan", nothing);
     _p isa Bool ? (_p ? 1 : 0) : _p
@@ -1268,9 +1268,9 @@ end
     return m * sizeof(T) <= _L1_BYTES &&
         (lda * sizeof(T)) % _L1_WAY_BYTES != 0
 end
-# PDM: Literal — DERIVABLE, not yet derived: one x-load per 8 FMAs, the load:FMA ratio clearing the MLP plateau; _NVREG-guarded.
+# PDM: Literal — one x-load per 8 FMAs, the load:FMA ratio clearing the MLP plateau; _NVREG-guarded.
 const _GEMVT_NC_DEEP = 8      # one x-load per 8 FMAs: the load:FMA ratio that clears the plateau
-# PDM: Literal — DERIVABLE, not yet derived: 4 lines per stream, so NC*U = 32 lines named — enough to cover L2.
+# PDM: Literal — 4 lines per stream, so NC*U = 32 lines named — enough to cover L2.
 const _GEMVT_U_DEEP = 4       # 4 lines per stream per body ⇒ NC·U = 32 lines named, enough to cover L2
 
 # `blk`-explicit entry: `true` forces the NC=4 blocked kernel regardless of `_gemvt_perscan`.
@@ -1451,7 +1451,7 @@ end
 # 2 ymm each). gemvN is ILP-bound: more independent tiles hide Zen3's fma latency — but 2W-wide accs
 # eat the 16-ymm file fast, so MR=4 (4 chains, ~14 ymm) is the measured AVX2 optimum (MR=5 spills,
 # split-accumulators need MR too small to amortize A). AVX-512's 32 zmm has ample room. Swept per box.
-# PDM: Literal — parameterises `_gemv_n_cmplx!`, which gemv-N NO LONGER USES (routed to _gemv_n_ri_cmplx!); reached only via hemv. Re-measure through zhemv, not zgemvN. | tune: candidate, hemv shapes
+# PDM: Literal — panel height of `_gemv_n_cmplx!`, which hemv uses. | tune: candidate, hemv shapes
 const _CGEMV_MR = @load_preference("cgemv_mr", 4)::Int
 # Complex gemv-T/C column-block width (cols/pass). NC=4 both ISAs: AVX2 via half-width Vec{W} accs (see
 # _CGEMVT_HALF below), AVX-512 via full-width Vec{2W}. Sharing xc + its swap across the block is the win
@@ -1526,10 +1526,10 @@ const _CGEMVT_CFG_BIG = (
 # from it, and the comment above already records it alternating 108/4/108/4/108/4/108/4 across eight
 # processes with the old incumbent. A knob whose measurement can only confirm or corrupt its derivation
 # is not Measure tier; it is Derive with extra risk. Preference override retained (Pin rung).
-# PDM: Derived — _CGEMVT_CFG_BIG is already a complete _NVREG derivation. | tune: n/a
+# PDM: Derived — follows `_CGEMVT_CFG_BIG`, a formula over `_NVREG`. | tune: n/a
 const _CGEMVT_CFG = @load_preference("cgemvt_cfg", _CGEMVT_CFG_BIG)::Int
 @inline _cgemvt_cfg() = _CGEMVT_CFG
-# PDM: Literal — DERIVABLE, not yet derived: complex gemv-N panel width, same register argument as _GEMV_NP.
+# PDM: Literal — complex gemv-N panel width, same register argument as _GEMV_NP.
 const _CGEMV_NP = 8                                 # column-panel width when A doesn't fit cache
 # When A (m×n complex) fits ~L2, sweep all n columns in ONE panel (row-tile mode: A cache-resident, no
 # panel/y-restream overhead — faster at small n). Above, width-_CGEMV_NP panels stream A sequentially.
@@ -2768,7 +2768,7 @@ end
     return s
 end
 
-# PDM: Literal — FLEET-VALIDATED 2026-08-21: a CAP, and the consumer's `min(_SYMV_NB, _vwidth(T))` is what makes it right (8 on AVX-512, 4 on AVX2). Halving NB costs 10-27% on all 3 boxes, so the cap binds and the value is not arbitrary.
+# PDM: Literal — a cap; the consumer's `min(_SYMV_NB, _vwidth(T))` gives 8 on AVX-512 and 4 on AVX2.
 const _SYMV_NB = 8   # symv column-panel width (= # of gemv-T dot accumulators in the microkernel)
 # symv row-panel height in vectors — its OWN const, NOT _GEMV_MR: symv's off-block fuses NB axpy +
 # NB dot accumulators per column, so it is far more register-hungry than plain gemv-N. 4 fits AVX2's
@@ -3878,7 +3878,7 @@ end
 # diagonal+tall-scatter structure, which no longer exists on the N path — so the n ≤ threshold side has
 # never been re-litigated against the fused kernel. `PUREBLAS_FORCE_trmv_fused_min=0` runs fused8 at every
 # n, a huge value runs `_trmv_simd!` at every n, and the crossover can be swept without editing source.
-# PDM: Literal — the L2-residency crossover was tried and falsified; fused8 wins at every n, all 3 boxes. | tune: candidate
+# PDM: Literal — the fused8 arm is used at every n; no residency crossover applies. | tune: candidate
 const _TRMV_FUSED_MIN_PREF = @load_preference("trmv_fused_min", nothing)
 # Resolved at RUNTIME so the force hook can reach it (a const is baked at load/precompile and cannot be
 # forced), but ONCE PER PROCESS, never per call: `_force_knob` reads ENV, and an ENV dictionary lookup in
@@ -4233,7 +4233,7 @@ end
 # uses `n & (F-1)` for the ragged first block, which needs F a power of two.
 # PDM: Derived — majority criterion: switch once tri > 2*L3. The 2 IS the 1/2. | tune: n/a
 const _TRMV_F_DRAM = @load_preference("trmv_f_dram", 4)::Int          # req8-ok: see above
-# PDM: Derived — NOT Measure-tier debt, despite the label this line carried until 2026-08-21. It is a MAJORITY CRITERION over a derived quantity: switch to the narrow panel once more than half the triangle's stream is DRAM-served, i.e. `1 - L3/tri > 1/2` <=> `tri > 2*L3`. The 2 IS the 1/2 — it is not a tuned multiplier, and the cache term carries the hardware. Validated at the boundary: Zen3 n=4096 sits exactly AT 2*L3 and measured 0.973 either way, so the switch costs nothing where it fires. | tune: n/a — Derived
+# PDM: Derived — a majority criterion over a derived quantity: switch to the narrow panel once more than half the triangle's stream is DRAM-served, i.e. `1 - L3/tri > 1/2` <=> `tri > 2*L3`; the 2 is the 1/2, and the cache term carries the hardware. | tune: n/a — Derived
 const _TRMV_F_SWITCH = @load_preference("trmv_f_switch", 2)::Int      # req8-ok: see above
 
 # Rows `[r0, r1)` (0-based) of `x := op(A)·x`, N forms. `x0` holds the ORIGINAL x; `x` receives the

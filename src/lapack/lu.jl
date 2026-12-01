@@ -3,7 +3,7 @@
 # gated trsm!/gemm! for the trailing. A = P·L·U (L unit-lower, U upper; ipiv[i] = global row swapped to
 # position i, LAPACK convention). Float64. ponytail: generic/AD LU deferred (pivoting is data-dependent).
 
-# PDM: Literal — residency derivation FLEET-FALSIFIED; the curve is parity-bumpy, not residency-shaped. tuning.md §4.
+# PDM: Literal — panel block width; the optimum is not residency-shaped, so no cache formula places it.
 const _LU_NB = 48       # blocked panel width base (small nb trims the panel/trsm BLAS-2 cost; large nb fattens
 # the rank-nb trailing gemm toward peak). At small n the panel factor dominates → nb=48; at large n the gemm
 # dominates → grow nb so k=nb isn't a skinny gemm. req#8 (2026-07-16): fleet nb-sweep (Zen4+Zen3, full nb×n

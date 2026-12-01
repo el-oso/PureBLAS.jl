@@ -641,7 +641,7 @@ end
 # req8-ok: a coefficient over the DETECTED L1 with the falsifying tables above, not a fitted magic
 # number — the criterion is A-block residency, and the coefficient sits one step inside the measured
 # flip so a caller with its own cache traffic does not land on the edge.
-# PDM: Derived — A-block residency against the detected L1: an in-place walk stays as cheap as a contiguous stream while the block the kernel re-reads is a couple of L1-fuls, and the coefficient is set one step inside where that was measured to flip under a worst-case stride, because a caller with extra cache traffic tips the edge. | tune: n/a, follows _L1_BYTES
+# PDM: Derived — A-block residency against the detected L1: an in-place walk stays as cheap as a contiguous stream while the block the kernel re-reads is a couple of L1-fuls, and the coefficient sits one step inside the worst-case-stride flip point. | tune: n/a, follows _L1_BYTES
 const _SME_INPLACE_MAX =
     @load_preference("sme_inplace_max", 2 * (_L1_BYTES ÷ sizeof(Float64)))::Int
 
@@ -681,7 +681,7 @@ end
 # (bench/probes/sme_inplace_njp.jl for the
 # end-to-end table, sme_inplace_njp_sweep.jl for the cut value, sme_inplace_njp_l3sz.jl for the gemm
 # gate; each declares the regime its figures belong to.)
-# PDM: Measured — the column-panel re-read count at which packing A starts to pay, for a stride whose columns spread over two or more L1 sets; neither block size nor page geometry places it, and the value is bounded above by the gate cells that lose when the cut admits their own panel count. `_sme_inplace_njp` halves it for a one-set stride, which it identifies from the detected `_L1_WAY_BYTES`. | tune: 2 s; _EXPINT[10] sweeps it by hand
+# PDM: Measured — the column-panel re-read count at which packing A starts to pay, for a stride whose columns spread over two or more L1 sets; neither block size nor page geometry places it. `_sme_inplace_njp` halves it for a one-set stride, which it identifies from the detected `_L1_WAY_BYTES`. | tune: 2 s; _EXPINT[10] sweeps it by hand
 # req8-ok: a measured crossover bounded above by the two gate cells that lose when the cut reaches their own panel count -- the tables above are the whole justification. It is the value for a stride whose columns spread over two or more L1 sets; the one-set case takes half of it, from the cross-process table beside `_sme_inplace_njp`, and which strides those are is derived from the detected `_L1_WAY_BYTES`.
 const _SME_INPLACE_NJP = @load_preference("sme_inplace_njp", 16)::Int
 
@@ -1389,7 +1389,7 @@ end
 # k = 10 row of the table on `_sme_tile_ok32`, where ragged shapes at 1.25 and 1.5 tiles lose 0.34x
 # and 0.48x.
 #
-# PDM: Measured — the occupancy crossover for ragged Float32 shapes, selected from the candidate set "multiples of `_SME_MR32`" by sweeping DEPTH as well as extent: at k = 64 and 256 the 1.25-tile and 1.5-tile shapes win 1.12-1.74, and at k = 10 they lose 0.34 and 0.48, so the multiplier that agrees with the Float64 one is a result here rather than an inheritance. | tune: none — orphaned; sweep
+# PDM: Measured — the occupancy crossover for ragged Float32 shapes, a multiple of `_SME_MR32` chosen over depth as well as extent. | tune: none — orphaned; sweep
 const _SME_MIN_EXACT32 = @load_preference("sme_min_exact32", 3 * _SME_MR32)::Int
 
 # The Float32 twin of `_sme_tile_ok`, admitting ONE whole register tile each way where the Float64
@@ -2545,7 +2545,7 @@ const _SME_GEMVT_SCR = Base.OncePerThread{Vector{Float64}}(() -> Float64[])
 # concurrent A streams cost more than the x traffic they save. So NC is not swept per call.
 # Two is no longer admissible: one strided-register load tuple spans four columns, so NC is a multiple
 # of four (`_SME_GEMVT_NCS`).
-# PDM: Literal — a falsified-derivation literal: the criterion would be "widest NC that still saves x traffic", and it predicts 8, which measures WORSE at every size. Four is what the table above says. | tune: candidate, (4,8)
+# PDM: Literal — a literal column-block width of 4; the widest NC that saves x traffic would be 8, which runs slower at every size. | tune: candidate, (4,8)
 const _SME_GEMVT_NC = @load_preference("sme_gemvt_nc", 4)::Int   # req8-ok: falsified-derivation literal, see table above
 # A pinned value outside the candidate set must fail HERE, at load: the DRAM arm's dispatch
 # dispatch on NC without a fallback branch, so an unserved value would run the NC=8 kernel while

@@ -352,7 +352,7 @@ end
 # 0.985 on locked Zen3 — the failure was this crossover, not a kernel gap.
 # req8-ok: a falsified derivation. The optimum is a property of the two drivers' relative cost, not of a
 # detected cache or ISA constant, and the fleet table above is the evidence. | tune: candidate
-# PDM: Literal — dlahqr-vs-dlaqr0 crossover; derivation falsified, fleet table above is the evidence.
+# PDM: Literal — dlahqr-vs-dlaqr0 crossover; no formula over detected consts places it.
 const _LAQR_NMIN = 200
 
 # ILAENV's 75, kept SEPARATE and at LAPACK's value. Reference LAPACK uses one constant for two jobs —

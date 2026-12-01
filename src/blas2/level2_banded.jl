@@ -49,7 +49,7 @@ const _GBMV_CONV_MAX = @load_preference("gbmv_conv_max", _vwidth(Float64) == 4 ?
 #
 # The bound is the measured range and not an extrapolation of it: `band/W <= 24` is exactly as far as
 # the table goes. The gate's band of 33 sits at 8.2, comfortably inside on every box.
-# PDM: Derived — formula over `_vwidth`, physical criterion is the arm's `band/W` A-re-read factor; validated across band/W = 3.2..24.2 on AVX2, penalty 1.01-1.69x against a 2.8x threading gain. | tune: candidate
+# PDM: Derived — formula over `_vwidth`, physical criterion is the arm's `band/W` A-re-read factor. | tune: candidate
 const _GBMV_MT_BAND_MAX = @load_preference("gbmv_mt_band_max", 24 * _vwidth(Float64))::Int
 
 # gbmv-N "convolution" kernel: tile the OUTPUT y into W-row blocks kept in ONE register (no y-window

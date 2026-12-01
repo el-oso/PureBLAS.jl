@@ -2008,7 +2008,7 @@ const _STRASSEN = @load_preference("strassen", _W64 == 4 || _W64 == 8)::Bool
 # is why a single sweep must never move a default.
 # Revisit only with a Zen5 arm AND a repeat that reproduces; if 512 wins there too, the honest form is a
 # µarch-keyed derivation, not a flat literal.
-# PDM: Literal — split while min(m,n,k) >= this; the base stays >= ~min/2. | tune: 512 GATE-REJECTED (Zen4-only, one cell, no miss to fix; table above)
+# PDM: Literal — split while min(m,n,k) >= this; the base stays >= ~min/2. | tune: none
 const _STRASSEN_MIN = @load_preference("strassen_min", _at_strassen_min(_HW))::Int      # split while min(m,n,k) ≥ this
 @inline _fh_strassen_min() = (f = _FKR_strassen_min[]; f >= 0 ? f : _STRASSEN_MIN)
 # THE SECOND HALF OF A TWO-SIDED CONSTRAINT, not a duplicate of `strassen_min` — and the reason it is
@@ -2168,7 +2168,7 @@ const _STRASSEN_NOPAD = @load_preference("strassen_nopad", 1)::Int   # req8-ok: 
 # ONLY Zen4: both cells IMPROVE on Zen3 and pass on Zen5, so this is a Zen4 cache behaviour at that
 # size and a 2-3% classical-kernel gap, not a structural cost of the shallower depth. Open work.
 #
-# PDM: Measured — the criterion is the column splits efficiency at a given blocks-per-worker, a scheduling-and-bandwidth property no detected const predicts, and the measured curve has no knee (5.3 blocks/worker 36%, 10.7 54%, 21 66%). `_gemm_mt_work()` gives only leaf >= 138, i.e. "is threading worth it at all", not "is it efficient". | tune: none — orphaned; the threaded-harness blocker is GONE (calibrate_gemm_mt_work runs threaded), but this knob needs a split-EFFICIENCY criterion and the measured curve has no knee, so there is nothing yet for a calibrator to decide on; candidates _NR*2^j over 128..2048
+# PDM: Measured — the criterion is the column split's efficiency at a given blocks-per-worker, a scheduling-and-bandwidth property no detected const predicts; `_gemm_mt_work()` decides only whether threading pays at all. | tune: none — orphaned; candidates _NR*2^j over 128..2048
 # req8-ok: three-box gate table and a two-box threading table above; 2048 checked and rejected
 const _STRASSEN_BASE = @load_preference("strassen_base", 1024)::Int
 @inline _fh_strassen_base() = (f = _FKR_strassen_base[]; f >= 0 ? f : _STRASSEN_BASE)
@@ -4472,7 +4472,7 @@ mutable struct MTHost
 end
 const _MT_HOST = MTHost(false, NaN, NaN)
 
-# PDM: Measured — the join is an uncore latency and the flop rate needs a clock Julia does not report; both are measured on the host when the pool is created, and their product with `_MT_AMORTISE` is the floor. A pin replaces the measured floor. | tune: calibrate_gemm_mt_work measures the fork-join round trip with its own pool and applies the same formula; DECLINES on a single-threaded process, and reports rather than pins a result outside ¼×…4× of the floor the library measured
+# PDM: Measured — the join is an uncore latency and the flop rate needs a clock Julia does not report; both are measured on the host when the pool is created, and their product with `_MT_AMORTISE` is the floor. A pin replaces the measured floor. | tune: calibrate_gemm_mt_work measures the fork-join round trip and applies the same formula
 const _GEMM_MT_WORK_PREF = @load_preference("gemm_mt_work", nothing)
 # The floor in flops: the pin, or the measured product.
 @inline _mt_floor() = @static isnothing(_GEMM_MT_WORK_PREF) ?

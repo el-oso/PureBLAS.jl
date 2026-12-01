@@ -118,7 +118,7 @@ end
 # Candidate set is derived: multiples of the nb quantum (8). The probe times blocked against unblocked
 # at each candidate width and returns the smallest at which blocking actually wins, so the ladder
 # adapts to a box we have never measured.
-# PDM: Literal — crossover, derivation falsified; the C32 row is a 3-3 tie on Zen4. | tune: candidate
+# PDM: Literal — crossover between the two banded-LU arms; no formula over detected consts places it. | tune: candidate
 const _GBTRF_CROSS_PREF = @load_preference("gbtrf_cross", nothing)
 @static if isnothing(_GBTRF_CROSS_PREF)
     # Width-derived; see `_at_gbtrf_cross` (cpuinfo.jl) for the three-box table. Each box keeps its

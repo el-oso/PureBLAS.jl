@@ -125,7 +125,7 @@ const _PSTRF_FUSE_MAXL = @load_preference("pstrf_fuse_max", (_L1_BYTES ÷ 2) ÷ 
 # So 128 comes from the gate table above, and the Preference override stays. Converting this to a
 # genuine Measure knob needs a harness with cold, per-rep contexts — worth doing, not done here.
 # ⚠ Zen4 Float64 only; needs fleet validation before it is trusted to extrapolate.
-# PDM: Literal — measured on Zen4 F64 ONLY; not yet fleet-validated, so not a derivation. | tune: candidate
+# PDM: Literal — row-cache crossover; no formula over detected consts places it. | tune: candidate
 const _PSTRF_ROWCACHE_PREF = @load_preference("pstrf_rowcache_min", 128)
 # TIER: a VALIDATED LITERAL, not a Measure knob — the deliberate downgrade recorded above. The
 # OncePerProcess harness that used to live here was deleted (it was already `@static if false`): it

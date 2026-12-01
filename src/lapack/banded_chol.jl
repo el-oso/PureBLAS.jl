@@ -180,7 +180,7 @@ end
 end
 
 # ── crossover kd — MEASURE tier (see the tier discussion at pbtrf! above) ─────────────────────────
-# PDM: Literal — a crossover, not a width; lanes- and byte-budget derivations both falsified. | tune: candidate
+# PDM: Literal — a crossover, not a width; no formula over lanes or byte budget places it. | tune: candidate
 const _PBTRF_CROSS_PREF = @load_preference("pbtrf_cross_kd", nothing)
 @inline _fh_pbtrf_cross_pref() = (f = _FKR_pbtrf_cross_kd[]; f >= 0 ? f : _PBTRF_CROSS_PREF)
 @static if isnothing(_fh_pbtrf_cross_pref())

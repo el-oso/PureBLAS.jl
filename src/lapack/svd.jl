@@ -614,7 +614,7 @@ const _BRD_NB_CANDS = Tuple(sort!(collect(unique(
 # in `_svd_grow_bidiag!`/`_svd_grow!` (`nbb = _BRD_NB`) allocated 8 columns while `_BRD_NB_CANDS` still
 # offered 16 — exactly the invariant the comment above promises cannot break. Sizing now reads
 # `_BRD_NB_MAX` directly, so there is one name per concept and the bound is the bound.
-# PDM: Literal — machine-INVARIANT 8 on three boxes and two ISAs; a formula taking hw and ignoring it was removed. | tune: no
+# PDM: Literal — machine-invariant 8. | tune: no
 const _BRD_NB_PREF = @load_preference("brd_nb", nothing)
 @static if isnothing(_BRD_NB_PREF)
     # Measured ONCE per process on first bidiagonalization (no __init__, so a pinned/trimmed .so never

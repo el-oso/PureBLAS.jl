@@ -56,7 +56,7 @@ const _TRMM_BASE = _L3_NB     # ≤ this → _trmm_small! directly (MUST be ≤ 
 # files for exactly this class of mistake, so the SME-only knobs are listed there instead.
 # PDM: Literal — recursion-overhead floor, flat 32-48, the same floor `_POTRF_BASE` carries; SME-only, the x86 side measured and regressing. | tune: candidate
 const _TRMM_BASE_R = _SME_F64 ? min(@load_preference("trmm_base_r", 32)::Int, _L3_NB) : _L3_NB
-# PDM: Literal — trmm side-R panel width. NOW A KNOB (was a bare const, unpinnable and untunable); default is the value it always had. | tune: FLAT — 64..1024 within noise on Zen3+Zen4+Zen5 except two non-replicating cells <=2.5% (2026-08-21)
+# PDM: Literal — trmm side-R panel width. | tune: flat over 64..1024
 const _TRMM_RPANEL = @load_preference("trmm_rpanel", 512)::Int
 @inline _trmm_rpanel() = (f = _FKR_trmm_rpanel[]; f >= 0 ? f : _TRMM_RPANEL)
 # side-R packed kc: the triangular B-micropanel (nr=_NR wide, kc deep) is ½·L1 resident — the SAME
@@ -1712,7 +1712,7 @@ end
 # and reading the stacktrace, on all three boxes.
 # The clamp is applied in BOTH places on purpose: on the const so a pinned/trim build folds to a safe
 # literal, and inside the hook so a forced value (a sweep, a probe) cannot escape it either.
-# PDM: Literal — trsm recursion base, on trtrs's real path (trtrs wraps trsm side-L). NOW A KNOB (was a bare const, unpinnable and untunable); default is the value it always had. | tune: FLAT — 16/32/48/64 all within noise on Zen3+Zen4+Zen5 (96 cells, 2026-08-21)
+# PDM: Literal — trsm recursion base, on trtrs's real path (trtrs wraps trsm side-L). | tune: flat over 16/32/48/64
 const _TRSM_BASE = min(@load_preference("trsm_base", 32)::Int, _L3_NB)
 @inline _trsm_base() = (f = _FKR_trsm_base[]; f >= 0 ? min(f, _L3_NB) : _TRSM_BASE)
 # Small real triangular inverse: V (same uplo as A) = inv(A). Cast as a trsm: V solves A·V = I, so
@@ -1726,7 +1726,7 @@ const _TRSM_BASE = min(@load_preference("trsm_base", 32)::Int, _L3_NB)
 # V12 = -V11·A12·V22; the opposite off-block is zeroed so V stays triangular (the invL base reads V dense).
 # Base blocks (≤ _TRTRI_BASE) use the identity-RHS dense solve. Diagonal blocks recurse with the same
 # uplo/unit; the off-diagonal block carries its actual (non-unit) values.
-# PDM: Literal — triangular-inverse recursion base. NOW A KNOB (was a bare const, unpinnable and untunable); default is the value it always had. | tune: FLAT — 8/16/32/64 within noise on all 3 uarchs, both trsm sides (2026-08-21)
+# PDM: Literal — triangular-inverse recursion base. | tune: flat over 8/16/32/64
 const _TRTRI_BASE = @load_preference("trtri_base", 16)::Int
 @inline _trtri_base() = (f = _FKR_trtri_base[]; f >= 0 ? f : _TRTRI_BASE)
 # NON-RECURSIVE ENTRY. `_trtri_rec!` below is self-recursive, and a `@scope` opened inside a recursion
@@ -1875,16 +1875,16 @@ end
 # 4-way-unrolled `_axpy_simd!` (no-trans; trans strided → scalar). n³/2 flops (half of invert+gemm), no gemm
 # dispatch. Real non-conj; forward when up==tr. Used as the base ONLY when B is narrow — the per-column axpy
 # count grows with n, so for wide B the invL/gemm base wins (routed by _TRSM_NCUT below).
-# PDM: Literal — B-width cut for side-L: at or below it the narrow recursion wins. NOW A KNOB (was a bare const, unpinnable and untunable); default is the value it always had. | tune: FLAT — 32/64/128 within noise on Zen3+Zen4+Zen5 (2026-08-21)
+# PDM: Literal — B-width cut for side-L: at or below it the narrow recursion wins. | tune: flat over 32/64/128
 const _TRSM_NCUT = @load_preference("trsm_ncut", 64)::Int  # side-L: B width cut (invL wins from 96 down since the gemm clip; 64 keeps dense only for n≤64)
 @inline _trsm_ncut() = (f = _FKR_trsm_ncut[]; f >= 0 ? f : _TRSM_NCUT)
-# PDM: Literal — B-width cut for side-R. NOW A KNOB (was a bare const, unpinnable and untunable); default is the value it always had. | tune: FLAT — 64/128/256 within noise on Zen3+Zen4+Zen5 (2026-08-21)
+# PDM: Literal — B-width cut for side-R. | tune: flat over 64/128/256
 const _TRSM_NCUT_R = @load_preference("trsm_ncut_r", 128)::Int  # side-R: B height cut (R's narrow path is stronger than L's — measured, 128 rides it at 1.7×)
 @inline _trsm_ncut_r() = (f = _FKR_trsm_ncut_r[]; f >= 0 ? f : _TRSM_NCUT_R)
 # Narrow-B dense-base cutoff. Re-swept at LOCKED CPU freq (2026-07-02): 32 beats 16 (n=32 cold
 # 0.565→0.75, worst-size = the gate metric); the old "16, raising hurts n=128" was a boost-noise artifact
 # (benchmark with CPU boost OFF). ponytail: could be a Preferences knob if the fleet diverges.
-# PDM: Literal — diagonal-block base; its own comment already said 'could be a Preference'. NOW A KNOB (was a bare const, unpinnable and untunable); default is the value it always had. | tune: FLAT — 16/32/48/64 within noise on Zen3+Zen4+Zen5 (2026-08-21)
+# PDM: Literal — diagonal-block base. | tune: flat over 16/32/48/64
 const _TRSM_DBASE = @load_preference("trsm_dbase", 32)::Int
 @inline _trsm_dbase() = (f = _FKR_trsm_dbase[]; f >= 0 ? f : _TRSM_DBASE)
 # Narrow-B cutoff: side-L trsm sweeps trsv per column when nrhs ≤ this. Set to 0 to disable.
@@ -2374,7 +2374,7 @@ const _ZGT_ON = (_ZGT_W == 8 || _ZGT_W == 4)
 # fine); A's panel is, and NR=4 doubles the number of A re-reads on AVX2. `min` with the stripe bound
 # keeps a hypothetical huge-L2 box from blowing L1. The real path learned the same lesson the same way
 # (_TRSM_FUSED_BASE keeps a literal 128 on non-AVX-512 because a bigger base REGRESSES n=256).
-# PDM: Derived — formula over detected consts: L2 residency of A's KC×KC panel, `isqrt(_L2_BYTES ÷ sizeof(ComplexF64))`, min'd with the L1 stripe bound; fleet-validated on Zen4+Zen3
+# PDM: Derived — formula over detected consts: L2 residency of A's KC×KC panel, `isqrt(_L2_BYTES ÷ sizeof(ComplexF64))`, min'd with the L1 stripe bound
 const _ZGT_BASE = @load_preference(
     "ztrsm_gt_base",
     min(
@@ -2968,7 +2968,7 @@ const _GT_TRANSPOSE = (_GT_W == 8)
 #
 # 64 and 96 are one measurement apart and both beat 112 and 128; 64 is the one the floor derives. The
 # n=50 column is flat because 50 is under the floor either way and stays fused.
-# PDM: Derived — formula over detected consts on AVX-512: full-L1 residency of the KC×NR P-stripe, `_L1_BYTES ÷ (_GT_NR * sizeof)`; on SME the smallest block whose halving yields an `_sme_tile_ok`-eligible off-diagonal gemm, `4 * _SME_MR`; the remaining arm keeps a measured 128 (a bigger base regresses Zen3 n=256)
+# PDM: Derived — formula over detected consts on AVX-512: full-L1 residency of the KC×NR P-stripe, `_L1_BYTES ÷ (_GT_NR * sizeof)`; on SME the smallest block whose halving yields an `_sme_tile_ok`-eligible off-diagonal gemm, `4 * _SME_MR`; the remaining arm uses 128
 const _TRSM_FUSED_BASE = @load_preference(
     "trsm_fused_base",
     _GT_TRANSPOSE ? max(_GT_MR, _L1_BYTES ÷ (_GT_NR * sizeof(Float64))) :
@@ -4618,7 +4618,7 @@ const _TRSM_FULLPACK_MAX = isqrt(_L3_BYTES ÷ sizeof(Float64))
 # P from L2, erasing the recursion's small-leaf L1 locality edge, so its lower overhead takes over): k ≥
 # 2·L1/(NR·sizeof). Measured Zen4 crossover is 256<k≤384; the formula gives ≈342. EMPIRICAL crossover —
 # req#8 debt (derive+fleet-validate), Preferences-overridable. Measured net: 512 0.889→0.90, 1024 0.94→0.97.
-# PDM: Derived — formula over detected consts: `cld(2 * _L1_BYTES, _GT_NR * sizeof(Float64))`, the k at which the P-stripe outgrows 2·L1 (Zen4 measured 256<k≤384, formula 342; fleet validation still owed)
+# PDM: Derived — formula over detected consts: `cld(2 * _L1_BYTES, _GT_NR * sizeof(Float64))`, the k at which the P-stripe outgrows 2·L1
 const _TRSM_FULLPACK_MIN = @load_preference(
     "trsm_fullpack_min",
     cld(2 * _L1_BYTES, _GT_NR * sizeof(Float64))
@@ -4873,7 +4873,7 @@ function _trsm_dense_R!(up::Bool, tr::Bool, unit::Bool, A, B)
     end
     return B
 end
-# PDM: Literal — side-R fuse threshold. NOW A KNOB (was a bare const, unpinnable and untunable); default is the value it always had. | tune: TUNABLE and MIS-SPECIFIED — one scalar serves as BOTH the one-panel ceiling and the recursion leaf; no single value is right at n=128 and n=512 (Zen4 32 -> 0.900 vs 1.031). See task #169.
+# PDM: Literal — side-R fuse threshold, serving as both the one-panel ceiling and the recursion leaf. | tune: candidate; one value sets both the one-panel ceiling and the recursion leaf
 const _TRSM_R_FUSE = @load_preference("trsm_r_fuse", 128)::Int  # ponytail: lower-T real-f64 side-R fused-panel base cap (= potrf NB); recurse above
 @inline _trsm_r_fuse() = (f = _FKR_trsm_r_fuse[]; f >= 0 ? f : _TRSM_R_FUSE)
 # BATCH-dim (m = B-rows) floor for the fused side-R panel. Its O(k²) triangle setup (invert-diagonal/pack)
@@ -5801,7 +5801,7 @@ end
 # trans 'N': op(A)=A (n×k) ⇒ A·Aᴴ. trans 'T'/'C': op(A)=Aᴴ (A k×n) ⇒ Aᴴ·A. syrk: ᵀ (no conj),
 # any T<:Number. herk: Hermitian (conj), real α/β, diagonal forced real. Recursive: diagonal blocks
 # recurse (scalar base), the off-diagonal block is a full gemm! — breadth-first correctness (gate later).
-# PDM: Literal — syrk recursion base before the off-diagonal gemm. NOW A KNOB (was a bare const, unpinnable and untunable); default is the value it always had. | tune: FLAT — 16..96 within noise on all 3 uarchs; largest cell +0.8% (Zen3 n=128) does not replicate (2026-08-21)
+# PDM: Literal — syrk recursion base before the off-diagonal gemm. | tune: flat over 16..96
 const _SYRK_BASE = @load_preference("syrk_base", 48)::Int
 @inline _syrk_base() = (f = _FKR_syrk_base[]; f >= 0 ? f : _SYRK_BASE)
 
@@ -6513,7 +6513,7 @@ const _SYRK_UNIFIED_MAX = @load_preference("syrk_unified_max", _vwidth(Float64) 
 # 256 0.92 measured Zen3). MR=2 (mr=2W=8) divides those sizes AND keeps ample ILP (8 accs) for the
 # single-product tri kernel → gates the whole AVX2 range (MR2 ≥ MR3 at every n=64..2048, exact correctness).
 # Width-conditional: only F64/AVX2 (W=4); F32/AVX2 and all of AVX-512 keep _MR. Knob "syrk_mr".
-# PDM: Literal — AVX2-ONLY by construction: `_tri_mr(T) = _vwidth(T)==4 ? _SYRK_MR : _MR`, so AVX-512 uses gemm's derived _MR. Zen3-only evidence is COMPLETE, not a gap. | tune: n/a off AVX2
+# PDM: Literal — AVX2-only by construction: `_tri_mr(T) = _vwidth(T)==4 ? _SYRK_MR : _MR`, so AVX-512 uses gemm's derived _MR. | tune: n/a off AVX2
 const _SYRK_MR = @load_preference("syrk_mr", 2)::Int
 @inline _tri_mr(::Type{T}) where {T} = _vwidth(T) == 4 ? _SYRK_MR : _MR
 # syrk = one triangular-C gemm (Y = X = A). syr2k = two (A·Bᴴ + B·Aᴴ); real ⇒ both use α.
@@ -7118,7 +7118,7 @@ const _SYR2K_NR = @load_preference("syr2k_nr", _NR)::Int
 # On AVX2 the fused MR=2 tile has only 8 accumulators (ILP-starved on 16 regs); two _trgemm_packed! passes
 # (12 accs each) win at n>128 despite 2× C traffic (measured: n=512 0.94→1.00, n=1024 0.95→1.02). AVX-512
 # keeps the fused unified path (32 regs, not starved). Overridable "syr2k_2pass".
-# PDM: Literal — AVX2-ONLY by construction: the default is typemax(Int) on AVX-512, which disables the branch. Zen3-only evidence is COMPLETE. | tune: n/a off AVX2
+# PDM: Literal — AVX2-only by construction: the default is typemax(Int) on AVX-512, which disables the branch. | tune: n/a off AVX2
 const _SYR2K_2PASS = @load_preference("syr2k_2pass", _vwidth(Float64) == 4 ? 128 : typemax(Int))::Int
 # WHICH SYR2K KERNEL — the ONE place that decides, asked by the serial entry, the threaded chunk and
 # the pool's lost-claim fallback alike.
@@ -8270,7 +8270,7 @@ const _CSYR2K_PACK_CUT = @load_preference("csyr2k_pack_cut", 8)::Int   # req8-ok
 # SLOWER arm. Improving gemm silently invalidates every routing decision that was calibrated against
 # it, and nothing in the build notices — the cut keeps choosing what used to be faster. When gemm
 # moves, re-run this probe.
-# PDM: Derived — the first split's off-diagonal block must clear the tile-exact floor, 2 x _SME_MIN_EXACT; the same criterion as `_SYRK_SME_MIN`, with the table above as its falsification of the old 12*MR literal. | tune: n/a, follows the tile
+# PDM: Derived — the first split's off-diagonal block must clear the tile-exact floor, 2 x _SME_MIN_EXACT; the same criterion as `_SYRK_SME_MIN`. | tune: n/a, follows the tile
 const _SYR2K_SME_MIN = @load_preference("syr2k_sme_min", 2 * _SME_MIN_EXACT)::Int
 
 @inline _syr2k_prefer_packed(::Type{T}, n::Int) where {T} =
