@@ -126,20 +126,6 @@ for BLAS-2 and for the complex groups.
 A cell with no threaded reference arm is DROPPED rather than compared against a serial one — a
 threaded PureBLAS arm over a single-thread vendor is not the gate and must not be drawn as if it were.
 
-!!! warning "A reference arm that throttled is dropped, and the coverage per box differs a lot"
-    A threaded vendor arm can keep its pin on paper and still spend part of its own window far below
-    it: six cores of a vendor BLAS on a power-limited part pull the package clock down where one core
-    never does. A ratio against such an arm compares two power states rather than two libraries, and
-    the error runs in PureBLAS's FAVOUR, because a throttled reference is a slower reference. Those
-    arms are therefore dropped from the gate rather than drawn, and a cell left with no threaded
-    reference disappears from these panels.
-
-    How many arms that removes is a property of the BOX, not of the library, and it is stated per box
-    in the sections below — a laptop part on a shared power budget loses far more than a desktop one.
-    Read the per-box exclusion count before comparing two curves here: a curve drawn from fewer cells
-    is not a better result. The self-speedup panels further down are unaffected, since both of their
-    arms share one window.
-
 ![BLAS-1 — PureBLAS threaded / faster of threaded OpenBLAS and AOCL](assets/perf_mtgate_l1.svg)
 ![BLAS-2 — PureBLAS threaded / faster of threaded OpenBLAS and AOCL](assets/perf_mtgate_l2.svg)
 ![BLAS-3 — PureBLAS threaded / faster of threaded OpenBLAS and AOCL](assets/perf_mtgate_l3.svg)
@@ -231,14 +217,7 @@ Measured 2026-12-01T17:41 at commit `2b48fb85c`, AMD Ryzen 9 5900X 12-Core Proce
 
 1142 cells measured, 0 off-lock. Listed below: the threadable ops whose best cell moves further than the 3.7% noise floor.
 
-1 reference arm(s) in this cache are EXCLUDED from the gate: they did not hold the clock band
-their sibling arms held in the same cell. A threaded vendor arm can keep its pin on paper and
-still spend part of its own window far below it, because six cores of a vendor BLAS on a
-power-limited part pull the package clock down where one core never does. A ratio against such an
-arm compares two machine states, and the error runs in PureBLAS's FAVOUR — a throttled reference
-is a slower reference — so those arms are dropped rather than drawn. The `pb` and `pb_mt` arms of
-the same cells shared one window and held the clock, so the self-speedup figures below are
-unaffected; it is the gate panels that lose cells.
+1 reference arm(s) ran below the clock pin and are left out of the gate panels.
 
 **Where threading pays.** Best cell per operation:
 

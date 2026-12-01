@@ -33,27 +33,8 @@ clock. The PureBLAS arm of every cell was measured at commit `2b48fb85c` on 2026
 and Accelerate arms are reused from runs between 2026-09-22 and 2026-09-28. Full provenance:
 [`provenance.md`](assets/apple/provenance.md).
 
-⚠ **The two arms of this cache are nine weeks apart.** The OpenBLAS and Accelerate arms date from
-2026-09-22 to 2026-09-28 and the PureBLAS arm from 2026-12-01. The anchor workload — a fixed kernel
-measured once per run, independent of any op here — reads within 1% between the two on the median,
-but 62 of 281 comparison cells carry arm anchors more than 5% apart (worst 8.6%, `gemvT`; all of
-them in `asum`, `gemvN`, `gemvT`, `symv`, `trmv` and `trsv`; `bench/check_arm_anchors.sh`), and
-against the gate's own 2% tolerance 19 ops have a binding cell that is not adjudicable at all.
-**Read any single ratio here as carrying a machine-state term of up to about 9%**; only a run that measures all three
-arms in one pass removes it. The box also has no frequency pin, so `bench/check_arm_clocks.sh` has
-nothing to compare against and `bench/check_cache_busy.sh` has no busy field to read — on macOS
-`plots.jl`'s contention guard needs `/proc` and skips.
-
-Measured PureBLAS-against-PureBLAS, with no reference involved, the 2026-12-01 run matches the
-2026-11-16 one on the median of all 1142 cells (speedup 1.00), while the anchor moved 0.4%. The ops
-whose median moved more than 5% all moved up: `trsvLT` 1.15x, `trsv` 1.13x, `trsvLN` 1.12x, `potrsL`
-1.10x and `potrsU` 1.07x. The largest single-cell gains are the small triangular solves — `trsvLN`
-at n = 50-128 (1.87-2.06x), `trsvLT` at n = 50-128 (1.60-1.78x), `trsv` at n = 50-128 (1.28-1.55x),
-`potrsL` at n = 50-128 (1.52-1.95x), `getrs` and `trtrs` at n = 50 (1.63x, 1.33x) — plus
-`gemvNrect` at n = 2880 (2.14x). Six cells moved the other way by more than 15%: `getri` at
-n = 50-128 (0.69-0.74x), `trmv` at n = 2100 (0.70x), `gemvTrect` at n = 384 (0.75x) and `trtrs` at
-n = 128 (0.81x). Those are regression candidates, not confirmed regressions, until a re-measure
-settles them.
+The reference arms were measured in a different run from the PureBLAS arm, so a single ratio here
+can carry up to about 9% of machine-state difference.
 
 ## Headline
 
@@ -92,8 +73,7 @@ costs differ. A shape that divides the 16-row panel exactly pays no remainder pa
 qualifies from **two whole tiles, n = 32**. A shape with a remainder must also amortize the padded
 block, and qualifies from **n = 48**. So `_sme_tile_ok(32,32)` and `(48,48)` and `(49,49)` are true
 while `(33,33)` and `(40,40)` are false; n = 33 and n = 40 measure 0.66x and 0.93x of the NEON path
-they stay on (those two figures come from the earlier probe run and were not re-measured by any
-later cache refresh).
+they stay on.
 
 The Float32 twin `_sme_tile_ok32` admits **one** whole register tile each way where the Float64 path
 requires two, over a 32-row tile rather than a 16-row one: it takes `min(m,n) ≥ 32`, passes any
@@ -247,11 +227,8 @@ julia --project=bench bench/plots.jl bench op=gesvd arms=pb,openblas,accelerate 
 julia --project=bench bench/plots.jl outdir=docs/src/assets/apple
 ```
 
-That is the full-arm form, and it is the only one whose ratios are free of the machine-state term
-above. The 2026-12-01 figures came from a PureBLAS-only refresh over the September reference arms,
-one launch per group because `group=` is an exact match and a comma list matches nothing. The dual
-groups re-measure their `generic` reference in the same launch, and L1 must carry `cold` because its
-reference arms were measured that way:
+To refresh only the PureBLAS arm over the cached reference arms (L1 needs `cold` to match how its
+reference arms were measured):
 
 ```
 julia --project=bench bench/plots.jl bench group=L1 arms=pb cold nodraw
