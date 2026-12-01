@@ -4533,7 +4533,25 @@ end
 # PDM: Literal — trsv-T fuse factor; the routing bound is expressed as a multiple of it. TUNABLE.
 const _TRSV_T_F = 8
 
-@inline function _trsv_fused8_t!(up::Bool, unit::Bool, n::Int, A, x)
+# Which solve the L,T panels use for their 8×8 diagonal block: the register-resident `_trsv_reg!`
+# (x held in registers, reciprocals taken up front, ~9 cycles of dependent latency per column) or the
+# in-memory loop (a divide and a store-to-load hop per column, and each column's sum taking the newest
+# value first, ~30 cycles per column). The block's chain is serial with the panel sweep, so it is
+# most of the call at small n and a shrinking share as the sweep grows.
+#
+# Bound: the triangle must be L3-resident. Measured on Zen4 (register / in-memory, median of 8
+# rounds): n=64 1.99, 128 1.84, 256 1.36, 512 1.20, 1000 1.09, 2104 1.01 — and BELOW 1 once the
+# triangle is several times L3: n=4000 0.977, 4104 0.983. Why the faster block loses there is not
+# established, so the bound is the residency edge on the safe side of the measured loss and
+# nothing finer.
+# PDM: Derived — L3 residency of the n(n+1)/2 triangle; `_L3_BYTES` is detected.
+@inline _trsvt_regtri(::Type{T}, n::Int) where {T} = (n * (n + 1) ÷ 2) * sizeof(T) <= _L3_BYTES
+
+# `REG` selects the diagonal-block solve and is a type parameter, not a runtime flag, so each form is
+# its own specialization and neither carries the other's code. Both forms compiled into one body
+# measured the in-memory path 4-19% slower on Zen5 at n=2048-4096 (trsv L,T and potrs). `_trsv!`
+# calls each form out of line, so neither is compiled into one body beside the other.
+@inline function _trsv_fused8_t!(up::Bool, unit::Bool, n::Int, A, x, ::Val{REG}) where {REG}
     T = eltype(A); W = _vwidth(T); V = Vec{W, T}; sz = sizeof(T)
     GC.@preserve A x begin
         Ap = pointer(A); xp = _ptr(x); lda = stride(A, 2)
@@ -4550,7 +4568,7 @@ const _TRSV_T_F = 8
                         a0 = zero(V); a1 = zero(V); a2 = zero(V); a3 = zero(V)
                         a4 = zero(V); a5 = zero(V); a6 = zero(V); a7 = zero(V)
                         i = 0
-                        while i + W <= top
+                        @_line_aligned while i + W <= top
                             o = i * sz; xv = vload(V, xp + o)
                             a0 = muladd(vload(V, c0 + o), xv, a0); a1 = muladd(vload(V, c1 + o), xv, a1)
                             a2 = muladd(vload(V, c2 + o), xv, a2); a3 = muladd(vload(V, c3 + o), xv, a3)
@@ -4607,7 +4625,7 @@ const _TRSV_T_F = 8
                         a0 = zero(V); a1 = zero(V); a2 = zero(V); a3 = zero(V)
                         a4 = zero(V); a5 = zero(V); a6 = zero(V); a7 = zero(V)
                         i = 0
-                        while i + W <= rest
+                        @_line_aligned while i + W <= rest
                             o = i * sz; xv = vload(V, xb + o)
                             a0 = muladd(vload(V, c0 + o), xv, a0); a1 = muladd(vload(V, c1 + o), xv, a1)
                             a2 = muladd(vload(V, c2 + o), xv, a2); a3 = muladd(vload(V, c3 + o), xv, a3)
@@ -4640,13 +4658,23 @@ const _TRSV_T_F = 8
                         end
                     end
                 end
-                for j in hi:-1:lo                 # F×F triangle, backward
-                    cp = Ap + (j - 1) * lda * sz
-                    s = unsafe_load(xp, j)
-                    for i in (j + 1):hi
-                        s -= unsafe_load(cp, i) * unsafe_load(xp, i)
+                if REG && hi - lo + 1 == 8
+                    dblk = PtrMatrix{T}(Ap + ((lo - 1) * lda + lo - 1) * sz, 8, 8, lda)
+                    xo = xp + (lo - 1) * sz
+                    if unit
+                        _trsv_reg!(Val(8), Val(false), Val(true), Val(true), dblk, xo)
+                    else
+                        _trsv_reg!(Val(8), Val(false), Val(true), Val(false), dblk, xo)
                     end
-                    unsafe_store!(xp, unit ? s : s / unsafe_load(cp + (j - 1) * sz), j)
+                else
+                    for j in hi:-1:lo             # F×F triangle, backward
+                        cp = Ap + (j - 1) * lda * sz
+                        s = unsafe_load(xp, j)
+                        for i in (j + 1):hi
+                            s -= unsafe_load(cp, i) * unsafe_load(xp, i)
+                        end
+                        unsafe_store!(xp, unit ? s : s / unsafe_load(cp + (j - 1) * sz), j)
+                    end
                 end
                 hi = lo - 1
             end
@@ -4655,7 +4683,20 @@ const _TRSV_T_F = 8
     return x
 end
 
-@inline function _trsv_fused8!(up::Bool, unit::Bool, n::Int, A, x)
+# `UP` is a type parameter so each triangle compiles as its own body: compiled standalone with a runtime
+# `up`, both sweeps shared one body and the register allocator spilled a loop bound inside an 8-FMA panel
+# loop.
+# The 8×8 diagonal block of an N-form panel, solved by `_trsv_reg!` on the block at `dp` (leading
+# dimension `lda`) and the 8 entries of x at `xo`. Its chain is serial with the panel sweep, which
+# is why it is held in registers rather than walked through memory.
+@inline function _trsv_reg_tri8!(::Val{UP}, unit::Bool, dp::Ptr{T}, lda::Int, xo::Ptr{T}) where {UP, T}
+    blk = PtrMatrix{T}(dp, 8, 8, lda)
+    return unit ? _trsv_reg!(Val(8), Val(UP), Val(false), Val(true), blk, xo) :
+        _trsv_reg!(Val(8), Val(UP), Val(false), Val(false), blk, xo)
+end
+
+@inline function _trsv_fused8!(::Val{UP}, unit::Bool, n::Int, A, x) where {UP}
+    up = UP
     T = eltype(A); W = _vwidth(T); V = Vec{W, T}; sz = sizeof(T)
     GC.@preserve A x begin
         Ap = pointer(A); xp = _ptr(x); lda = stride(A, 2)
@@ -4663,13 +4704,17 @@ end
             hi = n
             @inbounds while hi > 0
                 lo = max(1, hi - 7)
-                for j in hi:-1:lo                 # F×F triangle: chain is F, not n
-                    cp = Ap + (j - 1) * lda * sz
-                    xj = unit ? unsafe_load(xp, j) :
-                        unsafe_load(xp, j) / unsafe_load(cp + (j - 1) * sz)
-                    unsafe_store!(xp, xj, j)
-                    for i in lo:(j - 1)
-                        unsafe_store!(xp, unsafe_load(xp, i) - xj * unsafe_load(cp, i), i)
+                if hi - lo + 1 == 8               # full panel: x held in registers (see `_trsvt_regtri`)
+                    _trsv_reg_tri8!(Val(true), unit, Ap + ((lo - 1) * lda + lo - 1) * sz, lda, xp + (lo - 1) * sz)
+                else
+                    for j in hi:-1:lo             # F×F triangle: chain is F, not n
+                        cp = Ap + (j - 1) * lda * sz
+                        xj = unit ? unsafe_load(xp, j) :
+                            unsafe_load(xp, j) / unsafe_load(cp + (j - 1) * sz)
+                        unsafe_store!(xp, xj, j)
+                        for i in lo:(j - 1)
+                            unsafe_store!(xp, unsafe_load(xp, i) - xj * unsafe_load(cp, i), i)
+                        end
                     end
                 end
                 top = lo - 1
@@ -4682,8 +4727,18 @@ end
                         b2 = V(-unsafe_load(xp, lo + 2)); b3 = V(-unsafe_load(xp, lo + 3))
                         b4 = V(-unsafe_load(xp, lo + 4)); b5 = V(-unsafe_load(xp, lo + 5))
                         b6 = V(-unsafe_load(xp, lo + 6)); b7 = V(-unsafe_load(xp, lo + 7))
+                        # Same last-W-rows vector as the L,N sweep below.
+                        ov = top > W && !iszero(top % W)
+                        tv = zero(V)
+                        if ov
+                            o = (top - W) * sz; tv = vload(V, xp + o)
+                            tv = muladd(b0, vload(V, c0 + o), tv); tv = muladd(b1, vload(V, c1 + o), tv)
+                            tv = muladd(b2, vload(V, c2 + o), tv); tv = muladd(b3, vload(V, c3 + o), tv)
+                            tv = muladd(b4, vload(V, c4 + o), tv); tv = muladd(b5, vload(V, c5 + o), tv)
+                            tv = muladd(b6, vload(V, c6 + o), tv); tv = muladd(b7, vload(V, c7 + o), tv)
+                        end
                         i = 0
-                        while i + W <= top
+                        @_line_aligned while i + W <= top
                             o = i * sz; acc = vload(V, xp + o)
                             acc = muladd(b0, vload(V, c0 + o), acc); acc = muladd(b1, vload(V, c1 + o), acc)
                             acc = muladd(b2, vload(V, c2 + o), acc); acc = muladd(b3, vload(V, c3 + o), acc)
@@ -4691,6 +4746,7 @@ end
                             acc = muladd(b6, vload(V, c6 + o), acc); acc = muladd(b7, vload(V, c7 + o), acc)
                             vstore(acc, xp + o); i += W
                         end
+                        ov && (vstore(tv, xp + (top - W) * sz); i = top)
                         @inbounds while i < top
                             s = unsafe_load(xp, i + 1)
                             for k in lo:hi
@@ -4710,13 +4766,17 @@ end
             lo = 1
             @inbounds while lo <= n
                 hi = min(n, lo + 7)
-                for j in lo:hi
-                    cp = Ap + (j - 1) * lda * sz
-                    xj = unit ? unsafe_load(xp, j) :
-                        unsafe_load(xp, j) / unsafe_load(cp + (j - 1) * sz)
-                    unsafe_store!(xp, xj, j)
-                    for i in (j + 1):hi
-                        unsafe_store!(xp, unsafe_load(xp, i) - xj * unsafe_load(cp, i), i)
+                if hi - lo + 1 == 8
+                    _trsv_reg_tri8!(Val(false), unit, Ap + ((lo - 1) * lda + lo - 1) * sz, lda, xp + (lo - 1) * sz)
+                else
+                    for j in lo:hi
+                        cp = Ap + (j - 1) * lda * sz
+                        xj = unit ? unsafe_load(xp, j) :
+                            unsafe_load(xp, j) / unsafe_load(cp + (j - 1) * sz)
+                        unsafe_store!(xp, xj, j)
+                        for i in (j + 1):hi
+                            unsafe_store!(xp, unsafe_load(xp, i) - xj * unsafe_load(cp, i), i)
+                        end
                     end
                 end
                 rest = n - hi
@@ -4730,8 +4790,21 @@ end
                         b4 = V(-unsafe_load(xp, lo + 4)); b5 = V(-unsafe_load(xp, lo + 5))
                         b6 = V(-unsafe_load(xp, lo + 6)); b7 = V(-unsafe_load(xp, lo + 7))
                         yp = xp + hi * sz
+                        # Rows past the last full vector: one vector over the LAST W rows, read before the
+                        # loop overwrites the rows it shares with the loop's final vector and stored after.
+                        # Both compute those rows from the same inputs in the same order, so the overlap is
+                        # written twice with one value. Rows under W fall to the scalar loop below.
+                        ov = rest > W && !iszero(rest % W)
+                        tv = zero(V)
+                        if ov
+                            o = (rest - W) * sz; tv = vload(V, yp + o)
+                            tv = muladd(b0, vload(V, c0 + o), tv); tv = muladd(b1, vload(V, c1 + o), tv)
+                            tv = muladd(b2, vload(V, c2 + o), tv); tv = muladd(b3, vload(V, c3 + o), tv)
+                            tv = muladd(b4, vload(V, c4 + o), tv); tv = muladd(b5, vload(V, c5 + o), tv)
+                            tv = muladd(b6, vload(V, c6 + o), tv); tv = muladd(b7, vload(V, c7 + o), tv)
+                        end
                         i = 0
-                        while i + W <= rest
+                        @_line_aligned while i + W <= rest
                             o = i * sz; acc = vload(V, yp + o)
                             acc = muladd(b0, vload(V, c0 + o), acc); acc = muladd(b1, vload(V, c1 + o), acc)
                             acc = muladd(b2, vload(V, c2 + o), acc); acc = muladd(b3, vload(V, c3 + o), acc)
@@ -4739,6 +4812,7 @@ end
                             acc = muladd(b6, vload(V, c6 + o), acc); acc = muladd(b7, vload(V, c7 + o), acc)
                             vstore(acc, yp + o); i += W
                         end
+                        ov && (vstore(tv, yp + (rest - W) * sz); i = rest)
                         @inbounds while i < rest
                             s = unsafe_load(yp, i + 1)
                             for k in lo:hi
@@ -4775,46 +4849,13 @@ end
     # swept and swaps the off-diagonal load's indices, nothing else. Measured against `_trsv_simd!`
     # (Zen4, n=8/11/12, median of Chairmarks samples): worst cell 1.26 at U/T/unit n=8, best 5.01,
     # and every one of the 24 cells is above 1.
-    # ONLY the register kernel is routed here. Sending 12 < n ≤ NB to `_trsv_fused8!` was tried and
-    # REVERTED: fused8 is shape-DEPENDENT at those sizes — it wins L/unit (1.35 at n=32) but LOSES
-    # U/non-unit (0.887 at n=32, 0.945 at 48, 0.984 at 64), and getrs issues exactly one of each, so the
-    # average looked positive while the gate went DOWN on all three boxes at n=32 (1.080→1.025 Zen4,
-    # 1.408→1.351 Zen3, 1.091→0.969 Zen5). A per-shape table beats an end-to-end average when the caller
-    # uses more than one shape.
-    if eltype(A) <: BlasReal && n <= _TRSV_REG_MAX && _strided1(A) && _dense1(x)
-        return _trsv_reg_n!(up, tr, unit, n, A, x)
-    end
-    # T FORMS: the fused F=8 panel sweep (`_trsv_fused8_t!`) is the transpose of what the N forms have
-    # had all along — 8 independent dot accumulators over the already-solved region instead of 8 fused
-    # axpys. Per-pass measurement showed the T form running at ~half the N form's bandwidth on the same
-    # bytes, which is the whole potrsL miss; blocking was measured at only 1.00-1.05 and is not it.
-    # Needs unit-stride columns for the vector loads; anything else keeps the paths below.
-    # LOWER ONLY, and that restriction is MEASURED, not cautious. Fused-vs-dots by shape (Zen4):
-    #   n            16     32     64    128    256    512   1024   2048
-    #   L,non-unit  1.03   1.48   1.48   1.53   1.39   1.22   1.23   1.82
-    #   L,unit      1.66   1.85   1.86   1.88   1.66   1.27   1.25   1.97
-    #   U,non-unit  0.95   0.76   0.79   0.87   0.99   1.01   1.04   1.43   <-- LOSES below n=512
-    #   U,unit      0.91   0.96   0.97   1.03   1.03   1.00   1.06   1.44
-    # Applying it to BOTH uplo (the first version of this commit) would have shipped a 13.5% regression
-    # on U/non-unit at n=128 — caught only by timing the shape the change was NOT motivated by. Upper
-    # keeps its existing, already-gated routing. `potrs` uses the lower form, which is the cluster this
-    # closes; `getrs(trans='T')` uses the upper form and is deliberately left alone.
-    # Lower bound is 2F (two panels): the tall region must span at least one full panel beyond the 8x8
-    # triangle for the fused sweep to amortise it. Measured safe — L wins at n=16 already.
-    if tr && !up && n >= 2 * _TRSV_T_F && eltype(A) <: BlasReal && _strided1(A) &&
-            _dense1(x)
-        return _trsv_fused8_t!(up, unit, n, A, x)
-    end
+    # `_trsv!` routes those sizes to `_trsv_reg_n!`, and the fused L,T and N panel sweeps to their
+    # kernels, before calling this body; neither reaches here. A routing change at these sizes must be
+    # timed per shape: getrs issues one L,unit and one U,non-unit solve, so an end-to-end average
+    # can hide a loss on one of them.
     # trsv-T (forward/back substitution by dots): unblocked wins only at small n (n≤_TRI_T_UNB); above
     # that, blocking offloads the O(n²) off-diagonal to gemv-T and wins (fleet-measured). See _TRI_T_UNB.
     (n <= NB || (tr && n <= _fh_tri_t_unb())) && return _trsv_simd!(up, tr, unit, n, A, x)
-    # N forms: the fused F=8 panel sweep (see `_trsv_fused8!`) replaces the blocked
-    # diagonal-solve + tall-scatter structure entirely. Measured vs the blocked path it supersedes,
-    # Zen4 upper/N/non-unit F64: n=256 1.01×, 512 1.06×, 1024 1.14×, 2048 1.07×, 4096 1.00×.
-    # Requires unit-stride columns for the vector loads; anything else keeps the blocked path below.
-    if !tr && eltype(A) <: BlasReal && _strided1(A) && _dense1(x)
-        return _trsv_fused8!(up, unit, n, A, x)
-    end
     # N forms use column-block J so the off-diagonal scatter is a TALL gemv-N (good A locality).
     @inbounds if !tr && up               # U,N back: J descending; solve diag then tall scatter UP
         ib = (cld(n, NB) - 1) * NB
@@ -5160,7 +5201,57 @@ function _trmv!(up::Bool, tr::Bool, cj::Bool, unit::Bool, n::Integer, A, x, incx
 end
 
 # x := op(A)⁻¹·x, A triangular (solve). Same parameterization as `_trmv!`.
+# A thin router: each kernel family below is called out of line, so every solve pays one light call
+# (this body is a size test and the calls) and no kernel's code or placement depends on another's.
+# Inlined into one general body, edits confined to one path measured other paths 1-5% apart on Zen4
+# and arm64 with their loop instructions unchanged, and potrs U n=8 22% apart; tiny solves also paid
+# that body's prologue (six saved registers and a 1408-byte frame on Zen4).
 function _trsv!(up::Bool, tr::Bool, cj::Bool, unit::Bool, n::Integer, A, x, incx::Integer)
+    if _l2v_simd_ok(A, x, incx) && eltype(A) <: BlasReal && _strided1(A) && _dense1(x)
+        ni = Int(n)
+        ni <= _TRSV_REG_MAX && return @noinline _trsv_reg_n!(up, tr, unit, ni, A, x)
+        # T FORMS: the fused F=8 panel sweep (`_trsv_fused8_t!`) is the transpose of what the N forms
+        # have had all along — 8 independent dot accumulators over the already-solved region instead of
+        # 8 fused axpys. Per-pass measurement showed the T form running at ~half the N form's bandwidth
+        # on the same bytes, which is the whole potrsL miss; blocking was measured at only 1.00-1.05 and
+        # is not it. LOWER ONLY, and that restriction is MEASURED, not cautious. Fused-vs-dots by shape
+        # (Zen4):
+        #   n            16     32     64    128    256    512   1024   2048
+        #   L,non-unit  1.03   1.48   1.48   1.53   1.39   1.22   1.23   1.82
+        #   L,unit      1.66   1.85   1.86   1.88   1.66   1.27   1.25   1.97
+        #   U,non-unit  0.95   0.76   0.79   0.87   0.99   1.01   1.04   1.43   <-- LOSES below n=512
+        #   U,unit      0.91   0.96   0.97   1.03   1.03   1.00   1.06   1.44
+        # Applying it to BOTH uplo would have shipped a 13.5% regression on U/non-unit at n=128 — caught
+        # only by timing the shape the change was NOT motivated by. Upper keeps its existing routing.
+        # `potrs` uses the lower form; `getrs(trans='T')` uses the upper form and is left alone.
+        # Lower bound is 2F (two panels): the tall region must span at least one full panel beyond the
+        # 8x8 triangle for the fused sweep to amortise it. Measured safe — L wins at n=16 already.
+        if tr && !up && ni >= 2 * _TRSV_T_F
+            reg = _trsvt_regtri(eltype(A), ni)
+            vt = Val(true); vf = Val(false)
+            return reg ? (@noinline _trsv_fused8_t!(up, unit, ni, A, x, vt)) :
+                (@noinline _trsv_fused8_t!(up, unit, ni, A, x, vf))
+        end
+        # N forms above the register kernel's size: the fused F=8 panel sweep (`_trsv_fused8!`), with
+        # each full panel's diagonal block solved in registers. It replaces both the per-column kernel
+        # and the blocked diagonal-solve + tall-scatter structure. Measured vs the per-column kernel,
+        # Zen4 F64, fused/per-column time at n=17 / 32 / 64:
+        #   L,unit 0.40 / 0.28 / 0.30   L,non-unit 0.47 / 0.37 / 0.37
+        #   U,unit 0.76 / 0.78 / 0.75   U,non-unit 0.91 / 0.76 / 0.78
+        # and vs the blocked path, upper/N/non-unit: n=256 1.01×, 512 1.06×, 1024 1.14×, 2048 1.07×.
+        if !tr
+            vt = Val(true); vf = Val(false)
+            return up ? (@noinline _trsv_fused8!(vt, unit, ni, A, x)) :
+                (@noinline _trsv_fused8!(vf, unit, ni, A, x))
+        end
+        # The per-column kernel `_trsv_blk!` takes at these sizes, called directly: through
+        # `_trsv_any!` a small solve also paid that general body's prologue.
+        ni <= _TRI_NB && return @noinline _trsv_simd!(up, tr, unit, ni, A, x)
+    end
+    return _trsv_any!(up, tr, cj, unit, n, A, x, incx)
+end
+
+@noinline function _trsv_any!(up::Bool, tr::Bool, cj::Bool, unit::Bool, n::Integer, A, x, incx::Integer)
     if _l2v_simd_ok(A, x, incx)
         return _trsv_blk!(up, tr, unit, Int(n), A, x)
     end
