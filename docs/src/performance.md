@@ -18,7 +18,7 @@ For the numbers behind the plots, see
 OpenBLAS and
 [`bench/gen_table_aocl.md`](https://github.com/el-oso/PureBLAS.jl/blob/master/bench/gen_table_aocl.md)
 against AOCL. [Methodology](methodology.md) covers how the measurements are taken and how to read a
-cell; [Notes](notes.md) has the per-routine analysis and history.
+cell; [Notes](notes.md) has the per-routine analysis.
 
 ## vs the gate
 

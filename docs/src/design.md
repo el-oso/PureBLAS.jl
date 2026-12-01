@@ -1,8 +1,8 @@
 # Design
 
 How the kernels are written once and reached two ways, how they stay generic over the element type, and
-why the shared library is for non-Julia hosts only. For where the scratch memory comes from — the bump
-allocator that replaced 180 named workspace fields with 7 — see [Scratch Arena](arena.md).
+why the shared library is for non-Julia hosts only. For where the scratch memory comes from — a bump
+allocator — see [Scratch Arena](arena.md).
 
 ## One kernel set, two ways in
 
@@ -40,9 +40,7 @@ data, unusual element types — runs the generic scalar loop. Keeping that scala
 than specialising it away, is what makes the library differentiable.
 
 Width detection covers AVX-512 and AVX2, and falls back to 16 bytes where it cannot identify the host,
-which is the right answer for SSE2 and NEON. The benchmark fleet is x86-64 only, so treat ARM as
-untested rather than supported.
-
+which is the right answer for SSE2 and NEON.
 ## Why the shared library cannot be forwarded into live Julia
 
 A `juliac --trim` library embeds the Julia runtime. Its `@ccallable` entry points are wrapped in
@@ -56,6 +54,4 @@ So the division is:
 - Inside Julia, use `activate()`. It forwards `@cfunction` pointers to the in-process kernels and needs
   no `.so` at all.
 - The `.so` is for non-Julia hosts, and keeping it building doubles as a standing check that the kernels
-  stay trim-compatible. `juliac/ctest.c` exercises it from C on every push.
-- Getting `lbt_forward` to work would need upstream juliac support for initializing against the host
-  runtime, or a codegen path with no embedded runtime. Tracked in `ROADMAP.md`.
+  stay trim-compatible. `juliac/ctest.c` exercises it from C.

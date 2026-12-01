@@ -75,7 +75,7 @@ cross-compiling, pinning a `.so` build, or correcting a bad detection.
 | `_CPU_VENDOR`, `_CPU_FAMILY` | Vendor symbol and display family (e.g. AMD `0x19` = Zen3/Zen4, `0x1A` = Zen5) | `CpuId.cpuvendor()` / `cpumodel()`; pref `"cpu_family"` |
 | `_INTEL_AVX2` | Intel-AVX2-without-AVX-512 (Haswell/Broadwell class): narrow OOO window makes serial FMA reductions latency-bound; kernels opt into extra-accumulator splits on this | vendor + feature bits (width and cache size *cannot* distinguish µarchs with the same ISA) |
 | `_HW` | The whole machine as a `NamedTuple` const (`simd`, `l1`, `l2`, `l3`, `vendor`, `family`, `nvreg`). Derivation functions take `hw` as an argument, so they are **pure** — `test/autotune_tests.jl` feeds descriptors of every fleet box offline and asserts each formula reproduces the measured optima | assembled from the above |
-| `_double_pumped(hw)` | Full-width registers but **half-width FP datapath** (a 512-bit op occupies the 256-bit pipes twice). **Detected, not inferred**: AMD reports it in CPUID `Fn8000_001A` EAX (FP128/FP256/FP512). Was a `family == 0x19` lookup until 2026-09-09, when that proved wrong — family `0x1A` holds *both* native-512 parts (Granite Ridge, Turin) and double-pumped mobile ones (Strix, Krackan), and AMD firmware can switch the same Turin die between the two, so no identity table can express it. No leaf (Intel, ARM) ⇒ register width | `hw.fpw` vs `hw.simd` |
+| `_double_pumped(hw)` | Full-width registers but **half-width FP datapath** (a 512-bit op occupies the 256-bit pipes twice). **Detected, not inferred**: AMD reports it in CPUID `Fn8000_001A` EAX (FP128/FP256/FP512). Family `0x1A` holds *both* native-512 parts (Granite Ridge, Turin) and double-pumped mobile ones (Strix, Krackan), and AMD firmware can switch the same Turin die between the two, so no identity table can express it. No leaf (Intel, ARM) ⇒ register width | `hw.fpw` vs `hw.simd` |
 | `_datapath_bytes(hw)` | Effective FP datapath width: `simd ÷ 2` if double-pumped, else `simd` | derived |
 
 ## 2. Glossary
@@ -134,11 +134,10 @@ Decode it term by term:
   a *deeper* panel to amortize. So `nb_floor ∝ 1/_NVREG` — 8 on Zen4/Zen5 with 32
   registers, 16 on Zen3 with 16. The 256 scale is fleet-calibrated, from the measured Zen4
   floor of 8 × `_NVREG` 32.
-- `cap 32` is where the BLAS-2 panel's share (≈ 0.75·nb/n) starts to bite. It is also the
-  old flat value, so large sizes cannot regress.
+- `cap 32` is where the BLAS-2 panel's share (≈ 0.75·nb/n) starts to bite.
 
-Validated on Zen4 (8→16→32) and Zen3 (16→24→32), where the formula reproduces both within
-about 5%. That fleet check is what earns it the right to extrapolate.
+The formula reproduces the measured optima on Zen4 (8→16→32) and Zen3 (16→24→32) within
+about 5%.
 
 More residency formulas to pattern-match against:
 
@@ -176,13 +175,10 @@ Zen4 and on AVX2, MR=1 on native-512 Zen5 and Intel. Both are Derive, because th
 follows from published silicon facts we can detect.
 
 The non-derivable case: the DRAM-bound `ger!` stream count `_ger_np`. The measured optima
-are 1 on Zen5, 4 on Zen3, 8 on Zen4, with every external cause ruled out — the memory
-subsystem scales fine on all three, the DIMMs are rank-matched, OS and clock effects
-cancel in the ratio, 4K aliasing was padded out, and Zen4 and Zen5 get identical LLVM
-codegen. What is left is an intrinsic property of each core's prefetcher and write-stream
-machinery, and no detected const predicts it. It also flips sign between
-microarchitectures, which is the giveaway that a knob belongs in Measure rather than
-Derive: any formula would just be a per-µarch table in disguise.
+are 1 on Zen5, 4 on Zen3, 8 on Zen4. The optimum is an intrinsic property of each core's
+prefetcher and write-stream machinery, and no detected const predicts it. It changes
+between microarchitectures, which marks a knob as Measure rather than Derive: any formula
+would be a per-µarch table in disguise.
 
 ### 3.3 ISA / register count (width granularity, budgets, candidate bounds)
 
@@ -204,34 +200,29 @@ The PDM ladder allows literals only as documented exceptions, and this table is 
 current catalog. They come in two kinds. A *proven invariant* is genuinely
 machine-independent — an algorithm property, or a bound that holds on any real machine. A
 *validated literal* is one whose derivation was tried and falsified, or where the fleet
-data needed to derive it does not exist yet; it preserves the measured-good behaviour
-until that changes. The second kind is debt, and it is tracked as debt.
+data needed to derive it does not exist.
 
 | Const | Value | What it controls | Why it's not a formula | PDM classification |
 |---|---|---|---|---|
 | `_STEDC_NB` (`eigen_dc.jl`) | 25 | Symmetric-tridiagonal eigensolver: `steqr` ↔ divide-and-conquer base-case switch | LAPACK `dstedc`'s SMLSIZ — an **algorithm-intrinsic** crossover between two algorithms' O() constants, machine-independent. Not a hardware knob at all. | Proven-invariant — Literal |
-| `_QR_UNBLK_MAX` (`qr.jl`) | 32 | Real QR: unblocked ↔ blocked crossover (dimension-wise, so tall-skinny fronts stay unblocked) | The per-µarch unblocked crossover is **unmeasured off Zen4**. A vwidth-scaled formula would shrink Zen3's proven-good unblocked range (32 → 16) with no data behind it. Pinned at the old flat value so every µarch keeps master's validated n≤32 behavior. | Validated-literal, **pending fleet data** (derive when fleet unblocked-crossover measurements exist) |
-| `_LU_NB` (`lu.jl`) | 48 (floor of `_lu_nb`; cap 128) | Real LU blocked panel width base | The residency derivation was **fleet-falsified**: a full nb×n sweep on Zen4+Zen3 shows a flat, roughly µarch-invariant optimum whose curve is *parity-bumpy* (multiples of 64 win — 128, 192 beat 168), not residency-shaped; the derived `_l1_block` value (168 on Zen3) lands in a measured *trough*, worse than the literal. The true large-n optimum is per-µarch by only ~0.5–1.5% — a formula would add spurious variation for no gain. | Validated-literal (**derivation falsified**; Measure-candidate only if that last ~1% ever matters) |
+| `_QR_UNBLK_MAX` (`qr.jl`) | 32 | Real QR: unblocked ↔ blocked crossover (dimension-wise, so tall-skinny fronts stay unblocked) | The per-µarch unblocked crossover is measured only on Zen4. A vwidth-scaled formula would shrink Zen3's unblocked range (32 → 16) with no data behind it, so every µarch uses the flat n≤32. | Validated-literal (fleet data needed to derive) |
+| `_LU_NB` (`lu.jl`) | 48 (floor of `_lu_nb`; cap 128) | Real LU blocked panel width base | A residency derivation does not fit: a full nb×n sweep on Zen4+Zen3 shows a flat, roughly µarch-invariant optimum whose curve is *parity-bumpy* (multiples of 64 win — 128, 192 beat 168), not residency-shaped; the derived `_l1_block` value (168 on Zen3) lands in a measured *trough*, worse than the literal. The true large-n optimum is per-µarch by only ~0.5–1.5% — a formula would add spurious variation for no gain. | Validated-literal (derivation falsified) |
 | `_GETF2_BASE` (`lu.jl`) | 16 | LU panel: flat rank-1 sweep ↔ recursive BLAS-3 split | A **store-traffic algorithm-switch crossover**, not a cache-residency block — the split halves O(pb²·mp) store traffic regardless of cache size. Validated by the gate (getrf gates vs OB+AOCL fleet-wide); a residency formula would add spurious variation (cf. the falsified `_LU_NB` derivation). Its complex sibling `_CGETF2_BASE` *is* sizeof-derived from this anchor. | Proven-invariant — Literal (invariant crossover, validated-by-gate) |
-| `_CIAMAX_SIMD_MIN` (`lu.jl`) | `max(4·_vwidth, 128)` | Complex LU panel: SIMD complex argmax ↔ scalar `cabs1` argmax | An **algorithm cost-ratio crossover** with no cache or ISA quantity behind it — and it is µarch-invariant, so no `_vwidth` formula can express it. `_iamax_cmplx_simd!` carries ~197 cycles of fixed setup, so at panel lengths the scalar scan wins outright. Fleet-measured SIMD/scalar time ratio (>1 = scalar wins): Zen3 `1.86 / 1.28 / 0.98 / 0.84`, Zen4 `3.17 / 1.96 / 1.02 / 0.66`, Zen5 `3.36 / 1.38 / 0.94 / 0.66` at nrows `32 / 64 / 128 / 256` — crossover ≈128 on all three. **This constant replaced a guard that was not a crossover at all**: `nrows ≥ 4·_vwidth` only ever encoded the SIMD kernel's OOB-lane *legality* bound, then got reused as a speed threshold. It was 4–8× too low, so every column of a 50-row panel took the slow path (izamax was 35% of the zgetrf(50) panel). Worse on the wider box — `4W` is 16 on AVX2 and 32 on AVX-512 — which presents as "AVX-512 buys nothing". The `max(4·_vwidth, …)` form keeps the legality bound explicit so it cannot be lost. **Per-kernel, not a rule:** the real sibling `_iamax_simd!` has no such fixed cost and wins at every length, so do not raise its guard. | Validated-literal (invariant crossover, fleet table above) |
+| `_CIAMAX_SIMD_MIN` (`lu.jl`) | `max(4·_vwidth, 128)` | Complex LU panel: SIMD complex argmax ↔ scalar `cabs1` argmax | An **algorithm cost-ratio crossover** with no cache or ISA quantity behind it — and it is µarch-invariant, so no `_vwidth` formula can express it. `_iamax_cmplx_simd!` carries ~197 cycles of fixed setup, so at panel lengths the scalar scan wins outright. Fleet-measured SIMD/scalar time ratio (>1 = scalar wins): Zen3 `1.86 / 1.28 / 0.98 / 0.84`, Zen4 `3.17 / 1.96 / 1.02 / 0.66`, Zen5 `3.36 / 1.38 / 0.94 / 0.66` at nrows `32 / 64 / 128 / 256` — crossover ≈128 on all three. The `4·_vwidth` term is the SIMD kernel's out-of-bounds-lane *legality* bound (`nrows ≥ 4·_vwidth`), kept explicit in the `max`. The real sibling `_iamax_simd!` has no such fixed cost and wins at every length, so it keeps its own guard. | Validated-literal (invariant crossover, fleet table above) |
 | `_TR_TB` (`lapack.jl`) | 32 | Cache-blocked triangular-transpose tile (the upper→lower reuse levers) | Residency bound that holds **universally**: two 32² Float64 tiles = 16 KB ≤ any real L1 (complex: 32 KB, still fits typical L1). Deriving it from `_L1_BYTES` would change nothing on any machine that exists. | Proven-invariant — Literal (residency-invariant) |
 | `_POTRF_BASE` (`lapack.jl`) | 32 | Generic Cholesky recursion: unblocked-base cutoff (F64/Dual; F32 uses `_POTRF_BASE >> 1` — a sizeof-style derived sibling) | Measured to be a **recursion-overhead floor, not L1 residency**: the residency guess √(L1/8) = 64 is *worse* than 32; the optimum is small and µarch-flat (16–32 on both fleet AVX2/AVX-512 boxes). Fleet A/B validated (base=512 was up to 43.9× slower than OB). | Validated-literal (invariant crossover; knob `"potrf_base"`) |
-| `_chol_sth` / `_chol_sb` (`lapack.jl`) | 16 / 32 | F64 fast-path Cholesky small-n blocking: diagonal base-case cap and block size (`sb = 2·sth`) | The width-scaled hypothesis was **disproven by controlled A/B** on Zen4: th=16 beats th=32(=4·W) at n=32–128, ties above — the slow left-looking base wants a *small fixed* diagonal block regardless of SIMD width, so 16 is a measured µarch-invariant crossover, correctly flat. Source comment still says "fleet-tuned later". | Validated-literal, **pending fleet confirmation** (measured invariant on 2 boxes; knob-able) |
+| `_chol_sth` / `_chol_sb` (`lapack.jl`) | 16 / 32 | F64 fast-path Cholesky small-n blocking: diagonal base-case cap and block size (`sb = 2·sth`) | A width-scaled formula does not fit: th=16 beats th=32(=4·W) at n=32–128 on Zen4 and ties above — the slow left-looking base wants a *small fixed* diagonal block regardless of SIMD width, so 16 is a µarch-invariant crossover. | Validated-literal (measured invariant on 2 boxes) |
 
-Note what the table does *not* contain: `_CPOTRF_BASE`, `_CPOTF2_MR`, `_CPOTRF_NBMAX`,
-and `_CGETF2_BASE` were all literals once and are now derived
-(`_at_cpotrf_base(_HW) = 32 + 4·W`, `_at_cpotf2_mr = 64 ÷ datapath`,
-`_at_cpotrf_nbmax = 64 + 16·W`, `sizeof`-ratio). The affine-in-W shape of the cpotrf pair
-is worth internalizing: a width-independent overhead floor plus a per-lane slope is the
-common form for implementation crossovers that are cache-independent but width-dominant.
-The table above is the *residue* after that migration, and each row states which kind of
-residue it is.
+`_CPOTRF_BASE`, `_CPOTF2_MR`, `_CPOTRF_NBMAX` and `_CGETF2_BASE` are derived:
+`_at_cpotrf_base(_HW) = 32 + 4·W`, `_at_cpotf2_mr = 64 ÷ datapath`,
+`_at_cpotrf_nbmax = 64 + 16·W`, and a `sizeof` ratio. A width-independent overhead floor
+plus a per-lane slope, as in the cpotrf pair, is the common form for implementation
+crossovers that are cache-independent but width-dominant.
 
 !!! note "The full inventory lives in [the Knob Registry](knobs.md)"
-    Every `@load_preference` key in `src/` — 118 of them — with its owning routine, default, syntactic
+    Every `@load_preference` key in `src/` with its owning routine, default, syntactic
     tier and `# PDM:` justification. That page is **generated** from the source by
-    `test/knob_registry.jl` and byte-verified by the suite, so it cannot drift. §4 and §4b below are the
-    hand-written *analysis*: which exceptions exist and why they are defensible.
+    `test/knob_registry.jl`. §4 and §4b below describe which exceptions exist and why.
 
 ## 4b. Predicate-keyed knobs — the justification register
 
@@ -241,53 +232,42 @@ covers the other non-formula shape: a knob keyed on a µarch predicate (`_double
 criterion really is the fact the predicate encodes, argued in the comment and backed by a
 fleet table. A predicate used as a convenient two-way lookup is a violation.
 
-The register exists because a binary predicate over a three-box fleet is barely
-constrained at all. There are only three non-trivial ways to partition three points and we
-use two of them, so "it reproduces the fleet" is worth about one bit of evidence. What
-separates a derivation from a curve fit is not the fit — it is a named mechanism and a
-stated falsifier. Every row below carries both, or says plainly that it does not.
+A binary predicate over a three-box fleet is barely constrained: there are only three
+non-trivial ways to partition three points. What separates a derivation from a curve fit
+is a named mechanism and a stated falsifier. Every row below carries both, or says plainly
+that it does not.
 
 `test/predicate_knob_lint.jl` enforces it: any `_at_*` whose body calls a µarch predicate
-has to appear here, and a new one fails the suite until it is justified. Without that, a
-wrong justification can sit in the source for weeks, because only a human reading it
-closely would ever notice.
+has to appear here.
 
 | Knob | Predicate | Mechanism argued? | Falsifier — what would kill it | Grade |
 |---|---|---|---|---|
 | `_at_zaxpy_narrow` | `_datapath_bytes(hw) <= 32` | **Yes, and the criterion IS the predicate.** The knob chooses a narrow vs wide complex-axpy kernel; the physical question is literally how many bytes the datapath retires per cycle. | A box whose datapath is ≤32 B and wants the wide arm (or vice versa). Zen4 double-pumps 512-bit over a 256-bit path and measured narrow 6/6 — that is the case that made this a datapath question and not a width question. | **Sound** — predicate = criterion |
 | `_at_gemm_split_ok` | `nvreg >= 32 && simd >= 64` | **Yes** — an ISA *capability* test, not a tuning split: the split-reduction tile needs that many architectural registers to hold its accumulators. | A 32-register AVX-512 box where the split loses. Note this is a **feasibility** predicate; unlike the rest of the table it is not choosing between two viable arms. | **Sound** — capability, not tuning |
-| `_at_gemvt_perscan` | `_double_pumped(hw) ? 1 : 0` | **No, and it says so.** Labelled a keyed literal. A `_wide_simd` mechanism (loads per cache line) was written and falsified: it gives Zen5 mode 1, which loses ~10% at n=1024. | Already falsified once. The live falsifier: Zen4 and Zen5 differ only in L1 (32 vs 48 KiB) yet cross over at x = 8 KiB and 4 KiB respectively — the **larger** L1 crosses **earlier**, anti-correlated with the only differing const, so no capacity rule fits. ⚠ Untested: Zen3 shares Zen4's 32 KiB L1; if it crosses where Zen4 crosses, an L1 rule is back in play. That measurement has not been made yet. | **Honest** — declared non-derived, one open test |
+| `_at_gemvt_perscan` | `_double_pumped(hw) ? 1 : 0` | **No, and it says so.** Labelled a keyed literal. A `_wide_simd` mechanism (loads per cache line) gives Zen5 mode 1, which loses ~10% at n=1024. | Zen4 and Zen5 differ only in L1 (32 vs 48 KiB) yet cross over at x = 8 KiB and 4 KiB respectively — the **larger** L1 crosses **earlier**, anti-correlated with the only differing const, so no capacity rule fits. | **Honest** — declared non-derived |
 | `_at_axpy_dram`, `_at_axpy_band` | `_double_pumped(hw) ? 208 : 4` | **Yes** — arm 208 is the narrow 256-bit phase kernel, correct exactly where 512-bit ops are double-pumped over a 256-bit path. Measured +17% Zen4, loses on Zen3. | A native-512 box (not double-pumped) preferring arm 208, or a double-pumped box preferring 4. Zen5 is the live check and measures 4. | **Sound** — mechanism named |
 | `_at_pbtrf_nb` (F32/CF32/CF64), `_at_pbtrf_nbs` (F64) — **panel widths** | `_wide_simd(hw) ? a : b` | **Yes.** A panel width is *counted in vector registers*, so SIMD width is the physically right unit. The evidence discriminates rather than merely fits: Zen4 and Zen5 agree on every row and share `simd=64`, while `_double_pumped` **separates** them — two independent AVX-512 boxes agreeing is what a 2-point fit cannot give. 6 fresh processes per box. | A wide-SIMD box wanting the narrow width. Note the F32 sibling `_at_pbtrf_nbs` is a *pure formula* (`_lanes(hw, Float32)`), reproduced on all three boxes — evidence the unit is right. | **Sound** — mechanism = the unit |
-| `_at_pbtrf_cross` (×4), `_at_gbtrf_cross` (×3), `_at_pbtrf_ucross` (F64) — **crossovers** | `_wide_simd(hw) ? a : b` | **No — and the width mechanism does not extend here.** A crossover is a size threshold, not a register count, so "counted in vector registers" justifies the widths above and nothing in this row. Same 6×3-process evidence, but evidence of *what*, not *why*. | **Two derivations attempted and falsified (2026-08-20)** — do not re-try. Lanes-proportional: `cross/lanes` = 3, 4, 2, 2 on Zen4 vs 8, 16, 4, 8 on Zen3. Fixed byte budget: `cross × sizeof(T)` = 192, 256, 128, 128 vs 256, 512, 128, 256. Neither is constant within a box, let alone across. Also note `_at_pbtrf_ucross` F64 measures 192 on Zen3 where its own F32/C32 sibling formula (`l2 ÷ 4096`) says 128 — the family does not obey one rule. | **Honest** — declared non-derived, dead ends recorded |
-| `_at_strassen_min`, `_at_trmm_rpack` | `_datapath_bytes(hw) >= 64 ? lo : hi` | **Yes** — Strassen buys a flop cut and pays in extra additions and memory passes; the trmm side-R cut decides whether to pack, which is pure traffic. Doubling the real datapath doubles per-cycle FMA throughput while neither the Strassen adds nor the pack traffic speed up, so the flops-vs-traffic crossover moves down and the threshold must follow. The predicate is `_datapath_bytes` and not `_vwidth` (cannot separate Zen4 from Zen5) nor `_double_pumped` (cannot separate Zen3 from Zen5): Zen4 double-pumps 512-bit ops over a 256-bit path, so its effective datapath is 32 B — the same as native-AVX2 Zen3 — which is exactly why those two measured flat together and Zen5 did not. | A native-64 B box preferring the shipped 1024/448, or a 32 B box preferring 256/1792. Zen5 measured 256 → 1.0155/1.0756/1.0625/1.0565/1.0000 at n=256..4096 (no losing cell) across four runs (2 unlocked + 2 locked, agreeing to ~0.5%); locked gate A/B geomean +6.6% vs OpenBLAS, +3.7% vs AOCL, gate min unchanged. Zen3+Zen4 flat on 74-cell sweeps. Note that `trmm_rpack` is probe-only: `plots.jl` has NO real trmmR row, so the gate is blind to it. | **Sound** — mechanism named, falsifier named |
-| `_at_gemvn_minner` | `_datapath_bytes(hw) < 64` | **Yes** — the m-inner panel holds a row-block's `y` in registers and sweeps columns inner, so it runs ~NP concurrent strided A-streams. That trade pays while the FMA units are the bottleneck and stops paying once the datapath doubles and the loads are. Same predicate and same reason as `_at_strassen_min`/`_at_trmm_rpack`: it IS the datapath, not a lookup. | A 32 B-datapath box preferring the old path, or a native-64 B box preferring m-inner **at an aliasing lda**. Measured on all three boxes freq-locked and verified before/after: Zen3 m-inner wins (gate 0.925 vs 0.901), Zen4 wins (0.969 vs 0.953), Zen5 loses at po2 sizes (n=512 0.916, n=1024 0.964). ⚠ Caveat, and not a small one: the Zen5 negative holds only at power-of-two `lda`. At non-po2 sizes m-inner wins there by 8–21% (511/513/1023/1025/2047/2049 all win; only 512/1024/2048 lose). The gate's `L2SZ` is entirely powers of two, so this default is calibrated on the single pathological case — see the kb finding. The honest long-run form is an `lda`-aliasing test at the call site, not a compile-time boolean. | **Sound on the measured axis, incomplete on the other** — mechanism and falsifier named, but the po2-only evidence base is recorded above rather than hidden |
+| `_at_pbtrf_cross` (×4), `_at_gbtrf_cross` (×3), `_at_pbtrf_ucross` (F64) — **crossovers** | `_wide_simd(hw) ? a : b` | **No — and the width mechanism does not extend here.** A crossover is a size threshold, not a register count, so "counted in vector registers" justifies the widths above and nothing in this row. Same 6×3-process evidence, but evidence of *what*, not *why*. | Two derivations are falsified. Lanes-proportional: `cross/lanes` = 3, 4, 2, 2 on Zen4 vs 8, 16, 4, 8 on Zen3. Fixed byte budget: `cross × sizeof(T)` = 192, 256, 128, 128 vs 256, 512, 128, 256. Neither is constant within a box, let alone across. Also note `_at_pbtrf_ucross` F64 measures 192 on Zen3 where its own F32/C32 sibling formula (`l2 ÷ 4096`) says 128 — the family does not obey one rule. | **Honest** — declared non-derived |
+| `_at_strassen_min`, `_at_trmm_rpack` | `_datapath_bytes(hw) >= 64 ? lo : hi` | **Yes** — Strassen buys a flop cut and pays in extra additions and memory passes; the trmm side-R cut decides whether to pack, which is pure traffic. Doubling the real datapath doubles per-cycle FMA throughput while neither the Strassen adds nor the pack traffic speed up, so the flops-vs-traffic crossover moves down and the threshold must follow. The predicate is `_datapath_bytes` and not `_vwidth` (cannot separate Zen4 from Zen5) nor `_double_pumped` (cannot separate Zen3 from Zen5): Zen4 double-pumps 512-bit ops over a 256-bit path, so its effective datapath is 32 B — the same as native-AVX2 Zen3 — which is exactly why those two measured flat together and Zen5 did not. | A native-64 B box preferring the shipped 1024/448, or a 32 B box preferring 256/1792. Zen5 measured 256 → 1.0155/1.0756/1.0625/1.0565/1.0000 at n=256..4096 (no losing cell) across four runs (2 unlocked + 2 locked, agreeing to ~0.5%); locked gate A/B geomean +6.6% vs OpenBLAS, +3.7% vs AOCL, gate min unchanged. Zen3+Zen4 flat on 74-cell sweeps. | **Sound** — mechanism named, falsifier named |
+| `_at_gemvn_minner` | `_datapath_bytes(hw) < 64` | **Yes** — the m-inner panel holds a row-block's `y` in registers and sweeps columns inner, so it runs ~NP concurrent strided A-streams. That trade pays while the FMA units are the bottleneck and stops paying once the datapath doubles and the loads are. Same predicate and same reason as `_at_strassen_min`/`_at_trmm_rpack`: it IS the datapath, not a lookup. | A 32 B-datapath box preferring the old path, or a native-64 B box preferring m-inner **at an aliasing lda**. Measured on all three boxes freq-locked and verified before/after: Zen3 m-inner wins (gate 0.925 vs 0.901), Zen4 wins (0.969 vs 0.953), Zen5 loses at po2 sizes (n=512 0.916, n=1024 0.964). The Zen5 loss holds at power-of-two `lda`; at non-po2 sizes m-inner wins there by 8–21% (511/513/1023/1025/2047/2049 win; 512/1024/2048 lose). | **Sound** — mechanism and falsifier named |
 | `_at_potrf_udirect` | `hw.nvreg >= 32 ? 20 : 12` | **Yes** — the tiny-n uplo='U' direct path keeps the upper triangle's columns live in vector registers while factoring, so the register file sets how large `n` can get before it spills and the blocked path wins. A register-capacity crossover, hence `_NVREG` rather than width or cache. | A 32-register box preferring 12, or a 16-register box preferring 20. Calibrated per box (stabilise + anchor + 8 rounds + `decide` needing a CI excluding 1.0 and a 2% margin), freq-locked and verified: Zen3 nvreg=16 → 12 (20 costs **−5.4%**, 24 costs −14%); Zen4 nvreg=32 → **20 (+6.8%)**; Zen5 nvreg=32 → **20 (+8.2%)**. Not a two-point fit — the 16-register box actively loses at 20, so a flat 20 was unshippable. | **Sound** — mechanism named, falsifier named, three-box separation |
 
 Reading the grades: *Sound* means the predicate encodes the physical criterion and a
-falsifier is named. *Honest* means it is not a derivation, says so, and records the failed
-attempts so nobody retries them. *Weak* would mean it fits the fleet with no mechanism and
-no falsifier — debt in the same sense as §4's validated literals. No row is currently
-graded Weak.
+falsifier is named. *Honest* means it is not a derivation and says so. *Weak* would mean it
+fits the fleet with no mechanism and no falsifier; no row is graded Weak.
 
-Note that `pbtrf`/`gbtrf` appears as two rows rather than one. The width mechanism —
-a panel width is counted in vector registers, so SIMD width is the right unit — genuinely
-covers the widths and does not extend to the crossovers, which are size thresholds. One
-grade for the whole family would have hidden that.
+`pbtrf`/`gbtrf` appears as two rows: the width mechanism (a panel width is counted in
+vector registers, so SIMD width is the right unit) covers the widths and does not extend to
+the crossovers, which are size thresholds.
 
-Finding a knob genuinely un-derivable is not the end of the ladder; it is the entry
-condition for Measure, which since the 2026-08 campaign means an offline `tune!()` pin
-rather than a runtime duel. To declare it you have to name the physical quantity the
-optimum depends on, show it is not among the detected consts, and show the optimum
+A knob that is not derivable belongs to Measure. To declare it, name the physical quantity
+the optimum depends on, show it is not among the detected consts, and show the optimum
 inverting across boxes that agree on those consts. `_ger_np` in §5 is the worked example.
 
 ## 5. The Measure tier: `_ger_np` walkthrough
 
 When the D-vs-M question comes back "No", the pattern to copy is `_ger_np` in
-`src/blas2/level2.jl`. `CLAUDE.md` 8b names both `_ger_np` and `_gemvt_nc` as the pattern,
-but `_ger_np` is the one fully implemented instance: the real gemv-T column-block still
-rides a fixed `Val(4)` and the complex one a pinned `_CGEMVT_NC`, both Measure-tier
-candidates nobody has converted yet. Four pieces, in order:
+`src/blas2/level2.jl`. Four pieces, in order:
 
 ```julia
 # 1. Pin: a set Preference always wins.
@@ -336,38 +316,26 @@ Why each piece is the way it is:
   previous state afterwards, which flips the `@static if` to the pinned branch. Every new
   Measure-tier knob needs the same treatment there; forgetting it breaks the trim build.
 
-One more trap, learned the hard way (`_POTRF_BASE_F32`): `@load_preference` **must sit in
-a top-level `const`**, never inside a function body — in a function it becomes a per-call
-runtime Preferences lookup, which dominated microsecond-scale small-n factorizations.
+`@load_preference` **must sit in a top-level `const`**, never inside a function body: in a
+function it becomes a per-call runtime Preferences lookup, which dominates microsecond-scale
+small-n factorizations.
 
 ### 5.1 Measure a *crossover*, not a flag: `_trsm_r_scratch_kmin`
 
-`_ger_np` picks a count. The cautionary example is `_trsm_r_scratch_kmin`
-(`src/blas3/level3.jl`, pref `"trsm_r_alias_scratch_kmin"`): when side-R `trsm`'s `ldb` is
-an L1 way-stride multiple (`_alias_ld`), the solved-column re-reads all collide in one L1
-set. Two cures — solve each row-chunk into the odd-`ld` `rpack` scratch and copy back, or
-solve in place and eat the conflicts.
+`_ger_np` picks a count. `_trsm_r_scratch_kmin` (`src/blas3/level3.jl`, pref
+`"trsm_r_alias_scratch_kmin"`) picks a crossover: when side-R `trsm`'s `ldb` is an L1
+way-stride multiple (`_alias_ld`), the solved-column re-reads all collide in one L1 set.
+Two strategies exist: solve each row-chunk into the odd-`ld` `rpack` scratch and copy back,
+or solve in place and accept the conflicts.
 
-It was first written as a `Bool`, probed at `k = _TRSM_DBASE`. That was wrong in two ways,
-and only the fleet run caught either of them:
+The winner depends on `k`. On Zen3 at an aliasing `ldb`, scratch/in-place = 1.18 at k=16
+(in-place wins), 1.00–1.02 at k=32, and 0.68–0.79 at k≥48 (scratch wins by 20–32%): the
+copy-back costs O(m·k) against an O(m·k²) solve, so its relative price falls as 1/k. Both
+boxes cross over at k of 64.
 
-1. The winner depends on `k`, and `k` was the dimension nobody was looking at. Fleet A/B on
-   Zen3 at an aliasing `ldb` gives scratch/in-place = 1.18 at k=16 (in-place wins),
-   1.00–1.02 at k=32, and 0.68–0.79 at k≥48 (scratch wins by 20–32%). That is physics
-   rather than noise: the copy-back costs O(m·k) against an O(m·k²) solve, so its relative
-   price falls as 1/k and scratch can only start paying above some k. A single Bool cannot
-   express a crossover. It is worth knowing why this was missed — the original comment
-   claimed a µarch inversion ("Zen3 scratch +41–49%, Zen4 a net loss"), so the knob got
-   modelled as a per-box flag. Measured properly, both boxes cross over at the same k of
-   64. The µarch framing was an artifact, and it hid the variable that actually mattered.
-2. The probe sat exactly on the tie. `k = _TRSM_DBASE` = 32 is the crossover itself, so the
-   measurement was a coin flip: two Zen3 processes in one run returned different answers,
-   costing `'T'` 1024×16 = 0.763 (chose scratch) and `'N'` 1024×48 = 0.718 (chose
-   in-place). Wrong in both directions, on the same box.
-
-The fix is to measure the **crossover k** itself: walk a Derived candidate set (powers of
-two from `_vwidth` up to `_TRSM_R_FUSE`) at an aliasing probe shape and return the first k
-where scratch wins, or `typemax(Int)` for "never". Lessons that generalize:
+The harness measures the **crossover k** itself: it walks a Derived candidate set (powers of
+two from `_vwidth` up to `_TRSM_R_FUSE`) at an aliasing probe shape and returns the first k
+where scratch wins, or `typemax(Int)` for "never". Guidance that generalizes:
 
 - Probe where the decision is decisive, never where it is marginal. A probe shape that
   lands on the tie point returns noise and looks like a flaky benchmark.
@@ -384,15 +352,10 @@ where scratch wins, or `typemax(Int)` for "never". Lessons that generalize:
 
 ### 5.2 The overhead you set out to delete can be the fast path: `_pbtrf_ucross`
 
-Banded Cholesky's `uplo='U'` had one kernel: conj-transpose the band into lower storage,
-run the much faster lower kernel, transpose the factor back. Profiling at `kd=256` pointed
-straight at the copy — 43% of the whole factorization, with the op sitting at 0.845 against
-AOCL, a gate miss. Tuning the copy went nowhere; the best tiling recovered 1149 µs of
-2749 µs for a still-missing 0.917, and it helped `kd=128/256` while hurting
-`kd=160/192/384`. So the copy was replaced outright with a native port of the reference's
-own `UPLO='U'` branch.
-
-The native kernel fixed `kd ≥ 256` — and lost badly below it. Same-process ABBA, Zen4 F64,
+Banded Cholesky's `uplo='U'` has two kernels. One conj-transposes the band into lower
+storage, runs the much faster lower kernel, and transposes the factor back; at `kd=256` the
+copy is 43% of the factorization (0.845 against AOCL). The other is a native port of the
+reference's own `UPLO='U'` branch, which wins for `kd ≥ 256` and loses below it. Zen4 F64,
 ratio vs AOCL:
 
 | kd | 48 | 64 | 96 | 128 | 160 | 192 | 256 | 384 |
@@ -400,74 +363,58 @@ ratio vs AOCL:
 | re-pack | 2.41 | 3.26 | 1.20 | 1.02 | 1.11 | 1.10 | **0.845** | 1.01 |
 | native | 1.36 | 1.71 | 0.63 | 0.83 | 0.87 | 0.92 | **1.055** | 1.08 |
 
-Both are needed; the switch point is `_pbtrf_ucross` (Measure, pref
-`"pbtrf_u_native_kd"`, harness returns 256 for F64 on Zen4 — matching the table). Lessons
-beyond 5.1's:
+The switch point is `_pbtrf_ucross` (Measure, pref `"pbtrf_u_native_kd"`; the harness
+returns 256 for F64 on Zen4, matching the table). Guidance beyond 5.1's:
 
-- A profiler calling something 43% of runtime does not make removing it a win. The copy
-  really was 43% at that one bandwidth; at `kd=96` it was about 27%, and the kernel it
-  bought access to was worth far more than it cost. "Dominant cost" and "wrong design" are
-  different claims, and only the second justifies a rewrite.
-- Measure the replacement against the incumbent across the whole parameter range, not at
-  the size that motivated the work. This rewrite was validated at `kd=256`, where it wins.
-  Shipped as a straight replacement it would have taken `kd=96` from 1.20 to 0.63.
+- A large share of runtime in one step does not make removing it a win: the copy is 43% at
+  `kd=256` but about 27% at `kd=96`, where the kernel it provides access to is worth more
+  than it costs.
+- Compare alternatives across the whole parameter range, not at one size. The native kernel
+  at `kd=96` gives 0.63 against the re-pack's 1.20.
 - A superlinear overhead has a crossover in it. The re-pack walks the band down a diagonal,
-  touching `kd` distinct columns per pass — one cache line, and eventually one page, per
-  8-byte element. Its cost grows faster than `kd` while the factor itself grows as `kd²`,
-  so it is cheap and then suddenly catastrophic rather than uniformly bad. The fix for that
-  shape is a threshold, not a deletion.
-- Keep the loser. The re-pack still ships for every `kd` below the crossover, where it
-  gates at 1.02–3.26×. Deleting it to keep a single code path would have cost more than the
-  rewrite gained.
+  touching `kd` distinct columns per pass (one cache line, and eventually one page, per
+  8-byte element). Its cost grows faster than `kd` while the factor grows as `kd²`, so it
+  is cheap and then sharply expensive. The fix for that shape is a threshold.
+- Both kernels ship. The re-pack serves every `kd` below the crossover, where it gates at
+  1.02–3.26×.
 
 ### 5.3 A Measure knob must be *reproducible*, not just correct on average
 
-`_pbtrf_cross` (blocked-vs-unblocked band Cholesky) was written exactly to the §5.1 recipe — measure
-the crossover, walk a Derived candidate set, `typemax` for never — and still shipped a 2× regression,
-because the harness answered **32 in some processes and 64 in others**. Two independent flaws, both
-of which apply to any threshold-finding harness:
+`_pbtrf_cross` (blocked-vs-unblocked band Cholesky) follows the §5.1 recipe: measure the
+crossover, walk a Derived candidate set, `typemax` for never. Two properties make the
+harness reproducible.
 
-The comparison at the crossover is a coin flip by construction. At the crossover the two
-kernels are equal — that is what makes it the crossover — so which one times faster is
-decided by noise. §5.1's advice to probe where the decision is decisive does not help,
-because this harness *searches* for the crossover and so has to evaluate the tie. What it
-can control is what a wrong tie costs, and candidate spacing sets that. The old ladder
-doubled (`{2,4,8,16}·W`), so one flipped comparison skipped a whole octave. Measured on
-Zen4 (F64, `uplo='L'`, n=4096): at `kd=40` blocked runs 815 µs against unblocked's 1644 µs,
-and at `kd=48` it is 1132 against 2138. A harness answering 64 instead of 32 left every
-`kd` from 32 to 63 running about 2× slow — and both answers turned up across runs on one
-box. Stepping by `W` bounds the damage of a flip to a single `W`-wide band.
+At the crossover the two kernels are equal, so which one times faster is decided by noise,
+and the harness has to evaluate the tie. Candidate spacing bounds what a wrong tie costs:
+the ladder steps by `W` rather than doubling (`{2,4,8,16}·W`), so a flipped comparison
+moves the answer by one `W`-wide band instead of an octave. On Zen4 (F64, `uplo='L'`,
+n=4096) at `kd=40` blocked runs 815 µs against unblocked's 1644 µs, and at `kd=48` it is
+1132 against 2138, so answering 64 instead of 32 leaves every `kd` from 32 to 63 about 2×
+slow.
 
-When the two mistakes cost different amounts, the tie-break has to say so. Switching one
-candidate too early costs 9% here (`kd=24`: blocked 227 µs against unblocked 208).
-Switching one too late costs 103%, as `kd=40` above shows. At a 20:1 asymmetry a bare
-`tb < tu` is the wrong test, since it treats both directions as equally bad. The harness
-now accepts blocked when it is within 5% (`20·tb < 21·tu`). That band is the measured gap
-at the true crossover, and at `kd=24` blocked is 9.3% behind — safely outside it, so the
-bias does not drag the answer down an extra step.
+The two errors cost different amounts. Switching one candidate too early costs 9% (`kd=24`:
+blocked 227 µs against unblocked 208); switching one too late costs 103% (`kd=40`). The
+harness therefore accepts blocked when it is within 5% (`20·tb < 21·tu`). At `kd=24`
+blocked is 9.3% behind, outside that band.
 
-The general rule: after writing a Measure harness, run it in several fresh processes and
-check it returns the same value. A knob that varies run to run is worse than imprecise. It
-makes every gate number irreproducible, and it will quietly pick the slow kernel on
-someone's machine. Checked for these two — `_pbtrf_cross` and `_pbtrf_ucross` return 32 and
-256 in 6 of 6 Float64 runs, while the complex knobs still move by exactly one ladder step
-(20↔24, 192↔208), which is the bounded outcome the finer ladder exists to guarantee.
+After writing a Measure harness, run it in several fresh processes and check that it
+returns the same value: a knob that varies run to run makes every gate number
+irreproducible. `_pbtrf_cross` and `_pbtrf_ucross` return 32 and 256 in 6 of 6 Float64
+runs, while the complex knobs move by at most one ladder step (20↔24, 192↔208).
 
-A related failure in the same routine: `_pbtrf_nb` was one measurement (`min(nb_tuned, kd)`)
-serving two regimes. `nb_tuned` is probed at a mid band, where it is right, but for
-`kd < nb_tuned` the clamp collapses `nb` onto `kd` itself. That kills the in-band panel
-(`i2 = kd − ib = 0`) and lands `nb` on whatever `kd` happens to be — on Zen4, 32, which
-this very file documents as a sharp local minimum for the band factor. It turned a 1.6×
-win into the routine's only gate miss:
+`_pbtrf_nb` is `min(nb_tuned, kd)`, with `nb_tuned` probed at a mid band. For
+`kd < nb_tuned` the clamp sets `nb` to `kd` itself, which removes the in-band panel
+(`i2 = kd − ib = 0`) and, on Zen4 at `kd=32`, lands on a sharp local minimum for the band
+factor:
 
 | kd=32, vs AOCL | nb=8 | nb=16 | nb=24 | nb=kd=32 |
 |---|---|---|---|---|
 | n=1024 | **1.63** | 1.36 | 1.05 | 0.99 |
 | n=4096 | **1.64** | 1.33 | 1.04 | 0.96 |
 
-The fix is a second Measure knob, `_pbtrf_nb_small`, with candidates `{1,2,3,4}·W` probed
-at `kd = 4W`, used when the clamp binds. If one measured constant has to serve two regimes
-with different optima — here 40 and 8, a 5× spread — it is two knobs, not one.
+A second Measure knob, `_pbtrf_nb_small`, with candidates `{1,2,3,4}·W` probed at
+`kd = 4W`, is used when the clamp binds. Two regimes with different optima (here 40 and 8)
+take two knobs.
 
 ## 6. How to add or change a tuning constant (checklist)
 

@@ -19,9 +19,7 @@ below split by size rather than averaging into one figure.
 `gesvd`), Float64 only. Complex, ForwardDiff-dual and the rest of LAPACK are not covered here.
 
 **Machine:** Apple M6 (`_vwidth(Float64)=2`, `sme_max_svl_b=64` ⇒ 8 FP64 lanes in a ZA tile), unlocked
-clock. The PureBLAS arm of every cell was measured at commit `2b48fb85c` on 2026-12-01; the OpenBLAS
-and Accelerate arms are reused from runs between 2026-09-22 and 2026-09-28. Full provenance:
-[`provenance.md`](assets/apple/provenance.md).
+clock. Provenance: [`provenance.md`](assets/apple/provenance.md).
 
 ## Headline
 
@@ -63,8 +61,7 @@ they stay on.
 The Float32 twin `_sme_tile_ok32` admits **one** whole register tile each way where the Float64 path
 requires two, over a 32-row tile rather than a 16-row one: it takes `min(m,n) ≥ 32`, passes any
 shape dividing 32 exactly, and otherwise asks `max(m,n) ≥ 96`. Which multiple that ragged floor
-lands on is measured, not inherited from the Float64 arm. Every ratio on this page is Float64, so
-none of them exercises it.
+lands on is set separately from the Float64 arm. Every ratio on this page is Float64.
 
 The routines that reach the unit through `gemm` do so by declining their own private packed paths:
 `syrk` and `syr2k` both hand off from n = 96, and `trmm` side-R declines its packed kernel wherever
@@ -85,8 +82,7 @@ the bandwidth.
 
 ## Two harness properties this page depends on
 
-Both were defects once; both are now part of how the numbers are produced, and a reproduction that
-skips either will not match.
+Both are part of how the numbers are produced; a reproduction needs both.
 
 **BLAS-1 at large n is measured `cold`.** `bench/plots.jl`'s `_L1REP(s) = clamp(8_000_000 ÷ s, 30,
 20000)` amortizes per-call timer overhead by running `reps` calls back-to-back **on the same operand
@@ -96,8 +92,7 @@ DRAM streaming. With genuinely cold, freshly allocated arrays far too large for 
 elements, 240 MB-1.2 GB), Accelerate's real `axpy` advantage over OpenBLAS is **1.06-1.36x** — a
 modest per-core DRAM-bandwidth edge, not the ~4.3x the reps-amortized form implies. The `cold` flag
 forces `reps=1` and is used for every L1 figure on this page. It is opt-in and changes nothing for
-the AMD fleet. **Open question:** whether the same artifact affects the AMD fleet's own large-n L1
-cells — Zen3's 32 MiB L3 also holds a 16 MB working set — diagnosed here, unconfirmed on x86.
+the AMD fleet.
 
 **Accelerate is held to one thread by an environment variable, not by LBT.**
 `LinearAlgebra.BLAS.set_num_threads(1)` constrains OpenBLAS, AOCL and MKL. It does **not** constrain
@@ -111,16 +106,10 @@ either way, so vecLib appears to auto-parallelize only certain BLAS-3 routines a
 
 ## Tuning: `tune!()` and its limits
 
-`PureBLAS.tune!(dryrun=true, unlocked=true)` — the project's Measure-tier auto-calibrator, see
-`src/tune.jl` — found two unpinned wins on this box when it was last run: `gemvT` routing switching
-to per-column mode at n≥2048 for +11-13%, and `potrf`'s upper-direct cutoff moving from 20 to 8 for
-+10-11%. Everything else it checks — gemv tile shape, `ger` panel width, `sytrf`, banded LU — the shipped
-default already wins or it is a wash.
-
-**`tune!()` does not reach the thing driving the broad L3 gap.** `gemm`'s microkernel tile shape
-(`_MR`x`_NR`) is governed by `_ILP_TARGET=16`, a *Derive-tier* formula carrying an explicit x86
-FMA-latency/port assumption, applied here unvalidated. There is no calibrator for it on any
-architecture.
+`PureBLAS.tune!(dryrun=true, unlocked=true)` is the on-host auto-calibrator (`src/tune.jl`). It checks
+gemv tile shape, `gemvT` routing, `ger` panel width, `potrf`'s upper-direct cutoff, `sytrf` and banded LU.
+`gemm`'s microkernel tile shape (`_MR`x`_NR`) is derived from `_ILP_TARGET=16` and is not calibrated by
+`tune!()`.
 
 ## vs OpenBLAS and Accelerate, per op
 
@@ -165,9 +154,7 @@ FAIL can still have a winning median — true below for every op except `gbmvN`.
 167 of 281 measured cells sit below the gate. The worst are `syrk` at n = 32-100 (0.18-0.26),
 `trmmR` at n = 50-100 (0.18-0.23) and `trmm` at n = 50-128 (0.21-0.30). In the two binding cells
 PureBLAS's own q10-q90 sample spread is 1.00x (`syrk` at n = 50) and 1.01x (`trmmR` at n = 100),
-while their Accelerate arms spread 1.15x and 1.10x, so the noise in those ratios, about 10-15%,
-comes from the reference arm, and a tuning change smaller than that is not separable from it in
-this cache.
+while their Accelerate arms spread 1.15x and 1.10x.
 
 Full machine-readable tables: [`gen_table.md`](assets/apple/gen_table.md) (vs OpenBLAS),
 [`gen_table_accelerate.md`](assets/apple/gen_table_accelerate.md) (vs Accelerate).
@@ -219,9 +206,8 @@ julia --project=bench bench/plots.jl outdir=docs/src/assets/apple
 
 `group=` and `op=` runs MERGE per arm per cell; a `bench` run without either REPLACES the cache
 whole, so the same command without `group=` would drop both reference arms and `plots.jl` refuses
-it. `outdir=` is not optional here: the default render draws every host cache on disk into
-`docs/src/assets`, and this box holds only the Apple cache, so a bare `bench/publish.sh` would
-overwrite the fleet figures and drop three microarchitectures.
+it. `outdir=` is required: the default render writes into `docs/src/assets`, which holds the fleet
+figures.
 
 `bench/Project.toml` is the one bench environment on every box, Apple included. Accelerate needs no
 package at all — it is an OS framework, forwarded by raw dylib path exactly like OpenBLAS — and

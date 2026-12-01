@@ -33,9 +33,8 @@ x = randn(128); v = randn(128)
 ForwardDiff.derivative(t -> PureBLAS.nrm2(x .+ t .* v), 0.0)
 ```
 
-This works because the kernels are ordinary Julia. Bear in mind it runs on the scalar path — a `Dual`
-is not one of the types the SIMD kernels handle — so it is correct but not fast. Reverse mode is not
-supported yet.
+This works because the kernels are ordinary Julia. A `Dual` is not one of the types the SIMD kernels
+handle, so it runs on the scalar path. Reverse mode is not supported.
 
 ## Handing the whole ecosystem over
 
@@ -56,8 +55,7 @@ cholesky!(copy(A))            # → PureBLAS potrf
 PureBLAS.deactivate()
 ```
 
-One thing that trips people up: `BLAS.get_config()` still lists `libopenblas` afterwards, and that is
-expected. `activate()` overlays per-symbol `@cfunction` forwards on top of the loaded OpenBLAS rather
+`BLAS.get_config()` still lists `libopenblas` after `activate()`. `activate()` overlays per-symbol `@cfunction` forwards on top of the loaded OpenBLAS rather
 than swapping the loaded library, and `get_config()` reports libraries, so it cannot show PureBLAS.
 Use `PureBLAS.is_active()` or `PureBLAS.status()` to check, or compare `BLAS.lbt_get_forward(sym, …)`
 before and after — a changed pointer means PureBLAS is handling it.
@@ -68,9 +66,8 @@ before and after — a changed pointer means PureBLAS is handling it.
 julia juliac/build.jl     # -> juliac/build/libpureblas.so, exporting daxpy_64_, ddot_64_, ...
 ```
 
-This is for calling PureBLAS from C, C++ or Rust; `juliac/ctest.c` is a worked example. Do not load the
-result into a live Julia process — see [Design](design.md) for why that aborts, and use `activate()`
-instead.
+This is for calling PureBLAS from C, C++ or Rust; `juliac/ctest.c` is a worked example. Inside a live Julia
+process use `activate()`; see [Design](design.md).
 
 ## Testing
 
@@ -106,12 +103,10 @@ rand!(A)                       # faults straight into huge pages
 PureBLAS.symv!(y, A, x)
 ```
 
-The timing is the whole point, and it is why this is an allocator rather than something PureBLAS can
-do on your behalf. `MADV_HUGEPAGE` decides how pages are backed **when they fault**; by the time a
-matrix reaches a BLAS call it has already been filled, so its pages are fixed at 4 KiB and only the
-kernel's partial background collapse remains — worth about an eighth of the gain. PureBLAS does ask
-for the promotion at its BLAS-2 entry points for matrices above L3, so existing code gets that
-eighth for free, but the full win needs the advice before the first write.
+`MADV_HUGEPAGE` decides how pages are backed **when they fault**, so the advice has to come before the
+first write. A matrix that is already filled keeps its 4 KiB pages apart from the kernel's partial
+background collapse, which is worth about an eighth of the gain. PureBLAS requests the promotion at
+its BLAS-2 entry points for matrices above L3.
 
 `PureBLAS.hugepages_enabled()` reports whether the system can honour it: Linux with transparent huge
 pages in `madvise` or `always` mode. Elsewhere `alloc` is exactly `Array{T}(undef, …)`, so it is

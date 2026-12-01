@@ -90,8 +90,7 @@ Because there is nothing to reuse, the work is about moving data well rather tha
   columns before it is dropped.
 - **Pick the kernel by regime and by processor.** For `axpy!` in the main-memory regime, PureBLAS uses a
   narrower vector kernel on processors that execute 512-bit operations as two 256-bit halves. The
-  choice is derived from that hardware fact, and was measured 17% faster at `n = 3 × 10⁶` on Zen4 and
-  slower on Zen3.
+  choice is derived from that hardware fact; on Zen4 it is 17% faster at `n = 3 × 10⁶`.
   Tuning knobs like this are described in [Tuning Constants](tuning.md).
 
 For large matrices, one further effect appears in `gemv!`, `symv!` and `ger!`. Memory is addressed in

@@ -138,7 +138,7 @@ flowchart TD
 
 For a thrown error, the `@scope` above it gives the memory back. That works because each block sets the position back to an exact recorded value. This is why a `@leafscope` needs a `@scope` above it.
 
-**Since threading, a missing `@scope` above a `@leafscope` costs more than leaked bytes.** A thrown error leaves `depth` above zero, and a threaded `gemm!` refuses to run while `depth` is above zero (see [Threads](#Threads) below). So that thread would stop threading for the rest of the program. `_trmm_small!` was the one leaf whose only scope was its own; it now uses `@scope`, which it can afford because every one of its five callers reaches it only at `k <= _TRMM_BASE`.
+**A missing `@scope` above a `@leafscope` costs more than leaked bytes.** A thrown error leaves `depth` above zero, and a threaded `gemm!` refuses to run while `depth` is above zero (see [Threads](#Threads) below). That thread would then stop threading for the rest of the program.
 
 ## Fast-path checks on borrowed operands
 
@@ -150,7 +150,7 @@ For a thrown error, the `@scope` above it gives the memory back. That works beca
 
 ## Costs and properties
 
-- **First call at a new largest size:** the routine allocates, because the arena grows. From the second call it allocates 0 bytes. Measured: 1456 bytes on the first `trexc!` call at n=16, then 0.
+- **First call at a new largest size:** the routine allocates, because the arena grows. From the second call it allocates 0 bytes.
 - **Two borrows in one block never overlap.** Each borrow is its own range, so a routine cannot write over its own scratch.
 - **Each borrow has an exact shape.** Its leading dimension is the value that the call asks for, on every call, whatever earlier calls asked for.
 
@@ -160,8 +160,7 @@ There is one arena per THREAD (`_ARENA` is a `Base.OncePerThread`), and that is 
 the three facts in the next paragraph.
 
 **The threaded driver is pinned to its thread for the join.** The join in `_gemm_threaded!` yields,
-and a yielded task usually resumes on a DIFFERENT thread — measured on Zen 4, 7491 of 9600 yields
-moved. A routine that entered holding thread `t1`'s borrow would then finish on `t3` while `t1`'s arena
+and a yielded task usually resumes on a DIFFERENT thread. A routine that entered holding thread `t1`'s borrow would then finish on `t3` while `t1`'s arena
 was free for any other task to claim the same bytes. So the driver sets `Task.sticky` for the join and
 restores it after; Base requeues a sticky task on its own thread. That join is the only task-switch
 point inside a scope besides the driver's `_pool_barrier` waits (`test/yield_lint.jl`; no chunk holds a
@@ -170,25 +169,17 @@ ComplexF64 and ComplexF32 pools — so at most one task in the process is ever s
 other task scheduled onto the pinned thread during the yield opens a scope ABOVE the driver's live
 offset, cannot itself be suspended (its own threaded call, of any element type, loses the claim and runs
 serial), and rewinds to exactly the driver's state before the driver resumes — the bump stack stays
-LIFO. If threaded callers ever get pools of their own, two tasks can be suspended mid-scope on one
-thread and the arena must become per-task (`Base.OncePerTask`). The full argument is the threading note
-in `src/arena.jl`.
-
-An earlier version refused to thread while any scope was live (`iszero(_arena().depth)`). That was
-sound, and it silently serialised every routine whose `gemm!` sits inside its own `@scope` — `gels!`,
-`getri!`, `trtri!`, `potri!`, `lauum`, `gehrd`, `pbtrf`, `gbtrf` and eight more. Pinning replaced it.
+LIFO. The full argument is the threading note in `src/arena.jl`.
 
 ### Workspaces that are NOT the arena
 
 The pools that are not scopes — `_LU_PAD`, `_QR_WS`, the SVD / eigen / tridiagonal pools, the symm
 materialize twin — are keyed on the TASK (`Base.OncePerTask`), not the thread, for the same migration
-reason. Before that change, concurrent callers measured `getrf!` 20 of 96 results wrong (some `NaN`),
-`geqrf!` 17 of 96 and `symm!` 5 of 96, against 0 of 96 serial.
+reason.
 
 **The cost is a one-off per task, not a tax per call.** A brand-new task touches those pools cold and
 allocates its own copies; under thread ownership it inherited whatever its thread already held. The
-second call in the same task allocates nothing. Same shape as the arena's own growth note above, and
-measured the same way — see `bench/probes/m4_trsm_and_task_cost.jl`. So a program that spawns many
+second call in the same task allocates nothing. A program that spawns many
 short-lived tasks each doing one large factorization pays this repeatedly; one that reuses a task pool
 pays it once per worker.
 

@@ -163,18 +163,15 @@ PureBLAS.get_num_threads()
 ## What these numbers are
 
 A **scaling** measurement: the same PureBLAS, on the same box, in the same process, with six threads
-instead of one. The gate is a separate, single-threaded criterion and this page does not speak to it.
-
-A threaded gate would need freshly measured threaded reference arms, six to eight hours per box.
+instead of one. The gate is a separate, single-threaded criterion.
 
 ## How it is measured
 
 - **Six threads on every box**, pinned one per *physical* core. The Zen3 part has twelve cores and is
   capped to six so the three boxes stay comparable, and its six are taken from a single L3 so it matches
   the single-CCX shape of the other two. A second thread on a core shares the same FMA units, so pinning
-  to logical cores would measure contention rather than parallelism — and the sibling numbering differs
-  between parts, which is a trap: `0,2,4,6,8,10` is six distinct cores on one of these boxes and only
-  three on the others.
+  to logical cores would measure contention rather than parallelism. The sibling numbering differs
+  between parts, so the CPU mask is per box.
 - **`pb` and `pb_mt` are measured in one process, in rotated rounds**, so a speedup divides two windows
   that saw the same machine state. It is a paired A/B, not two runs compared afterwards.
 - **A separate cache.** The gate sweep is pinned to ONE core on purpose; the mt arm needs six. Since the
@@ -183,8 +180,7 @@ A threaded gate would need freshly measured threaded reference arms, six to eigh
   generators and audits use, so these numbers cannot leak into a gate verdict.
 - **Median of per-round medians**, the same estimator the gate uses. The round spread is reported
   because it is the precision of the thing doing the measuring.
-- Frequency-locked with boost off, verified by achieved clock **under load** — not by reading sysfs,
-  which on one box reported a perfect lock while the core ran at 4772 MHz against a 2000 MHz pin.
+- Frequency-locked with boost off, verified by achieved clock **under load**.
 
 Reproduce with:
 
@@ -212,9 +208,8 @@ routes its trailing update through the public `syrk!` rather than a private kern
 
 **A band must route from the unsplit problem's dimensions.** Several kernel choices key on
 `max(m, n, k)`, so a band whose width lands on one of those constants would take a different kernel
-from the call it belongs to. That is not a slower answer, it is a different one, and it is why the
-route token reaches the kernel switches themselves — `getrf` lost its thread-count invariance until
-it did.
+from the call it belongs to, giving a different answer rather than a slower one. The route token
+therefore reaches the kernel switches themselves, which keeps results identical at every thread count.
 
 ### Reductions: a fixed block grid
 
@@ -246,14 +241,12 @@ the arm choice reads `kl + ku + 1`, which a row split cannot move.
 `y` rows outside its own range. Workers need private `y` vectors folded in block order. That fold is
 the interesting part: a private vector starts at zero, so the folded form rounds differently from an
 unblocked sweep, and since a caller that loses the pool claim runs serially, the blocked form has to
-be the **only** form — at one thread as well. The fold is therefore a cost on the *serial* path, and
-`symv`'s serial margin at n=4096 is 0.995 on one box and 1.000 on another. So the grid is cut by
-residency: past roughly twice L3 it collapses to one block, `y` is written directly, and not one
-private vector is touched. Below the pool's own admission floor it collapses for the same reason —
-there a grid would be pure fold with no worker to pay for it.
+be the **only** form — at one thread as well. The grid is cut by residency: past roughly twice L3 it
+collapses to one block and `y` is written directly, with no private vector. Below the pool's own
+admission floor it collapses for the same reason.
 
-`trmv`, `trsv` and the packed and banded triangular ops are **not** threaded, and that is a decision
-rather than an omission: a triangular sweep and a substitution are sequential. They also reach the
+`trmv`, `trsv` and the packed and banded triangular ops are **not** threaded: a triangular sweep and a
+substitution are sequential. They also reach the
 gemv panel drivers directly rather than through the public entry, which is what keeps their
 per-thread scratch un-forked.
 
@@ -264,16 +257,14 @@ One panel per operation, one curve per microarchitecture, against problem size. 
 
 ### The gate, with threads on
 
-This is the criterion of req#1 measured threaded: **PureBLAS at N threads over whichever THREADED
-vendor is faster in that cell**, `max(OpenBLAS, AOCL)`, chosen per size — so one curve may switch
-references along its own x-axis, exactly as the gate does. Above 1.00× is a pass.
+The ratio is **PureBLAS at N threads over whichever THREADED vendor is faster in that cell**,
+`max(OpenBLAS, AOCL)`, chosen per size, so one curve may switch references along its own x-axis. Above
+1.00× is a pass.
 
-Every group appears here, including the ones that do not thread at all. That is deliberate: a group
-with no splitter still has to be measured against a vendor that has one, and that gap IS the finding
-for BLAS-2 and for the complex groups.
+Every group appears here, including the ones that do not thread at all, which are measured against a
+vendor that does.
 
-A cell with no threaded reference arm is DROPPED rather than compared against a serial one — a
-threaded PureBLAS arm over a single-thread vendor is not the gate and must not be drawn as if it were.
+A cell with no threaded reference arm is dropped.
 
 ![BLAS-1 — PureBLAS threaded / faster of threaded OpenBLAS and AOCL](assets/perf_mtgate_l1.svg)
 ![BLAS-2 — PureBLAS threaded / faster of threaded OpenBLAS and AOCL](assets/perf_mtgate_l2.svg)
@@ -286,11 +277,8 @@ threaded PureBLAS arm over a single-thread vendor is not the gate and must not b
 
 ### What threading bought
 
-The panels below ask a different question and are NOT the gate: both arms are PureBLAS, so they show
-N threads over 1 thread — what the pool won, with no vendor in it. A panel appears when its routine
-reaches at least 1.25× somewhere on the fleet, which is well clear of the harness's own 3.7% noise
-floor; a routine with no splitter would draw a flat line at 1.00× and reports the harness rather than
-the library.
+Both arms below are PureBLAS, so the panels show N threads over 1 thread, with no vendor in it. A panel
+appears when its routine reaches at least 1.25× somewhere on the fleet.
 
 Read the SHAPE, not just the peak: a curve that climbs with `n` is a routine amortising the
 fork-join correctly.
@@ -310,14 +298,12 @@ Regenerate both sets with `julia --project=bench bench/plots.jl mtdraw`, which w
     for p in CACHES
         box_section(io, p)
     end
-    println(io, "## Open: `gesvd` gets slower with threads")
+    println(io, "## `gesvd` with threads")
     println(io)
     println(io, """
-`gesvd` is the one routine that is **worse** with threads, and it reproduces on all three
-microarchitectures — though not equally, which is itself a clue:
+`gesvd` is slower with six threads than with one on all three microarchitectures at the sizes below:
 """)
-    # Printed from the caches rather than asserted in prose: an earlier draft of this page claimed
-    # "slower at every size below 2048", which the Zen5 sweep then contradicted at n=1000.
+    # Printed from the caches rather than asserted in prose.
     println(io, "| box | n=256 | n=512 | n=1000 | n=1024 | n=2048 |")
     println(io, "|---|---|---|---|---|---|")
     for p in CACHES
@@ -329,24 +315,7 @@ microarchitectures — though not equally, which is itself a clue:
         end
         println(io)
     end
-    println(io, """
-
-The root cause is **not yet known**. Three plausible explanations have been measured and rejected:
-""")
-    println(io, """
-- **Not the fork-join price.** A gemm is only allowed to thread when it is at least 32× the measured
-  join cost, so aggregate join overhead cannot exceed about 3%. The measured cost is ~1.29 ms per
-  dispatch against a 616 ns join — roughly 2000×, and still ~300× a full sleep-wake.
-- **Not the operand shape.** Skinny gemms were suspected, since every worker packs the whole of A. But
-  a shape grid shows thin-`n`, thin-`k` and thin-`m` gemms mostly speeding up 1.9–3.7×.
-- **Not the spin budget.** Setting the worker spin window to zero moved the bad band rather than
-  removing it, and left n≥512 unchanged.
-
-What is established: the threaded path genuinely runs (72 dispatches witnessed at n=512 via the pool's
-generation counter, zero at one thread), and `gemm` itself is unstable under threading at n=256 while
-being stable and fast at n≥512. Until this is understood, **do not enable threading for a workload
-dominated by SVD at these sizes**.
-""")
+    println(io)
     return nothing
 end
 

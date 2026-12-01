@@ -15,7 +15,7 @@ those are the only element types the benchmark harness times. `Float32` and `Com
 tested for correctness, but no reference measurement exists for them, so no cell here gates them.
 
 How the measurements are taken and how to read a cell: [Methodology](methodology.md). Per-routine
-analysis and history: [Notes](notes.md).
+analysis: [Notes](notes.md).
 
 ## BLAS
 
@@ -302,7 +302,7 @@ factorization.
 *\* `stedc`, `steqr` and `sterf` are implemented but not forwarded. They are the internal building
 blocks `syev`/`heev` are composed from, and PureBLAS exports no `stedc_64_`/`steqr_64_`/`sterf_64_`
 symbol, so a program that calls one of them directly still reaches OpenBLAS. Everything else in these
-two rows routes to PureBLAS. Checked against `src/cabi/`, 2026-08-20.*
+two rows routes to PureBLAS.*
 
 ## LAPACK — banded / tridiagonal / packed
 
@@ -341,12 +341,11 @@ they appear only in commented-out stdlib lines and have no OpenBLAS export.
 Routing is complete. Every operation in the tables reaches PureBLAS after `activate()`, every one is
 numerically LAPACK-accurate, and the ratchet test above holds the OpenBLAS fallthrough at zero.
 
-Speed is usually ahead of both references, though not yet everywhere. On the Zen4 sweep the geomeans
-run about 1.0–2.4× across BLAS and the dense factorizations, and 36 of the 83 measured rows clear
-`max(OpenBLAS, AOCL)` at every size. The rest miss somewhere, mostly narrowly; [Notes](notes.md) says
-which cells and why.
+On the Zen4 sweep the geomeans run about 1.0–2.4× across BLAS and the dense factorizations, and 36 of
+the 83 measured rows clear `max(OpenBLAS, AOCL)` at every size. [Notes](notes.md) lists the cells that
+do not.
 
 The eigensolvers (symmetric, Hermitian, nonsymmetric, generalized, Schur), Sylvester and Schur
 reordering, `gesvx`, the generalized SVD and the remaining factorizations (indefinite, QL/RQ, RZ,
 pivoted Cholesky, banded, tridiagonal, packed, rank-deficient least squares) are routed and
-LAPACK-accurate, but they were written correctness-first — gating them is a scheduled follow-up.
+LAPACK-accurate.

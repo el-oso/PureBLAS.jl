@@ -44,8 +44,7 @@ PureBLAS.deactivate()
 ```
 
 Those same `@ccallable` symbols compile to `libpureblas.so` through `juliac --trim`, so a C, C++ or Rust
-program can link PureBLAS as its BLAS backend. Keeping that build working also keeps the kernels
-trim-compatible, which is a useful thing to have checked continuously.
+program can link PureBLAS as its BLAS backend. The kernels are trim-compatible.
 
 ## What is covered
 
@@ -64,12 +63,9 @@ StrictModeTest's `@test_noalloc` / `@test_trim_compatible`, which prove rather t
 
 Forward mode works today. The kernels are generic, so a `ForwardDiff.Dual` passes straight through them
 and the suite differentiates a dozen routines against known derivatives. It is not fast: the SIMD
-kernels only fire for `Float32` and `Float64`, so a `Dual` drops to plain scalar loops and you get the
-right answer slowly.
+kernels only fire for `Float32` and `Float64`, so a `Dual` runs on plain scalar loops.
 
-Reverse mode is not implemented. The plan is ChainRules and Enzyme rules that call the ordinary
-`Float64` kernel at full speed and express the adjoint as further BLAS calls — differentiation at BLAS
-speed rather than element by element. That work has not started.
+Reverse mode is not implemented.
 
 ## How it adapts to your machine
 

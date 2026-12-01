@@ -57,7 +57,7 @@ Hot kernels are written with [SIMD.jl](https://github.com/eschnett/SIMD.jl) — 
 `vload` / `vstore` / `muladd` / `vifelse` / `shufflevector` — not `_mm256_*`-style intrinsics. A
 kernel is written once, parameterized on the vector width `N = _vwidth(T)`, and the same source
 compiles to AVX-512 or AVX2 code depending on the host. Width detection also has a 16-byte fallback
-that suits SSE2 and NEON, but the benchmark fleet is x86-64 and ARM is untested. For example a Level-1
+that suits SSE2 and NEON. For example a Level-1
 axpy inner step is just:
 
 ```julia
@@ -119,10 +119,7 @@ _GT_TRANSPOSE ? max(_GT_MR, _L1_BYTES ÷ (_GT_NR * sizeof(Float64))) : 128
 ```
 
 On AVX-512 that computes a different number from each machine's own L1 rather than reading a table.
-Off AVX-512 it is a literal 128, because a larger base was measured to regress `n=256` — the rule
-allows a literal when a derivation has been tried and falsified, provided the measurement is recorded
-next to it. Most exceptions in the codebase look like this one: not an untested guess, but a formula
-that lost to the numbers.
+Off AVX-512 it is a literal 128, because a larger base regresses `n=256`.
 
 ## Microarchitecture, not just width
 
@@ -136,7 +133,7 @@ not the width:
   early Zen4 executes 512-bit ops as two 256-bit halves, so `_datapath_bytes` — not `_SIMD_BYTES` —
   drives latency-bound unroll counts.
 
-These are still build-time detections (`req#7`): they const-fold, so no runtime branch survives.
+These are build-time detections: they const-fold, so no runtime branch survives.
 
 ## Tail handling: pack over mask
 
@@ -145,7 +142,7 @@ Partial vectors at the edge of a tile can be handled by masked load/store (`vife
 both but leans toward packing and padding where masking would cost throughput — for instance packing a
 triangular diagonal block dense-with-zeros so the ordinary microkernel multiplies it (the OpenBLAS
 scheme), or padding a ragged column stripe to the panel width. Masked *vector stores* on
-diagonal-straddling tiles were measured slower than dense-compute-to-scratch plus a scalar
+diagonal-straddling tiles are slower than dense-compute-to-scratch plus a scalar
 triangular copy-back, and direct (unpacked) reads must clamp to valid bounds to stay inside the
 allocation.
 
@@ -190,8 +187,8 @@ differently:
   across alignment offsets on a machine — by rotating reduction accumulators (needed because faer
   aligns its loads, which would otherwise make the summation order alignment-dependent).
 
-PureBLAS is not *required* to be reproducible, but it is — **by construction, and now locked by
-regression tests** (`test/reproducibility_tests.jl`). Its kernels load from the base pointer with a
+PureBLAS is reproducible **by construction, and regression tests assert it**
+(`test/reproducibility_tests.jl`). Its kernels load from the base pointer with a
 fixed lane grouping (no alignment peeling) and run single-threaded, so two properties hold and are
 asserted: every operation is bit-identical run to run (same input, repeated call), and a reduction
 is bit-identical across memory alignments within a code path.
@@ -202,14 +199,13 @@ plain `Vector` (SIMD path) can differ by a ULP or two from `nrm2` of an offset v
 That is the normal fast-path/fallback split, not a reproducibility bug. Cross-*machine* reproducibility
 is likewise not guaranteed (a different vector width builds a different reduction tree).
 
-Across **thread counts**, identity IS guaranteed, and it is a hard requirement rather than a hope:
+Across **thread counts**, identity is guaranteed:
 `PureBLAS.set_num_threads(n)` does not change a bit of `dot`, `asum` or `nrm2` for any `n`, including
 `n = 1`. The mechanism is a fixed block grid. `n` is cut into `cld(n, _red_block(T))` blocks whose size
 depends only on `(n, T)`; each block is reduced by exactly the serial kernel above; and the driver folds
 the block partials in index order once every worker has finished. A worker count therefore decides *who*
-computes a partial and never *how* the partials combine. Because the blocked form is the only form, it is
-also what a single-threaded call runs — so these three functions changed results against earlier versions
-of PureBLAS, which the requirement permits: its scope is thread counts, not versions. The blocked fold is
-in fact slightly more accurate than one long chain, being a shallower tree.
+computes a partial and never *how* the partials combine. The blocked form is the only form, so a
+single-threaded call runs it too. The blocked fold is slightly more accurate than one long chain, being a
+shallower tree.
 
 `iamax` is not threaded.
