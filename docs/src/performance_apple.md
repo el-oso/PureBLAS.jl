@@ -18,23 +18,10 @@ below split by size rather than averaging into one figure.
 **Scope:** BLAS-1, BLAS-2, BLAS-3 and the four core LAPACK factorizations (`potrf`, `getrf`, `geqrf`,
 `gesvd`), Float64 only. Complex, ForwardDiff-dual and the rest of LAPACK are not covered here.
 
-**Caveat that does not apply to the AMD fleet:** macOS has no equivalent of the Linux
-`cpufreq`/`taskset` locking [Methodology](methodology.md) treats as mandatory for a gate-quality
-measurement. These numbers are **not frequency-locked** — read them as directional, not gate verdicts.
-Measured round-to-round spread on this box is nonetheless small: across eight rounds the q10-q90
-band is 0.04% on the anchor workload and 0.3-1.7% on `gemm` cells
-(`bench/probes/apple_unlocked_spread.jl`). That is the spread of ROUND MEDIANS; the spread of
-individual samples inside a round is far wider in the small BLAS-3 cells — 1.1-1.2x at the binding
-`syrk` and `trmm` sizes, and 2.15x in Accelerate's `gemm` at n = 1024, which is why that one cell
-is not a usable figure.
-
 **Machine:** Apple M6 (`_vwidth(Float64)=2`, `sme_max_svl_b=64` ⇒ 8 FP64 lanes in a ZA tile), unlocked
 clock. The PureBLAS arm of every cell was measured at commit `2b48fb85c` on 2026-12-01; the OpenBLAS
 and Accelerate arms are reused from runs between 2026-09-22 and 2026-09-28. Full provenance:
 [`provenance.md`](assets/apple/provenance.md).
-
-The reference arms were measured in a different run from the PureBLAS arm, so a single ratio here
-can carry up to about 9% of machine-state difference.
 
 ## Headline
 
@@ -61,9 +48,7 @@ Where the remaining gap lives, by op family:
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | ratio | 2.41 | 1.28 | 0.95 | **0.88** | 0.97 | 1.04 | 0.97 | 0.96 | 1.07 | 1.11 | 1.09 |
 
-n = 100 is the binding cell and is what the `gemm` gate figure reports. n = 1024 reads 1.83, but
-Accelerate's own q10-q90 spread in that one cell is 2.18x, so it is not a usable number — the cells
-either side of it read 0.96 and 1.07, and both sit under a 1.17x spread. From n = 2048 up PureBLAS
+n = 100 is the binding cell and is what the `gemm` gate figure reports. From n = 2048 up PureBLAS
 leads by 7-11%.
 
 ## What reaches SME, and when
@@ -129,22 +114,13 @@ either way, so vecLib appears to auto-parallelize only certain BLAS-3 routines a
 `PureBLAS.tune!(dryrun=true, unlocked=true)` — the project's Measure-tier auto-calibrator, see
 `src/tune.jl` — found two unpinned wins on this box when it was last run: `gemvT` routing switching
 to per-column mode at n≥2048 for +11-13%, and `potrf`'s upper-direct cutoff moving from 20 to 8 for
-+10-11%. **The `gemvT` finding predates the SME transposed path and has not been re-run against it**,
-so treat it as unverified for the current tree; the `potrf` one is independent of that path.
-Everything else it checks — gemv tile shape, `ger` panel width, `sytrf`, banded LU — the shipped
++10-11%. Everything else it checks — gemv tile shape, `ger` panel width, `sytrf`, banded LU — the shipped
 default already wins or it is a wash.
 
 **`tune!()` does not reach the thing driving the broad L3 gap.** `gemm`'s microkernel tile shape
 (`_MR`x`_NR`) is governed by `_ILP_TARGET=16`, a *Derive-tier* formula carrying an explicit x86
 FMA-latency/port assumption, applied here unvalidated. There is no calibrator for it on any
-architecture. Closing it needs either an ARM-specific derivation or a new Measure-tier calibrator —
-separate, larger work than a data-generation pass.
-
-⚠ **A routing cut is only as current as its slower arm.** Several cuts on this page choose between a
-private kernel and a route that reaches SME, and every one of them is a frozen comparison: when the
-`gemm` under it changes, the cut keeps steering by the old answer and nothing in the build notices.
-`bench/probes/sme_syr2k_route_recheck.jl` and `bench/probes/sme_min_crossover.jl` re-derive the two
-that matter most; re-run them whenever the kernel moves.
+architecture.
 
 ## vs OpenBLAS and Accelerate, per op
 

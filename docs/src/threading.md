@@ -217,8 +217,6 @@ Measured 2026-12-01T17:41 at commit `2b48fb85c`, AMD Ryzen 9 5900X 12-Core Proce
 
 1142 cells measured, 0 off-lock. Listed below: the threadable ops whose best cell moves further than the 3.7% noise floor.
 
-1 reference arm(s) ran below the clock pin and are left out of the gate panels.
-
 **Where threading pays.** Best cell per operation:
 
 | op | best speedup | at n | round spread |

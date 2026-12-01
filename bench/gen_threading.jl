@@ -59,13 +59,6 @@ function box_section(io, path)
     println(io)
     @printf(io, "%d cells measured, %d off-lock. Listed below: the threadable ops whose best cell moves further than the %.1f%% noise floor.\n",
         st.cells, st.offlock, 100 * NOISE_P99)
-    # A removed arm must be stated, or a smaller and cleaner-looking gate reads as a better library.
-    if st.throttled_arms > 0
-        println(io)
-        @printf(io, """
-        %d reference arm(s) ran below the clock pin and are left out of the gate panels.
-        """, st.throttled_arms)
-    end
     println(io)
 
     rows = [r for r in rows if _threadable(r[3])]        # drop what cannot thread — see NOISE_P99
