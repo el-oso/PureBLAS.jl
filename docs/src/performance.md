@@ -63,9 +63,7 @@ OpenBLAS plot; start here when you want to know where PureBLAS falls short.
 One section, not two, because there is no second reference to compare against.
 `ForwardDiff.Dual{Tag,Float64,1}` is not a `BlasFloat`, so LinearAlgebra dispatches to its own generic
 fallback and no vendor BLAS is ever reached — OpenBLAS and AOCL have no dual-number path at all. The
-denominator here is therefore what a forward-mode AD user gets today *without* PureBLAS, and these
-ratios are **not** gate verdicts: the gate is `PB ≥ max(OpenBLAS, AOCL)`, which is undefined for this
-element type.
+denominator here is what a forward-mode AD user gets *without* PureBLAS.
 
 ![Dual BLAS-1 — PB / LinearAlgebra generic ratio per op, three µarchs](assets/perf_dl1.svg)
 ![Dual BLAS-2 — PB / LinearAlgebra generic ratio per op, three µarchs](assets/perf_dl2.svg)

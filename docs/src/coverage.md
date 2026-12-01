@@ -191,7 +191,7 @@ html.dark .pbg-key{color:#98a1b3}
 
 #### Dual BLAS-1
 
-Reference is **LinearAlgebra's generic fallback** over `ForwardDiff.Dual{Tag,Float64,1}` — what a forward-mode AD user gets today without PureBLAS. `Dual` is not a `BlasFloat`, so no vendor BLAS is reachable and there is no OpenBLAS/AOCL arm: these ratios are **not** gate verdicts and do not compare against `max(OpenBLAS, AOCL)`.
+Reference is **LinearAlgebra's generic fallback** over `ForwardDiff.Dual{Tag,Float64,1}` — what a forward-mode AD user gets without PureBLAS. `Dual` is not a `BlasFloat`, so no vendor BLAS has a path for it.
 
 ```@raw html
 <div class="pbg-wrap"><table class="pbg"><thead><tr><th>routine</th><th>Zen3 · AVX2</th><th>Zen4 · AVX-512</th><th>Zen5 · AVX-512</th><th>swept at</th><th>toolchain</th></tr></thead><tbody>
@@ -206,7 +206,7 @@ Reference is **LinearAlgebra's generic fallback** over `ForwardDiff.Dual{Tag,Flo
 
 #### Dual BLAS-2
 
-Reference is **LinearAlgebra's generic fallback** over `ForwardDiff.Dual{Tag,Float64,1}` — what a forward-mode AD user gets today without PureBLAS. `Dual` is not a `BlasFloat`, so no vendor BLAS is reachable and there is no OpenBLAS/AOCL arm: these ratios are **not** gate verdicts and do not compare against `max(OpenBLAS, AOCL)`.
+Reference is **LinearAlgebra's generic fallback** over `ForwardDiff.Dual{Tag,Float64,1}` — what a forward-mode AD user gets without PureBLAS. `Dual` is not a `BlasFloat`, so no vendor BLAS has a path for it.
 
 ```@raw html
 <div class="pbg-wrap"><table class="pbg"><thead><tr><th>routine</th><th>Zen3 · AVX2</th><th>Zen4 · AVX-512</th><th>Zen5 · AVX-512</th><th>swept at</th><th>toolchain</th></tr></thead><tbody>
@@ -220,7 +220,7 @@ Reference is **LinearAlgebra's generic fallback** over `ForwardDiff.Dual{Tag,Flo
 
 #### Dual BLAS-3
 
-Reference is **LinearAlgebra's generic fallback** over `ForwardDiff.Dual{Tag,Float64,1}` — what a forward-mode AD user gets today without PureBLAS. `Dual` is not a `BlasFloat`, so no vendor BLAS is reachable and there is no OpenBLAS/AOCL arm: these ratios are **not** gate verdicts and do not compare against `max(OpenBLAS, AOCL)`.
+Reference is **LinearAlgebra's generic fallback** over `ForwardDiff.Dual{Tag,Float64,1}` — what a forward-mode AD user gets without PureBLAS. `Dual` is not a `BlasFloat`, so no vendor BLAS has a path for it.
 
 ```@raw html
 <div class="pbg-wrap"><table class="pbg"><thead><tr><th>routine</th><th>Zen3 · AVX2</th><th>Zen4 · AVX-512</th><th>Zen5 · AVX-512</th><th>swept at</th><th>toolchain</th></tr></thead><tbody>
@@ -233,7 +233,7 @@ Reference is **LinearAlgebra's generic fallback** over `ForwardDiff.Dual{Tag,Flo
 
 #### Dual LAPACK
 
-Reference is **LinearAlgebra's generic fallback** over `ForwardDiff.Dual{Tag,Float64,1}` — what a forward-mode AD user gets today without PureBLAS. `Dual` is not a `BlasFloat`, so no vendor BLAS is reachable and there is no OpenBLAS/AOCL arm: these ratios are **not** gate verdicts and do not compare against `max(OpenBLAS, AOCL)`.
+Reference is **LinearAlgebra's generic fallback** over `ForwardDiff.Dual{Tag,Float64,1}` — what a forward-mode AD user gets without PureBLAS. `Dual` is not a `BlasFloat`, so no vendor BLAS has a path for it.
 
 ```@raw html
 <div class="pbg-wrap"><table class="pbg"><thead><tr><th>routine</th><th>Zen3 · AVX2</th><th>Zen4 · AVX-512</th><th>Zen5 · AVX-512</th><th>swept at</th><th>toolchain</th></tr></thead><tbody>
@@ -313,8 +313,6 @@ two rows routes to PureBLAS.*
 | SPD tridiagonal | pttrf, pttrs, ptsv | s/d/c/z | ✅ | **0.972** | **0.965** | 1 | 1.38 / 1.12 | 1.06 / 0.965 |
 | Banded Cholesky | pbtrf, pbtrs | s/d/c/z | ✅ | **0.92** | 1 | **0.906** | 1.59 / 1.26 | 1.52 / 1 |
 | Packed Cholesky | pptrf, pptrs | s/d/c/z | ✅ | 1.22 | 1.24 | 1.12 | 2.73 / 1.28 | 4.68 / 1.24 |
-
-`pttrs`'s 0.99 vs AOCL is a shared dependency-chain bound, not a gap — see [Notes](notes.md).
 
 ## Free via composition
 

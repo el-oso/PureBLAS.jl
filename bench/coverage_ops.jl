@@ -283,9 +283,8 @@ for section in ("BLAS-1", "BLAS-2", "BLAS-3", "LAPACK", "Dual BLAS-1", "Dual BLA
     # greenest page on the site while measuring the least.
     startswith(section, "Dual") && println(
         "Reference is **LinearAlgebra's generic fallback** over `ForwardDiff.Dual{Tag,Float64,1}` — ",
-        "what a forward-mode AD user gets today without PureBLAS. `Dual` is not a `BlasFloat`, so no ",
-        "vendor BLAS is reachable and there is no OpenBLAS/AOCL arm: these ratios are **not** gate ",
-        "verdicts and do not compare against `max(OpenBLAS, AOCL)`.\n")
+        "what a forward-mode AD user gets without PureBLAS. `Dual` is not a `BlasFloat`, so no ",
+        "vendor BLAS has a path for it.\n")
     println("```@raw html")
     println("<div class=\"pbg-wrap\"><table class=\"pbg\"><thead><tr><th>routine</th>",
             join(("<th>$ua</th>" for ua in UARCH)), "<th>swept at</th><th>toolchain</th></tr></thead><tbody>")
