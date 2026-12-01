@@ -88,11 +88,11 @@ same driver.
 Zen3 (core 6, freq-locked), `bench/probes/dual_geqrf_check.jl`, Chairmarks median of 24, fresh operand
 per sample, PB / LinearAlgebra generic:
 
-| n | before | after |
-|---|---|---|
-| 64 | 0.57 | **1.67** |
-| 128 | 0.49 | **2.56** |
-| 256 | 0.45 | **2.75** |
+| n | PB / generic |
+|---|---|
+| 64 | **1.67** |
+| 128 | **2.56** |
+| 256 | **2.75** |
 
 The Float64 control is 2.04×. Seed independence (`dual_seed_independence.jl`, N=48, above
 `_QR_UNBLK_MAX`) holds on the blocked path. With the tagged panel, unblocked beats blocked to n≈48–56 on
@@ -161,13 +161,13 @@ blocked 28.3 / 39.1 / 73.7 at n=40/48/64.
 
 ### 6.3 Ratios (Zen3, core 6, freq-locked; `bench/probes/dual_lp_ratios.jl`, both arms same run)
 
-| n | `dsyev1` before | after | `dgeqrf1` before | after |
-|---|---|---|---|---|
-| 32 | 2.24 | **1.89** | 0.87 | **2.10** |
-| 50 | 1.62 | **1.84** | 1.30 | **1.90** |
-| 100 | 1.15 | **1.81** | 2.08 | **2.96** |
-| 128 | 1.00 | **1.77** | 2.36 | **3.47** |
-| 256 | 0.67 | **1.96** | 2.74 | **4.14** |
+| n | `dsyev1` | `dgeqrf1` |
+|---|---|---|
+| 32 | **1.89** | **2.10** |
+| 50 | **1.84** | **1.90** |
+| 100 | **1.81** | **2.96** |
+| 128 | **1.77** | **3.47** |
+| 256 | **1.96** | **4.14** |
 
 `dsyev1` is flat at ~1.8; the ratio is PB's real `syev 'V'` + `symm` against OpenBLAS's `syevr` + two
 gemms. For `jobz='V'` (`dual_syev_v_ratio.jl`, vs ForwardDiff's `eigen(Symmetric{Dual})`): **1.77 / 1.64 /
@@ -214,14 +214,14 @@ Mixing the two costs 448 B per plane product at n=512 and 1792 B at n=1024:
 | 512 | 2 | 0 B | 448 B |
 | 1024 | 3 | 0 B | 1792 B |
 
-Dual gemm time on Zen3, PB arm only, before and after the matching change:
+Dual gemm time on Zen3, PB arm only:
 
-| n | before `779e4051` | after | ratio |
-|---|---|---|---|
-| 256 | 2.097 ms | 2.003 ms | 0.955 |
-| 512 | 15.235 ms | 14.936 ms | 0.980 |
-| 1024 | 117.10 ms | 114.997 ms | 0.982 |
-| 2048 | 835.73 ms | 830.27 ms | 0.993 |
+| n | time |
+|---|---|
+| 256 | 2.003 ms |
+| 512 | 14.936 ms |
+| 1024 | 114.997 ms |
+| 2048 | 830.27 ms |
 
 The Float64 `_strassen_rec!` for `Matrix` arguments is 18478 instructions with the same opcode multiset.
 

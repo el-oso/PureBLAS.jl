@@ -183,13 +183,13 @@ gemvN, gemvT (and 'C' → 'T'), ger (gerc → geru), trmv and trsv are tagged. s
 
 Complex-twin time ÷ dual time on identical bytes (1.0 = parity), Probe `bench/probes/dual_l23_triage.jl`:
 
-| op | n=32 | n=128 | n=512 | n=1024 | n=2048 | n=4096 | before (generic loop) |
-|---|---|---|---|---|---|---|---|
-| gemvN | 1.05 | 1.01 | 1.00 | 1.01 | 1.01 | 1.00 | 0.25 … 0.47 |
-| gemvT | 1.00 | 1.01 | 0.99 | 1.00 | 1.01 | 1.02 | 0.31 … 0.47 |
-| ger | 1.24 | 1.09 | 1.03 | 1.00 | 1.01 | 1.02 | 0.43 … 0.83 |
-| trmv | 0.98 | 0.98 | 1.01 | 1.00 | 1.02 | 1.02 | 0.69 … 0.47 |
-| trsv | 0.90 | 0.93 | 1.00 | 1.00 | 1.01 | 1.01 | 0.71 … 0.46 |
+| op | n=32 | n=128 | n=512 | n=1024 | n=2048 | n=4096 |
+|---|---|---|---|---|---|---|
+| gemvN | 1.05 | 1.01 | 1.00 | 1.01 | 1.01 | 1.00 |
+| gemvT | 1.00 | 1.01 | 0.99 | 1.00 | 1.01 | 1.02 |
+| ger | 1.24 | 1.09 | 1.03 | 1.00 | 1.01 | 1.02 |
+| trmv | 0.98 | 0.98 | 1.01 | 1.00 | 1.02 | 1.02 |
+| trsv | 0.90 | 0.93 | 1.00 | 1.00 | 1.01 | 1.01 |
 
 The ops run at the complex twin's time for gemvN/gemvT/trmv at every n and for ger everywhere (ger is
 faster in cache: the hoisted `α·y[j]` is one scalar multiply cheaper per column). trsv is 10 % / 7 %

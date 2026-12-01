@@ -197,15 +197,15 @@ axpy at n=1e3 / 1e4:
 |---|---|---|---|
 | real (`Dual(1.7, 0.0)`) — bypass applies | 117.1 / 129.8 | 117.1 / 130.2 | **1.00 / 1.00** |
 
-| op | n=1e3 | n=1e4 | n=1e5 | n=1e6 | generic loop |
-|---|---|---|---|---|---|
-| axpy (real α) | 1.00 | 1.01 | 1.01 | 1.02 | — |
-| scal (real α) | 1.00 | 1.00 | 1.01 | 1.01 | — |
-| copy | 1.00 | 1.03 | 1.01 | 1.01 | — |
-| swap | 1.00 | 1.05 | 0.99 | 1.02 | — |
-| asum | 0.60 | 0.99 | 0.98 | 1.01 | 0.21 0.18 0.23 0.61 |
-| iamax | 1.17 | 1.20 | 1.20 | 1.18 | 0.37 0.29 0.29 0.36 |
-| nrm2 | 0.73 | 1.00 | 1.00 | 0.97 | 0.07 0.06 0.08 0.20 |
+| op | n=1e3 | n=1e4 | n=1e5 | n=1e6 |
+|---|---|---|---|---|
+| axpy (real α) | 1.00 | 1.01 | 1.01 | 1.02 |
+| scal (real α) | 1.00 | 1.00 | 1.01 | 1.01 |
+| copy | 1.00 | 1.03 | 1.01 | 1.01 |
+| swap | 1.00 | 1.05 | 0.99 | 1.02 |
+| asum | 0.60 | 0.99 | 0.98 | 1.01 |
+| iamax | 1.17 | 1.20 | 1.20 | 1.18 |
+| nrm2 | 0.73 | 1.00 | 1.00 | 0.97 |
 
 `dupEven` emits `vmovddup` (in-lane, one per vector, no cross-lane shuffle); nrm2 is `vmovddup` + FMA.
 `flipsign` is written as `v ⊻ (dupEven(v) & signmask)` (`_flipsign_bits`), which is one `vpternlogq`.
@@ -229,7 +229,7 @@ complex instantiation's normalised `code_native` is identical to the untagged bo
 F64/F32 × `Vector`/`Ptr` carrier), and the opcode histogram of the **main SIMD loop** of the complex
 and dual instantiations matches.
 
-| body | complex code_native, before = after (F64 vec / ptr; F32 vec / ptr) | main-loop histogram, complex vs dual |
+| body | complex code_native, untagged = tagged (F64 vec / ptr; F32 vec / ptr) | main-loop histogram, complex vs dual |
 |---|---|---|
 | `_dot_pair_simd` dotu / dotc | 201 = 201 / 199 = 199 ; 219 = 219 / 217 = 217 (dotc 232 / 230 ; 219 / 217) | 46 = 46 (F64), 45 = 45 (F32), raw-equal |
 | `_axpy_pair_phase!` | 213 = 213 / 209 = 209 ; 238 = 238 / 234 = 234 | 46 = 46 / 45 = 45, equal modulo 8 `vshufpd` ↔ 8 `vmovddup` |
@@ -245,11 +245,11 @@ With a **dual alpha** (`bench/probes/dual_twins3.jl`: axpy `Dual(1.7, 0.3)` vs `
 and neither takes the real-alpha bypass; Chairmarks median of 6 rounds, Zen4), dual GB/s ÷ complex
 twin:
 
-| op | n=1e3 | n=1e4 | n=1e5 | n=1e6 | before (generic loop) |
-|---|---|---|---|---|---|
-| axpy (dual α) | 0.98–0.99 (188.6 vs 191.8 GB/s) | 1.00 | 1.00–1.01 | 1.00–1.02 | 0.61 0.80 0.93 1.03 |
-| scal (dual α) | 0.99 (166.5 vs 168.2) | 1.00 | 1.01 | 0.99 | 0.62 0.64 0.72 0.83 |
-| dot | 1.00 (152.5 vs 152.4) | 1.00 | 1.01 | 1.00 | 0.20 0.34 0.40 0.58 |
+| op | n=1e3 | n=1e4 | n=1e5 | n=1e6 |
+|---|---|---|---|---|
+| axpy (dual α) | 0.98–0.99 (188.6 vs 191.8 GB/s) | 1.00 | 1.00–1.01 | 1.00–1.02 |
+| scal (dual α) | 0.99 (166.5 vs 168.2) | 1.00 | 1.01 | 0.99 |
+| dot | 1.00 (152.5 vs 152.4) | 1.00 | 1.01 | 1.00 |
 
 The only residual is ~1% at n=1e3 on axpy/scal, where the loop differs by one mnemonic (`vmovddup`
 for duplicate-even vs `vshufpd` for the swap). At n=1e3 the real-alpha bypass (real axpy over 2n
