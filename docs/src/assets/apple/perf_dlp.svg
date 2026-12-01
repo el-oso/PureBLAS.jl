@@ -3,4 +3,138 @@
 <text x="481.0" y="26" text-anchor="middle" font-size="17" font-weight="bold">Dual LAPACK (forward-mode AD) — PB / LinearAlgebra generic ratio</text>
 <line x1="46" y1="42" x2="68" y2="42" stroke="#888888" stroke-width="3"/>
 <text x="73" y="46" font-size="12">ARM · NEON</text>
+<rect x="46" y="60" width="210" height="138" fill="none" stroke="#e2e2e2"/>
+<line x1="46" y1="154.75411513653097" x2="256" y2="154.75411513653097" stroke="#d33" stroke-dasharray="4 3"/>
+<text x="42" y="201.0" text-anchor="end" font-size="9" fill="#999">0.5×</text>
+<text x="42" y="157.75411513653097" text-anchor="end" font-size="9" fill="#999">1.0×</text>
+<polygon points="46.0,133.9 91.1,124.1 161.1,110.5 186.0,98.5 256.0,64.8 256.0,75.1 186.0,106.4 161.1,119.7 91.1,139.2 46.0,150.2" fill="#888888" opacity="0.11"/>
+<polyline points="46.0,148.5 91.1,138.3 161.1,118.8 186.0,105.0 256.0,71.3" fill="none" stroke="#888888" stroke-width="1.6"/>
+<circle cx="46.0" cy="148.5" r="2" fill="#888888"/>
+<circle cx="91.1" cy="138.3" r="2" fill="#888888"/>
+<circle cx="161.1" cy="118.8" r="2" fill="#888888"/>
+<circle cx="186.0" cy="105.0" r="2" fill="#888888"/>
+<circle cx="256.0" cy="71.3" r="2" fill="#888888"/>
+<text x="151.0" y="55" text-anchor="middle" font-size="12" font-weight="bold">dpotrf1</text>
+<line x1="46.0" y1="60" x2="46.0" y2="198" stroke="#f4f4f4"/>
+<text x="46.0" y="209" text-anchor="middle" font-size="8" fill="#999">32</text>
+<line x1="91.1" y1="60" x2="91.1" y2="198" stroke="#f4f4f4"/>
+<text x="91.1" y="209" text-anchor="middle" font-size="8" fill="#999">50</text>
+<line x1="161.1" y1="60" x2="161.1" y2="198" stroke="#f4f4f4"/>
+<text x="161.1" y="209" text-anchor="middle" font-size="8" fill="#999">100</text>
+<line x1="186.0" y1="60" x2="186.0" y2="198" stroke="#f4f4f4"/>
+<text x="186.0" y="209" text-anchor="middle" font-size="8" fill="#999">128</text>
+<line x1="256.0" y1="60" x2="256.0" y2="198" stroke="#f4f4f4"/>
+<text x="256.0" y="209" text-anchor="middle" font-size="8" fill="#999">256</text>
+<rect x="276" y="60" width="210" height="138" fill="none" stroke="#e2e2e2"/>
+<line x1="276" y1="115.76276119065531" x2="486" y2="115.76276119065531" stroke="#d33" stroke-dasharray="4 3"/>
+<text x="272" y="201.0" text-anchor="end" font-size="9" fill="#999">0.5×</text>
+<text x="272" y="118.76276119065531" text-anchor="end" font-size="9" fill="#999">1.0×</text>
+<text x="272" y="63.0" text-anchor="end" font-size="9" fill="#999">1.6×</text>
+<polygon points="276.0,77.5 321.1,95.1 391.1,82.4 416.0,84.0 486.0,80.8 486.0,98.7 416.0,95.0 391.1,95.7 321.1,104.8 276.0,93.5" fill="#888888" opacity="0.11"/>
+<polyline points="276.0,89.7 321.1,101.3 391.1,89.4 416.0,88.6 486.0,88.6" fill="none" stroke="#888888" stroke-width="1.6"/>
+<circle cx="276.0" cy="89.7" r="2" fill="#888888"/>
+<circle cx="321.1" cy="101.3" r="2" fill="#888888"/>
+<circle cx="391.1" cy="89.4" r="2" fill="#888888"/>
+<circle cx="416.0" cy="88.6" r="2" fill="#888888"/>
+<circle cx="486.0" cy="88.6" r="2" fill="#888888"/>
+<text x="381.0" y="55" text-anchor="middle" font-size="12" font-weight="bold">dgetrf1</text>
+<line x1="276.0" y1="60" x2="276.0" y2="198" stroke="#f4f4f4"/>
+<text x="276.0" y="209" text-anchor="middle" font-size="8" fill="#999">32</text>
+<line x1="321.1" y1="60" x2="321.1" y2="198" stroke="#f4f4f4"/>
+<text x="321.1" y="209" text-anchor="middle" font-size="8" fill="#999">50</text>
+<line x1="391.1" y1="60" x2="391.1" y2="198" stroke="#f4f4f4"/>
+<text x="391.1" y="209" text-anchor="middle" font-size="8" fill="#999">100</text>
+<line x1="416.0" y1="60" x2="416.0" y2="198" stroke="#f4f4f4"/>
+<text x="416.0" y="209" text-anchor="middle" font-size="8" fill="#999">128</text>
+<line x1="486.0" y1="60" x2="486.0" y2="198" stroke="#f4f4f4"/>
+<text x="486.0" y="209" text-anchor="middle" font-size="8" fill="#999">256</text>
+<rect x="506" y="60" width="210" height="138" fill="none" stroke="#e2e2e2"/>
+<line x1="506" y1="150.4474039427844" x2="716" y2="150.4474039427844" stroke="#d33" stroke-dasharray="4 3"/>
+<text x="502" y="201.0" text-anchor="end" font-size="9" fill="#999">0.5×</text>
+<text x="502" y="153.4474039427844" text-anchor="end" font-size="9" fill="#999">1.0×</text>
+<polygon points="506.0,97.5 551.1,121.8 621.1,99.0 646.0,78.9 716.0,65.3 716.0,65.9 646.0,79.2 621.1,99.4 551.1,123.9 506.0,101.0" fill="#888888" opacity="0.11"/>
+<polyline points="506.0,98.6 551.1,123.6 621.1,99.3 646.0,79.1 716.0,65.5" fill="none" stroke="#888888" stroke-width="1.6"/>
+<circle cx="506.0" cy="98.6" r="2" fill="#888888"/>
+<circle cx="551.1" cy="123.6" r="2" fill="#888888"/>
+<circle cx="621.1" cy="99.3" r="2" fill="#888888"/>
+<circle cx="646.0" cy="79.1" r="2" fill="#888888"/>
+<circle cx="716.0" cy="65.5" r="2" fill="#888888"/>
+<text x="611.0" y="55" text-anchor="middle" font-size="12" font-weight="bold">dgeqrf1</text>
+<line x1="506.0" y1="60" x2="506.0" y2="198" stroke="#f4f4f4"/>
+<text x="506.0" y="209" text-anchor="middle" font-size="8" fill="#999">32</text>
+<line x1="551.1" y1="60" x2="551.1" y2="198" stroke="#f4f4f4"/>
+<text x="551.1" y="209" text-anchor="middle" font-size="8" fill="#999">50</text>
+<line x1="621.1" y1="60" x2="621.1" y2="198" stroke="#f4f4f4"/>
+<text x="621.1" y="209" text-anchor="middle" font-size="8" fill="#999">100</text>
+<line x1="646.0" y1="60" x2="646.0" y2="198" stroke="#f4f4f4"/>
+<text x="646.0" y="209" text-anchor="middle" font-size="8" fill="#999">128</text>
+<line x1="716.0" y1="60" x2="716.0" y2="198" stroke="#f4f4f4"/>
+<text x="716.0" y="209" text-anchor="middle" font-size="8" fill="#999">256</text>
+<rect x="736" y="60" width="210" height="138" fill="none" stroke="#e2e2e2"/>
+<line x1="736" y1="169.35968956085873" x2="946" y2="169.35968956085873" stroke="#d33" stroke-dasharray="4 3"/>
+<text x="732" y="201.0" text-anchor="end" font-size="9" fill="#999">0.5×</text>
+<text x="732" y="172.35968956085873" text-anchor="end" font-size="9" fill="#999">1.0×</text>
+<polygon points="736.0,103.0 781.1,114.1 851.1,102.8 876.0,83.9 946.0,63.2 946.0,63.7 876.0,84.5 851.1,105.9 781.1,115.5 736.0,105.5" fill="#888888" opacity="0.11"/>
+<polyline points="736.0,103.4 781.1,115.0 851.1,103.0 876.0,84.1 946.0,63.5" fill="none" stroke="#888888" stroke-width="1.6"/>
+<circle cx="736.0" cy="103.4" r="2" fill="#888888"/>
+<circle cx="781.1" cy="115.0" r="2" fill="#888888"/>
+<circle cx="851.1" cy="103.0" r="2" fill="#888888"/>
+<circle cx="876.0" cy="84.1" r="2" fill="#888888"/>
+<circle cx="946.0" cy="63.5" r="2" fill="#888888"/>
+<text x="841.0" y="55" text-anchor="middle" font-size="12" font-weight="bold">dtrtri1</text>
+<line x1="736.0" y1="60" x2="736.0" y2="198" stroke="#f4f4f4"/>
+<text x="736.0" y="209" text-anchor="middle" font-size="8" fill="#999">32</text>
+<line x1="781.1" y1="60" x2="781.1" y2="198" stroke="#f4f4f4"/>
+<text x="781.1" y="209" text-anchor="middle" font-size="8" fill="#999">50</text>
+<line x1="851.1" y1="60" x2="851.1" y2="198" stroke="#f4f4f4"/>
+<text x="851.1" y="209" text-anchor="middle" font-size="8" fill="#999">100</text>
+<line x1="876.0" y1="60" x2="876.0" y2="198" stroke="#f4f4f4"/>
+<text x="876.0" y="209" text-anchor="middle" font-size="8" fill="#999">128</text>
+<line x1="946.0" y1="60" x2="946.0" y2="198" stroke="#f4f4f4"/>
+<text x="946.0" y="209" text-anchor="middle" font-size="8" fill="#999">256</text>
+<rect x="46" y="232" width="210" height="138" fill="none" stroke="#e2e2e2"/>
+<line x1="46" y1="341.1702079439265" x2="256" y2="341.1702079439265" stroke="#d33" stroke-dasharray="4 3"/>
+<text x="42" y="373.0" text-anchor="end" font-size="9" fill="#999">0.5×</text>
+<text x="42" y="344.1702079439265" text-anchor="end" font-size="9" fill="#999">1.0×</text>
+<text x="42" y="235.00342223033027" text-anchor="end" font-size="9" fill="#999">13.8×</text>
+<polygon points="46.0,289.7 91.1,290.7 161.1,274.6 186.0,259.3 256.0,235.2 256.0,236.4 186.0,260.4 161.1,275.7 91.1,292.4 46.0,291.5" fill="#888888" opacity="0.11"/>
+<polyline points="46.0,291.0 91.1,291.8 161.1,275.5 186.0,260.3 256.0,236.3" fill="none" stroke="#888888" stroke-width="1.6"/>
+<circle cx="46.0" cy="291.0" r="2" fill="#888888"/>
+<circle cx="91.1" cy="291.8" r="2" fill="#888888"/>
+<circle cx="161.1" cy="275.5" r="2" fill="#888888"/>
+<circle cx="186.0" cy="260.3" r="2" fill="#888888"/>
+<circle cx="256.0" cy="236.3" r="2" fill="#888888"/>
+<text x="151.0" y="227" text-anchor="middle" font-size="12" font-weight="bold">dpotri1</text>
+<line x1="46.0" y1="232" x2="46.0" y2="370" stroke="#f4f4f4"/>
+<text x="46.0" y="381" text-anchor="middle" font-size="8" fill="#999">32</text>
+<line x1="91.1" y1="232" x2="91.1" y2="370" stroke="#f4f4f4"/>
+<text x="91.1" y="381" text-anchor="middle" font-size="8" fill="#999">50</text>
+<line x1="161.1" y1="232" x2="161.1" y2="370" stroke="#f4f4f4"/>
+<text x="161.1" y="381" text-anchor="middle" font-size="8" fill="#999">100</text>
+<line x1="186.0" y1="232" x2="186.0" y2="370" stroke="#f4f4f4"/>
+<text x="186.0" y="381" text-anchor="middle" font-size="8" fill="#999">128</text>
+<line x1="256.0" y1="232" x2="256.0" y2="370" stroke="#f4f4f4"/>
+<text x="256.0" y="381" text-anchor="middle" font-size="8" fill="#999">256</text>
+<rect x="276" y="232" width="210" height="138" fill="none" stroke="#e2e2e2"/>
+<line x1="276" y1="305.7853345239018" x2="486" y2="305.7853345239018" stroke="#d33" stroke-dasharray="4 3"/>
+<text x="272" y="373.0" text-anchor="end" font-size="9" fill="#999">0.5×</text>
+<text x="272" y="308.7853345239018" text-anchor="end" font-size="9" fill="#999">1.0×</text>
+<polygon points="276.0,250.6 321.1,251.0 391.1,241.2 416.0,239.1 486.0,257.3 486.0,259.1 416.0,240.5 391.1,245.3 321.1,255.0 276.0,254.7" fill="#888888" opacity="0.11"/>
+<polyline points="276.0,252.7 321.1,252.9 391.1,242.6 416.0,240.0 486.0,258.4" fill="none" stroke="#888888" stroke-width="1.6"/>
+<circle cx="276.0" cy="252.7" r="2" fill="#888888"/>
+<circle cx="321.1" cy="252.9" r="2" fill="#888888"/>
+<circle cx="391.1" cy="242.6" r="2" fill="#888888"/>
+<circle cx="416.0" cy="240.0" r="2" fill="#888888"/>
+<circle cx="486.0" cy="258.4" r="2" fill="#888888"/>
+<text x="381.0" y="227" text-anchor="middle" font-size="12" font-weight="bold">dsyev1</text>
+<line x1="276.0" y1="232" x2="276.0" y2="370" stroke="#f4f4f4"/>
+<text x="276.0" y="381" text-anchor="middle" font-size="8" fill="#999">32</text>
+<line x1="321.1" y1="232" x2="321.1" y2="370" stroke="#f4f4f4"/>
+<text x="321.1" y="381" text-anchor="middle" font-size="8" fill="#999">50</text>
+<line x1="391.1" y1="232" x2="391.1" y2="370" stroke="#f4f4f4"/>
+<text x="391.1" y="381" text-anchor="middle" font-size="8" fill="#999">100</text>
+<line x1="416.0" y1="232" x2="416.0" y2="370" stroke="#f4f4f4"/>
+<text x="416.0" y="381" text-anchor="middle" font-size="8" fill="#999">128</text>
+<line x1="486.0" y1="232" x2="486.0" y2="370" stroke="#f4f4f4"/>
+<text x="486.0" y="381" text-anchor="middle" font-size="8" fill="#999">256</text>
 </svg>

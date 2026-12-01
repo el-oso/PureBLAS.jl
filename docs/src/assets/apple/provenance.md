@@ -4,4 +4,4 @@ The caches behind `bench/gen_table*.md`, `docs/src/assets/perf_*.svg` and the ge
 
 | µarch | CPU | commit | measured |
 |---|---|---|---|
-| ARM · NEON | Apple M6 | `11f9f346d` | 2026-11-16T23:46 |
+| ARM · NEON | Apple M6 | `2b48fb85c` | 2026-12-01T09:48 |

@@ -4,6 +4,6 @@ The caches behind `bench/gen_table*.md`, `docs/src/assets/perf_*.svg` and the ge
 
 | µarch | CPU | commit | measured |
 |---|---|---|---|
-| Zen3 · AVX2 | AMD Ryzen 9 5900X 12-Core Processor | `11f9f346d` | 2026-11-17T05:16 |
-| Zen4 · AVX-512 | AMD Ryzen 5 7640U w/ Radeon 760M Graphics | `11f9f346d` | 2026-11-17T01:46 |
-| Zen5 · AVX-512 | AMD Ryzen AI 5 340 w/ Radeon 840M | `11f9f346d` | 2026-11-17T01:48 |
+| Zen3 · AVX2 | AMD Ryzen 9 5900X 12-Core Processor | `2b48fb85c` | 2026-12-01T12:45 |
+| Zen4 · AVX-512 | AMD Ryzen 5 7640U w/ Radeon 760M Graphics | `2b48fb85c` | 2026-11-30T17:47 |
+| Zen5 · AVX-512 | AMD Ryzen AI 7 350 w/ Radeon 860M | `2b48fb85c` | 2026-12-01T09:09 |

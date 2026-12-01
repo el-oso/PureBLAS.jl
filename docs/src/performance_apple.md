@@ -29,37 +29,40 @@ individual samples inside a round is far wider in the small BLAS-3 cells — 1.1
 is not a usable figure.
 
 **Machine:** Apple M6 (`_vwidth(Float64)=2`, `sme_max_svl_b=64` ⇒ 8 FP64 lanes in a ZA tile), unlocked
-clock. The PureBLAS arm of every cell was measured at commit `11f9f346d` on 2026-11-16; the OpenBLAS
+clock. The PureBLAS arm of every cell was measured at commit `2b48fb85c` on 2026-12-01; the OpenBLAS
 and Accelerate arms are reused from runs between 2026-09-22 and 2026-09-28. Full provenance:
 [`provenance.md`](assets/apple/provenance.md).
 
-⚠ **The two arms of this cache are seven weeks apart.** The OpenBLAS and Accelerate arms date from
-2026-09-22 to 2026-09-28 and the PureBLAS arm from 2026-11-16. The anchor workload — a fixed kernel
+⚠ **The two arms of this cache are nine weeks apart.** The OpenBLAS and Accelerate arms date from
+2026-09-22 to 2026-09-28 and the PureBLAS arm from 2026-12-01. The anchor workload — a fixed kernel
 measured once per run, independent of any op here — reads within 1% between the two on the median,
-but 40 of 281 comparison cells carry arm anchors more than 5% apart (worst 6.3%, `gemvT` at n = 50;
-all of them in `asum`, `gemvN`, `gemvT` and `symv`; `bench/check_arm_anchors.sh`), and against the
-gate's own 2% tolerance 11 ops have a binding cell that is not adjudicable at all. **Read any single
-ratio here as carrying a machine-state term of up to about 6%**; only a run that measures all three
+but 62 of 281 comparison cells carry arm anchors more than 5% apart (worst 8.6%, `gemvT`; all of
+them in `asum`, `gemvN`, `gemvT`, `symv`, `trmv` and `trsv`; `bench/check_arm_anchors.sh`), and
+against the gate's own 2% tolerance 19 ops have a binding cell that is not adjudicable at all.
+**Read any single ratio here as carrying a machine-state term of up to about 9%**; only a run that measures all three
 arms in one pass removes it. The box also has no frequency pin, so `bench/check_arm_clocks.sh` has
 nothing to compare against and `bench/check_cache_busy.sh` has no busy field to read — on macOS
 `plots.jl`'s contention guard needs `/proc` and skips.
 
-Measured PureBLAS-against-PureBLAS, with no reference involved, the 2026-11-16 run is 8.6% faster
-than the 2026-11-09 one on the median of the 629 cells they share, while the anchor moved 1.2%. Six
-ops gained more than 25%: `potri` 46%, `potrsL` 35%, `pstrfU` 30%, `syrk` 29%, `symm` 28% and
-`trmm` 27%. `nrm2` reads 25% slower only because its 2026-11-09 cells were measured on the kernel
-of #131, which master does not carry. A few single cells moved the other way — `symm` at n = 32
-(0.74x), `trmv` at n = 256 and `gemvNrect` at n = 2880 (0.84x), `syr2k` at n = 32 (0.85x). Those
-are regression candidates, not confirmed regressions, until a re-measure settles them.
+Measured PureBLAS-against-PureBLAS, with no reference involved, the 2026-12-01 run matches the
+2026-11-16 one on the median of all 1142 cells (speedup 1.00), while the anchor moved 0.4%. The ops
+whose median moved more than 5% all moved up: `trsvLT` 1.15x, `trsv` 1.13x, `trsvLN` 1.12x, `potrsL`
+1.10x and `potrsU` 1.07x. The largest single-cell gains are the small triangular solves — `trsvLN`
+at n = 50-128 (1.87-2.06x), `trsvLT` at n = 50-128 (1.60-1.78x), `trsv` at n = 50-128 (1.28-1.55x),
+`potrsL` at n = 50-128 (1.52-1.95x), `getrs` and `trtrs` at n = 50 (1.63x, 1.33x) — plus
+`gemvNrect` at n = 2880 (2.14x). Six cells moved the other way by more than 15%: `getri` at
+n = 50-128 (0.69-0.74x), `trmv` at n = 2100 (0.70x), `gemvTrect` at n = 384 (0.75x) and `trtrs` at
+n = 128 (0.81x). Those are regression candidates, not confirmed regressions, until a re-measure
+settles them.
 
 ## Headline
 
 **The median and the worst cell tell opposite stories here, and the gate reports the worst cell.**
-On the median PureBLAS beats Accelerate on `nrm2` (2.20x), `symv` (1.63x), `getrf` (1.43x), `gesvd`
-(1.35x), `dot` (1.21x), `axpy` and `iamax` (1.20x), `geqrf` (1.08x), `trsvLT` (1.06x), `spmv`
-(1.05x), `gemm` (1.04x) and `gemvT` (1.01x), ties it on `asum`, and beats OpenBLAS on the median of
-every BLAS-3 and LAPACK op measured. Only `dot` and `nrm2` pass the gate; every other op has at
-least one size where it does not.
+On the median PureBLAS beats Accelerate on `nrm2` (2.32x), `trsvLT` (1.73x), `symv` (1.61x), `getrf`
+(1.45x), `gesvd` (1.38x), `trsvLN` (1.30x), `iamax` (1.22x), `axpy` and `dot` (1.18x), `geqrf`
+(1.09x), `trsv` (1.08x), `gemm` and `spmv` (1.05x), `gemvT` (1.03x) and `asum` (1.01x), and beats
+OpenBLAS on the median of every BLAS-3 and LAPACK op measured. Only `dot` and `nrm2` pass the gate;
+every other op has at least one size where it does not.
 
 Where the remaining gap lives, by op family:
 
@@ -68,17 +71,17 @@ Where the remaining gap lives, by op family:
 | BLAS-3 `gemm`-fed | ahead from n = 2048 (1.07-1.11); the loss sits at n = 50-1000, 0.88-0.97 |
 | `syrk` / `syr2k` | the largest open gap: `syrk` is 0.18 at n = 50 and 0.59 on the median |
 | `trmm` / `trmmR` | both bottom at n = 100 — 0.21 side L, 0.18 side R — on medians of 0.42 and 0.47 |
-| BLAS-2 | the losses sit at n = 64-128 (`gemvN` 0.50 at n = 64, `gemvT` 0.34 at n = 128), at `trmv`'s hand-off to `gemv` (0.40-0.49 at n = 512-1024), and in banded `gbmvN` and `sbmv` at most sizes |
-| BLAS-1 | at or above OpenBLAS except `iamax` (0.62-0.77); against Accelerate the loss sits at n = 1e5 — `axpy` 0.68, `asum` 0.54, `scal` 0.39 — and is within 5% by n = 1e6 |
+| BLAS-2 | the losses sit at n = 64-128 (`gemvN` 0.50 at n = 64, `gemvT` 0.34 at n = 128), at `trmv`'s hand-off to `gemv` (0.39-0.47 at n = 512-1024), and in banded `gbmvN` and `sbmv` at most sizes |
+| BLAS-1 | at or above OpenBLAS except `iamax` (0.57-0.79); against Accelerate the loss sits at n = 1e5 — `axpy` 0.71, `asum` 0.55, `scal` 0.41 — and is within 6% by n = 1e6 |
 
 `gemm` against Accelerate across the ladder:
 
 | n | 8 | 32 | 50 | 100 | 128 | 256 | 512 | 1000 | 2048 | 2100 | 4096 |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| ratio | 2.33 | 1.28 | 0.94 | **0.88** | 0.97 | 1.02 | 0.97 | 0.96 | 1.07 | 1.11 | 1.10 |
+| ratio | 2.41 | 1.28 | 0.95 | **0.88** | 0.97 | 1.04 | 0.97 | 0.96 | 1.07 | 1.11 | 1.09 |
 
-n = 100 is the binding cell and is what the `gemm` gate figure reports. n = 1024 reads 1.84, but
-Accelerate's own q10-q90 spread in that one cell is 2.17x, so it is not a usable number — the cells
+n = 100 is the binding cell and is what the `gemm` gate figure reports. n = 1024 reads 1.83, but
+Accelerate's own q10-q90 spread in that one cell is 2.18x, so it is not a usable number — the cells
 either side of it read 0.96 and 1.07, and both sit under a 1.17x spread. From n = 2048 up PureBLAS
 leads by 7-11%.
 
@@ -89,8 +92,8 @@ costs differ. A shape that divides the 16-row panel exactly pays no remainder pa
 qualifies from **two whole tiles, n = 32**. A shape with a remainder must also amortize the padded
 block, and qualifies from **n = 48**. So `_sme_tile_ok(32,32)` and `(48,48)` and `(49,49)` are true
 while `(33,33)` and `(40,40)` are false; n = 33 and n = 40 measure 0.66x and 0.93x of the NEON path
-they stay on (those two figures come from the earlier probe run and were not re-measured on
-2026-11-09 or 2026-11-16).
+they stay on (those two figures come from the earlier probe run and were not re-measured by any
+later cache refresh).
 
 The Float32 twin `_sme_tile_ok32` admits **one** whole register tile each way where the Float64 path
 requires two, over a 32-row tile rather than a 16-row one: it takes `min(m,n) ≥ 32`, passes any
@@ -169,43 +172,43 @@ Ratio is PB / reference, **median (worst cell)** across the measured size ladder
 reach n = 4096, LAPACK caps at n = 2048, and BLAS-1 runs the full 1e3..1e6 measured `cold` (see
 above). Gate is PB / max(OpenBLAS, Accelerate) — the same two-significant-digit rounding rule as
 the [main fleet](methodology.md#the-gate) (`bench/gatecrit.jl`). The gate is a **worst-cell** figure, so a
-FAIL can still have a winning median — true below for every op except `scal` and `gbmvN`.
+FAIL can still have a winning median — true below for every op except `gbmvN`.
 
 | level | op | vs OpenBLAS | vs Accelerate | gate | verdict |
 |---|---|---|---|---|---|
-| L1 | `axpy` | **1.07** (1.00) | **1.20** (0.68) | 0.685 | FAIL |
-| L1 | `dot` | **1.14** (1.00) | **1.21** (1.01) | 1.000 | **PASS** |
-| L1 | `nrm2` | **9.52** (7.00) | **2.20** (1.67) | 1.672 | **PASS** |
-| L1 | `asum` | **1.06** (1.00) | 1.00 (0.54) | 0.542 | FAIL |
-| L1 | `scal` | 1.00 (0.99) | 0.98 (0.39) | 0.388 | FAIL |
-| L1 | `iamax` | 0.64 (0.51) | **1.20** (1.00) | 0.506 | FAIL |
-| L2 | `gemvN` | **7.48** (1.90) | 0.89 (0.50) | 0.500 | FAIL |
-| L2 | `gemvT` | **2.15** (1.81) | **1.01** (0.34) | 0.343 | FAIL |
-| L2 | `ger` | **2.55** (1.03) | 0.95 (0.66) | 0.657 | FAIL |
-| L2 | `symv` | **1.29** (0.74) | **1.63** (0.94) | 0.742 | FAIL |
-| L2 | `trmv` | **2.49** (1.64) | 0.88 (0.40) | 0.396 | FAIL |
-| L2 | `trsv` | **1.64** (1.36) | 0.94 (0.68) | 0.678 | FAIL |
-| L2 | `trsvLN` | **1.43** (1.29) | 0.85 (0.69) | 0.690 | FAIL |
-| L2 | `trsvLT` | **2.14** (1.41) | **1.06** (0.82) | 0.823 | FAIL |
-| L2 | `spmv` | **1.60** (1.05) | **1.05** (0.68) | 0.677 | FAIL |
-| L2 | `gbmvN` | 0.81 (0.77) | 0.77 (0.66) | 0.657 | FAIL |
-| L2 | `sbmv` | **3.06** (3.02) | 0.77 (0.68) | 0.684 | FAIL |
-| L3 | `gemm` | **7.36** (2.30) | **1.04** (0.88) | 0.882 | FAIL |
-| L3 | `symm` | **4.91** (1.15) | 0.79 (0.39) | 0.390 | FAIL |
-| L3 | `syrk` | **3.91** (0.97) | 0.59 (0.18) | 0.175 | FAIL |
-| L3 | `syr2k` | **5.14** (1.41) | 0.79 (0.36) | 0.363 | FAIL |
-| L3 | `trmm` | **1.92** (0.69) | 0.42 (0.21) | 0.207 | FAIL |
-| L3 | `trmmR` | **3.01** (0.64) | 0.47 (0.18) | 0.181 | FAIL |
-| L3 | `trsm` | **2.30** (1.22) | 0.58 (0.35) | 0.354 | FAIL |
-| L3 | `trsmR` | **3.05** (1.44) | 0.74 (0.49) | 0.492 | FAIL |
+| L1 | `axpy` | **1.10** (1.00) | **1.18** (0.71) | 0.713 | FAIL |
+| L1 | `dot` | **1.18** (1.00) | **1.18** (1.02) | 1.000 | **PASS** |
+| L1 | `nrm2` | **10.00** (9.78) | **2.32** (2.01) | 2.012 | **PASS** |
+| L1 | `asum` | **1.18** (1.00) | **1.01** (0.55) | 0.550 | FAIL |
+| L1 | `scal` | **1.03** (1.00) | 0.97 (0.41) | 0.406 | FAIL |
+| L1 | `iamax` | 0.66 (0.57) | **1.22** (1.00) | 0.574 | FAIL |
+| L2 | `gemvN` | **7.49** (1.93) | 0.90 (0.50) | 0.499 | FAIL |
+| L2 | `gemvT` | **2.16** (1.80) | **1.03** (0.35) | 0.346 | FAIL |
+| L2 | `ger` | **2.54** (1.03) | 0.96 (0.66) | 0.657 | FAIL |
+| L2 | `symv` | **1.27** (0.74) | **1.61** (0.94) | 0.741 | FAIL |
+| L2 | `trmv` | **2.25** (1.65) | 0.75 (0.39) | 0.394 | FAIL |
+| L2 | `trsv` | **1.79** (1.49) | **1.08** (0.74) | 0.744 | FAIL |
+| L2 | `trsvLN` | **1.92** (1.43) | **1.30** (0.84) | 0.838 | FAIL |
+| L2 | `trsvLT` | **2.66** (1.46) | **1.73** (0.85) | 0.846 | FAIL |
+| L2 | `spmv` | **1.59** (1.05) | **1.05** (0.68) | 0.677 | FAIL |
+| L2 | `gbmvN` | 0.80 (0.77) | 0.77 (0.65) | 0.654 | FAIL |
+| L2 | `sbmv` | **3.07** (3.02) | 0.77 (0.68) | 0.684 | FAIL |
+| L3 | `gemm` | **7.44** (2.39) | **1.05** (0.88) | 0.884 | FAIL |
+| L3 | `symm` | **5.01** (1.17) | 0.79 (0.40) | 0.400 | FAIL |
+| L3 | `syrk` | **3.90** (0.97) | 0.59 (0.17) | 0.175 | FAIL |
+| L3 | `syr2k` | **5.04** (1.45) | 0.78 (0.38) | 0.376 | FAIL |
+| L3 | `trmm` | **1.91** (0.69) | 0.42 (0.21) | 0.207 | FAIL |
+| L3 | `trmmR` | **3.00** (0.63) | 0.47 (0.18) | 0.181 | FAIL |
+| L3 | `trsm` | **2.33** (1.21) | 0.58 (0.36) | 0.360 | FAIL |
+| L3 | `trsmR` | **3.05** (1.44) | 0.75 (0.49) | 0.490 | FAIL |
 | LP | `potrf` | **2.22** (1.71) | 0.61 (0.42) | 0.420 | FAIL |
-| LP | `getrf` | **2.17** (1.17) | **1.43** (0.75) | 0.746 | FAIL |
-| LP | `geqrf` | **1.34** (1.18) | **1.08** (0.28) | 0.284 | FAIL |
-| LP | `gesvd` | **1.95** (1.07) | **1.35** (0.90) | 0.903 | FAIL |
+| LP | `getrf` | **2.10** (1.16) | **1.45** (0.74) | 0.737 | FAIL |
+| LP | `geqrf` | **1.35** (1.18) | **1.09** (0.29) | 0.285 | FAIL |
+| LP | `gesvd` | **1.98** (1.07) | **1.38** (0.93) | 0.932 | FAIL |
 
-179 of 281 measured cells sit below the gate. The worst are `syrk` at n = 32-100 (0.18-0.26),
-`trmmR` at n = 50-100 (0.18-0.23) and `trmm` at n = 50-128 (0.21-0.31). In the two binding cells
-PureBLAS's own q10-q90 sample spread is 1.01x (`syrk` at n = 50) and 1.02x (`trmmR` at n = 100),
+167 of 281 measured cells sit below the gate. The worst are `syrk` at n = 32-100 (0.18-0.26),
+`trmmR` at n = 50-100 (0.18-0.23) and `trmm` at n = 50-128 (0.21-0.30). In the two binding cells
+PureBLAS's own q10-q90 sample spread is 1.00x (`syrk` at n = 50) and 1.01x (`trmmR` at n = 100),
 while their Accelerate arms spread 1.15x and 1.10x, so the noise in those ratios, about 10-15%,
 comes from the reference arm, and a tuning change smaller than that is not separable from it in
 this cache.
@@ -245,12 +248,18 @@ julia --project=bench bench/plots.jl outdir=docs/src/assets/apple
 ```
 
 That is the full-arm form, and it is the only one whose ratios are free of the machine-state term
-above. The 2026-11-16 figures came from a PureBLAS-only refresh over the September reference arms,
-one launch per group because `group=` is an exact match and a comma list matches nothing:
+above. The 2026-12-01 figures came from a PureBLAS-only refresh over the September reference arms,
+one launch per group because `group=` is an exact match and a comma list matches nothing. The dual
+groups re-measure their `generic` reference in the same launch, and L1 must carry `cold` because its
+reference arms were measured that way:
 
 ```
-for g in L1 L2 L3 LP CL1 CL2 CL3 CLP DL1 DL2 DL3 DLP; do
-    julia --project=bench bench/plots.jl bench group=$g arms=pb cold nodraw
+julia --project=bench bench/plots.jl bench group=L1 arms=pb cold nodraw
+for g in L2 L3 LP CL1 CL2 CL3 CLP; do
+    julia --project=bench bench/plots.jl bench group=$g arms=pb nodraw
+done
+for g in DL1 DL2 DL3 DLP; do
+    julia --project=bench bench/plots.jl bench group=$g arms=pb,generic nodraw
 done
 julia --project=bench bench/plots.jl outdir=docs/src/assets/apple
 ```
