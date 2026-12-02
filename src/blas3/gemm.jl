@@ -6469,7 +6469,8 @@ variable `PUREBLAS_MT_ALL_THREADS=1` (exactly `"1"`) lifts the core cap; it is r
 
 Threading is **off until you call this**. That is deliberate: a BLAS that silently takes every thread
 in the process is a surprise to whatever else the process is doing, and the shape matches
-`openblas_set_num_threads`, which is what a host expects to find.
+`openblas_set_num_threads`, which is what a host expects to find. While [`activate`](@ref) is in
+effect, `LinearAlgebra.BLAS.set_num_threads(n)` calls this as well.
 
 The call that creates the pool also measures the host, once, in a few milliseconds: what waking the
 pool and joining it costs and how fast one core multiplies, which together set the size below which a

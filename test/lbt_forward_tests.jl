@@ -39,6 +39,36 @@
     end
 end
 
+@testitem "LBT: BLAS.set_num_threads/get_num_threads reach PureBLAS while active" tags = [:lbt] begin
+    # See #143. Counts above one need a second Julia thread; this fails rather than skips below it.
+    using PureBLAS, LinearAlgebra
+    import LinearAlgebra.BLAS as B
+    @test Threads.nthreads() >= 2
+    pb0, ob0 = PureBLAS.get_num_threads(), B.get_num_threads()
+    try
+        PureBLAS.set_num_threads(1)
+        B.set_num_threads(2)
+        PureBLAS.activate()
+        @test PureBLAS.get_num_threads() == 1   # activate() alone leaves threading off
+        @test B.get_num_threads() == 2          # OpenBLAS's count is still reported
+        B.set_num_threads(2)
+        @test PureBLAS.get_num_threads() == 2   # the setter reached PureBLAS
+        B.set_num_threads(1)
+        @test PureBLAS.get_num_threads() == 1
+        @test B.get_num_threads() == 1
+        PureBLAS.set_num_threads(2)
+        @test B.get_num_threads() == 2          # the getter reports PureBLAS's count (OpenBLAS is at 1)
+        PureBLAS.deactivate()
+        @test B.get_num_threads() == 1          # back to OpenBLAS alone
+        B.set_num_threads(1)
+        @test PureBLAS.get_num_threads() == 2   # no longer reached
+    finally
+        PureBLAS.is_active() && PureBLAS.deactivate()
+        PureBLAS.set_num_threads(pb0)
+        B.set_num_threads(ob0)
+    end
+end
+
 @testitem "LBT in-process forward: activate reroutes BLAS/LAPACK to PureBLAS" tags = [:lbt] begin
     using PureBLAS, LinearAlgebra, Random
     import LinearAlgebra.BLAS as B

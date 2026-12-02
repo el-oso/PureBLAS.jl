@@ -56,7 +56,9 @@ PureBLAS.deactivate()
 ```
 
 `BLAS.get_config()` still lists `libopenblas` after `activate()`. `activate()` overlays per-symbol `@cfunction` forwards on top of the loaded OpenBLAS rather
-than swapping the loaded library, and `get_config()` reports libraries, so it cannot show PureBLAS.
+than swapping the loaded library. `get_config()` also lists PureBLAS's package image under its
+cache-file name, loaded so that `BLAS.set_num_threads` reaches PureBLAS, but it reports libraries,
+not which one handles a call.
 Use `PureBLAS.is_active()` or `PureBLAS.status()` to check, or compare `BLAS.lbt_get_forward(sym, …)`
 before and after — a changed pointer means PureBLAS is handling it.
 
