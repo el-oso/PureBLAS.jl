@@ -2,7 +2,7 @@
 
 Canonical status + next steps for this multi-session project. Update this file as milestones land.
 
-## STATUS (2026-09-14) — feature-complete, tagged v0.1.2, closing the single-thread performance gate
+## STATUS — feature-complete, preparing the 0.1.0 release, closing the single-thread performance gate
 
 **Functionally complete: BLAS Levels 1–3 (real + complex, s/d/c/z) + core LAPACK (potrf/getrf/geqrf/gesvd,
 real + complex).** Two integration modes (native AD-traceable API; `libpureblas.so` via `juliac --trim` for
@@ -539,10 +539,11 @@ The ecosystem's current answer is "call AppleAccelerate.jl" — i.e. shell out t
 Also still unresolved whenever a kernel does land: streaming mode changes vector register state, so a ZA
 region must not allocate, yield, or hit a GC safepoint.
 
-## Release — tagged through **v0.1.2**, unregistered by choice
+## Release — 0.1.0, not yet tagged or registered
 
-**Tagged:** `v0.1.0`, `v0.1.1`, `v0.1.2` ("Reachable", 2026-08-29). Annotated and pushed; **not
-registered** — that is a deliberate hold, not an oversight.
+The first registered release is `0.1.0`. Release criteria: every gate cell below 0.90 is fixed, and
+cells below 0.95 should be; cells at 0.95–0.99 are the work after release. A diagnostics report that
+users can run and send back ships with it.
 
 **Done:** Aqua quality gate (incl. stale-deps, which caught a ~680 MiB `LLVM_full_jll` that had been a
 hard dependency for a dev-only tool), CHANGELOG, clean Project.toml ([deps]/[compat] only — prefs pinned
@@ -561,7 +562,7 @@ rejects); it is the documented baseline, not a regression.
       — it's a free policy call. General makes it public + pulls the dev-tooling runtime deps into every
       installer; the Pure registry keeps it self-contained alongside PureFFT.
 - [ ] **Register** — Registrator/JuliaHub PR (General) or the Pure-registry flow.
-- [ ] **GitHub release notes** for the existing tags (from CHANGELOG).
+- [ ] **Tag `v0.1.0`** and write GitHub release notes from CHANGELOG.
 
 **CI gap — CLOSED 2026-08-29 (`8607a04`), and the original description of it was wrong.** This entry said
 "CI never sets `PUREBLAS_JULIAC_BUILD=1` → the `.so` build is not exercised in CI". Stale: the `trim-so`
