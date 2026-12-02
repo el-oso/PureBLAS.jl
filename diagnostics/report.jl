@@ -32,14 +32,14 @@ io = IOBuffer()
 # ── environment ──────────────────────────────────────────────────────────────────────────────────
 println(io, "PureBLAS diagnostics report, ", Dates.format(now(), "yyyy-mm-dd HH:MM"))
 commit = try
-    readchomp(`git -C $ROOT rev-parse HEAD`)
+    readchomp(pipeline(`git -C $ROOT rev-parse HEAD`; stderr = devnull))
 catch
     "not a git checkout"
 end
 println(io, "PureBLAS version: ", pkgversion(P), "   commit: ", commit)
 println(io, "CPU: ", strip(Sys.cpu_info()[1].model), "   logical CPUs: ", Sys.CPU_THREADS,
         "   Julia threads: ", Threads.nthreads(), "   BLAS threads: ", B.get_num_threads(),
-        "   PureBLAS pool threads: ", isdefined(P, :_MT_NTHREADS) ? P._MT_NTHREADS[] : "?")
+        "   PureBLAS threads: ", P.get_num_threads())
 println(io, "BLAS config: ", B.get_config())
 println(io)
 # `versioninfo()` ends with an "Environment:" section listing HOME, PATH and JULIA_* variables, which
@@ -99,7 +99,7 @@ end
 
 println(io, "timing: Float64, single-threaded, PureBLAS native API vs LinearAlgebra.BLAS/LAPACK")
 println(io, "ratio = OpenBLAS time / PureBLAS time (>1 means PureBLAS is faster); $(Measure.ESTIMATOR) of ",
-        ROUNDS, " rounds, PB and OB alternating each round; q1/q3 are quartiles of the per-round ratio")
+        ROUNDS, " rounds, PB and OB back to back in each round, first arm alternating; q1/q3 are quartiles of the per-round ratio")
 @printf(io, "%-6s %6s %7s %7s %7s %11s  %s\n", "op", "n", "ratio", "q1", "q3", "PB ms", "check")
 head = String(take!(io)); print(head); print(io, head)
 _ms(b) = Measure.tstat(Float64[s.time for s in b.samples])
@@ -107,12 +107,17 @@ for n in SIZES, (name, prep, pb, ob, res) in ops(n)
     w = prep(); pb(w); rp = copy(res(w))
     w = prep(); ob(w); ro = copy(res(w))
     ok = isapprox(rp, ro; rtol = sqrt(eps()))
-    # Rotation: every round times PB and then OB back to back, so clock drift on an unlocked CPU
-    # lands on both arms of the same round instead of on one arm.
+    # Rotation: every round times both arms back to back, so clock drift on an unlocked CPU lands on
+    # both arms of the same round instead of on one arm; the arm that goes first alternates by round.
     ratios = Float64[]; tpb = Float64[]
-    for _ in 1:ROUNDS
-        tp = _ms(@be prep() pb evals = 1 seconds = 0.1)
-        to = _ms(@be prep() ob evals = 1 seconds = 0.1)
+    for r in 1:ROUNDS
+        if isodd(r)
+            tp = _ms(@be prep() pb evals = 1 seconds = 0.1)
+            to = _ms(@be prep() ob evals = 1 seconds = 0.1)
+        else
+            to = _ms(@be prep() ob evals = 1 seconds = 0.1)
+            tp = _ms(@be prep() pb evals = 1 seconds = 0.1)
+        end
         push!(ratios, to / tp); push!(tpb, tp)
     end
     q1, q3 = quantile(ratios, [0.25, 0.75])
