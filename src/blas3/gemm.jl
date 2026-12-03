@@ -929,8 +929,12 @@ end
     return body
 end
 
-# Direct-B masked tile: partial rows (mre) via a SIMD mask, partial columns (nre) via a guard. Same
-# packed-A / direct-B split as _microkernel_db!; mirrors _microkernel_masked!'s store masking.
+# Direct-B masked tile: partial rows (mre) via a SIMD mask, partial columns (nre) by running only the
+# nre live columns. Same packed-A / direct-B split as _microkernel_db!. DIRECT B has no column padding
+# (unlike the packed panel), so a partial-column tile must never read column j-1 ≥ nre — that walks off
+# B's last column. The body therefore holds one k-loop per column count 1..NR, each addressing its
+# columns as compile-time multiples of ldb like `_microkernel_db!`. A runtime per-column offset instead
+# costs about 37% per call on Zen4 at kc = 252 even when every column is live.
 @generated function _microkernel_db_masked!(
         C::Ptr{T}, ldc::Int, Ap::Ptr{T}, Bc::Ptr{T}, ldb::Int,
         kc::Int, mre::Int, nre::Int, ::Val{MR}, ::Val{NR}, ::Val{B0}
@@ -942,55 +946,45 @@ end
     for mi in 1:MR
         push!(body.args, :($(Symbol(:msk, mi)) = (lanes + $((mi - 1) * W)) < mre))
     end
-    for mi in 1:MR, j in 1:NR
-        push!(body.args, :($(Symbol(:c, mi, :_, j)) = zero($V)))
-    end
-    # DIRECT B has no column padding (unlike the packed panel), so a partial-column tile (nre < NR) must
-    # NOT read columns j-1 ≥ nre — that walks off B's last column → OOB (flaky segfault when B's tail is
-    # near an unmapped page). Clamp each column's read to the last valid column (nre-1); the c_mi_j for
-    # j-1 ≥ nre is then garbage but is never stored (the store below guards `if (j-1) < nre`). nre ≥ 1.
-    for j in 1:NR
-        push!(body.args, :($(Symbol(:bcol, j)) = min($(j - 1), nre - 1)))
-    end
-    inner = quote end
-    for mi in 1:MR
-        push!(inner.args, :($(Symbol(:a, mi)) = vload($V, Ap + (p * $MR + $(mi - 1)) * $(W * sz))))
-    end
-    for j in 1:NR
-        push!(inner.args, :($(Symbol(:b, j)) = $V(unsafe_load(Bc + (p + $(Symbol(:bcol, j)) * ldb) * $sz))))
-        for mi in 1:MR
-            cs = Symbol(:c, mi, :_, j)
-            push!(inner.args, :($cs = muladd($(Symbol(:a, mi)), $(Symbol(:b, j)), $cs)))
+    for nn in NR:-1:1
+        arm = quote end
+        for mi in 1:MR, j in 1:nn
+            push!(arm.args, :($(Symbol(:c, mi, :_, j)) = zero($V)))
         end
-    end
-    push!(
-        body.args, :(
-            for p in 0:(kc - 1)
-                $inner
-            end
-        )
-    )
-    for j in 1:NR
-        stores = quote end
-        push!(stores.args, :(colp = C + $(j - 1) * ldc * $sz))
+        inner = quote end
         for mi in 1:MR
-            cs = Symbol(:c, mi, :_, j); mk = Symbol(:msk, mi)
-            st = B0 ? :(vstore($cs, q, $mk)) : :(vstore(vload($V, q, $mk) + $cs, q, $mk))
-            push!(
-                stores.args, :(
-                    let q = colp + $((mi - 1) * W * sz)
-                        $st
-                    end
-                )
-            )
+            push!(inner.args, :($(Symbol(:a, mi)) = vload($V, Ap + (p * $MR + $(mi - 1)) * $(W * sz))))
+        end
+        for j in 1:nn
+            push!(inner.args, :($(Symbol(:b, j)) = $V(unsafe_load(Bc + (p + $(j - 1) * ldb) * $sz))))
+            for mi in 1:MR
+                cs = Symbol(:c, mi, :_, j)
+                push!(inner.args, :($cs = muladd($(Symbol(:a, mi)), $(Symbol(:b, j)), $cs)))
+            end
         end
         push!(
-            body.args, :(
-                if $(j - 1) < nre
-                    $stores
+            arm.args, :(
+                for p in 0:(kc - 1)
+                    $inner
                 end
             )
         )
+        for j in 1:nn
+            push!(arm.args, :(colp = C + $(j - 1) * ldc * $sz))
+            for mi in 1:MR
+                cs = Symbol(:c, mi, :_, j); mk = Symbol(:msk, mi)
+                st = B0 ? :(vstore($cs, q, $mk)) : :(vstore(vload($V, q, $mk) + $cs, q, $mk))
+                push!(
+                    arm.args, :(
+                        let q = colp + $((mi - 1) * W * sz)
+                            $st
+                        end
+                    )
+                )
+            end
+        end
+        push!(arm.args, :(return nothing))
+        push!(body.args, :(nre == $nn && $arm))
     end
     push!(body.args, :(return nothing))
     return body
