@@ -125,48 +125,66 @@ end
 # The ORDER matters: R11's syrk must read M21 before the trmm overwrites it. Upper is the mirror with
 # M = [M11 M12; 0 M22], R = MMᴴ, trmm on the right.
 #
-# The base does one dense syrk on a b×b block through a copy (syrk cannot alias C and A) into an ARENA
-# BORROW taken in the base arm only, so the routine allocates nothing. The copy is safe against reused
-# bytes: `copyto!` writes all n² entries before anything is read, and the triangle-zeroing only
-# overwrites. The recursion is strictly sequential (M11 subtree completes, then M22), so no two base
-# cases are ever live at once and the borrow is released before the next one is taken. That block's
-# 3x waste is bounded by 2b²/n² of the total — 0.2% at b=16, n=1024 — so the base stays small. It
-# reuses `_trtri_base()`: the same recursion-base criterion for the same triangular shape, and that
-# knob is already documented FLAT across 8/16/32/64 on all three µarchs.
+# The base is LAPACK's unblocked dlauu2, in place: row (lower) or column (upper) i of the result reads
+# only entries with index > i in the other dimension, which are still the factor's, so ascending i
+# never reads a value it has already overwritten. It needs no scratch and no call into syrk/herk, whose
+# entry cost dominates at leaf size: at n = 8 the in-place leaf takes 90 ns against 340 ns for a copy
+# into arena scratch plus a dense syrk (Float64, Zen3), and 350 ns against 620 ns at n = 16. The leaf
+# size reuses `_trtri_base()`: the same recursion-base criterion for the same triangular shape.
+@inline function _lauum_base!(A::AbstractMatrix{T}, up::Bool) where {T}
+    n = size(A, 1)
+    @inbounds if up                                     # A := U·Uᴴ, upper triangle
+        for i in 1:n
+            aii = real(A[i, i])
+            if i < n
+                s = zero(real(T))
+                for k in i:n
+                    s += abs2(A[i, k])
+                end
+                A[i, i] = s
+                for j in 1:(i - 1)
+                    t = zero(T)
+                    for k in (i + 1):n
+                        t += A[j, k] * conj(A[i, k])
+                    end
+                    A[j, i] = aii * A[j, i] + t
+                end
+            else
+                for j in 1:i
+                    A[j, i] *= aii
+                end
+            end
+        end
+    else                                                # A := Lᴴ·L, lower triangle
+        for i in 1:n
+            aii = real(A[i, i])
+            if i < n
+                s = zero(real(T))
+                for k in i:n
+                    s += abs2(A[k, i])
+                end
+                A[i, i] = s
+                for j in 1:(i - 1)
+                    t = zero(T)
+                    for k in (i + 1):n
+                        t += conj(A[k, i]) * A[k, j]
+                    end
+                    A[i, j] = aii * A[i, j] + t
+                end
+            else
+                for j in 1:i
+                    A[i, j] *= aii
+                end
+            end
+        end
+    end
+    return A
+end
+
 function _lauum!(M::AbstractMatrix{T}, up::Bool) where {T}
     n = size(M, 1)
     n == 0 && return M
-    if n <= _trtri_base()
-        # THE SCOPE IS THE LEAF ARM, NOT THE FUNCTION. `_lauum!` RECURSES, and arena borrows accumulate
-        # per level (arena.jl's hazard (b)) — but only the base case borrows and every ancestor frame
-        # borrows nothing, so the DEPTH-SUMMED footprint is one `b×b` block, not one per level, exactly
-        # as the single owned buffer was. Scoping the whole body would put a try/finally on every
-        # recursive frame to hold nothing.
-        # Borrowed EXACTLY n×n, so `ld == n`: the field's `ld` was the GROWN row count (whatever an
-        # earlier, larger call left behind), which is history-dependent; the block is ≤ `_trtri_base()`
-        # square and L1-resident, and the incumbent carried no padding rule, so exact is the same stride
-        # policy with the history removed. See the ld note in the commit for the criterion.
-        @scope arn begin
-            Tmp = borrow!(arn, T, n, n)
-            copyto!(Tmp, M)                 # writes all n² before any read; the zeroing below overwrites
-            if up                                   # zero the strict lower so the dense product is exact
-                @inbounds for j in 1:n, i in (j + 1):n
-                    Tmp[i, j] = zero(T)
-                end
-            else
-                @inbounds for j in 1:n, i in 1:(j - 1)
-                    Tmp[i, j] = zero(T)
-                end
-            end
-            if T <: Complex
-                herk!(M, Tmp; uplo = up ? 'U' : 'L', trans = up ? 'N' : 'C', alpha = true, beta = false)
-            else
-                syrk!(M, Tmp; uplo = up ? 'U' : 'L', trans = up ? 'N' : 'T',
-                      alpha = one(T), beta = zero(T))
-            end
-            return M
-        end
-    end
+    n <= _trtri_base() && return _lauum_base!(M, up)
     ct = T <: Complex ? 'C' : 'T'
     h = n ÷ 2
     M11 = view(M, 1:h, 1:h)

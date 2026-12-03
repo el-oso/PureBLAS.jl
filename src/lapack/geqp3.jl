@@ -144,6 +144,20 @@ function _geqp3_norms!(A::AbstractMatrix{T}, m::Int, n::Int, vn1, vn2) where {T 
     return
 end
 
+# Largest k = min(m, n) that geqp3 factors with the unblocked loop; above it the blocked dlaqps panels
+# run. Square A, shipped blocked path ÷ unblocked loop (Chairmarks, 6 rotated rounds, base clock):
+#   n            33    50    64    80    96    112   128
+#   Zen4 F64   1.47  1.25  1.24  1.03  0.96  0.90  0.89
+#   Zen4 F32   1.28  1.16  1.04  0.97  0.94  0.89  0.90
+#   Zen3 F64   1.67  1.41  1.21  1.08  0.99  0.92  0.88
+#   Zen3 F32   1.48  1.29  1.08  1.02  1.00  0.98  0.94
+# The crossover sits at 96 on Zen3 for both types, 88 for Float64 and 70 for Float32 on Zen4. Neither
+# matrix bytes against L1 (which predicts Float32 crossing LATER than Float64) nor the SIMD width
+# orders those four, so no detected constant derives it. 64 is the largest bound at which the
+# unblocked loop wins on every box and type measured. Separate from `_QR_UNBLK_MAX`, which is geqrf's.
+# PDM: Literal — geqp3 unblocked/blocked crossover; no detected const orders the measured crossovers, 64 wins on Zen3 and Zen4 in F32 and F64 | tune: none
+const _GEQP3_UNBLK_MAX = 64   # req8-ok: falsified derivations and fleet table above
+
 function geqp3!(
         A::AbstractMatrix{T}, jpvt::AbstractVector{<:Integer},
         tau::AbstractVector{T}
@@ -178,7 +192,7 @@ function geqp3!(
         # blocked dlaqps panels (laqps.jl) — real strided above the unblocked crossover; unblocked loop
         # below factors the tail and remains the fallback (also the complex / non-strided path).
         j0 = 1
-        if T <: BlasReal && R === T && _strided1(A) && k > _QR_UNBLK_MAX
+        if T <: BlasReal && R === T && _strided1(A) && k > _GEQP3_UNBLK_MAX
             nb = clamp(_qr_nb(m, n), 1, k)
             if nb > 1
                 # Blocked-panel scratch, borrowed from the enclosing scope. Reached only when `nb > 1`,
@@ -204,10 +218,6 @@ function geqp3!(
         if T <: BlasReal && R === T && _strided1(A)
             # fast unblocked loop: same pivot/swap/larfg, apply+downdate via _geqp3_house_dd! (SIMD
             # downdate, bitwise-identical results — see the kernel header for the measurements).
-            # NOTE (measured 2026-08-02, Zen4): with this loop the UNBLOCKED path also beats the blocked
-            # path at n=48/64/96 (1.33×/1.24×/1.05×), crossing only at n=128 (0.96×). _QR_UNBLK_MAX
-            # stays 32 — no gate cell sits in 48..96 and the crossover is unmeasured off Zen4; a
-            # geqp3-specific derived crossover is a follow-up lever, not assumed here.
             @inbounds for i in j0:k
                 pvt = i; maxn = vn1[i]
                 for j in (i + 1):n

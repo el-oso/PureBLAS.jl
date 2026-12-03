@@ -33,7 +33,7 @@ default. Part of the **Pure Julia Ecosystem** (sibling of PureFFT.jl).
   OpenBLAS.
 - **Two ways to use it, sharing one set of kernels:**
   - *Native API* — `PureBLAS.axpy!`, `PureBLAS.gemm!`, `PureBLAS.getrf!`, … Direct Julia calls with no
-    `ccall` boundary, so automatic differentiation (ForwardDiff, Enzyme, ChainRules) can trace them.
+    `ccall` boundary, so forward-mode automatic differentiation (`ForwardDiff.Dual`) runs through them.
   - *Whole-ecosystem reroute* — `PureBLAS.activate()` sends all of LinearAlgebra's BLAS/LAPACK to
     PureBLAS in the running process, through libblastrampoline. After it, `A*B`, `mul!`, `cholesky`,
     `qr`, `svd` and `LinearAlgebra.BLAS.*` use PureBLAS with no code change; `deactivate()` restores

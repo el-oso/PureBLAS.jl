@@ -221,8 +221,8 @@ end
 const _PBTRF_UCROSS_PREF = @load_preference("pbtrf_u_native_kd", nothing)
 @inline _fh_pbtrf_ucross_pref() = (f = _FKR_pbtrf_u_native_kd[]; f >= 0 ? f : _PBTRF_UCROSS_PREF)
 @static if isnothing(_fh_pbtrf_ucross_pref())
-    # Exactly `hw.l2 ÷ 4096` on all three boxes. F64/C64 keep the duel: F64 flips on Zen3
-    # (192x4, 256, 192) and C64 flips on both Zen4 (176/192/208) and Zen5.
+    # F32/C32: exactly `hw.l2 ÷ 4096` on all three boxes. F64: 128 on Zen3 and Zen4 (table at
+    # `_at_pbtrf_ucross` in cpuinfo.jl).
     @inline _pbtrf_ucross(::Type{Float32}) = (f = _FKR_pbtrf_u_native_kd[]; f >= 0 ? f : _at_pbtrf_ucross(_HW))
     @inline _pbtrf_ucross(::Type{Float64}) = (f = _FKR_pbtrf_u_native_kd[]; f >= 0 ? f : _at_pbtrf_ucross(_HW, Float64))
     @inline _pbtrf_ucross(::Type{ComplexF32}) = (f = _FKR_pbtrf_u_native_kd[]; f >= 0 ? f : _at_pbtrf_ucross(_HW))
