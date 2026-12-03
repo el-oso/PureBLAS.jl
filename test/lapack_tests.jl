@@ -162,6 +162,22 @@ end
     end
 end
 
+@testitem "potri vs LAPACK across the lauum leaf size" begin
+    using PureBLAS, LinearAlgebra, Random
+    # Sizes straddle `_trtri_base()`, where `_lauum!` switches from its in-place leaf to the recursion.
+    b = PureBLAS._trtri_base()
+    @testset "$T $u n=$n" for T in (Float64, Float32, ComplexF64, ComplexF32), u in ('L', 'U'),
+            n in unique([1, 2, 5, 8, b - 1, b, b + 1, 2b + 1, 64, 100])
+        Random.seed!("potri $T $u $n")
+        X = randn(T, n, n); H = X * X' + n * I
+        F = LinearAlgebra.LAPACK.potrf!(u, copy(H))[1]
+        tri = u == 'U' ? triu : tril
+        got = tri(PureBLAS.potri!(copy(F); uplo = u))
+        ref = tri(LinearAlgebra.LAPACK.potri!(u, copy(F)))
+        @test isapprox(got, ref; rtol = 1000eps(real(T)) * n)
+    end
+end
+
 @testitem "singular inputs: native throws SingularException, C ABI sets info (trtri/getri/potri/sytri/sysv/gels)" begin
     using PureBLAS, LinearAlgebra, Random
     pre(T) = T === Float64 ? "d" : T === Float32 ? "s" : T === ComplexF64 ? "z" : "c"
@@ -1116,7 +1132,7 @@ end
     import LinearAlgebra.LAPACK
     maxe(x, y) = maximum(abs.(x .- y)) / max(maximum(abs.(y)), 1.0e-300)
     @testset "$T $m×$n" for T in (Float32, Float64, ComplexF32, ComplexF64),
-            (m, n) in ((6, 6), (40, 25), (25, 40), (64, 64))
+            (m, n) in ((6, 6), (40, 25), (25, 40), (50, 50), (64, 64), (65, 65), (100, 70))
 
         A0 = randn(T, m, n)
         F = copy(A0); jpvt = zeros(Int, n); tau = zeros(T, min(m, n))
@@ -1565,6 +1581,28 @@ end
         @test maximum(abs, Z' * Z - I) < sqrt(eps(T)) * 50           # orthonormal vectors
         @test maximum(abs, Matrix(A) * Z - Z * Diagonal(dv2)) < sqrt(eps(T)) * 100 * (norm(dv) + norm(ev) + 1)
     end
+end
+
+@testitem "sytri/hetri on indefinite matrices with 2x2 pivots vs LAPACK" begin
+    using PureBLAS, LinearAlgebra, Random
+    # Sizes straddle the inline bound of the per-column update (`_sytri_inline_max`); indefinite
+    # matrices make Bunch-Kaufman take 2x2 pivots, which the diagonally shifted tests never reach.
+    b = PureBLAS._sytri_inline_max(Float64)
+    twobytwo = Ref(0)
+    @testset "$T $u herm=$herm n=$n" for T in (Float64, Float32, ComplexF64, ComplexF32), u in ('L', 'U'),
+            herm in (false, true), n in unique([3, 8, b, b + 1, b + 2, 2b + 3, 64])
+        (herm && T <: Real) && continue
+        Random.seed!("sytri2x2 $T $u $herm $n")
+        X = randn(T, n, n); H = herm ? X + X' : X + transpose(X)
+        F = copy(H)
+        F, ipiv = herm ? LinearAlgebra.LAPACK.hetrf!(u, F) : LinearAlgebra.LAPACK.sytrf!(u, F)
+        twobytwo[] += count(<(0), ipiv)
+        got = herm ? PureBLAS.hetri!(copy(F), copy(ipiv); uplo = u) : PureBLAS.sytri!(copy(F), copy(ipiv); uplo = u)
+        ref = herm ? LinearAlgebra.LAPACK.hetri!(u, copy(F), copy(ipiv)) : LinearAlgebra.LAPACK.sytri!(u, copy(F), copy(ipiv))
+        tri = u == 'U' ? triu : tril
+        @test isapprox(tri(got), tri(ref); rtol = sqrt(eps(real(T))) * n)
+    end
+    @test twobytwo[] > 0
 end
 
 @testitem "sysv/hesv (symmetric-indefinite/Hermitian solve) + sytri/hetri (inverse) vs LAPACK" begin

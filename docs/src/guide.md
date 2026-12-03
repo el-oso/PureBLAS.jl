@@ -113,3 +113,17 @@ pages in `madvise` or `always` mode. Elsewhere `alloc` is exactly `Array{T}(unde
 always safe to call. Setting `transparent_hugepage=always` system-wide gets the same benefit for
 matrices you allocate by other means. The entry-point advice has no switch of its own: it follows
 the system setting, and is a no-op where transparent huge pages are set to `never`.
+
+## Sending a performance report
+
+If PureBLAS is slower than expected on your machine, run
+
+```bash
+julia path/to/PureBLAS/diagnostics/report.jl
+```
+
+It runs in a temporary environment, takes a few minutes at most, and writes `pureblas_report_<date>.txt` in
+the current directory. The file holds your Julia and PureBLAS versions, the CPU model, the cache sizes
+and block sizes PureBLAS derived for it, and a table of single-threaded Float64 timings of `gemm`,
+`gemv`, `syrk`, `trsm`, `trmm`, `potrf` and `getrf` against OpenBLAS. It contains no hostname,
+username or file paths. Attach it to a GitHub issue using the "Performance report" issue form.
