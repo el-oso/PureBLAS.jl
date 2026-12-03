@@ -247,7 +247,7 @@ has to appear here.
 | `_at_gemvt_perscan` | `_double_pumped(hw) ? 1 : 0` | **No, and it says so.** Labelled a keyed literal. A `_wide_simd` mechanism (loads per cache line) gives Zen5 mode 1, which loses ~10% at n=1024. | Zen4 and Zen5 differ only in L1 (32 vs 48 KiB) yet cross over at x = 8 KiB and 4 KiB respectively — the **larger** L1 crosses **earlier**, anti-correlated with the only differing const, so no capacity rule fits. | **Honest** — declared non-derived |
 | `_at_axpy_dram`, `_at_axpy_band` | `_double_pumped(hw) ? 208 : 4` | **Yes** — arm 208 is the narrow 256-bit phase kernel, correct exactly where 512-bit ops are double-pumped over a 256-bit path. Measured +17% Zen4, loses on Zen3. | A native-512 box (not double-pumped) preferring arm 208, or a double-pumped box preferring 4. Zen5 is the live check and measures 4. | **Sound** — mechanism named |
 | `_at_pbtrf_nb` (F32/CF32/CF64), `_at_pbtrf_nbs` (F64) — **panel widths** | `_wide_simd(hw) ? a : b` | **Yes.** A panel width is *counted in vector registers*, so SIMD width is the physically right unit. The evidence discriminates rather than merely fits: Zen4 and Zen5 agree on every row and share `simd=64`, while `_double_pumped` **separates** them — two independent AVX-512 boxes agreeing is what a 2-point fit cannot give. 6 fresh processes per box. | A wide-SIMD box wanting the narrow width. Note the F32 sibling `_at_pbtrf_nbs` is a *pure formula* (`_lanes(hw, Float32)`), reproduced on all three boxes — evidence the unit is right. | **Sound** — mechanism = the unit |
-| `_at_pbtrf_cross` (×4), `_at_gbtrf_cross` (×3), `_at_pbtrf_ucross` (F64) — **crossovers** | `_wide_simd(hw) ? a : b` | **No — and the width mechanism does not extend here.** A crossover is a size threshold, not a register count, so "counted in vector registers" justifies the widths above and nothing in this row. Same 6×3-process evidence, but evidence of *what*, not *why*. | Two derivations are falsified. Lanes-proportional: `cross/lanes` = 3, 4, 2, 2 on Zen4 vs 8, 16, 4, 8 on Zen3. Fixed byte budget: `cross × sizeof(T)` = 192, 256, 128, 128 vs 256, 512, 128, 256. Neither is constant within a box, let alone across. Also note `_at_pbtrf_ucross` F64 measures 192 on Zen3 where its own F32/C32 sibling formula (`l2 ÷ 4096`) says 128 — the family does not obey one rule. | **Honest** — declared non-derived |
+| `_at_pbtrf_cross` (×4), `_at_gbtrf_cross` (×3) — **crossovers** | `_wide_simd(hw) ? a : b` | **No — and the width mechanism does not extend here.** A crossover is a size threshold, not a register count, so "counted in vector registers" justifies the widths above and nothing in this row. Same 6×3-process evidence, but evidence of *what*, not *why*. | Two derivations are falsified. Lanes-proportional: `cross/lanes` = 3, 4, 2, 2 on Zen4 vs 8, 16, 4, 8 on Zen3. Fixed byte budget: `cross × sizeof(T)` = 192, 256, 128, 128 vs 256, 512, 128, 256. Neither is constant within a box, let alone across. `_at_pbtrf_ucross` F64 is 128 on Zen3 and Zen4 alike, where its F32/C32 sibling formula (`l2 ÷ 4096`) gives 128 and 256 — the family does not obey one rule. | **Honest** — declared non-derived |
 | `_at_strassen_min`, `_at_trmm_rpack` | `_datapath_bytes(hw) >= 64 ? lo : hi` | **Yes** — Strassen buys a flop cut and pays in extra additions and memory passes; the trmm side-R cut decides whether to pack, which is pure traffic. Doubling the real datapath doubles per-cycle FMA throughput while neither the Strassen adds nor the pack traffic speed up, so the flops-vs-traffic crossover moves down and the threshold must follow. The predicate is `_datapath_bytes` and not `_vwidth` (cannot separate Zen4 from Zen5) nor `_double_pumped` (cannot separate Zen3 from Zen5): Zen4 double-pumps 512-bit ops over a 256-bit path, so its effective datapath is 32 B — the same as native-AVX2 Zen3 — which is exactly why those two measured flat together and Zen5 did not. | A native-64 B box preferring the shipped 1024/448, or a 32 B box preferring 256/1792. Zen5 measured 256 → 1.0155/1.0756/1.0625/1.0565/1.0000 at n=256..4096 (no losing cell) across four runs (2 unlocked + 2 locked, agreeing to ~0.5%); locked gate A/B geomean +6.6% vs OpenBLAS, +3.7% vs AOCL, gate min unchanged. Zen3+Zen4 flat on 74-cell sweeps. | **Sound** — mechanism named, falsifier named |
 | `_at_gemvn_minner` | `_datapath_bytes(hw) < 64` | **Yes** — the m-inner panel holds a row-block's `y` in registers and sweeps columns inner, so it runs ~NP concurrent strided A-streams. That trade pays while the FMA units are the bottleneck and stops paying once the datapath doubles and the loads are. Same predicate and same reason as `_at_strassen_min`/`_at_trmm_rpack`: it IS the datapath, not a lookup. | A 32 B-datapath box preferring the old path, or a native-64 B box preferring m-inner **at an aliasing lda**. Measured on all three boxes freq-locked and verified before/after: Zen3 m-inner wins (gate 0.925 vs 0.901), Zen4 wins (0.969 vs 0.953), Zen5 loses at po2 sizes (n=512 0.916, n=1024 0.964). The Zen5 loss holds at power-of-two `lda`; at non-po2 sizes m-inner wins there by 8–21% (511/513/1023/1025/2047/2049 win; 512/1024/2048 lose). | **Sound** — mechanism and falsifier named |
 | `_at_potrf_udirect` | `hw.nvreg >= 32 ? 20 : 12` | **Yes** — the tiny-n uplo='U' direct path keeps the upper triangle's columns live in vector registers while factoring, so the register file sets how large `n` can get before it spills and the blocked path wins. A register-capacity crossover, hence `_NVREG` rather than width or cache. | A 32-register box preferring 12, or a 16-register box preferring 20. Calibrated per box (stabilise + anchor + 8 rounds + `decide` needing a CI excluding 1.0 and a 2% margin), freq-locked and verified: Zen3 nvreg=16 → 12 (20 costs **−5.4%**, 24 costs −14%); Zen4 nvreg=32 → **20 (+6.8%)**; Zen5 nvreg=32 → **20 (+8.2%)**. Not a two-point fit — the 16-register box actively loses at 20, so a flat 20 was unshippable. | **Sound** — mechanism named, falsifier named, three-box separation |
@@ -353,30 +353,23 @@ where scratch wins, or `typemax(Int)` for "never". Guidance that generalizes:
 ### 5.2 The overhead you set out to delete can be the fast path: `_pbtrf_ucross`
 
 Banded Cholesky's `uplo='U'` has two kernels. One conj-transposes the band into lower
-storage, runs the much faster lower kernel, and transposes the factor back; at `kd=256` the
-copy is 43% of the factorization (0.845 against AOCL). The other is a native port of the
-reference's own `UPLO='U'` branch, which wins for `kd ≥ 256` and loses below it. Zen4 F64,
-ratio vs AOCL:
+storage, runs the lower kernel, and transposes the factor back. The other is a native port
+of the reference's own `UPLO='U'` branch. Re-pack time ÷ native time, F64, n=4096:
 
-| kd | 48 | 64 | 96 | 128 | 160 | 192 | 256 | 384 |
-|---|---|---|---|---|---|---|---|---|
-| re-pack | 2.41 | 3.26 | 1.20 | 1.02 | 1.11 | 1.10 | **0.845** | 1.01 |
-| native | 1.36 | 1.71 | 0.63 | 0.83 | 0.87 | 0.92 | **1.055** | 1.08 |
+| kd | 64 | 96 | 128 | 160 | 192 | 256 |
+|---|---|---|---|---|---|---|
+| Zen3 | 0.983 | 0.969 | 1.259 | 1.073 | 1.241 | 1.431 |
+| Zen4 | 0.934 | 0.970 | 1.255 | 1.077 | 1.152 | 1.562 |
 
-The switch point is `_pbtrf_ucross` (Measure, pref `"pbtrf_u_native_kd"`; the harness
-returns 256 for F64 on Zen4, matching the table). Guidance beyond 5.1's:
+The switch point is `_pbtrf_ucross` (pref `"pbtrf_u_native_kd"`): 128 for F64 on both boxes.
 
-- A large share of runtime in one step does not make removing it a win: the copy is 43% at
-  `kd=256` but about 27% at `kd=96`, where the kernel it provides access to is worth more
-  than it costs.
-- Compare alternatives across the whole parameter range, not at one size. The native kernel
-  at `kd=96` gives 0.63 against the re-pack's 1.20.
+- Compare alternatives across the whole parameter range, not at one size: the re-pack wins
+  below `kd=128` and loses by 7–56% above it.
 - A superlinear overhead has a crossover in it. The re-pack walks the band down a diagonal,
   touching `kd` distinct columns per pass (one cache line, and eventually one page, per
   8-byte element). Its cost grows faster than `kd` while the factor grows as `kd²`, so it
   is cheap and then sharply expensive. The fix for that shape is a threshold.
-- Both kernels ship. The re-pack serves every `kd` below the crossover, where it gates at
-  1.02–3.26×.
+- Both kernels ship. The re-pack serves every `kd` below the crossover.
 
 ### 5.3 A Measure knob must be *reproducible*, not just correct on average
 
@@ -399,8 +392,8 @@ blocked is 9.3% behind, outside that band.
 
 After writing a Measure harness, run it in several fresh processes and check that it
 returns the same value: a knob that varies run to run makes every gate number
-irreproducible. `_pbtrf_cross` and `_pbtrf_ucross` return 32 and 256 in 6 of 6 Float64
-runs, while the complex knobs move by at most one ladder step (20↔24, 192↔208).
+irreproducible. `_pbtrf_cross` returns 32 in 6 of 6 Float64 runs, while the complex knobs
+move by at most one ladder step (20↔24, 192↔208).
 
 `_pbtrf_nb` is `min(nb_tuned, kd)`, with `nb_tuned` probed at a mid band. For
 `kd < nb_tuned` the clamp sets `nb` to `kd` itself, which removes the in-band panel
