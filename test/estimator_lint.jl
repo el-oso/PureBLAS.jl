@@ -9,11 +9,12 @@
 # 1.022 [1.005, 1.030], a real 2.2% win). A rule with an exemption mechanism is a rule I will talk my
 # way around. So: no mechanism.
 #
-# Banned everywhere under bench/: @elapsed, time_ns, @btime, @benchmark, and reducing timings with
-# min/mean. Use Chairmarks `@be` and the median (bench/measure.jl `tstat`).
+# Banned everywhere under bench/ and diagnostics/: @elapsed, time_ns, @btime, @benchmark, and reducing
+# timings with min/mean. Use Chairmarks `@be` and the median (bench/measure.jl `tstat`).
 #
 # Run standalone: julia test/estimator_lint.jl
-const _BENCHDIRS = [joinpath(@__DIR__, "..", "bench"), joinpath(@__DIR__, "..", "bench", "probes")]
+const _BENCHDIRS = [joinpath(@__DIR__, "..", "bench"), joinpath(@__DIR__, "..", "bench", "probes"),
+                    joinpath(@__DIR__, "..", "diagnostics")]
 
 # ── src/ AUTO-TUNES ────────────────────────────────────────────────────────────────────────────────
 # The PDM Measure tier puts a real timing loop INSIDE the package: `OncePerProcess` harnesses that pick
