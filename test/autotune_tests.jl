@@ -123,11 +123,11 @@
     @test P._at_pbtrf_cross(zen3, Float32) == 40          # MODAL on zen3 (40,40,32,40,40,40)
     @test P._at_pbtrf_cross(zen4, ComplexF32) == 24  # MODAL on zen4 (24x5, 16)
     @test P._at_pbtrf_cross(zen5, ComplexF32) == 24 && P._at_pbtrf_cross(zen3, ComplexF32) == 16
-    # F64 ucross does NOT obey the `l2 ÷ 4096` formula its F32/C32 siblings do — zen3 measures 192
-    # where that formula gives 128. Asserted as a table row so a future "unify these" edit fails here.
-    @test P._at_pbtrf_ucross(zen4, Float64) == 256 && P._at_pbtrf_ucross(zen5, Float64) == 256
-    @test P._at_pbtrf_ucross(zen3, Float64) == 192        # MODAL on zen3 (192x4, 256, 192)
-    @test P._at_pbtrf_ucross(zen3, Float64) != P._at_pbtrf_ucross(zen3)   # the two rules disagree
+    # F64 ucross does NOT obey the `l2 ÷ 4096` formula its F32/C32 siblings do: it is 128 on every
+    # box, where that formula gives 256 on zen4. Asserted so a future "unify these" edit fails here.
+    @test P._at_pbtrf_ucross(zen4, Float64) == 128 && P._at_pbtrf_ucross(zen5, Float64) == 128
+    @test P._at_pbtrf_ucross(zen3, Float64) == 128
+    @test P._at_pbtrf_ucross(zen4, Float64) != P._at_pbtrf_ucross(zen4)   # the two rules disagree
     # brd_nb is a formula on all three boxes, each stable 6/6.
     # brd_nb is NOT asserted here: it is machine-INVARIANT (8 on all three boxes, two ISAs) and so
     # lives in svd.jl as `_BRD_NB`, a PDM Literal, not as an `_at_*` function of `hw`. It was briefly

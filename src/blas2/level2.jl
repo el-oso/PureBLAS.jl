@@ -725,8 +725,8 @@ end
 
 @noinline @generated function _gemv_t_block!(
         yp::Ptr{T}, ps::NTuple{NC, Ptr{T}}, xp::Ptr{T}, m::Int,
-        α::T, β::T, ::Val{NC}, ::Val{B0}, ::Val{U}, ::Val{PFB}
-    ) where {T, NC, B0, U, PFB}
+        α::T, β::T, ::Val{NC}, ::Val{B0}, ::Val{U}, ::Val{PFB}, ::Val{HALF}
+    ) where {T, NC, B0, U, PFB, HALF}
     # PFB = software-prefetch distance in BYTES ahead of each A column stream; 0 = no prefetch.
     # WHY IT EXISTS (measured, not guessed — see the bandwidth decomposition in `_measure_gemvt_pf`):
     # on Zen5 this loop reads A out of L2 at a FLAT 32 B/cycle at both n=128 and n=256 while AOCL
@@ -743,7 +743,8 @@ end
     # this differs from AOCL: shared accumulators would make each iteration a U-deep dependent chain per
     # column, trading loop overhead for latency. Independent accumulators cost NC·U registers and give
     # NC·U independent chains; the caller's `_gemvt_u_max` keeps that inside `_NVREG`.
-    W = _vwidth(T); V = Vec{W, T}; sz = sizeof(T)
+    # HALF: vectors of half the register width — see `_gemvt_half` for when the caller asks for it.
+    W = HALF ? _vwidth(T) ÷ 2 : _vwidth(T); V = Vec{W, T}; sz = sizeof(T)
     # ACCUMULATOR FOLDING, derived — no knob. Independent (column, chunk) accumulators cost NC·U
     # registers and give NC·U independent chains; that is the right trade while it FITS. Past `_NVREG`
     # the spill costs more than the extra chains buy, so fold the U chunks of a column onto ONE
@@ -1221,6 +1222,19 @@ const _GEMVT_DEEP_PREF = @load_preference("gemvt_deep", nothing)
 else
     @inline _gemvt_deep_on() = _GEMVT_DEEP_PREF::Bool
 end
+# Half-width vectors for the deep shape, Derive tier. On a part that runs 512-bit operations as two
+# 256-bit halves (`_double_pumped`), halving the width costs no arithmetic throughput. What it changes
+# is line splits: when `lda·sizeof(T)` is not a multiple of the cache line, most columns start
+# mid-line, so every full-width load (one whole line) straddles two lines, where only one of each
+# pair of half-width loads does. That matters while A is cache-resident (load-port bound) and not
+# once it streams from memory (bandwidth bound), hence `A ≤ L3`.
+# Measured on Zen4, gemv 'T', ps per element: m = 480 / 496 (aligned) 80.9 / 81.6 full vs 80.6 / 81.1
+# half; m = 505 (misaligned) 99.7 full vs 86.6 half. Gate rows with 505-row A at n = 131…2880 all
+# gain; n = 2100 square (35 MB, misaligned, from memory) loses with half width, which `A ≤ L3`
+# excludes. `nroute`, not the band's own n, so every band of a column split makes the same choice.
+@inline _gemvt_half(::Type{T}, m::Int, n::Int, lda::Int) where {T} =
+    _double_pumped(_HW) && !iszero((lda * sizeof(T)) % _CACHELINE) && m * n * sizeof(T) <= _L3_BYTES
+
 @inline function _gemvt_deep(::Type{T}, m::Int, n::Int, lda::Int) where {T}
     (_GEMVT_NC_DEEP + _GEMVT_U_DEEP + 2) <= _NVREG || return false
     _gemvt_deep_on() || return false
@@ -1281,27 +1295,29 @@ const _GEMVT_U_DEEP = 4       # 4 lines per stream per body ⇒ NC·U = 32 lines
 # clean standalone probe ranks per-column ahead there (probe-regime-must-match-live).
 # The NC-column sweep of `_gemv_t_simd!`, lifted out so NC is a `Val` the caller picks at runtime.
 # Returns the first column index NOT covered (the caller's remainder loop starts there).
+# `half` selects half-width vectors for the U=4 arm only, the one the deep shape runs.
 @inline function _gemvt_cols!(
-        ::Val{NC}, ::Val{B0}, u::Int, pf::Int, yptr, Aptr, xptr, lda::Int, m::Int, n::Int,
+        ::Val{NC}, ::Val{B0}, u::Int, pf::Int, half::Bool, yptr, Aptr, xptr, lda::Int, m::Int, n::Int,
         α::T, β::T, sz::Int
     ) where {NC, B0, T <: BlasReal}
     j = 0
     while j + NC <= n
         p = yptr + j * sz; qs = _colbases(Aptr + j * lda * sz, lda, sz, Val(NC))
         if pf >= 8 * _CACHELINE                                                # req8-ok: candidate arm
-            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(1), Val(8 * _CACHELINE))
+            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(1), Val(8 * _CACHELINE), Val(false))
         elseif pf >= 4 * _CACHELINE                                            # req8-ok: candidate arm
-            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(1), Val(4 * _CACHELINE))
+            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(1), Val(4 * _CACHELINE), Val(false))
         elseif pf >= 2 * _CACHELINE                                            # req8-ok: candidate arm
-            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(1), Val(2 * _CACHELINE))
+            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(1), Val(2 * _CACHELINE), Val(false))
         elseif u == -1
-            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(-1), Val(0))  # req8-ok: candidate arm
+            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(-1), Val(0), Val(false))  # req8-ok: candidate arm
         elseif u >= 4
-            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(4), Val(0))  # req8-ok: candidate arm
+            half ? _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(4), Val(0), Val(true)) :  # req8-ok: candidate arm
+                _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(4), Val(0), Val(false))
         elseif u >= 2
-            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(2), Val(0))  # req8-ok: candidate arm
+            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(2), Val(0), Val(false))  # req8-ok: candidate arm
         else
-            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(1), Val(0))
+            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(1), Val(0), Val(false))
         end
         j += NC
     end
@@ -1404,7 +1420,7 @@ end
         # `nroute`, NOT `n`: the deep shape changes the accumulator count, hence the fold tree.
         if _gemvt_deep(T, m, nroute, lda) && nc0 == 4 && u0 == 1
             jd = !blk ? 0 : _gemvt_cols!(
-                    Val(_GEMVT_NC_DEEP), Val(B0), _GEMVT_U_DEEP, 0,
+                    Val(_GEMVT_NC_DEEP), Val(B0), _GEMVT_U_DEEP, 0, _gemvt_half(T, m, nroute, lda),
                     yptr, Aptr, xptr, lda, m, n, α, β, sz
                 )
             @inbounds while jd < n
@@ -1417,9 +1433,9 @@ end
         end
         u = u0; pf = pf0; nc = nc0
         j = !blk ? 0 :
-            nc >= 16 ? _gemvt_cols!(Val(16), Val(B0), u, pf, yptr, Aptr, xptr, lda, m, n, α, β, sz) :  # req8-ok: candidate arm
-            nc >= 8 ? _gemvt_cols!(Val(8), Val(B0), u, pf, yptr, Aptr, xptr, lda, m, n, α, β, sz) :  # req8-ok: candidate arm
-            _gemvt_cols!(Val(4), Val(B0), u, pf, yptr, Aptr, xptr, lda, m, n, α, β, sz)
+            nc >= 16 ? _gemvt_cols!(Val(16), Val(B0), u, pf, false, yptr, Aptr, xptr, lda, m, n, α, β, sz) :  # req8-ok: candidate arm
+            nc >= 8 ? _gemvt_cols!(Val(8), Val(B0), u, pf, false, yptr, Aptr, xptr, lda, m, n, α, β, sz) :  # req8-ok: candidate arm
+            _gemvt_cols!(Val(4), Val(B0), u, pf, false, yptr, Aptr, xptr, lda, m, n, α, β, sz)
         @inbounds while j < n           # remainder columns: per-column dot
             s = _dot_simd(m, Aptr + j * lda * sz, xptr, T)
             yj = unsafe_load(yptr, j + 1)
