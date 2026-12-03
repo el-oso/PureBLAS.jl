@@ -92,6 +92,67 @@
     return nothing
 end
 
+# Per-column update of the inverse: copy column `c` of A over rows lo:hi into `work`, overwrite it
+# with -S·work where S = A[lo:hi, lo:hi] is symmetric (Hermitian when `herm`) and stored in the
+# `up` triangle, and return dot(work, column) (conjugating `work` when `herm`). Column `c` lies
+# outside S, so the update never reads what it writes.
+#
+# A trailing length of at most `_sytri_inline_max(T)` runs as inline loops; longer ones call the
+# SIMD symv/hemv and dot kernels on views. Derive tier: inline while the column spans at most two
+# SIMD vectors of the real element type, where the kernels' entry and view setup cost more than the
+# arithmetic. Measured on n = 32/64/128, best inline bound and the cost of 2W against it:
+#   Zen4 (W=8):  best 16 = 2W              (3W costs 12% at n=32)
+#   Zen3 (W=4):  best 12 = 3W; 2W within 1%
+@inline _sytri_inline_max(::Type{T}) where {T} = 2 * _vwidth(real(T))
+
+@inline function _sytri_col!(A::AbstractMatrix{T}, c::Int, lo::Int, hi::Int, work, herm::Bool,
+                             up::Bool) where {T}
+    m = hi - lo + 1
+    if m > _sytri_inline_max(T)
+        wv = view(work, 1:m); yv = view(A, lo:hi, c); S = view(A, lo:hi, lo:hi)
+        copyto!(wv, yv)
+        herm ? _hemv!(up, m, -one(T), S, wv, 1, zero(T), yv, 1) :
+            _symv!(up, m, -one(T), S, wv, 1, zero(T), yv, 1)
+        return herm ? _dotc(m, wv, 1, yv, 1) : _dotu(m, wv, 1, yv, 1)
+    end
+    @inbounds begin
+        for i in lo:hi
+            work[i - lo + 1] = A[i, c]
+            A[i, c] = zero(T)
+        end
+        for jj in lo:hi
+            wj = work[jj - lo + 1]
+            t = (herm ? real(A[jj, jj]) : A[jj, jj]) * wj
+            for i in (up ? (lo:(jj - 1)) : ((jj + 1):hi))
+                a = A[i, jj]
+                A[i, c] -= a * wj                                   # S[i, jj]·w[jj]
+                t += (herm ? conj(a) : a) * work[i - lo + 1]        # S[jj, i]·w[i]
+            end
+            A[jj, c] -= t
+        end
+        d = zero(T)
+        for i in lo:hi
+            w = work[i - lo + 1]
+            d += (herm ? conj(w) : w) * A[i, c]
+        end
+        return d
+    end
+end
+
+# dot(column c1, column c2) over rows lo:hi, conjugating c1 when `herm`; inline below the same bound.
+@inline function _sytri_dot(A::AbstractMatrix{T}, c1::Int, c2::Int, lo::Int, hi::Int, herm::Bool) where {T}
+    m = hi - lo + 1
+    if m > _sytri_inline_max(T)
+        x = view(A, lo:hi, c1); y = view(A, lo:hi, c2)
+        return herm ? _dotc(m, x, 1, y, 1) : _dotu(m, x, 1, y, 1)
+    end
+    d = zero(T)
+    @inbounds for i in lo:hi
+        d += (herm ? conj(A[i, c1]) : A[i, c1]) * A[i, c2]
+    end
+    return d
+end
+
 function _sytri_lower!(
         A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}, herm::Bool,
         work::AbstractVector{T}
@@ -104,13 +165,7 @@ function _sytri_lower!(
             if ipiv[k] > 0                                   # 1×1 diagonal block
                 A[k, k] = herm ? (one(Tr) / real(A[k, k])) : (one(T) / A[k, k])
                 if k < n                                     # compute column k of the inverse
-                    m = n - k
-                    wv = view(work, 1:m); yv = view(A, (k + 1):n, k)
-                    copyto!(wv, yv)
-                    Asub = view(A, (k + 1):n, (k + 1):n)
-                    herm ? _hemv!(false, m, -one(T), Asub, wv, 1, zero(T), yv, 1) :
-                        _symv!(false, m, -one(T), Asub, wv, 1, zero(T), yv, 1)
-                    d = herm ? _dotc(m, wv, 1, yv, 1) : _dotu(m, wv, 1, yv, 1)
+                    d = _sytri_col!(A, k, k + 1, n, work, herm, false)
                     A[k, k] -= herm ? real(d) : d
                 end
                 kstep = 1
@@ -124,20 +179,10 @@ function _sytri_lower!(
                 A[k, k] = ak / d
                 A[k, k - 1] = -akkp1 / d
                 if k < n                                     # columns k-1 and k of the inverse
-                    m = n - k
-                    wv = view(work, 1:m)
-                    yk = view(A, (k + 1):n, k); ykm1 = view(A, (k + 1):n, k - 1)
-                    Asub = view(A, (k + 1):n, (k + 1):n)
-                    copyto!(wv, yk)
-                    herm ? _hemv!(false, m, -one(T), Asub, wv, 1, zero(T), yk, 1) :
-                        _symv!(false, m, -one(T), Asub, wv, 1, zero(T), yk, 1)
-                    dk = herm ? _dotc(m, wv, 1, yk, 1) : _dotu(m, wv, 1, yk, 1)
+                    dk = _sytri_col!(A, k, k + 1, n, work, herm, false)
                     A[k, k] -= herm ? real(dk) : dk
-                    A[k, k - 1] -= herm ? _dotc(m, yk, 1, ykm1, 1) : _dotu(m, yk, 1, ykm1, 1)
-                    copyto!(wv, ykm1)
-                    herm ? _hemv!(false, m, -one(T), Asub, wv, 1, zero(T), ykm1, 1) :
-                        _symv!(false, m, -one(T), Asub, wv, 1, zero(T), ykm1, 1)
-                    dm = herm ? _dotc(m, wv, 1, ykm1, 1) : _dotu(m, wv, 1, ykm1, 1)
+                    A[k, k - 1] -= _sytri_dot(A, k, k - 1, k + 1, n, herm)
+                    dm = _sytri_col!(A, k - 1, k + 1, n, work, herm, false)
                     A[k - 1, k - 1] -= herm ? real(dm) : dm
                 end
                 kstep = 2
@@ -177,13 +222,7 @@ function _sytri_upper!(
             if ipiv[k] > 0                                   # 1×1 diagonal block
                 A[k, k] = herm ? (one(Tr) / real(A[k, k])) : (one(T) / A[k, k])
                 if k > 1                                     # compute column k of the inverse
-                    m = k - 1
-                    wv = view(work, 1:m); yv = view(A, 1:m, k)
-                    copyto!(wv, yv)
-                    Asub = view(A, 1:m, 1:m)
-                    herm ? _hemv!(true, m, -one(T), Asub, wv, 1, zero(T), yv, 1) :
-                        _symv!(true, m, -one(T), Asub, wv, 1, zero(T), yv, 1)
-                    d = herm ? _dotc(m, wv, 1, yv, 1) : _dotu(m, wv, 1, yv, 1)
+                    d = _sytri_col!(A, k, 1, k - 1, work, herm, true)
                     A[k, k] -= herm ? real(d) : d
                 end
                 kstep = 1
@@ -197,20 +236,10 @@ function _sytri_upper!(
                 A[k + 1, k + 1] = ak / d
                 A[k, k + 1] = -akkp1 / d
                 if k > 1                                     # columns k and k+1 of the inverse
-                    m = k - 1
-                    wv = view(work, 1:m)
-                    yk = view(A, 1:m, k); ykp1 = view(A, 1:m, k + 1)
-                    Asub = view(A, 1:m, 1:m)
-                    copyto!(wv, yk)
-                    herm ? _hemv!(true, m, -one(T), Asub, wv, 1, zero(T), yk, 1) :
-                        _symv!(true, m, -one(T), Asub, wv, 1, zero(T), yk, 1)
-                    dk = herm ? _dotc(m, wv, 1, yk, 1) : _dotu(m, wv, 1, yk, 1)
+                    dk = _sytri_col!(A, k, 1, k - 1, work, herm, true)
                     A[k, k] -= herm ? real(dk) : dk
-                    A[k, k + 1] -= herm ? _dotc(m, yk, 1, ykp1, 1) : _dotu(m, yk, 1, ykp1, 1)
-                    copyto!(wv, ykp1)
-                    herm ? _hemv!(true, m, -one(T), Asub, wv, 1, zero(T), ykp1, 1) :
-                        _symv!(true, m, -one(T), Asub, wv, 1, zero(T), ykp1, 1)
-                    dm = herm ? _dotc(m, wv, 1, ykp1, 1) : _dotu(m, wv, 1, ykp1, 1)
+                    A[k, k + 1] -= _sytri_dot(A, k, k + 1, 1, k - 1, herm)
+                    dm = _sytri_col!(A, k + 1, 1, k - 1, work, herm, true)
                     A[k + 1, k + 1] -= herm ? real(dm) : dm
                 end
                 kstep = 2

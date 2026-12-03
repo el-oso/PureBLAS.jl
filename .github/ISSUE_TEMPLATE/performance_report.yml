@@ -1,0 +1,33 @@
+name: Performance report
+description: Report a case where PureBLAS is slower than expected.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Run the diagnostics script from a PureBLAS checkout or installed copy:
+
+        ```
+        julia path/to/PureBLAS/diagnostics/report.jl
+        ```
+
+        It prints a report and writes it to `pureblas_report_<date>.txt` in the current directory.
+  - type: textarea
+    id: report
+    attributes:
+      label: Diagnostics report
+      description: Paste the report here, or drag and drop the `pureblas_report_<date>.txt` file.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: What were you running when PureBLAS was slow?
+    validations:
+      required: false
+  - type: input
+    id: operation
+    attributes:
+      label: Operation and sizes
+      description: "For example: dgemm, m = n = k = 1000"
+    validations:
+      required: false
