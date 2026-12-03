@@ -162,6 +162,22 @@ end
     end
 end
 
+@testitem "potri vs LAPACK across the lauum leaf size" begin
+    using PureBLAS, LinearAlgebra, Random
+    # Sizes straddle `_trtri_base()`, where `_lauum!` switches from its in-place leaf to the recursion.
+    b = PureBLAS._trtri_base()
+    @testset "$T $u n=$n" for T in (Float64, Float32, ComplexF64, ComplexF32), u in ('L', 'U'),
+            n in unique([1, 2, 5, 8, b - 1, b, b + 1, 2b + 1, 64, 100])
+        Random.seed!("potri $T $u $n")
+        X = randn(T, n, n); H = X * X' + n * I
+        F = LinearAlgebra.LAPACK.potrf!(u, copy(H))[1]
+        tri = u == 'U' ? triu : tril
+        got = tri(PureBLAS.potri!(copy(F); uplo = u))
+        ref = tri(LinearAlgebra.LAPACK.potri!(u, copy(F)))
+        @test isapprox(got, ref; rtol = 1000eps(real(T)) * n)
+    end
+end
+
 @testitem "singular inputs: native throws SingularException, C ABI sets info (trtri/getri/potri/sytri/sysv/gels)" begin
     using PureBLAS, LinearAlgebra, Random
     pre(T) = T === Float64 ? "d" : T === Float32 ? "s" : T === ComplexF64 ? "z" : "c"

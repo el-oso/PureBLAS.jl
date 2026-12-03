@@ -14,9 +14,9 @@ Requires Julia 1.13. MIT licensed.
 OpenBLAS and AOCL ship kernels that were hand-written for each microarchitecture and baked in when
 those libraries were compiled. Run them on a CPU nobody benchmarked and they are guessing. PureBLAS
 reads the cache sizes, vector width and register count when it loads, and works its block sizes out
-from those. It adapts to the machine instead of recognising it.
+from those. It adapts to the machine instead of recognizing it.
 
-That is also why it is roughly 36k lines of code, against a few hundred thousand lines of x86 kernels
+That is also why it is roughly 68k lines of code, against a few hundred thousand lines of x86 kernels
 in OpenBLAS alone — one generic kernel does the job of a table of hand-written ones.
 
 And it is all ordinary Julia, so you can read it, step through it in the debugger, and change it. A
@@ -68,9 +68,15 @@ routines too. A test walks every symbol the standard library wraps and fails if 
 on OpenBLAS.
 
 For speed the bar is `max(OpenBLAS, AOCL-BLIS)`, so beating one of them and losing to the other counts
-as a loss. About 87% of benchmarked cells clear it, single-threaded, on frequency-locked Zen3, Zen4 and
-Zen5 machines. The ones that do not are listed in [Performance Notes](docs/src/notes.md), and most of
-them are within a few percent.
+as a loss. About 88% of benchmarked cells clear it, single-threaded, on frequency-locked Zen3, Zen4 and
+Zen5 machines. The ones that do not are listed in [Performance Notes](docs/src/notes.md). To report
+how PureBLAS performs on your machine, run `julia path/to/PureBLAS/diagnostics/report.jl` and paste
+its output into the "Performance report" issue form; see
+[Sending a performance report](docs/src/guide.md).
+
+Threading is off until you call `PureBLAS.set_num_threads(n)`, which turns on a worker pool for
+BLAS-2, BLAS-3, LAPACK and the `dot`, `asum`, `nrm2` and `iamax` reductions. Results are bit-identical
+for every thread count on one machine. See [Threading](docs/src/threading.md).
 
 BLAS levels 1–3 work for any `T<:Number`, so `Float32`, `Float64` and complex are all covered. Of the
 factorizations, Cholesky, LU, QR and SVD singular values take any real element type; singular *vectors*
@@ -89,7 +95,7 @@ a dense vector of them is an interleaved (value, partial) buffer, like complex. 
 need unit stride; matrices may be strided views. Everything else takes the generic scalar loops: more than
 one partial, nested duals, other element types, non-unit-stride vectors and the remaining BLAS routines
 (`symv`, packed and banded storage, …). Those give the right answer at nothing like BLAS speed. Reverse
-mode does not work at all yet — there are no ChainRules or Enzyme rules. See
+mode does not work: there are no ChainRules or Enzyme rules. See
 [Dual Numbers](docs/src/dual.md).
 
 Where we want to end up is differentiation that runs at full BLAS speed, and the way to get there is
@@ -99,8 +105,7 @@ also full speed — no element-by-element differentiation anywhere. That is the 
 being Julia the compiler can see into instead of an opaque `ccall`, and it is why the project cares
 about AD in the first place.
 
-None of that is written yet. It is milestone M6 in [`ROADMAP.md`](ROADMAP.md). Making LU, QR and SVD
-work for any real element type was the groundwork.
+None of that is written yet. It is milestone M6 in [`ROADMAP.md`](ROADMAP.md).
 
 ## A shared library other languages can link
 
@@ -117,7 +122,7 @@ use it as its BLAS backend. CI builds it on every push and then calls into it fr
 that compiles but does not actually work would otherwise sail through. See
 [`juliac/ctest.c`](juliac/ctest.c).
 
-It builds and it works today, but `juliac --trim` is experimental, so this is promising rather than
+It builds and it works, but `juliac --trim` is experimental, so this is promising rather than
 something to put in production. The same `@ccallable` symbols serve both the
 shared library and the in-process reroute above, which keeps the C entry points exercised instead of
 quietly rotting.
@@ -127,13 +132,11 @@ quietly rotting.
 
 ## Limitations
 
-Everything is single-threaded for now; multithreading is deliberately on hold.
-
 Singular vectors only work for Float64 and complex. Ask the generic path for vectors and it raises an
 error rather than quietly handing back less than you asked for.
 
-A handful of large-`n` triangular and rank-k cells trail AOCL by a couple of percent. That is the gap
-between what LLVM emits and hand-written assembly, and closing it properly would mean writing assembly.
+After `activate()`, `LinearAlgebra.BLAS.set_num_threads` does not control PureBLAS; use
+`PureBLAS.set_num_threads` instead ([#143](https://github.com/el-oso/PureBLAS.jl/issues/143)).
 
 ## Developing
 
