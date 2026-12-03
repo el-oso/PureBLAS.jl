@@ -69,7 +69,7 @@ html.dark .pbg-key{color:#98a1b3}
 <tr><th><code>dot</code></th><td class="ok"><span class="v">1.0</span></td><td class="b2"><span class="v">0.984</span><span class="n">n=100000</span></td><td class="b2"><span class="v">0.978</span><span class="n">n=100000</span></td><td class="h"><span class="n">2b48fb8</span></td><td class="hx"><span class="n">1.13.4 +?</span></td></tr>
 <tr><th><code>dzasum</code></th><td class="ok"><span class="v">1.29</span></td><td class="b1"><span class="v">0.994</span><span class="n">n=100000</span></td><td class="b1"><span class="v">0.991</span><span class="n">n=30000</span></td><td class="h"><span class="n">2b48fb8</span></td><td class="hx"><span class="n">1.13.4 +?</span></td></tr>
 <tr><th><code>dznrm2</code></th><td class="ok"><span class="v">1.86</span></td><td class="ok"><span class="v">1.58</span></td><td class="ok"><span class="v">1.86</span></td><td class="h"><span class="n">2b48fb8</span></td><td class="hx"><span class="n">1.13.4 +?</span></td></tr>
-<tr><th><code>iamax</code></th><td class="b2"><span class="v">0.957</span><span class="n">n=100000</span></td><td class="b2"><span class="v">0.984</span><span class="n">n=30000</span></td><td class="b3"><span class="v">0.931</span><span class="n">n=1000000</span></td><td class="hx"><span class="n">⚠ mixed</span></td><td class="h"><span class="n">1.13.4</span></td></tr>
+<tr><th><code>iamax</code></th><td class="b2"><span class="v">0.957</span><span class="n">n=100000</span></td><td class="b2"><span class="v">0.984</span><span class="n">n=30000</span></td><td class="b3"><span class="v">0.931</span><span class="n">n=1000000</span></td><td class="hx"><span class="n">⚠ mixed</span></td><td class="hx"><span class="n">1.13.4 +?</span></td></tr>
 <tr><th><code>izamax</code></th><td class="ok"><span class="v">1.05</span></td><td class="ok"><span class="v">1.27</span></td><td class="ok"><span class="v">1.46</span></td><td class="h"><span class="n">2b48fb8</span></td><td class="hx"><span class="n">1.13.4 +?</span></td></tr>
 <tr><th><code>nrm2</code></th><td class="ok"><span class="v">1.9</span></td><td class="ok"><span class="v">1.92</span></td><td class="ok"><span class="v">2.01</span></td><td class="h"><span class="n">2b48fb8</span></td><td class="hx"><span class="n">1.13.4 +?</span></td></tr>
 <tr><th><code>scal</code></th><td class="b2"><span class="v">0.988</span><span class="n">n=1000000</span></td><td class="b2"><span class="v">0.989</span><span class="n">n=30000</span></td><td class="b1"><span class="v">0.993</span><span class="n">n=1000000</span></td><td class="h"><span class="n">2b48fb8</span></td><td class="hx"><span class="n">1.13.4 +?</span></td></tr>
@@ -266,7 +266,7 @@ Reference is **LinearAlgebra's generic fallback** over `ForwardDiff.Dual{Tag,Flo
 | LU | getrf, gesv | s/d/c/z | ✅ | 1.02 | **0.96** | 0.998 | 1.29 / 1.03 | 1.48 / 0.96 |
 | LU solve | getrs | s/d/c/z | ✅ | 1.14 | 1.19 | 1.09 | 1.69 / 1.47 | 1.51 / 1.19 |
 | QR | geqrf, orgqr, ormqr | s/d/c/z | ✅ | **0.95** | **0.952** | **0.949** | 1.81 / 1.18 | 1.69 / 0.952 |
-| Pivoted QR | geqp3 | s/d/c/z | ✅ | 1.1 | **0.969** | **0.925** | 1.35 / 1.05 | 1.14 / 0.969 |
+| Pivoted QR | geqp3 | s/d/c/z | ✅ | 1.1 | **0.969** | **0.925** | 1.34 / 1.06 | 1.13 / 0.969 |
 | Bunch–Kaufman | sytrf, hetrf | s/d/c/z | ✅ | 1.14 | 1.01 | **0.9** | 1.48 / 1.09 | 1.44 / 1.01 |
 | Bunch–Kaufman solve | sytrs, hetrs | s/d/c/z | ✅ | 1.57 | 1.46 | 1.51 | 2.15 / 1.6 | 2.47 / 1.46 |
 | Triangular solve | trtrs | s/d/c/z | ✅ | 1.27 | 1.04 | 1.04 | 1.76 / 1.29 | 1.66 / 1.04 |
