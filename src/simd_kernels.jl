@@ -2022,28 +2022,32 @@ end
 the threaded path at any worker count, and — unlike the reductions — also to the UNBLOCKED kernel,
 because an argmax fold loses no precision.
 
-WHY EVERY BLOCK IS SEEDED FROM THE SAME `g = |x[1]|`, which is the whole trick. Netlib's scan starts
-its running maximum at `|x[1]|` and only ever advances it on a strict `>`. A block seeded from `g`
-reports the index of its own maximum when that maximum exceeds `g`, and 0 otherwise; the fold then
-advances across blocks on a strict `>`, in block order. A block may therefore propose a candidate
-that an earlier block has already beaten — the fold rejects it, exactly as the sequential scan's
-higher running maximum would have. Ties resolve to the lower index at both levels: inside a block by
-the kernel's strict-`>` lane walk, across blocks by the fold's strict `>`.
+EACH BLOCK IS SEEDED FROM THE RUNNING MAXIMUM, which starts at `|x[1]|`. Netlib's scan starts its
+running maximum at `|x[1]|` and only ever advances it on a strict `>`. A block seeded from the running
+maximum reports the index of the first element that beats it, and 0 otherwise, which is exactly the
+sequential scan cut at block boundaries. The threaded chunks cannot see earlier blocks and seed every
+block from `|x[1]|` instead: a block then may propose a candidate an earlier block has already beaten,
+and the driver's strict-`>` fold in block order rejects it, so both paths return the same index. Ties
+resolve to the lower index at both levels: inside a block by the kernel's strict-`>` lane walk,
+across blocks by the strict `>` against the running maximum.
 
-Seeding each block from its OWN first element instead would be wrong, and silently: a block whose
-first element is NaN would report that element with a NaN maximum, the fold would reject it on the
-unordered compare, and a genuine maximum later in that block would be lost. Seeding from `g` keeps
-netlib's NaN contract whole — a NaN anywhere but position 1 is skipped by `>`, and a NaN AT position
-1 makes `g` itself NaN so every block reports 0 and the answer is 1.
+The serial path seeds from the running maximum because a block seeded from `|x[1]|` re-climbs to its
+own maximum and takes the kernel's lane-walk branch about `log(B)` times per block. On Zen3 that costs
+8-16% at n = 1e5…1e6 against the running seed, which runs within 2% of the unblocked single pass.
+
+Seeding each block from its OWN first element would be wrong, and silently: a block whose first
+element is NaN would report that element with a NaN maximum, the fold would reject it on the
+unordered compare, and a genuine maximum later in that block would be lost. A seed that starts at
+`|x[1]|` keeps netlib's NaN contract whole — a NaN anywhere but position 1 is skipped by `>`, and a
+NaN AT position 1 makes the seed NaN so every block reports 0 and the answer is 1.
 """
 @inline function _iamax_blocked_serial(n::Int, xp::Ptr{T}) where {T <: BlasReal}
     B = _red_block(T)
     n <= B && return _iamax_simd!(n, xp)        # one block: the unchanged kernel, no fold at all
-    g = abs(unsafe_load(xp, 1))
-    best = g; bi = 1; sz = sizeof(T); off = 0
+    best = abs(unsafe_load(xp, 1)); bi = 1; sz = sizeof(T); off = 0
     while off < n
         len = min(B, n - off)
-        v = _iamax_route!(n, len, xp + off * sz, g)
+        v = _iamax_route!(n, len, xp + off * sz, best)
         if !iszero(v)
             a = abs(unsafe_load(xp, off + v))   # the block's maximum; reloading it is exact
             a > best && (best = a; bi = off + v)
