@@ -731,7 +731,10 @@ end
             # re-enters it.
             m_dp = 2048
             n_dp = max(2 * P._GEMVT_BAND, (5 * P._L2_BYTES) ÷ (4 * m_dp * sz))
-            cases = (("perscan flip", m_ps, n_ps), ("deep flip", m_dp, n_dp))
+            # 505 rows: columns start mid-line, which selects `_gemvt_half` where the part qualifies.
+            m_hw = 505
+            n_hw = max(2 * P._GEMVT_BAND, 512)
+            cases = (("perscan flip", m_ps, n_ps), ("deep flip", m_dp, n_dp), ("deep, misaligned", m_hw, n_hw))
             @testset "$nm m=$m n=$n" for (nm, m, n) in cases
                 A = randn(T, m, n)
                 x = randn(T, m)            # gemv-T consumes m and produces n
