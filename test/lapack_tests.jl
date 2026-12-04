@@ -1132,7 +1132,7 @@ end
     import LinearAlgebra.LAPACK
     maxe(x, y) = maximum(abs.(x .- y)) / max(maximum(abs.(y)), 1.0e-300)
     @testset "$T $m×$n" for T in (Float32, Float64, ComplexF32, ComplexF64),
-            (m, n) in ((6, 6), (40, 25), (25, 40), (64, 64))
+            (m, n) in ((6, 6), (40, 25), (25, 40), (50, 50), (64, 64), (65, 65), (100, 70))
 
         A0 = randn(T, m, n)
         F = copy(A0); jpvt = zeros(Int, n); tau = zeros(T, min(m, n))

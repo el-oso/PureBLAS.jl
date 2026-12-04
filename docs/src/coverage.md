@@ -149,7 +149,7 @@ html.dark .pbg-key{color:#98a1b3}
 <tr><th><code>gels</code></th><td class="ok"><span class="v">1.07</span></td><td class="ok"><span class="v">1.23</span></td><td class="ok"><span class="v">1.24</span></td><td class="h"><span class="n">2b48fb8</span></td><td class="hx"><span class="n">1.13.4 +?</span></td></tr>
 <tr><th><code>gelsd</code></th><td class="ok"><span class="v">1.4</span></td><td class="ok"><span class="v">1.4</span></td><td class="ok"><span class="v">1.24</span></td><td class="h"><span class="n">2b48fb8</span></td><td class="hx"><span class="n">1.13.4 +?</span></td></tr>
 <tr><th><code>gelsy</code></th><td class="ok"><span class="v">1.01</span></td><td class="ok"><span class="v">1.02</span></td><td class="ok"><span class="v">1.06</span></td><td class="h"><span class="n">2b48fb8</span></td><td class="hx"><span class="n">1.13.4 +?</span></td></tr>
-<tr><th><code>geqp3</code></th><td class="b4"><span class="v">0.828</span><span class="n">n=50</span></td><td class="b3"><span class="v">0.91</span><span class="n">n=50</span></td><td class="b3"><span class="v">0.928</span><span class="n">n=50</span></td><td class="hx"><span class="n">⚠ mixed</span></td><td class="hx"><span class="n">1.13.4 +?</span></td></tr>
+<tr><th><code>geqp3</code></th><td class="ok"><span class="v">1.1</span></td><td class="b2"><span class="v">0.969</span><span class="n">n=2048</span></td><td class="b3"><span class="v">0.928</span><span class="n">n=50</span></td><td class="hx"><span class="n">⚠ mixed</span></td><td class="hx"><span class="n">1.13.4 +?</span></td></tr>
 <tr><th><code>geqrf</code></th><td class="b2"><span class="v">0.95</span><span class="n">n=50</span></td><td class="b2"><span class="v">0.951</span><span class="n">n=32</span></td><td class="b3"><span class="v">0.949</span><span class="n">n=32</span></td><td class="hx"><span class="n">⚠ mixed</span></td><td class="hx"><span class="n">1.13.4 +?</span></td></tr>
 <tr><th><code>gesvd</code></th><td class="ok"><span class="v">1.13</span></td><td class="ok"><span class="v">1.0</span></td><td class="ok"><span class="v">1.01</span></td><td class="h"><span class="n">2b48fb8</span></td><td class="hx"><span class="n">1.13.4 +?</span></td></tr>
 <tr><th><code>getrf</code></th><td class="ok"><span class="v">1.02</span></td><td class="b2"><span class="v">0.959</span><span class="n">n=2100</span></td><td class="ok"><span class="v">1.0</span></td><td class="h"><span class="n">2b48fb8</span></td><td class="hx"><span class="n">1.13.4 +?</span></td></tr>
@@ -159,7 +159,7 @@ html.dark .pbg-key{color:#98a1b3}
 <tr><th><code>gttrf</code></th><td class="ok"><span class="v">1.47</span></td><td class="ok"><span class="v">1.48</span></td><td class="ok"><span class="v">1.46</span></td><td class="h"><span class="n">2b48fb8</span></td><td class="hx"><span class="n">1.13.4 +?</span></td></tr>
 <tr><th><code>gttrs</code></th><td class="ok"><span class="v">1.0</span></td><td class="ok"><span class="v">1.0</span></td><td class="ok"><span class="v">1.0</span></td><td class="h"><span class="n">2b48fb8</span></td><td class="hx"><span class="n">1.13.4 +?</span></td></tr>
 <tr><th><code>pbtrfL</code></th><td class="ok"><span class="v">1.1</span></td><td class="ok"><span class="v">1.11</span></td><td class="ok"><span class="v">1.12</span></td><td class="h"><span class="n">2b48fb8</span></td><td class="hx"><span class="n">1.13.4 +?</span></td></tr>
-<tr><th><code>pbtrfU</code></th><td class="b4"><span class="v">0.794</span><span class="n">n=128</span></td><td class="ok"><span class="v">1.0</span></td><td class="b3"><span class="v">0.909</span><span class="n">n=128</span></td><td class="hx"><span class="n">⚠ mixed</span></td><td class="hx"><span class="n">1.13.4 +?</span></td></tr>
+<tr><th><code>pbtrfU</code></th><td class="b2"><span class="v">0.987</span><span class="n">n=128</span></td><td class="ok"><span class="v">1.24</span></td><td class="b3"><span class="v">0.909</span><span class="n">n=128</span></td><td class="hx"><span class="n">⚠ mixed</span></td><td class="hx"><span class="n">1.13.4 +?</span></td></tr>
 <tr><th><code>potrf</code></th><td class="ok"><span class="v">1.01</span></td><td class="b2"><span class="v">0.964</span><span class="n">n=2100</span></td><td class="b4"><span class="v">0.752</span><span class="n">n=8</span></td><td class="h"><span class="n">2b48fb8</span></td><td class="hx"><span class="n">1.13.4 +?</span></td></tr>
 <tr><th><code>potrfU</code></th><td class="b2"><span class="v">0.975</span><span class="n">n=1000</span></td><td class="b2"><span class="v">0.971</span><span class="n">n=2100</span></td><td class="b2"><span class="v">0.981</span><span class="n">n=1000</span></td><td class="h"><span class="n">2b48fb8</span></td><td class="hx"><span class="n">1.13.4 +?</span></td></tr>
 <tr><th><code>potri</code></th><td class="ok"><span class="v">1.0</span></td><td class="ok"><span class="v">1.03</span></td><td class="ok"><span class="v">1.04</span></td><td class="hx"><span class="n">⚠ mixed</span></td><td class="hx"><span class="n">1.13.4 +?</span></td></tr>
@@ -266,7 +266,7 @@ Reference is **LinearAlgebra's generic fallback** over `ForwardDiff.Dual{Tag,Flo
 | LU | getrf, gesv | s/d/c/z | ✅ | 1.02 | **0.96** | 0.998 | 1.29 / 1.03 | 1.48 / 0.96 |
 | LU solve | getrs | s/d/c/z | ✅ | 1.14 | 1.19 | 1.09 | 1.69 / 1.47 | 1.51 / 1.19 |
 | QR | geqrf, orgqr, ormqr | s/d/c/z | ✅ | **0.95** | **0.952** | **0.949** | 1.81 / 1.18 | 1.69 / 0.952 |
-| Pivoted QR | geqp3 | s/d/c/z | ✅ | **0.828** | **0.91** | **0.925** | 1.34 / 1.08 | 1.13 / 0.91 |
+| Pivoted QR | geqp3 | s/d/c/z | ✅ | 1.1 | **0.969** | **0.925** | 1.35 / 1.05 | 1.14 / 0.969 |
 | Bunch–Kaufman | sytrf, hetrf | s/d/c/z | ✅ | 1.14 | 1.01 | **0.9** | 1.48 / 1.09 | 1.44 / 1.01 |
 | Bunch–Kaufman solve | sytrs, hetrs | s/d/c/z | ✅ | 1.57 | 1.46 | 1.51 | 2.15 / 1.6 | 2.47 / 1.46 |
 | Triangular solve | trtrs | s/d/c/z | ✅ | 1.27 | 1.04 | 1.04 | 1.76 / 1.29 | 1.66 / 1.04 |
@@ -311,7 +311,7 @@ two rows routes to PureBLAS.*
 | General banded LU | gbtrf, gbtrs | s/d/c/z | ✅ | 1.03 | **0.967** | 1 | 1.68 / 1.21 | 1.26 / 0.967 |
 | General tridiagonal | gtsv, gttrf, gttrs | s/d/c/z | ✅ | 1 | 1 | 1 | 1.35 / 1 | 1.27 / 1.03 |
 | SPD tridiagonal | pttrf, pttrs, ptsv | s/d/c/z | ✅ | **0.972** | **0.965** | 1 | 1.38 / 1.12 | 1.06 / 0.965 |
-| Banded Cholesky | pbtrf, pbtrs | s/d/c/z | ✅ | **0.795** | 1 | **0.906** | 1.59 / 1.26 | 1.52 / 1 |
+| Banded Cholesky | pbtrf, pbtrs | s/d/c/z | ✅ | **0.988** | 1.11 | **0.906** | 1.63 / 1.26 | 1.55 / 1.11 |
 | Packed Cholesky | pptrf, pptrs | s/d/c/z | ✅ | 1.22 | 1.24 | 1.12 | 2.73 / 1.28 | 4.68 / 1.24 |
 
 ## Free via composition

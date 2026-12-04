@@ -796,7 +796,6 @@ const _GEMM_SPLIT_S = 2
 #   gbtrf_cross  C64                8          8          16
 #   pbtrf_cross  F32               32         32          40  MODAL (40,40,32,40,40,40)
 #   pbtrf_cross  C32               24 MODAL   24          16      (24,24,24,24,24,16)
-#   pbtrf_ucross F64              256        256         192  MODAL (192x4, 256, 192)
 #   brd_nb                          4          4           8      (= exactly 32 ÷ _lanes(hw, Float64))
 # NOT converted, deliberately: gbtrf_cross C32 is a true 3-3 TIE on Zen4 (16,16,8,16,8,8) — not a
 # modal; pbtrf_cross F64 flips on ALL THREE boxes; pbtrf_ucross C64 flips on two. Those need the
@@ -806,10 +805,14 @@ const _GEMM_SPLIT_S = 2
 @inline _at_gbtrf_cross(hw, ::Type{ComplexF64}) = _wide_simd(hw) ? 8 : 16
 @inline _at_pbtrf_cross(hw, ::Type{Float32}) = _wide_simd(hw) ? 32 : 40
 @inline _at_pbtrf_cross(hw, ::Type{ComplexF32}) = _wide_simd(hw) ? 24 : 16
-# F64 does NOT follow the `l2 ÷ 4096` formula the F32/C32 siblings obey — Zen3 measures 192 where the
-# formula says 128 — so it is an explicit table row, not folded in. Papering over that would make the
-# formula look more general than it is.
-@inline _at_pbtrf_ucross(hw, ::Type{Float64}) = _wide_simd(hw) ? 256 : 192
+# F64: the native upper kernel beats the repack from kd = 128 on Zen3 and Zen4 alike. Repack ÷ native,
+# gate operand (BANDN = 4096, diagonally dominant band), one core, base clock, 6 rotated rounds:
+#            kd     64     96     128    160    192    256
+#   Zen3          0.983  0.969  1.259  1.073  1.241  1.431
+#   Zen4          0.934  0.970  1.255  1.077  1.152  1.562
+# The crossover follows neither `l2 ÷ 4096` (256 on Zen4) nor the vector width, so it is one value for
+# every µarch. Zen5 is not measured.
+@inline _at_pbtrf_ucross(hw, ::Type{Float64}) = 128   # req8-ok: table above
 
 # (c8) The last two convertible rows. WEAKER EVIDENCE THAN EVERYTHING ABOVE — labelled, not hidden.
 # gbtrf_cross C32: Zen4 is a true 3-3 TIE across 6 processes (16,16,8,16,8,8) while Zen5
