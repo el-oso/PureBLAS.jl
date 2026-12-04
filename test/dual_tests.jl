@@ -535,34 +535,24 @@ end
         # No `@test_noalloc` on gemm!: the StrictMode 0.4 proof is static and all-paths, and nothing reaching gemm!
         # passes it (kb `strictmode-04-static-only-noalloc`: Strassen's lazily sized pool is counted even when
         # runtime-dead). The dual route adds only the grow-only plane pool, the same class as complex 3M.
-        # The dual `gemm!` IS type stable, and the two assertions below are the ones that say so: the
-        # inferred return type is concrete, and the optimizer finds no runtime dispatch anywhere in the
-        # call graph. Those two together ARE type stability — an unstable frame dispatches dynamically
-        # and boxes, and this one does neither (0 B/call, warm).
+        # The dual `gemm!` is type stable through its keyword call: the inferred return type is concrete,
+        # and the `:typestable` proof finds no runtime dispatch in the call graph (0 B/call, warm).
         #
-        # `@test_typestable` is `@test_broken` because JET answers a different question here. Its
-        # remaining reports are all `OptimizationFailureReport`, which JET emits when `caller.src ===
-        # nothing` — the optimizer declined the frame, message "failed to optimize due to recursion" —
-        # and `_gemm_core!` appears twice in its own reported stack, so the recursion is real. A `Dual`
-        # has no gemm of its own: `_gemm_dual3!` splits the operands into real planes and calls the real
-        # routing tree, so this frame carries that tree, Strassen, the worker pool and everything they
-        # reach, three times over. `trmm!`, `trsm!` and `syrk!` carry one plane product each and pass.
+        # JET also reports `OptimizationFailureReport`s here, "failed to optimize due to recursion":
+        # `_gemm_core!` appears twice in its own stack. A `Dual` has no gemm of its own — `_gemm_dual3!`
+        # splits the operands into real planes and calls the real routing tree — so this frame carries
+        # that tree, Strassen and the worker pool three times over. StrictModeTest reports these as
+        # information: the types are known, and the frames' own bodies are scanned for dispatch.
+        # `@noinline` on `_gemm_core!` clears them and costs 8.2% at gemm@8 (0.0537 -> 0.0581 us), a
+        # gate cell. Splitting `_gemm_core!` on `T <: BlasFloat` and outlining `_gemm_dual3!` are inert.
         #
-        # `@noinline` on `_gemm_core!` clears the report and costs 8.2% at gemm@8 (0.0537 -> 0.0581 us,
-        # five rounds each, 0.0% round spread), which is a gate cell. Splitting `_gemm_core!` on
-        # `T <: BlasFloat` is inert: the dual planes ARE real and take the inlined entry. Outlining
-        # `_gemm_dual3!` is inert too. StrictModeTest 0.4.6 already drops the reports located in Base
-        # (Julia 1.13's scheduler holds a `yield` -> `wait` -> `OncePerThread` cycle); the four that
-        # remain are PureBLAS's own recursion — and since 0.4.8 those are reported as INFORMATION,
-        # "the types are known; this costs optimization, not type stability", which is the correct
-        # reading of a recursive cycle that produced no optimized IR. What used to be marked broken
-        # here was the classification, not this code; the `let` block below states the property
-        # directly and has always passed.
-        let JET = StrictModeTest.JET,
-            ts = (typeof((alpha = ad, beta = ad)), typeof(PureBLAS.gemm!), typeof(Cd), typeof(Ad), typeof(Bd))
+        # The proof goes through `test_signatures`, not a raw `JET.report_opt`: from JET 0.13 the call
+        # graph reaches Base's idle scheduler task (the pack pool's `OncePerProcess` lock yields), whose
+        # error printing dispatches at run time. StrictModeTest drops dispatches reached only through
+        # Base's task and lock code; a raw JET check reports them as PureBLAS's.
+        let ts = (typeof((alpha = ad, beta = ad)), typeof(PureBLAS.gemm!), typeof(Cd), typeof(Ad), typeof(Bd))
             @test all(isconcretetype, Base.return_types(Core.kwcall, ts))
-            @test !any(r -> r isa JET.RuntimeDispatchReport,
-                       JET.get_reports(JET.report_opt(Core.kwcall, ts)))
+            @test test_signatures([(Core.kwcall, ts)]; guarantees = (:typestable,)) isa Vector
         end
         @test_typestable PureBLAS.gemm!(Cd, Ad, Bd; alpha = ad, beta = ad)
         @test_typestable PureBLAS.syrk!(Cd, Ad; alpha = ad, beta = ad)
