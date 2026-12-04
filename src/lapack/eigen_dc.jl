@@ -6,18 +6,8 @@
 # (_syev!/_heev! jobz='V'); the crossover is algorithm-intrinsic (LAPACK SMLSIZ), not a perf tuning knob.
 #
 # Formulas (deflation tolerance, zhat Löwner product, merge z/rho setup) verified against current
-# Reference-LAPACK dlaed1.f/dlaed2.f/dlaed3.f/dlaed4.f/dlamch.f.
-
-# --- generic column rotation (BLAS DROT convention: x←c·x+s·y, y←−s·x+c·y). Kept LOCAL to
-# this D&C (deflation rotations), distinct from svd.jl's _rot_cols! (different sign convention).
-@inline function _drot_cols!(M::AbstractMatrix{T}, j1::Int, j2::Int, c::T, s::T) where {T <: Real}
-    @inbounds @simd for i in 1:size(M, 1)
-        a = M[i, j1]; b = M[i, j2]
-        M[i, j1] = c * a + s * b
-        M[i, j2] = -s * a + c * b
-    end
-    return M
-end
+# Reference-LAPACK dlaed1.f/dlaed2.f/dlaed3.f/dlaed4.f/dlamch.f. Deflation rotations use svd.jl's
+# `_rot_cols!` (BLAS DROT convention: x←c·x+s·y, y←−s·x+c·y).
 
 # --- secular-equation bracketed root finder (ported from svd_dc.jl `_secular_secant`/`_secular_root`,
 # generic in T, taking the equation `sec::F` as a parameter instead of the SVD's paired-pole form).
@@ -399,7 +389,7 @@ function _dc_eigen!(
             if abs(tdiff * cc * ss) <= tol
                 # rule (b): near-equal poles ⇒ Givens-zero pj's z, chain nj forward carrying τ
                 zsort[nj] = tau; zsort[pj] = zero(T)
-                _drot_cols!(Zsort, pj, nj, cc, ss)
+                _rot_cols!(Zsort, pj, nj, cc, ss)
                 if coltyp[pj] != coltyp[nj]
                     coltyp[nj] = 2       # cross-block mix ⇒ survivor nj now dense (dlaed2 type 2)
                 end

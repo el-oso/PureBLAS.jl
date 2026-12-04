@@ -502,7 +502,7 @@ function stein!(
                     its += 1
                     (its > maxits) && break      # nonconvergence — accept last iterate anyway
                     # scale the RHS (dstein SCL) then solve (T−λ)·x = scaled-RHS
-                    jmax = _iamax(r1)
+                    jmax = _iamax(bz, r1, 1)
                     scl = bz * onenrm * max(epsm, abs(av1[bz])) / abs(r1[jmax])
                     @simd for t in 1:bz
                         r1[t] *= scl
@@ -514,13 +514,13 @@ function stein!(
                         (abs(xj - xjm) > ortol) && (gpind = j)
                         if gpind != j
                             for i in gpind:(j - 1)
-                                ztr = -_dot(r1, view(Z, b1:bn, i))
-                                _axpy!(ztr, view(Z, b1:bn, i), r1)
+                                zi = view(Z, b1:bn, i)
+                                _axpy!(bz, -_dotu(bz, r1, 1, zi, 1), zi, 1, r1, 1)
                             end
                         end
                     end
 
-                    jmax = _iamax(r1)
+                    jmax = _iamax(bz, r1, 1)
                     nrm = abs(r1[jmax])
                     (nrm < dtpcrt) && continue   # not yet at stopping criterion
                     nrmchk += 1
@@ -529,8 +529,8 @@ function stein!(
                 end
 
                 # normalize (2-norm 1, sign so the largest component is positive)
-                scl = one(T) / _nrm2(r1)
-                jmax = _iamax(r1)
+                scl = one(T) / _nrm2(bz, r1, 1)
+                jmax = _iamax(bz, r1, 1)
                 (r1[jmax] < zero(T)) && (scl = -scl)
                 @simd for t in 1:bz
                     r1[t] *= scl
@@ -555,33 +555,4 @@ function stein!(
         iblock::AbstractVector{<:Integer}, isplit::AbstractVector{<:Integer}
     ) where {T <: Real}
     return stein!(d, e, w, iblock, isplit, Matrix{T}(undef, length(d), length(w)))
-end
-
-# tiny local BLAS-1 helpers (keeps this file standalone; T<:Real, unit stride)
-@inline function _iamax(x::AbstractVector{T}) where {T <: Real}
-    k = 1; v = abs(x[1])
-    @inbounds for i in 2:length(x)
-        a = abs(x[i]); (a > v) && (v = a; k = i)
-    end
-    return k
-end
-@inline function _dot(x::AbstractVector{T}, y::AbstractVector{T}) where {T <: Real}
-    s = zero(T)
-    @inbounds @simd for i in eachindex(x)
-        s = muladd(x[i], y[i], s)
-    end
-    return s
-end
-@inline function _axpy!(a::T, x::AbstractVector{T}, y::AbstractVector{T}) where {T <: Real}
-    @inbounds @simd for i in eachindex(x)
-        y[i] = muladd(a, x[i], y[i])
-    end
-    return y
-end
-@inline function _nrm2(x::AbstractVector{T}) where {T <: Real}
-    s = zero(T)
-    @inbounds @simd for i in eachindex(x)
-        s = muladd(x[i], x[i], s)
-    end
-    return sqrt(s)
 end

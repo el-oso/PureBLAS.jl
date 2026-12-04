@@ -1,140 +1,15 @@
 # Condition-number estimation: gecon / trcon / pocon.
 #
 # rcond = 1 / (‖A‖ · ‖A⁻¹‖) estimated from an existing factorization. ‖A⁻¹‖ is estimated WITHOUT
-# forming the inverse, via the Higham–Hager block-1-norm estimator (LAPACK's DLACON/ZLACON, thread-
-# safe variant DLACN2/ZLACN2): it needs only the action of op = A⁻¹ (and opᴴ) on a vector, which we
+# forming the inverse, via the Higham–Hager 1-norm estimator (LAPACK's DLACN2/ZLACN2): it needs only the action of op = A⁻¹ (and opᴴ) on a vector, which we
 # supply through PureBLAS's triangular solves (trsv!) over the stored factors + the LU row pivots.
 #
-# The estimator loop below is a DIRECT transcription of LAPACK's reference DLACON (real) and ZLACON
-# (complex) — the sign-vector iteration, the est≤estold cycling break, the real-only sign-repeat
-# convergence test, and the final alternate-vector estimate 2·‖x‖₁/(3n). Reverse-communication (the
-# Fortran KASE/JUMP state machine) is replaced by a callback `applyop!(x, adjoint)`; the arithmetic
-# is byte-for-byte the same. Generic over Float64/Float32/ComplexF64/ComplexF32.
+# The estimator is `_lacn2_estimate` (trsen.jl, a port of DLACN2/ZLACN2); each driver below supplies
+# `applyop!(x, kase)`, which overwrites x with op·x (kase 1) or opᴴ·x (kase 2). Generic over
+# Float64/Float32/ComplexF64/ComplexF32.
 #
-# Source mirrored: LAPACK 3.x reference DLACON.f / ZLACON.f (netlib), and the DGECON/DTRCON/DPOCON
-# (+ Z variants) drivers for the solve wiring and the 1-norm↔∞-norm operator swap.
-
-# 1-norm of a vector: Σ|xᵢ| (real DASUM; complex DZSUM1 = Σ modulus, NOT cabs1 dzasum). abs(z) = |z|
-# covers both, matching the exact reference metric for each type.
-@inline function _cond_absum(x::AbstractVector{T}) where {T}
-    s = zero(real(T))
-    @inbounds for i in eachindex(x)
-        s += abs(x[i])
-    end
-    return s
-end
-
-# Index of first element of maximum modulus (real IDAMAX; complex IZMAX1 — modulus, not cabs1).
-@inline function _cond_iamax(x::AbstractVector{T}) where {T}
-    R = real(T); m = -one(R); idx = 1
-    @inbounds for i in eachindex(x)
-        a = abs(x[i]); if a > m
-            m = a; idx = i
-        end
-    end
-    return idx
-end
-
-# Complex/real "sign": SIGN(1,x)=±1 (real, DLACON), x/|x| or 1 if |x|≤safmin (complex, ZLACON).
-@inline _cond_sign(x::T) where {T <: Real} = x >= zero(T) ? one(T) : -one(T)
-@inline function _cond_sign(x::T) where {T <: Complex}
-    ax = abs(x)
-    return ax > floatmin(real(T)) ? x / ax : one(T)
-end
-
-# ── _lacn2!: Higham–Hager 1-norm estimator of ‖op‖₁. `applyop!(x, adj)` overwrites x with op·x when
-# adj=false and opᴴ·x when adj=true. Returns the estimate. The x/v/isgn scratch is BORROWED from the
-# arena for the duration of one call (arena.jl), so the estimator — and gecon!/trcon!/pocon! with it —
-# is allocation-free from the second call at any given size (the first at a new arena high-water pays
-# one slab resize). EXACT DLACON/ZLACON transcription — do not "simplify" the iteration.
-function _lacn2!(applyop!, ::Type{T}, n::Int) where {T}
-    R = real(T)
-    # Arena borrows (arena.jl), not owned fields: x/v are the candidate and the previous iterate, isgn the
-    # real-only sign-repeat test vector (DLACON has it, ZLACON does not — length 0 for complex, exactly as
-    # the field it replaces). All three are hoisted above the iteration below, so the scope holds three
-    # borrows for one estimator call. NOTHING ESCAPES: `x` is handed to `applyop!`, whose three closures
-    # (gecon!/trcon!/pocon!, further down this file) only forward it to `trsv!` and the pivot permutations
-    # and return it; none retains it, and `v`/`isgn` never cross the callback at all.
-    @scope arn begin
-        x = borrow!(arn, T, n)
-        v = borrow!(arn, T, n)
-        isgn = borrow!(arn, Int, T <: Real ? n : 0)
-        itmax = 5
-
-        fill!(x, one(T) / n)
-        applyop!(x, false)                              # x ← op·x   (KASE 1, JUMP 1)
-        if n == 1
-            v[1] = x[1]
-            return abs(v[1])
-        end
-        est = _cond_absum(x)
-        @inbounds for i in eachindex(x)
-            x[i] = _cond_sign(x[i])
-        end
-        if T <: Real
-            @inbounds for i in eachindex(x)
-                isgn[i] = round(Int, real(x[i]))
-            end
-        end
-        applyop!(x, true)                               # x ← opᴴ·x  (KASE 2, JUMP 2)
-        j = _cond_iamax(x)
-        iter = 2
-
-        final = false
-        while true                                      # MAIN LOOP (iterations 2..ITMAX)
-            fill!(x, zero(T)); @inbounds x[j] = one(T)
-            applyop!(x, false)                          # x ← op·eⱼ  (KASE 1, JUMP 3)
-            copyto!(v, x)
-            estold = est
-            est = _cond_absum(v)
-
-            if T <: Real                                # real: repeated sign vector ⇒ converged (→ final)
-                same = true
-                @inbounds for i in eachindex(x)
-                    if round(Int, real(_cond_sign(x[i]))) != isgn[i]
-                        same = false; break
-                    end
-                end
-                same && (final = true)
-            end
-            if !final && est <= estold                  # cycling test (both real & complex) ⇒ final
-                final = true
-            end
-            final && break
-
-            @inbounds for i in eachindex(x)
-                x[i] = _cond_sign(x[i])
-            end
-            if T <: Real
-                @inbounds for i in eachindex(x)
-                    isgn[i] = round(Int, real(x[i]))
-                end
-            end
-            applyop!(x, true)                           # x ← opᴴ·x  (KASE 2, JUMP 4)
-            jlast = j
-            j = _cond_iamax(x)
-            if abs(x[jlast]) != abs(x[j]) && iter < itmax
-                iter += 1
-                continue
-            end
-            break
-        end
-
-        # FINAL STAGE: alternate signed test vector xᵢ = ±(1 + (i-1)/(n-1)); take max with est.
-        altsgn = one(R)
-        @inbounds for i in 1:n
-            x[i] = T(altsgn * (one(R) + R(i - 1) / R(n - 1)))
-            altsgn = -altsgn
-        end
-        applyop!(x, false)                              # x ← op·x   (KASE 1, JUMP 5)
-        temp = 2 * (_cond_absum(x) / (3 * n))
-        if temp > est
-            copyto!(v, x)
-            est = temp
-        end
-        return est
-    end
-end
+# Source mirrored: the LAPACK reference DGECON/DTRCON/DPOCON (+ Z variants) drivers for the solve wiring
+# and the 1-norm↔∞-norm operator swap.
 
 @inline _cond_onenorm(norm::Char) = (norm == '1' || norm == 'O' || norm == 'o')
 
@@ -186,10 +61,10 @@ function gecon!(
     )
 
     one1 = _cond_onenorm(norm)
-    # norm='1': op=A⁻¹. norm='I': ‖A⁻¹‖_∞ = ‖A⁻ᴴ‖₁ ⇒ op=A⁻ᴴ. adj flips which solve runs.
-    applyop!(x, adj) = ((one1 ? !adj : adj) ? solveA!(x) : solveAH!(x))
+    # norm='1': op=A⁻¹. norm='I': ‖A⁻¹‖_∞ = ‖A⁻ᴴ‖₁ ⇒ op=A⁻ᴴ. kase 2 (the adjoint) flips which solve runs.
+    applyop!(x, kase) = ((one1 == (kase == 1)) ? solveA!(x) : solveAH!(x))
 
-    ainv = _lacn2!(applyop!, T, n)
+    ainv = _lacn2_estimate(n, applyop!, T)
     return iszero(ainv) ? zero(real(T)) : (one(real(T)) / ainv) / real(normA)
 end
 
@@ -237,9 +112,9 @@ function trcon!(A::AbstractMatrix{T}; uplo::Char = 'U', diag::Char = 'N', norm::
 
     solveA!(x) = trsv!(A, x; uplo = uplo, trans = 'N', diag = diag)
     solveAH!(x) = trsv!(A, x; uplo = uplo, trans = 'C', diag = diag)
-    applyop!(x, adj) = ((one1 ? !adj : adj) ? solveA!(x) : solveAH!(x))
+    applyop!(x, kase) = ((one1 == (kase == 1)) ? solveA!(x) : solveAH!(x))
 
-    ainv = _lacn2!(applyop!, T, n)
+    ainv = _lacn2_estimate(n, applyop!, T)
     return iszero(ainv) ? zero(real(T)) : (one(real(T)) / ainv) / anorm
 end
 
@@ -257,10 +132,10 @@ function pocon!(normA::Real, A_chol::AbstractMatrix{T}; uplo::Char = 'L', norm::
     (n == 0 || normA <= 0) && return zero(real(T))
 
     # A⁻¹ = L⁻ᴴ L⁻¹ (lower) or U⁻¹ U⁻ᴴ (upper); Hermitian ⇒ same operator for op and opᴴ.
-    # One closure type: a ternary choosing between two lambdas has a `Union` type, which `_lacn2!` then
-    # dispatches on at run time.
+    # One closure type: a ternary choosing between two lambdas has a `Union` type, which
+    # `_lacn2_estimate` then dispatches on at run time.
     lower = uplo == 'L'
-    function applyop!(x, _adj)
+    function applyop!(x, _kase)
         if lower
             trsv!(A_chol, x; uplo = 'L', trans = 'N', diag = 'N')
             trsv!(A_chol, x; uplo = 'L', trans = 'C', diag = 'N')
@@ -271,6 +146,6 @@ function pocon!(normA::Real, A_chol::AbstractMatrix{T}; uplo::Char = 'L', norm::
         return x
     end
 
-    ainv = _lacn2!(applyop!, T, n)
+    ainv = _lacn2_estimate(n, applyop!, T)
     return iszero(ainv) ? zero(real(T)) : (one(real(T)) / ainv) / real(normA)
 end
