@@ -3040,6 +3040,76 @@ end
     return
 end
 
+# One store epilogue of `_uker_cmplx!` for fixed switches (B0: β=0 overwrite; A1: α=1; AR: α real;
+# TRI: triangle-masked store). Returns an expression over the generator's local names. Defined before
+# the generator, which calls it.
+function _uker_cmplx_epilogue(T, W, MR, NR, B0, A1, AR, TRI, FULL, swp, signt)
+    sz = sizeof(T); V2W = Vec{2W, T}
+    body = quote end
+    (A1 && B0) || push!(body.args, :(avr = $V2W(alr)))                  # α_re broadcast (all but A1-overwrite)
+    AR || push!(body.args, :(aialt = $V2W(ali) * $V2W($signt)))         # (−α_im,α_im,…): complex-α cross term
+    for j in 1:NR
+        stores = quote end
+        TRI && push!(stores.args, :(thr = d0 + $(j - 1)))               # tri-store threshold for this column
+        for mi in 1:MR
+            # The accumulator is already interleaved, so the stores need no shuffle.
+            cacc = Symbol(:c, mi, :_, j)
+            mk = TRI ? :mkl : Symbol(:m2, mi)                           # TRI ⇒ per-tile edge∧triangle mask (mkl)
+            q = :(cbase + $(j - 1) * ldc2 + $((mi - 1) * W * 2 * sz))
+            vst(v) = FULL ? :(vstore($v, qq)) : :(vstore($v, qq, $mk))   # FULL ⇒ unmasked store/C-load
+            cvl = FULL ? :(vload($V2W, qq)) : :(vload($V2W, qq, $mk))
+            if B0 && A1                                                  # β=0, α=1: store the accumulator as-is
+                st = vst(cacc)
+            elseif B0                                                    # β=0: resv = α·z (real: 1 mul; complex: +cross)
+                st = AR ? vst(:(avr * $cacc)) :
+                    :(
+                        let ziv = $cacc
+                            $(vst(:(muladd(ziv, avr, shufflevector(ziv, Val($swp)) * aialt))))
+                    end
+                    )
+            else                                                         # accumulate: resv = C + α·z; C folds into the FMA addend
+                st = AR ? vst(:(muladd($cacc, avr, $cvl))) :
+                    :(
+                        let ziv = $cacc
+                            $(vst(:(muladd(ziv, avr, muladd(shufflevector(ziv, Val($swp)), aialt, $cvl)))))
+                    end
+                    )
+            end
+            if TRI                                                       # edge mask ∧ triangle: upper keep row≤thr, lower row≥thr
+                trik = :(
+                    $(Symbol(:m2, mi)) & (
+                        upper ? (lanes2 < 2 * (thr - $((mi - 1) * W) + 1)) :
+                            (lanes2 >= 2 * (thr - $((mi - 1) * W)))
+                    )
+                )
+                push!(
+                    stores.args, :(
+                        let qq = $q, mkl = $trik
+                            $st
+                        end
+                    )
+                )
+            else
+                push!(
+                    stores.args, :(
+                        let qq = $q
+                            $st
+                        end
+                    )
+                )
+            end
+        end
+        push!(
+            body.args, :(
+                if $(j - 1) < nre
+                    $stores
+                end
+            )
+        )
+    end
+    return body
+end
+
 # ── Complex UNPACKED path for TINY n (tA='N') ────────────────────────────────────────────────
 # For very small cache-resident complex GEMM the blocked machinery (pack + mr-tile masking) doesn't
 # amortize: read A/B directly and de-interleave A's [r i r i…] columns IN the k-loop (2 shuffles per
@@ -3050,19 +3120,18 @@ end
 @generated function _uker_cmplx!(
         C::Ptr{T}, ldc::Int, A::Ptr{T}, lda::Int, ir::Int,
         B::Ptr{T}, ldb::Int, jr::Int, k::Int, alr::T, ali::T, mre::Int, nre::Int,
-        ::Val{F}, d0::Int, upper::Bool
+        ::Val{F}, d0::Int, upper::Bool, b0::Bool, a1::Bool, ar::Bool, tri::Bool
     ) where {T, F}
     # NOTE: no default args — they generate default-arg TRAMPOLINE methods that juliac's --trim verifier
     # cannot resolve through this @generated function (unresolved invoke ::Any → .so build fails). Every
-    # call site MUST pass the flag tuple + d0 + upper explicitly. (Regression guard: bench/juliac build.)
+    # call site MUST pass every argument explicitly. (Regression guard: bench/juliac build.)
     #
-    # THE TEN COMPILE-TIME SWITCHES ARRIVE AS ONE TUPLE, `F = (MR, NR, TB, SA, SB, B0, A1, AR, FULL, TRI)`,
-    # not as ten `::Val` arguments. A generator receives every static parameter and every argument type,
-    # and Julia marks all of a generator's arguments `@nospecialize` but can record that only for the
-    # first 32. Ten separate switches made this generator 36 wide, which printed "@nospecialize
-    # annotation only supported on the first 32 arguments" on every precompile. Every switch is still a
-    # compile-time constant, so each combination generates exactly the code it did before.
-    MR, NR, TB, SA, SB, B0, A1, AR, FULL, TRI = F
+    # THE SIX COMPILE-TIME SWITCHES ARRIVE AS ONE TUPLE, `F = (MR, NR, TB, SA, SB, FULL)`, not as `::Val`
+    # arguments: a generator marks its arguments `@nospecialize` but can record that only for the first
+    # 32, and separate switches pushed this generator past it. They are the switches the k-loop depends
+    # on. The store-only switches `b0` (β=0: overwrite C), `a1` (α=1), `ar` (α real) and `tri` (store
+    # only the `upper`/lower triangle from diagonal offset `d0`) are runtime values: see the epilogue.
+    MR, NR, TB, SA, SB, FULL = F
     W = _vwidth(T); sz = sizeof(T); V = Vec{W, T}; V2W = Vec{2W, T}
     # (`ilv`, the split→interleaved shuffle, was removed with the split accumulators — see below.)
     swp = Expr(:tuple, (l ⊻ 1 for l in 0:(2W - 1))...)                       # (1,0,3,2,…): swap re/im pairs
@@ -3142,8 +3211,8 @@ end
     # ~33% of the hot call. AOCL's `bli_zgemmsup_rv_zen_asm_3x4m` runs ~15 cycles/tile with ZERO imul on
     # its per-tile path, and 64 x the difference accounts for essentially the whole 17.9% Zen3 miss.
     # NOT gated on `Val{FULL}`: FULL means all mr ROWS are valid (mre == mr) and says nothing about
-    # COLUMNS. A runtime branch on `nre` keeps this off the Val axis — an 11th Val would double an
-    # already 2^8-way specialization and feed straight into the pkgimage-size problem.
+    # COLUMNS. A runtime branch on `nre` keeps this off the Val axis — another Val would double the
+    # kernel's compiled copies.
     let fastb = quote end, slowb = quote end
         for j in 1:NR
             if j == 1
@@ -3190,8 +3259,6 @@ end
     # accumulating, C) into an FMA chain in the INTERLEAVED domain. REAL α ⇒ one FMA `zi·αr (+C)` (no
     # swap); complex α ⇒ add the cross term via a swapped-lane FMA with alternating-sign αi. The C load is
     # the FMA's addend memory operand (β=1 costs 0 extra instructions — OB parity; not a separate load+add).
-    (A1 && B0) || push!(body.args, :(avr = $V2W(alr)))                  # α_re broadcast (all but A1-overwrite)
-    AR || push!(body.args, :(aialt = $V2W(ali) * $V2W($signt)))         # (−α_im,α_im,…): complex-α cross term
     # BOUNDARY LEAN, epilogue side: the C address was recomputed per (mi,j) as
     # `((jr + j-1)*ldc*2 + 2*(ir + (mi-1)*W)) * sz` — MR*NR multiplies by `ldc` per tile. Hoist the
     # tile base and the column stride so the per-cell offsets are compile-time constants times one
@@ -3199,66 +3266,25 @@ end
     # just the same sum re-associated with the loop-invariant part factored out.
     push!(body.args, :(cbase = C + ((jr * ldc + ir) * 2) * $sz))
     push!(body.args, :(ldc2 = ldc * 2 * $sz))
-    for j in 1:NR
-        stores = quote end
-        TRI && push!(stores.args, :(thr = d0 + $(j - 1)))               # tri-store threshold for this column
-        for mi in 1:MR
-            # The accumulator is ALREADY interleaved, so every `shufflevector(cr, ci, Val(ilv))` that
-            # used to appear here — MR*NR of them per tile — is gone. `ilv` is now unused by design.
-            cacc = Symbol(:c, mi, :_, j)
-            mk = TRI ? :mkl : Symbol(:m2, mi)                           # TRI ⇒ per-tile edge∧triangle mask (mkl)
-            q = :(cbase + $(j - 1) * ldc2 + $((mi - 1) * W * 2 * sz))
-            vst(v) = FULL ? :(vstore($v, qq)) : :(vstore($v, qq, $mk))   # FULL ⇒ unmasked store/C-load
-            cvl = FULL ? :(vload($V2W, qq)) : :(vload($V2W, qq, $mk))
-            if B0 && A1                                                  # β=0, α=1: store the accumulator as-is
-                st = vst(cacc)
-            elseif B0                                                    # β=0: resv = α·z (real: 1 mul; complex: +cross)
-                st = AR ? vst(:(avr * $cacc)) :
-                    :(
-                        let ziv = $cacc
-                            $(vst(:(muladd(ziv, avr, shufflevector(ziv, Val($swp)) * aialt))))
-                    end
-                    )
-            else                                                         # accumulate: resv = C + α·z; C folds into the FMA addend
-                st = AR ? vst(:(muladd($cacc, avr, $cvl))) :
-                    :(
-                        let ziv = $cacc
-                            $(vst(:(muladd(ziv, avr, muladd(shufflevector(ziv, Val($swp)), aialt, $cvl)))))
-                    end
-                    )
-            end
-            if TRI                                                       # edge mask ∧ triangle: upper keep row≤thr, lower row≥thr
-                trik = :(
-                    $(Symbol(:m2, mi)) & (
-                        upper ? (lanes2 < 2 * (thr - $((mi - 1) * W) + 1)) :
-                            (lanes2 >= 2 * (thr - $((mi - 1) * W)))
-                    )
-                )
-                push!(
-                    stores.args, :(
-                        let qq = $q, mkl = $trik
-                            $st
-                        end
-                    )
-                )
-            else
-                push!(
-                    stores.args, :(
-                        let qq = $q
-                            $st
-                        end
-                    )
-                )
-            end
+    # The epilogue switches are RUNTIME values, one branch per tile after the k-loop: each variant
+    # below is generated once and the branch picks it. They change only the stores, so the k-loop is
+    # the same code either way, and keeping them off the `Val` axis divides this kernel's compiled
+    # copies by up to 16. TRI needs masked stores, so a FULL tile has no triangle variant.
+    _epi(B0, A1, AR, TRI) = _uker_cmplx_epilogue(T, W, MR, NR, B0, A1, AR, TRI && !FULL, FULL, swp, signt)
+    _sel(TRI) = quote
+        if b0 & a1
+            $(_epi(true, true, true, TRI))
+        elseif b0 & ar
+            $(_epi(true, false, true, TRI))
+        elseif b0
+            $(_epi(true, false, false, TRI))
+        elseif ar
+            $(_epi(false, false, true, TRI))
+        else
+            $(_epi(false, false, false, TRI))
         end
-        push!(
-            body.args, :(
-                if $(j - 1) < nre
-                    $stores
-                end
-            )
-        )
     end
+    push!(body.args, FULL ? _sel(false) : :(if tri; $(_sel(true)); else; $(_sel(false)); end))
     push!(body.args, :(return nothing))
     return body
 end
@@ -3274,14 +3300,14 @@ end
 # the width 6, and by direct callers such as `src/verify.jl`. Raising it requires raising
 # `_CGEMM_UNPACK_MAX` past it in the same change, or the knob is inert.
 const _CUKER_NR6_MIN = @load_preference("cuker_nr6_min", _W64 == 4 ? 48 : typemax(Int))::Int
-# TB/OV/A1/AR are Val TYPE-PARAMS (not value args) so the trimmer union-splits _uker_sweep! into concrete
+# TB/SA/SB are Val TYPE-PARAMS (not value args) so the trimmer union-splits _uker_sweep! into concrete
 # methods — a value `tB ? Val(true) : Val(false)` reaching `_uker_cmplx!`'s flag tuple through an untyped
 # arg is an "unresolved call" for --trim (the zgemm_64_/cgemm_64_ trim failure). Mirrors the real path.
 @inline function _uker_sweep!(
         ::Val{NR}, Cp, ldc, Ap, lda, Bp, ldb, m::Int, n::Int, k::Int,
         alr, ali, W::Int, mr::Int, ::Val{TB}, ::Val{SA}, ::Val{SB},
-        ::Val{OV}, ::Val{A1}, ::Val{AR}
-    ) where {NR, TB, SA, SB, OV, A1, AR}
+        b0::Bool, a1::Bool, ar::Bool
+    ) where {NR, TB, SA, SB}
     jr = 0
     while jr < n
         nre = min(NR, n - jr)
@@ -3293,18 +3319,18 @@ const _CUKER_NR6_MIN = @load_preference("cuker_nr6_min", _W64 == 4 ? 48 : typema
                 if mre == mr                                         # full-row interior tile → unmasked
                     _uker_cmplx!(
                         Cp, ldc, Ap, lda, ir, Bp, ldb, jr, k, alr, ali, mre, nre,
-                        Val((_CMR, NR, TB, SA, SB, OV, A1, AR, true, false)), 0, true
+                        Val((_CMR, NR, TB, SA, SB, true)), 0, true, b0, a1, ar, false
                     )
                 else
                     _uker_cmplx!(
                         Cp, ldc, Ap, lda, ir, Bp, ldb, jr, k, alr, ali, mre, nre,
-                        Val((_CMR, NR, TB, SA, SB, OV, A1, AR, false, false)), 0, true
+                        Val((_CMR, NR, TB, SA, SB, false)), 0, true, b0, a1, ar, false
                     )
                 end
             else
                 _uker_cmplx!(
                     Cp, ldc, Ap, lda, ir, Bp, ldb, jr, k, alr, ali, mre, nre,
-                    Val((1, NR, TB, SA, SB, OV, A1, AR, false, false)), 0, true
+                    Val((1, NR, TB, SA, SB, false)), 0, true, b0, a1, ar, false
                 )
             end
             ir += nrv >= _CMR ? mr : W
@@ -3313,23 +3339,11 @@ const _CUKER_NR6_MIN = @load_preference("cuker_nr6_min", _W64 == 4 ? 48 : typema
     end
     return
 end
-# Trim-safe flag resolution: the juliac/TrimCheck trimmer cannot union-split FOUR simultaneous
-# Union{Val{true},Val{false}} args to _uker_sweep! (> the split limit — the real gemm gets away with 2).
-# So resolve tB/b0/a1/ar to CONCRETE Vals through a chain of 2-way branches; each leaf call to _uker_sweep!
-# has fully-concrete Val args → resolved for --trim. REQUIRED for zgemm_64_/cgemm_64_ (LBT). ­­args passed
-# positionally to keep the chain terse.
+# Trim-safe flag resolution: `tB` reaches `_uker_sweep!` as a CONCRETE Val through a 2-way branch, so
+# each leaf call has fully-concrete Val args → resolved for --trim. REQUIRED for zgemm_64_/cgemm_64_ (LBT).
 @inline _res_tb!(nr, Cp, ldc, Ap, lda, Bp, ldb, m, n, k, alr, ali, W, mr, tB::Bool, sa, sb, b0, a1, ar) =
-    tB ? _res_ov!(nr, Cp, ldc, Ap, lda, Bp, ldb, m, n, k, alr, ali, W, mr, Val(true), sa, sb, b0, a1, ar) :
-    _res_ov!(nr, Cp, ldc, Ap, lda, Bp, ldb, m, n, k, alr, ali, W, mr, Val(false), sa, sb, b0, a1, ar)
-@inline _res_ov!(nr, Cp, ldc, Ap, lda, Bp, ldb, m, n, k, alr, ali, W, mr, tb, sa, sb, b0::Bool, a1, ar) =
-    b0 ? _res_a1!(nr, Cp, ldc, Ap, lda, Bp, ldb, m, n, k, alr, ali, W, mr, tb, sa, sb, Val(true), a1, ar) :
-    _res_a1!(nr, Cp, ldc, Ap, lda, Bp, ldb, m, n, k, alr, ali, W, mr, tb, sa, sb, Val(false), a1, ar)
-@inline _res_a1!(nr, Cp, ldc, Ap, lda, Bp, ldb, m, n, k, alr, ali, W, mr, tb, sa, sb, ov, a1::Bool, ar) =
-    a1 ? _res_ar!(nr, Cp, ldc, Ap, lda, Bp, ldb, m, n, k, alr, ali, W, mr, tb, sa, sb, ov, Val(true), ar) :
-    _res_ar!(nr, Cp, ldc, Ap, lda, Bp, ldb, m, n, k, alr, ali, W, mr, tb, sa, sb, ov, Val(false), ar)
-@inline _res_ar!(nr, Cp, ldc, Ap, lda, Bp, ldb, m, n, k, alr, ali, W, mr, tb, sa, sb, ov, a1v, ar::Bool) =
-    ar ? _uker_sweep!(nr, Cp, ldc, Ap, lda, Bp, ldb, m, n, k, alr, ali, W, mr, tb, sa, sb, ov, a1v, Val(true)) :
-    _uker_sweep!(nr, Cp, ldc, Ap, lda, Bp, ldb, m, n, k, alr, ali, W, mr, tb, sa, sb, ov, a1v, Val(false))
+    tB ? _uker_sweep!(nr, Cp, ldc, Ap, lda, Bp, ldb, m, n, k, alr, ali, W, mr, Val(true), sa, sb, b0, a1, ar) :
+    _uker_sweep!(nr, Cp, ldc, Ap, lda, Bp, ldb, m, n, k, alr, ali, W, mr, Val(false), sa, sb, b0, a1, ar)
 function _gemm_cmplx_unpacked!(
         ::Val{SA}, ::Val{SB}, tB::Bool, m::Int, n::Int, k::Int,
         alpha, A, B, beta, C, nroute::Int

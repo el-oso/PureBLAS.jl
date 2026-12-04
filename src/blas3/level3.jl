@@ -572,7 +572,7 @@ function _trmm_cmplx_small_L!(up::Bool, tr::Bool, cj::Bool, unit::Bool, k::Int, 
                 jr = 0
                 while jr < n
                     nre = min(nr, n - jr)
-                    # `Val{FULL}` (9th Val) gates MASKED vs unmasked A-loads inside the k-loop and masked vs
+                    # The FULL switch gates MASKED vs unmasked A-loads inside the k-loop and masked vs
                     # unmasked stores in the epilogue. `_uker_sweep!` (gemm.jl) dispatches Val(true) whenever
                     # `mre == mr`; this driver used to hardwire Val(false) on BOTH branches, so every tile ran
                     # masked even when full — and at the failing gate sizes mr divides k, so EVERY tile is
@@ -588,17 +588,17 @@ function _trmm_cmplx_small_L!(up::Bool, tr::Bool, cj::Bool, unit::Bool, k::Int, 
                     if mre == mr                                     # full-height tile → unmasked
                         _uker_cmplx!(
                             Bp, ldb, Ap, ldM, ir, Bs, ldb, jr, kc, onr, zr, mre, nre,
-                            Val((_CMR, _CNR_SMALL, false, 1, 1, true, true, false, true, false)), 0, true
+                            Val((_CMR, _CNR_SMALL, false, 1, 1, true)), 0, true, true, true, false, false
                         )
                     elseif full
                         _uker_cmplx!(
                             Bp, ldb, Ap, ldM, ir, Bs, ldb, jr, kc, onr, zr, mre, nre,
-                            Val((_CMR, _CNR_SMALL, false, 1, 1, true, true, false, false, false)), 0, true
+                            Val((_CMR, _CNR_SMALL, false, 1, 1, false)), 0, true, true, true, false, false
                         )
                     else
                         _uker_cmplx!(
                             Bp, ldb, Ap, ldM, ir, Bs, ldb, jr, kc, onr, zr, mre, nre,
-                            Val((1, _CNR_SMALL, false, 1, 1, true, true, false, false, false)), 0, true
+                            Val((1, _CNR_SMALL, false, 1, 1, false)), 0, true, true, true, false, false
                         )
                     end
                     jr += nr
@@ -637,23 +637,23 @@ function _trmm_cmplx_small_R!(up::Bool, tr::Bool, cj::Bool, unit::Bool, k::Int, 
                     plo = upM ? 0 : jr; phi = upM ? min(k, jr + nre) : k; kc = phi - plo
                     Aop = Bp + 2 * plo * ldb * sz          # B-operand (A-slot): B cols [plo,phi)
                     Bop = Mp + 2 * plo * sz                # M (B-slot): rows [plo,phi)
-                    # See the matching note in `_trmm_cmplx_small_L!`: the 9th Val is FULL (unmasked
+                    # See the matching note in `_trmm_cmplx_small_L!`: the FULL switch (unmasked
                     # A-loads + unmasked stores), `_uker_sweep!` sets it whenever `mre == mr`, and this
                     # driver used to hardwire it false so every tile ran masked even when full.
                     if mre == mr                                     # full-height tile → unmasked
                         _uker_cmplx!(
                             Bp, ldb, Aop, ldb, ir, Bop, ldM, jr, kc, onr, zr, mre, nre,
-                            Val((_CMR, _CNR_SMALL, false, 1, 1, true, true, false, true, false)), 0, true
+                            Val((_CMR, _CNR_SMALL, false, 1, 1, true)), 0, true, true, true, false, false
                         )
                     elseif full
                         _uker_cmplx!(
                             Bp, ldb, Aop, ldb, ir, Bop, ldM, jr, kc, onr, zr, mre, nre,
-                            Val((_CMR, _CNR_SMALL, false, 1, 1, true, true, false, false, false)), 0, true
+                            Val((_CMR, _CNR_SMALL, false, 1, 1, false)), 0, true, true, true, false, false
                         )
                     else
                         _uker_cmplx!(
                             Bp, ldb, Aop, ldb, ir, Bop, ldM, jr, kc, onr, zr, mre, nre,
-                            Val((1, _CNR_SMALL, false, 1, 1, true, true, false, false, false)), 0, true
+                            Val((1, _CNR_SMALL, false, 1, 1, false)), 0, true, true, true, false, false
                         )
                     end
                 end
@@ -7274,7 +7274,7 @@ const _CSYRK_UNPACK_MAX = @load_preference("csyrk_unpack_max", _vwidth(Float64) 
 # only the `up` triangle: off-diagonal tiles store full, the diagonal-straddling tile stores masked (TRI
 # mode), below-triangle tiles are skipped (recovering the flops the recursion base wastes). trans='N' only
 # (each product is X·Yᴴ: SA=1, TB=true, SB=herm?-1:1); β pre-applied by caller ⇒ accumulate (B0=false).
-# Vals resolved to concrete via the sb/a1/ar/nr chain (type-stable + trim-safe).
+# Vals resolved to concrete via the sb/nr chain (type-stable + trim-safe).
 @inline function _ctri_unpacked!(up::Bool, herm::Bool, α, A, C, k::Int)
     Tc = eltype(C); a = convert(Tc, α); n = size(C, 1)
     k == 0 && return C
@@ -7296,22 +7296,18 @@ end
     return C
 end
 @inline _ctri_sb!(up, herm, alr::T, ali::T, X, Y, C, k, n) where {T} = herm ?
-    _ctri_a1!(up, Val(-1), alr, ali, X, Y, C, k, n) : _ctri_a1!(up, Val(1), alr, ali, X, Y, C, k, n)
-@inline _ctri_a1!(up, sb::Val, alr::T, ali::T, X, Y, C, k, n) where {T} = (isone(alr) && iszero(ali)) ?
-    _ctri_ar!(up, sb, Val(true), alr, ali, X, Y, C, k, n) : _ctri_ar!(up, sb, Val(false), alr, ali, X, Y, C, k, n)
-@inline _ctri_ar!(up, sb::Val, a1::Val, alr::T, ali::T, X, Y, C, k, n) where {T} = iszero(ali) ?
-    _ctri_nr!(up, sb, a1, Val(true), alr, ali, X, Y, C, k, n) : _ctri_nr!(up, sb, a1, Val(false), alr, ali, X, Y, C, k, n)
-@inline _ctri_nr!(up, sb::Val, a1::Val, ar::Val, alr::T, ali::T, X, Y, C, k, n) where {T} =
+    _ctri_nr!(up, Val(-1), alr, ali, X, Y, C, k, n) : _ctri_nr!(up, Val(1), alr, ali, X, Y, C, k, n)
+@inline _ctri_nr!(up, sb::Val, alr::T, ali::T, X, Y, C, k, n) where {T} =
     (_CNR_SMALL != _CNR && max(n, k) <= _CGEMM_NRSMALL_MAX) ?
-    _ctri_core!(Val(_CNR_SMALL), up, sb, a1, ar, alr, ali, X, Y, C, k, n) :
-    _ctri_core!(Val(_CNR), up, sb, a1, ar, alr, ali, X, Y, C, k, n)
+    _ctri_core!(Val(_CNR_SMALL), up, sb, alr, ali, X, Y, C, k, n) :
+    _ctri_core!(Val(_CNR), up, sb, alr, ali, X, Y, C, k, n)
 # One product's triangular tile sweep: C[tri] += α·X·Yᴴ. NR-col panels × mr-row tiles; classify each tile
 # vs the stored (`up`) diagonal — skip (outside) / full (interior) / tri (straddling). Mirrors `_uker_sweep!`'s
 # MR + edge choice + advance. X===Y for rank-k; distinct for each rank-2k product.
 function _ctri_core!(
-        ::Val{NR}, up::Bool, ::Val{SB}, ::Val{A1}, ::Val{AR},
-        alr::T, ali::T, X, Y, C, k::Int, n::Int
-    ) where {NR, SB, A1, AR, T}
+        ::Val{NR}, up::Bool, ::Val{SB}, alr::T, ali::T, X, Y, C, k::Int, n::Int
+    ) where {NR, SB, T}
+    ar = iszero(ali); a1 = ar && isone(alr)
     W = _vwidth(T); mr = _CMR * W
     ldx = stride(X, 2); ldy = stride(Y, 2); ldc = stride(C, 2)
     parX = parent(X); parY = parent(Y); parC = parent(C)
@@ -7330,27 +7326,27 @@ function _ctri_core!(
                 elseif full && mre == mr
                     _uker_cmplx!(
                         Cp, ldc, Xp, ldx, ir, Yp, ldy, jr, k, alr, ali, mre, nre,
-                        Val((_CMR, NR, true, 1, SB, false, A1, AR, true, false)), 0, true
+                        Val((_CMR, NR, true, 1, SB, true)), 0, true, false, a1, ar, false
                     )
                 elseif full && nrv >= _CMR
                     _uker_cmplx!(
                         Cp, ldc, Xp, ldx, ir, Yp, ldy, jr, k, alr, ali, mre, nre,
-                        Val((_CMR, NR, true, 1, SB, false, A1, AR, false, false)), 0, true
+                        Val((_CMR, NR, true, 1, SB, false)), 0, true, false, a1, ar, false
                     )
                 elseif full
                     _uker_cmplx!(
                         Cp, ldc, Xp, ldx, ir, Yp, ldy, jr, k, alr, ali, mre, nre,
-                        Val((1, NR, true, 1, SB, false, A1, AR, false, false)), 0, true
+                        Val((1, NR, true, 1, SB, false)), 0, true, false, a1, ar, false
                     )
                 elseif nrv >= _CMR                                       # diagonal-straddling ⇒ TRI masked store
                     _uker_cmplx!(
                         Cp, ldc, Xp, ldx, ir, Yp, ldy, jr, k, alr, ali, mre, nre,
-                        Val((_CMR, NR, true, 1, SB, false, A1, AR, false, true)), jr - ir, up
+                        Val((_CMR, NR, true, 1, SB, false)), jr - ir, up, false, a1, ar, true
                     )
                 else
                     _uker_cmplx!(
                         Cp, ldc, Xp, ldx, ir, Yp, ldy, jr, k, alr, ali, mre, nre,
-                        Val((1, NR, true, 1, SB, false, A1, AR, false, true)), jr - ir, up
+                        Val((1, NR, true, 1, SB, false)), jr - ir, up, false, a1, ar, true
                     )
                 end
                 ir += nrv >= _CMR ? mr : W

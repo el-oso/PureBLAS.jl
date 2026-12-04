@@ -44,10 +44,10 @@ function kernel_table(P)
     add!("_microkernel_unpacked_mrows!", P._microkernel_unpacked_mrows!, Tuple{Pd, Int, Pd, Int, Int, Pd, Int, Int, Int, Float64, Float64, Int, V(MR), V(NR), V(false), V(false), V(P._vwidth(Float64))})
     add!("_microkernel_unpacked_split!", P._microkernel_unpacked_split!, Tuple{Pd, Int, Pd, Int, Int, Pd, Int, Int, Int, Float64, Float64, Int, V(MR), V(NR), V(2), V(false), V(false), V(false)})
     # complex
-    for (nm, full, tri) in (("full", true, false), ("masked", false, false), ("tri", false, true))
-        add!("_uker_cmplx! $nm", P._uker_cmplx!, Tuple{Pd, Int, Pd, Int, Int, Pd, Int, Int, Int, Float64, Float64, Int, Int, V((P._CMR, NR, false, false, false, false, false, false, full, tri)), Int, Bool})
+    for (nm, full) in (("full", true), ("masked", false))
+        add!("_uker_cmplx! $nm", P._uker_cmplx!, Tuple{Pd, Int, Pd, Int, Int, Pd, Int, Int, Int, Float64, Float64, Int, Int, V((P._CMR, NR, false, false, false, full)), Int, Bool, Bool, Bool, Bool, Bool})
     end
-    add!("_uker_cmplx! MR=1", P._uker_cmplx!, Tuple{Pd, Int, Pd, Int, Int, Pd, Int, Int, Int, Float64, Float64, Int, Int, V((1, NR, false, false, false, false, false, false, false, false)), Int, Bool})
+    add!("_uker_cmplx! MR=1", P._uker_cmplx!, Tuple{Pd, Int, Pd, Int, Int, Pd, Int, Int, Int, Float64, Float64, Int, Int, V((1, NR, false, false, false, false)), Int, Bool, Bool, Bool, Bool, Bool})
     add!("_microkernel_cmplx!", P._microkernel_cmplx!, Tuple{Pd, Int, Pd, Pd, Pd, Pd, Int, Float64, Float64, V(P._CMR), V(NR), V(false), V(false), V(false), V(false), V(false)})
     add!("_microkernel_cmplx_masked!", P._microkernel_cmplx_masked!, Tuple{Pd, Int, Pd, Pd, Pd, Pd, Int, Float64, Float64, Int, Int, V(P._CMR), V(NR), V(false), V(false), V(false), V(false), V(false)})
     add!("_microkernel_cmplx_tri!", P._microkernel_cmplx_tri!, Tuple{Pd, Int, Pd, Pd, Pd, Pd, Int, Float64, Float64, Int, Int, Int, Bool, V(P._CMR), V(NR), V(false), V(false), V(false), V(false), V(false)})
@@ -114,7 +114,7 @@ const KNOWN_WIDE_LOOP_SPILL = Set(
     [
         (4, "_microkernel_unpacked_mrows!"), (4, "_microkernel_unpacked_split!"),
         (8, "_microkernel_unpacked_split!"), (8, "_uker_cmplx! full"), (8, "_uker_cmplx! masked"),
-        (8, "_uker_cmplx! tri"), (8, "_microkernel_cmplx!"), (8, "_microkernel_cmplx_masked!"),
+        (8, "_microkernel_cmplx!"), (8, "_microkernel_cmplx_masked!"),
         (8, "_microkernel_cmplx_tri!"), (8, "_microkernel2_cmplx!"),
     ]
 )
@@ -123,7 +123,7 @@ const KNOWN_WIDE_SPILL = union(
     Set(
         [
             (4, "_microkernel! alpha B0=false"), (4, "_microkernel! alpha B0=true"), (4, "_uker_cmplx! masked"),
-            (4, "_uker_cmplx! tri"), (4, "_uker_cmplx! MR=1"), (4, "_microkernel_tri!"), (4, "_microkernel_u!"),
+            (4, "_uker_cmplx! MR=1"), (4, "_microkernel_tri!"), (4, "_microkernel_u!"),
             (4, "_gemmtrsm_u_slab!"), (8, "_gemmtrsm_u_slab!"),
         ]
     )
