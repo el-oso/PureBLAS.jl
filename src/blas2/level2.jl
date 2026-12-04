@@ -4499,7 +4499,9 @@ end
 # The operands are a raw pointer, a stride and a pointer, not arrays: the unrolled kernel set (8 shapes ×
 # `_TRSV_REG_MAX` sizes) is the largest body in the library, so it is compiled once per element type
 # rather than once per container type. Scalars, because a `PtrMatrix` argument is passed through memory
-# and measured 1-5 ns slower per call at n=4-16. The caller keeps A and x rooted.
+# and measured 1-5 ns slower per call at n=4-16. The caller keeps A and x rooted. Each shape is its own
+# non-inlined body (`_trsv_reg_unit!`): one body holding all eight shapes measured 4-6 ns slower per
+# call at n=4-16 with the same instructions on the taken path.
 @inline function _trsv_reg_n!(up::Bool, tr::Bool, unit::Bool, n::Int, Ap::Ptr{T}, lda::Int, xp::Ptr{T}) where {T}
     return if up
         tr ? _trsv_reg_unit!(Val(true), Val(true), unit, n, Ap, lda, xp) :
@@ -4511,8 +4513,8 @@ end
 end
 
 @inline function _trsv_reg_unit!(::Val{UP}, ::Val{TR}, unit::Bool, n::Int, Ap, lda::Int, xp) where {UP, TR}
-    return unit ? _trsv_reg_val!(Val(UP), Val(TR), Val(true), n, Ap, lda, xp) :
-        _trsv_reg_val!(Val(UP), Val(TR), Val(false), n, Ap, lda, xp)
+    return unit ? (@noinline _trsv_reg_val!(Val(UP), Val(TR), Val(true), n, Ap, lda, xp)) :
+        (@noinline _trsv_reg_val!(Val(UP), Val(TR), Val(false), n, Ap, lda, xp))
 end
 
 # ── FUSED F=8 PANEL SWEEP FOR THE **T** FORMS ────────────────────────────────────────────────────
@@ -5220,7 +5222,7 @@ function _trsv!(up::Bool, tr::Bool, cj::Bool, unit::Bool, n::Integer, A, x, incx
         ni = Int(n)
         if ni <= _TRSV_REG_MAX
             GC.@preserve A x begin
-                @noinline _trsv_reg_n!(up, tr, unit, ni, Ptr{eltype(A)}(pointer(A)), Int(stride(A, 2)), _ptr(x))
+                _trsv_reg_n!(up, tr, unit, ni, Ptr{eltype(A)}(pointer(A)), Int(stride(A, 2)), _ptr(x))
             end
             return x
         end
