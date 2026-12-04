@@ -4477,33 +4477,42 @@ const _SCALAR_FPREGS = Sys.ARCH === :x86_64 ? 16 : 32
 const _TRSV_REG_MAX = @load_preference("trsv_reg_max", _SCALAR_FPREGS)::Int
 
 # Runtime n → `Val(n)` ladder, emitted from `_TRSV_REG_MAX` so the generated set tracks the bound and
-# no size is hand-listed. Falls through to `_trsv_simd!` above the unrolled set.
-@generated function _trsv_reg_val!(::Val{UP}, ::Val{TR}, ::Val{UNIT}, n::Int, A, x) where {UP, TR, UNIT}
-    body = :(_trsv_simd!($UP, $TR, $UNIT, n, A, x))
+# no size is hand-listed. Falls through to `_trsv_simd!` above the unrolled set. The operands arrive as
+# raw pointers and a stride (see `_trsv_reg_n!`) and are wrapped here, inside the inlined kernel.
+@generated function _trsv_reg_val!(::Val{UP}, ::Val{TR}, ::Val{UNIT}, n::Int, Ap::Ptr{T}, lda::Int, xp::Ptr{T}) where {UP, TR, UNIT, T}
+    body = :(_trsv_simd!($UP, $TR, $UNIT, n, PtrMatrix{$T}(Ap, n, n, lda), PtrVector{$T}(xp, n)))
     for N in _TRSV_REG_MAX:-1:1
-        body = Expr(:if, :(n == $N), :(_trsv_reg!(Val($N), Val($UP), Val($TR), Val($UNIT), A, x)), body)
+        body = Expr(
+            :if, :(n == $N),
+            :(_trsv_reg!(Val($N), Val($UP), Val($TR), Val($UNIT), PtrMatrix{$T}(Ap, $N, $N, lda), PtrVector{$T}(xp, $N))), body
+        )
     end
     return quote
         $(Expr(:meta, :inline))
         $body
+        return nothing
     end
 end
 
 # `up`/`tr`/`unit` reach the generated kernel as type parameters, so each is peeled by an explicit
 # branch: `Val(up)` on a runtime `Bool` would be a dynamic dispatch.
-@inline function _trsv_reg_n!(up::Bool, tr::Bool, unit::Bool, n::Int, A, x)
+# The operands are a raw pointer, a stride and a pointer, not arrays: the unrolled kernel set (8 shapes ×
+# `_TRSV_REG_MAX` sizes) is the largest body in the library, so it is compiled once per element type
+# rather than once per container type. Scalars, because a `PtrMatrix` argument is passed through memory
+# and measured 1-5 ns slower per call at n=4-16. The caller keeps A and x rooted.
+@inline function _trsv_reg_n!(up::Bool, tr::Bool, unit::Bool, n::Int, Ap::Ptr{T}, lda::Int, xp::Ptr{T}) where {T}
     return if up
-        tr ? _trsv_reg_unit!(Val(true), Val(true), unit, n, A, x) :
-            _trsv_reg_unit!(Val(true), Val(false), unit, n, A, x)
+        tr ? _trsv_reg_unit!(Val(true), Val(true), unit, n, Ap, lda, xp) :
+            _trsv_reg_unit!(Val(true), Val(false), unit, n, Ap, lda, xp)
     else
-        tr ? _trsv_reg_unit!(Val(false), Val(true), unit, n, A, x) :
-            _trsv_reg_unit!(Val(false), Val(false), unit, n, A, x)
+        tr ? _trsv_reg_unit!(Val(false), Val(true), unit, n, Ap, lda, xp) :
+            _trsv_reg_unit!(Val(false), Val(false), unit, n, Ap, lda, xp)
     end
 end
 
-@inline function _trsv_reg_unit!(::Val{UP}, ::Val{TR}, unit::Bool, n::Int, A, x) where {UP, TR}
-    return unit ? _trsv_reg_val!(Val(UP), Val(TR), Val(true), n, A, x) :
-        _trsv_reg_val!(Val(UP), Val(TR), Val(false), n, A, x)
+@inline function _trsv_reg_unit!(::Val{UP}, ::Val{TR}, unit::Bool, n::Int, Ap, lda::Int, xp) where {UP, TR}
+    return unit ? _trsv_reg_val!(Val(UP), Val(TR), Val(true), n, Ap, lda, xp) :
+        _trsv_reg_val!(Val(UP), Val(TR), Val(false), n, Ap, lda, xp)
 end
 
 # ── FUSED F=8 PANEL SWEEP FOR THE **T** FORMS ────────────────────────────────────────────────────
@@ -5209,7 +5218,12 @@ end
 function _trsv!(up::Bool, tr::Bool, cj::Bool, unit::Bool, n::Integer, A, x, incx::Integer)
     if _l2v_simd_ok(A, x, incx) && eltype(A) <: BlasReal && _strided1(A) && _dense1(x)
         ni = Int(n)
-        ni <= _TRSV_REG_MAX && return @noinline _trsv_reg_n!(up, tr, unit, ni, A, x)
+        if ni <= _TRSV_REG_MAX
+            GC.@preserve A x begin
+                @noinline _trsv_reg_n!(up, tr, unit, ni, Ptr{eltype(A)}(pointer(A)), Int(stride(A, 2)), _ptr(x))
+            end
+            return x
+        end
         # T FORMS: the fused F=8 panel sweep (`_trsv_fused8_t!`) is the transpose of what the N forms
         # have had all along — 8 independent dot accumulators over the already-solved region instead of
         # 8 fused axpys. Per-pass measurement showed the T form running at ~half the N form's bandwidth
