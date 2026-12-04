@@ -251,6 +251,26 @@ end
 # they are dead weight. `--strip-unneeded` keeps the dynamic symbol table, so all 492 `_64_` exports stay
 # and `juliac/ctest.c` runs unchanged against the stripped file. Best-effort: skip silently if `strip` is
 # absent.
+# The largest compiled functions, read from the static symbol table before the strip removes it: the
+# library's size is set by a few functions compiled many times over, and this list names them.
+if isfile(OUT) && Sys.islinux() && !isnothing(Sys.which("nm"))
+    try
+        bytes = Dict{String, Int}(); copies = Dict{String, Int}()
+        for ln in eachline(`nm --print-size --defined-only $OUT`)
+            f = split(ln)
+            length(f) == 4 && f[3] in ("t", "T") || continue
+            name = replace(f[4], r"^(j_|julia_|jfptr_)" => "", r"_\d+$" => "")   # one entry per function
+            bytes[name] = get(bytes, name, 0) + parse(Int, f[2]; base = 16)
+            copies[name] = get(copies, name, 0) + 1
+        end
+        println("PureBLAS: largest functions (KB, compiled copies)")
+        for name in first(sort!(collect(keys(bytes)); by = n -> -bytes[n]), 15)
+            println(lpad(round(Int, bytes[name] / 1024), 8), lpad(copies[name], 6), "  ", name)
+        end
+    catch e
+        @warn "PureBLAS: nm failed" exception = e
+    end
+end
 if isfile(OUT) && Sys.which("strip") !== nothing
     presz = filesize(OUT)
     try
