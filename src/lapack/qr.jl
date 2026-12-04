@@ -701,8 +701,7 @@ const ungqr! = orgqr!
 # ── ormqr / unmqr — apply Q (or Qᴴ) from geqrf reflectors (LAPACK dorm2r/zunm2r, unblocked) ────────────
 # Q's order (nq) is ALWAYS A's row count (mA), for both side='L' and side='R' (matches LinearAlgebra's own
 # ormqr! dimension check: `side=='L' ? m==mA : n==mA`). Reflector i has essential v=A[i:mA,i] (length
-# mA-i+1), applied via `_house_left!` (side='L') / `_larf_right!` (side='R', generic T<:Number — the
-# hessenberg.jl mirror of svd.jl's Float64-only `_house_right!`).
+# mA-i+1), applied via `_house_left!` (side='L') / `_larf_right!` (side='R', hessenberg.jl).
 """
     ormqr!(side, trans, A, tau, C) -> C    (real: trans ∈ {'N','T'})
     unmqr!(side, trans, A, tau, C) -> C    (complex: trans ∈ {'N','C'})

@@ -13,25 +13,6 @@
 # Ports LAPACK's UNBLOCKED kernels (dgelq2/dorgl2/dorml2 + complex duals). Correct for all shapes;
 # ponytail: blocked (compact-WY, gemm trailing update) deferred — add when this path is perf-gated.
 
-# Apply H = I − τ·v·vᴴ (v[1]≡1 implicit, essential in v[2:]) to C from the RIGHT: C := C·H.
-# Generic over T (conj is identity on reals) — covers the Float32 gap svd.jl's _house_right! leaves.
-@inline function _lq_apply_right!(C::AbstractMatrix{T}, v::AbstractVector{T}, τ::T) where {T}
-    iszero(τ) && return C
-    nr, len = size(C)
-    @inbounds for i in 1:nr
-        w = C[i, 1]
-        for j in 2:len
-            w += C[i, j] * v[j]
-        end            # (C·v)_i, v[1]=1
-        w *= τ
-        C[i, 1] -= w
-        for j in 2:len
-            C[i, j] -= w * conj(v[j])
-        end       # C − τ(Cv)vᴴ
-    end
-    return C
-end
-
 # Apply H = I − τ·v·vᴴ (v[1]≡1 implicit) to C from the LEFT: C := H·C = C − τ·v·(vᴴC).
 @inline function _lq_apply_left!(C::AbstractMatrix{T}, v::AbstractVector{T}, τ::T) where {T}
     iszero(τ) && return C
@@ -71,7 +52,7 @@ function gelqf!(A::AbstractMatrix{T}, tau::AbstractVector{T}) where {T}
         tau[i] = τ
         if i < m
             row[1] = one(T)                                  # A[i,i] := 1 (v[1] implicit)
-            _lq_apply_right!(view(A, (i + 1):m, i:n), row, τ)    # H(i) to trailing rows, from the right
+            _larf_right!(view(A, (i + 1):m, i:n), row, τ)        # H(i) to trailing rows, from the right
         end
         row[1] = T(β)                                        # A[i,i] := β  (β is real)
         for t in eachindex(row)
@@ -116,7 +97,7 @@ function orglq!(A::AbstractMatrix{T}, tau::AbstractVector{T}) where {T}
                 end  # ZLACGV
                 if i < mq
                     A[i, i] = one(T)
-                    _lq_apply_right!(view(A, (i + 1):mq, i:n), view(A, i, i:n), τc)
+                    _larf_right!(view(A, (i + 1):mq, i:n), view(A, i, i:n), τc)
                 end
                 for t in (i + 1):n
                     A[i, t] = -tau[i] * A[i, t]
@@ -170,7 +151,7 @@ function ormlq!(
             if left
                 _lq_apply_left!(view(C, i:m, 1:n), seg, taui)
             else
-                _lq_apply_right!(view(C, 1:m, i:n), seg, taui)
+                _larf_right!(view(C, 1:m, i:n), seg, taui)
             end
             A[i, i] = aii
             for t in eachindex(seg)

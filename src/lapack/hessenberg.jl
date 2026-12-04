@@ -4,27 +4,24 @@
 #   orghr  — form the orthogonal/unitary Q from gehrd's reflectors (eigenvector back-transform) [dorghr/zunghr]
 # Correctness-first UNBLOCKED gehrd (dgehd2); the blocked dlahr2+WY path is a perf follow-up (see note on
 # gehrd!). Reuses the module's proven Householder machinery: `_larfg!` (dlarfg reflector generator, real &
-# complex, svd.jl) and `_house_left!` (dlarf 'Left', generic over Real & Complex, svd.jl). Only the generic
-# right-apply is new here (`_larf_right!`) — the existing `_house_right!` is Float64-only. Generic over
-# T<:Number (s/d/c/z + AD), SIMD-free scalar loops (dgehd2 is BLAS-2 per column; the SIMD lever is the
-# blocked follow-up), trim-safe. The Francis QR (hseqr) consumes these — reduction is numerically faithful.
+# complex, svd.jl) and `_house_left!` (dlarf 'Left', generic over Real & Complex, svd.jl). The right-apply,
+# `_larf_right!`, is defined here and used by every right-side reflector apply in the module. Generic over
+# T<:Number (s/d/c/z + AD), trim-safe. The Francis QR (hseqr) consumes these — reduction is numerically faithful.
 
-# Apply H = I − τ·v·vᴴ (v[1]≡1 implicit, essential v[2:] supplied) to C (nr×len) from the RIGHT: C := C·H.
-# Generic mirror of svd.jl's Float64-only `_house_right!`; conj is a no-op for T<:Real (reduces to the real
-# formula) and the zlarf 'Right' conjugation for T<:Complex.
-@inline function _larf_right!(C::AbstractMatrix{T}, v::AbstractVector{T}, τ::T) where {T <: Number}
+# Apply H = I − τ·v·vᴴ (v[1]≡1 implicit, essential v[2:] supplied) to C (nr×len) from the RIGHT: C := C·H,
+# as LAPACK's dlarf/zlarf 'Right' does: w = C·v (gemv), then C −= τ·w·vᴴ (gerc). Both walk C by columns.
+# v is often a row of a matrix (lq, gebd2), so it is copied to unit stride with v[1] = 1 written in.
+# conj is a no-op for T<:Real.
+function _larf_right!(C::AbstractMatrix{T}, v::AbstractVector{T}, τ::T) where {T <: Number}
     iszero(τ) && return C
     nr, len = size(C)
-    @inbounds for i in 1:nr
-        w = C[i, 1]
-        for j in 2:len
-            w += C[i, j] * v[j]
-        end
-        w *= τ
-        C[i, 1] -= w
-        for j in 2:len
-            C[i, j] -= w * conj(v[j])
-        end
+    (nr == 0 || len == 0) && return C
+    @scope arn begin
+        u = borrow!(arn, T, len); w = borrow!(arn, T, nr)
+        u[1] = one(T)
+        copyto!(u, 2, v, 2, len - 1)
+        _gemv!(false, false, nr, len, one(T), C, u, 1, zero(T), w, 1)
+        _ger!(true, nr, len, -τ, w, 1, u, 1, C)
     end
     return C
 end

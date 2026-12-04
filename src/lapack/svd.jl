@@ -141,24 +141,6 @@ end
     return C
 end
 
-# Apply H = I − τ·v·vᵀ (v[1]≡1) to C (size nr×len) from the RIGHT:  C := C·H.
-@inline function _house_right!(C::AbstractMatrix{Float64}, v::AbstractVector{Float64}, τ::Float64)
-    τ == 0.0 && return C
-    nr, len = size(C)
-    @inbounds for i in 1:nr
-        w = C[i, 1]
-        for j in 2:len
-            w = muladd(C[i, j], v[j], w)
-        end
-        w *= τ
-        C[i, 1] -= w
-        for j in 2:len
-            C[i, j] -= w * v[j]
-        end
-    end
-    return C
-end
-
 # --- Stage 1: unblocked bidiagonalization (LAPACK dgebd2), m ≥ n → upper bidiagonal -------------
 # Overwrites A: below-diag holds the left reflectors (Q), above-superdiag the right reflectors (Pᵀ).
 # d[1:n] = diagonal, e[1:n-1] = superdiagonal of B. tauq/taup the reflector coefficients.
@@ -182,7 +164,7 @@ function gebd2!(
             β2, τp = _larfg!(xp)
             e[i] = β2; taup[i] = τp
             if i < m
-                _house_right!(view(A, (i + 1):m, (i + 1):n), xp, τp)
+                _larf_right!(view(A, (i + 1):m, (i + 1):n), xp, τp)
             end
             A[i, i + 1] = β2
         else
@@ -269,20 +251,6 @@ end
     end
     return C
 end
-@inline function _house_right!(C::AbstractMatrix{T}, v::AbstractVector{T}, τ::T) where {T <: Complex}
-    iszero(τ) && return C
-    nr, len = size(C)
-    @inbounds for i in 1:nr
-        w = C[i, 1]; for j in 2:len
-            w += C[i, j] * v[j]
-        end
-        w *= τ; C[i, 1] -= w
-        for j in 2:len
-            C[i, j] -= w * conj(v[j])
-        end
-    end
-    return C
-end
 function gebd2!(
         A::AbstractMatrix{T}, d::AbstractVector{R}, e::AbstractVector{R},
         tauq::AbstractVector{T}, taup::AbstractVector{T}
@@ -301,7 +269,7 @@ function gebd2!(
                 xp[j] = conj(xp[j])
             end
             β2, τp = _larfg!(xp); e[i] = β2; taup[i] = τp
-            i < m && _house_right!(view(A, (i + 1):m, (i + 1):n), xp, τp)
+            i < m && _larf_right!(view(A, (i + 1):m, (i + 1):n), xp, τp)
             for j in eachindex(xp)
                 xp[j] = conj(xp[j])
             end

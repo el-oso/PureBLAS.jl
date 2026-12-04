@@ -9,31 +9,13 @@
 #   • objective   ‖A·x − c‖ = ‖T·y − Zᴴc‖ ⟹  T₁₁·y₁ = (Zᴴc)₁ − T₁₂·y₂   (y₁ = first n−p entries)
 #   • solution    x = Qᴴ·(y₁; y₂)
 # T₁₁ = Ã[1:n−p,1:n−p] (upper-tri), T₁₂ = Ã[1:n−p, n−p+1:n].  Generic over Float32/Float64/
-# ComplexF32/ComplexF64 — self-contained on svd.jl's _larfg! (dlarfg/zlarfg) reflector generator
-# plus its own generic reflector-apply kernels (so it needs neither lq.jl nor gels.jl).
+# ComplexF32/ComplexF64 — built on svd.jl's _larfg! (dlarfg/zlarfg) reflector generator, hessenberg.jl's
+# `_larf_right!` and its own left-apply kernel.
 #
 # ponytail: the orthogonal factor Q of the RQ is accumulated EXPLICITLY (n×n matrix G) rather than
 # left implicit in reflectors — RQ reflector bookkeeping (reversed-column frame, orgrq) is the bug
 # magnet, an explicit G is O(n³) but bulletproof and gglse is a moderate-size, not perf-gated, driver.
 
-# Apply H = I − τ·v·vᴴ (v[1]≡1 implicit, essential in v[2:]) to C from the RIGHT: C := C·H.
-# Generic over T (conj is identity on reals) — covers Float32, unlike svd.jl's Float64-only variant.
-@inline function _ggl_house_right!(C::AbstractMatrix{T}, v::AbstractVector{T}, τ::T) where {T}
-    iszero(τ) && return C
-    nr, len = size(C)
-    @inbounds for i in 1:nr
-        w = C[i, 1]
-        for j in 2:len
-            w += C[i, j] * v[j]
-        end          # (C·v)_i, v[1]=1
-        w *= τ
-        C[i, 1] -= w
-        for j in 2:len
-            C[i, j] -= w * conj(v[j])
-        end     # C − τ·(Cv)·vᴴ
-    end
-    return C
-end
 
 # Solve R·x = b in place (R nn×nn upper-triangular, non-unit), generic scalar back-substitution.
 @inline function _ggl_trsv_upper!(R::AbstractMatrix{T}, b::AbstractVector{T}, nn::Int) where {T}
@@ -97,8 +79,8 @@ function _ggl_gerq2_accumG!(B::AbstractMatrix{T}, G::AbstractMatrix{T}) where {T
         end   # ZLACGV (no-op on reals)
         β, τ = _larfg!(rowrev)                           # essential in rowrev[2:], β returned
         rowrev[1] = one(T)                               # v[1] ≡ 1 implicit
-        i > 1 && _ggl_house_right!(view(B, 1:(i - 1), jj:-1:1), rowrev, τ)  # H(i) → B's leading rows
-        _ggl_house_right!(view(G, 1:n, jj:-1:1), rowrev, τ)            # H(i) → G  (G := G·H(i))
+        i > 1 && _larf_right!(view(B, 1:(i - 1), jj:-1:1), rowrev, τ)  # H(i) → B's leading rows
+        _larf_right!(view(G, 1:n, jj:-1:1), rowrev, τ)            # H(i) → G  (G := G·H(i))
         rowrev[1] = T(β)                                 # restore R's diagonal (β real)
         for t in eachindex(rowrev)
             rowrev[t] = conj(rowrev[t])
