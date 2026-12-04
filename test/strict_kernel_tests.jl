@@ -10,275 +10,275 @@
 # An assertion that cannot run on a box is a visible `@test_skip` carrying its reason.
 
 @testmodule KernelChecks begin
-    using PureBLAS, StrictMode, InteractiveUtils, Test
-    const P = PureBLAS
+using PureBLAS, StrictMode, InteractiveUtils, Test
+const P = PureBLAS
 
-    const W = P._vwidth(Float64)
-    const NVREG = P._NVREG
-    box() = "$(Sys.CPU_NAME) (W=$W, $NVREG vector registers, _MR=$(P._MR), _NR=$(P._NR))"
-    const StrictViolation = StrictMode.StrictViolation
+const W = P._vwidth(Float64)
+const NVREG = P._NVREG
+box() = "$(Sys.CPU_NAME) (W=$W, $NVREG vector registers, _MR=$(P._MR), _NR=$(P._NR))"
+const StrictViolation = StrictMode.StrictViolation
 
-    # (name, f, argtypes): every entry names the FULL argument tuple of the method that holds the body.
-    # Kernel table: (name, f, argtypes). Every entry passes the FULL argtypes (no defaulted trailing Val).
-    function kernel_table(P)
-        Pd = Ptr{Float64}; Ps = Ptr{Float32}
-        MR = P._MR; NR = P._NR
-        V(x) = Val{x}
-        K = Tuple{String, Any, Any}[]
-        add!(n, f, T) = push!(K, (n, f, T))
-        for B0 in (false, true)
-            add!("_microkernel! 8-arg B0=$B0", P._microkernel!, Tuple{Pd, Int, Pd, Pd, Int, V(MR), V(NR), V(B0)})
-            add!("_microkernel! alpha B0=$B0", P._microkernel!, Tuple{Pd, Int, Pd, Pd, Int, Float64, V(MR), V(NR), V(B0)})
-            add!("_microkernel_clip! B0=$B0", P._microkernel_clip!, Tuple{Pd, Int, Pd, Pd, Int, V(MR), V(1), V(NR), V(B0)})
-            add!("_microkernel_clip! alpha B0=$B0", P._microkernel_clip!, Tuple{Pd, Int, Pd, Pd, Int, Float64, V(MR), V(1), V(NR), V(B0)})
-            add!("_microkernel_masked! B0=$B0", P._microkernel_masked!, Tuple{Pd, Int, Pd, Pd, Int, Int, Int, V(MR), V(NR), V(B0)})
-            add!("_microkernel_masked! alpha B0=$B0", P._microkernel_masked!, Tuple{Pd, Int, Pd, Pd, Int, Float64, Int, Int, V(MR), V(NR), V(B0)})
-            add!("_microkernel_db! B0=$B0", P._microkernel_db!, Tuple{Pd, Int, Pd, Pd, Int, Int, V(MR), V(MR), V(NR), V(B0)})
-            add!("_microkernel_db_masked! B0=$B0", P._microkernel_db_masked!, Tuple{Pd, Int, Pd, Pd, Int, Int, Int, Int, V(MR), V(NR), V(B0)})
-            for TB in (false, true)
-                add!("_microkernel_unpacked! TB=$TB B0=$B0", P._microkernel_unpacked!, Tuple{Pd, Int, Pd, Int, Int, Pd, Int, Int, Int, Float64, Float64, V(MR), V(NR), V(TB), V(B0)})
-            end
+# (name, f, argtypes): every entry names the FULL argument tuple of the method that holds the body.
+# Kernel table: (name, f, argtypes). Every entry passes the FULL argtypes (no defaulted trailing Val).
+function kernel_table(P)
+    Pd = Ptr{Float64}; Ps = Ptr{Float32}
+    MR = P._MR; NR = P._NR
+    V(x) = Val{x}
+    K = Tuple{String, Any, Any}[]
+    add!(n, f, T) = push!(K, (n, f, T))
+    for B0 in (false, true)
+        add!("_microkernel! 8-arg B0=$B0", P._microkernel!, Tuple{Pd, Int, Pd, Pd, Int, V(MR), V(NR), V(B0)})
+        add!("_microkernel! alpha B0=$B0", P._microkernel!, Tuple{Pd, Int, Pd, Pd, Int, Float64, V(MR), V(NR), V(B0)})
+        add!("_microkernel_clip! B0=$B0", P._microkernel_clip!, Tuple{Pd, Int, Pd, Pd, Int, V(MR), V(1), V(NR), V(B0)})
+        add!("_microkernel_clip! alpha B0=$B0", P._microkernel_clip!, Tuple{Pd, Int, Pd, Pd, Int, Float64, V(MR), V(1), V(NR), V(B0)})
+        add!("_microkernel_masked! B0=$B0", P._microkernel_masked!, Tuple{Pd, Int, Pd, Pd, Int, Int, Int, V(MR), V(NR), V(B0)})
+        add!("_microkernel_masked! alpha B0=$B0", P._microkernel_masked!, Tuple{Pd, Int, Pd, Pd, Int, Float64, Int, Int, V(MR), V(NR), V(B0)})
+        add!("_microkernel_db! B0=$B0", P._microkernel_db!, Tuple{Pd, Int, Pd, Pd, Int, Int, V(MR), V(MR), V(NR), V(B0)})
+        add!("_microkernel_db_masked! B0=$B0", P._microkernel_db_masked!, Tuple{Pd, Int, Pd, Pd, Int, Int, Int, Int, V(MR), V(NR), V(B0)})
+        for TB in (false, true)
+            add!("_microkernel_unpacked! TB=$TB B0=$B0", P._microkernel_unpacked!, Tuple{Pd, Int, Pd, Int, Int, Pd, Int, Int, Int, Float64, Float64, V(MR), V(NR), V(TB), V(B0)})
         end
-        add!("_microkernel_unpacked! F32 TB=false B0=false", P._microkernel_unpacked!, Tuple{Ps, Int, Ps, Int, Int, Ps, Int, Int, Int, Float32, Float32, V(MR), V(NR), V(false), V(false)})
-        add!("_microkernel! F32 8-arg", P._microkernel!, Tuple{Ps, Int, Ps, Ps, Int, V(MR), V(NR), V(false)})
-        add!("_microkernel_unpacked_mrows!", P._microkernel_unpacked_mrows!, Tuple{Pd, Int, Pd, Int, Int, Pd, Int, Int, Int, Float64, Float64, Int, V(MR), V(NR), V(false), V(false), V(P._vwidth(Float64))})
-        add!("_microkernel_unpacked_split!", P._microkernel_unpacked_split!, Tuple{Pd, Int, Pd, Int, Int, Pd, Int, Int, Int, Float64, Float64, Int, V(MR), V(NR), V(2), V(false), V(false), V(false)})
-        # complex
-        for (nm, full, tri) in (("full", true, false), ("masked", false, false), ("tri", false, true))
-            add!("_uker_cmplx! $nm", P._uker_cmplx!, Tuple{Pd, Int, Pd, Int, Int, Pd, Int, Int, Int, Float64, Float64, Int, Int, V((P._CMR, NR, false, false, false, false, false, false, full, tri)), Int, Bool})
-        end
-        add!("_uker_cmplx! MR=1", P._uker_cmplx!, Tuple{Pd, Int, Pd, Int, Int, Pd, Int, Int, Int, Float64, Float64, Int, Int, V((1, NR, false, false, false, false, false, false, false, false)), Int, Bool})
-        add!("_microkernel_cmplx!", P._microkernel_cmplx!, Tuple{Pd, Int, Pd, Pd, Pd, Pd, Int, Float64, Float64, V(P._CMR), V(NR), V(false), V(false), V(false), V(false), V(false)})
-        add!("_microkernel_cmplx_masked!", P._microkernel_cmplx_masked!, Tuple{Pd, Int, Pd, Pd, Pd, Pd, Int, Float64, Float64, Int, Int, V(P._CMR), V(NR), V(false), V(false), V(false), V(false), V(false)})
-        add!("_microkernel_cmplx_tri!", P._microkernel_cmplx_tri!, Tuple{Pd, Int, Pd, Pd, Pd, Pd, Int, Float64, Float64, Int, Int, Int, Bool, V(P._CMR), V(NR), V(false), V(false), V(false), V(false), V(false)})
-        add!("_microkernel2_cmplx!", P._microkernel2_cmplx!, Tuple{Pd, Int, Pd, Pd, Pd, Pd, Pd, Pd, Pd, Pd, Int, V(P._CMR), V(NR), V(false), V(false), V(false)})
-        # trsm / trmm tiles
-        add!("_microkernel_tri!", P._microkernel_tri!, Tuple{Pd, Int, Pd, Pd, Int, Float64, Int, Int, Int, Bool, V(MR), V(NR), V(false)})
-        add!("_microkernel2!", P._microkernel2!, Tuple{Pd, Int, Pd, Pd, Pd, Pd, Int, Float64, Int, Int, Int, Bool, V(MR), V(NR), V(:full), V(false)})
-        add!("_microkernel_u!", P._microkernel_u!, Tuple{Pd, Int, Pd, Pd, Int, Float64, Int, Int, Int, Bool, V(MR), V(NR), V(:full), V(false)})
-        add!("_trsm_tile_L_f64!", P._trsm_tile_L_f64!, Tuple{Bool, Bool, Pd, Int, Pd, Int, Int, Int})
-        add!("_trsm_tile_R_f64!", P._trsm_tile_R_f64!, Tuple{Bool, Bool, Bool, Pd, Int, Pd, Int, Int, Int})
-        add!("_gemmtrsm_u_slab!", P._gemmtrsm_u_slab!, Tuple{Pd, Int, Pd, Int, Pd, Int, Int, V(P._GT_MR), V(P._GT_NRV)})
-        add!("_zrt_tile!", P._zrt_tile!, Tuple{V(4), V(false), V(false), Pd, Int, Pd, Int, Pd, Int, Int, Int})
-        # L1
-        add!("_axpy_unrolled! U=4", P._axpy_unrolled!, Tuple{V(4), Int, Float64, Pd, Pd, Int})
-        add!("_axpy_phase!", P._axpy_phase!, Tuple{V(4), V(P._vwidth(Float64)), Int, Float64, Pd, Pd})
-        add!("_axpy_simd!", P._axpy_simd!, Tuple{Int, Float64, Pd, Pd, Int, Int})
-        add!("_scal_simd!", P._scal_simd!, Tuple{Int, Float64, Pd, Int})
-        add!("_dot_simd", P._dot_simd, Tuple{Int, Pd, Pd, Type{Float64}})
-        add!("_dot_blocked", P._dot_blocked, Tuple{Int, Pd, Pd, Type{Float64}})
-        add!("_dot_blocked_serial", P._dot_blocked_serial, Tuple{Int, Pd, Pd, Type{Float64}})
-        add!("_asum_simd", P._asum_simd, Tuple{Int, Pd, Type{Float64}})
-        add!("_sumsq_simd (nrm2)", P._sumsq_simd, Tuple{Int, Pd, Type{Float64}})
-        add!("_iamax_tree!", P._iamax_tree!, Tuple{V(4), Int, Pd, Float64})
-        add!("_iamax_thresh!", P._iamax_thresh!, Tuple{V(4), Int, Pd, Float64})
-        add!("_iamax_simd!", P._iamax_simd!, Tuple{Int, Pd})
-        Vc = Vector{ComplexF64}; Pc = Ptr{ComplexF64}
-        add!("_dot_pair_simd cplx", P._dot_pair_simd, Tuple{V(:cplx), Int, Vc, Vc, Type{Float64}, V(false)})
-        add!("_scal_pair_simd! cplx", P._scal_pair_simd!, Tuple{V(:cplx), Int, Float64, Float64, Vc})
-        # L2
-        for B0 in (false, true)
-            add!("_gemv_n_block! B0=$B0", P._gemv_n_block!, Tuple{Pd, Pd, Int, Pd, Int, Float64, Float64, V(4), V(B0)})
-        end
-        add!("_gemv_n_block_masked!", P._gemv_n_block_masked!, Tuple{Pd, Pd, Int, Pd, Int, Float64, Float64, Int, V(2), V(false)})
-        add!("_gemv_n_panel!", P._gemv_n_panel!, Tuple{Pd, Pd, Int, Pd, Int, Int, Int, Float64, V(2)})
-        add!("_gemv_n_panel_full!", P._gemv_n_panel_full!, Tuple{Pd, Pd, Int, Pd, Int, Int, Float64, V(4)})
-        add!("_gemv_n_panel_minner!", P._gemv_n_panel_minner!, Tuple{Pd, Pd, Int, Pd, Int, Int, Float64, V(4), V(2)})
-        for B0 in (false, true)
-            add!("_gemv_t_block! NC=4 B0=$B0", P._gemv_t_block!, Tuple{Pd, NTuple{4, Pd}, Pd, Int, Float64, Float64, V(4), V(B0), V(2), V(0)})
-        end
-        add!("_ger_panel!", P._ger_panel!, Tuple{Pd, Int, Pd, Pd, Int, Int, Float64, Int, V(4), V(2)})
-        add!("_symv_lowerpanel!", P._symv_lowerpanel!, Tuple{Int, Float64, Pd, Int, Pd, Pd, V(2), V(4)})
-        add!("_symv_upperpanel!", P._symv_upperpanel!, Tuple{Int, Float64, Pd, Int, Pd, Pd, V(2), V(4)})
-        add!("_gemv_n_block_cmplx!", P._gemv_n_block_cmplx!, Tuple{Pd, Pd, Int, Pd, Int, Int, Float64, Float64, V(2)})
-        add!("_gemv_n_pair_panel! cplx", P._gemv_n_pair_panel!, Tuple{V(:cplx), Pd, Pd, Int, Pd, Int, Int, Float64, Float64, V(2), V(false)})
-        add!("_gemv_tc_pair_block! cplx", P._gemv_tc_pair_block!, Tuple{V(:cplx), Pc, Pc, Int, Pc, Int, ComplexF64, ComplexF64, Bool, V(2), V(false), V(false)})
-        add!("_ger_pair_panel! cplx", P._ger_pair_panel!, Tuple{V(:cplx), Pc, Int, Pc, Pc, Int, Int, ComplexF64, V(2), V(false), V(2), V(false)})
-        # pack
-        Vd = Vector{Float64}; Md = Matrix{Float64}
-        add!("_pack_A_simd!", P._pack_A_simd!, Tuple{Vd, Md, Int, Int, Int, Int, Float64, Int})
-        add!("_pack_A_simd_T!", P._pack_A_simd_T!, Tuple{Vd, Md, Int, Int, Int, Int, Float64, Int})
-        add!("_pack_B_val!", P._pack_B_val!, Tuple{Vd, Md, Int, Int, Int, Int, Bool, V(NR), Int})
-        add!("_pack_B_dyn!", P._pack_B_dyn!, Tuple{Vd, Md, Int, Int, Int, Int, Bool, Int, Int})
-        add!("_pack_A_tri_simd!", P._pack_A_tri_simd!, Tuple{Vd, Md, Int, Int, Int, Int, Bool, Bool, Float64, Int})
-        add!("_pack_A_cmplx_simd!", P._pack_A_cmplx_simd!, Tuple{Vd, Vd, Matrix{ComplexF64}, Int, Int, Int, Int, Int})
-        add!("_pack_B_cmplx!", P._pack_B_cmplx!, Tuple{Vd, Vd, Matrix{ComplexF64}, Int, Int, Int, Int, Bool, Int})
-        return K
     end
+    add!("_microkernel_unpacked! F32 TB=false B0=false", P._microkernel_unpacked!, Tuple{Ps, Int, Ps, Int, Int, Ps, Int, Int, Int, Float32, Float32, V(MR), V(NR), V(false), V(false)})
+    add!("_microkernel! F32 8-arg", P._microkernel!, Tuple{Ps, Int, Ps, Ps, Int, V(MR), V(NR), V(false)})
+    add!("_microkernel_unpacked_mrows!", P._microkernel_unpacked_mrows!, Tuple{Pd, Int, Pd, Int, Int, Pd, Int, Int, Int, Float64, Float64, Int, V(MR), V(NR), V(false), V(false), V(P._vwidth(Float64))})
+    add!("_microkernel_unpacked_split!", P._microkernel_unpacked_split!, Tuple{Pd, Int, Pd, Int, Int, Pd, Int, Int, Int, Float64, Float64, Int, V(MR), V(NR), V(2), V(false), V(false), V(false)})
+    # complex
+    for (nm, full) in (("full", true), ("masked", false))
+        add!("_uker_cmplx! $nm", P._uker_cmplx!, Tuple{Pd, Int, Pd, Int, Int, Pd, Int, Int, Int, Float64, Float64, Int, Int, V((P._CMR, NR, false, false, false, full)), Int, Bool, Bool, Bool, Bool, Bool})
+    end
+    add!("_uker_cmplx! MR=1", P._uker_cmplx!, Tuple{Pd, Int, Pd, Int, Int, Pd, Int, Int, Int, Float64, Float64, Int, Int, V((1, NR, false, false, false, false)), Int, Bool, Bool, Bool, Bool, Bool})
+    add!("_microkernel_cmplx!", P._microkernel_cmplx!, Tuple{Pd, Int, Pd, Pd, Pd, Pd, Int, Float64, Float64, V(P._CMR), V(NR), V(false), V(false), V(false), V(false), V(false)})
+    add!("_microkernel_cmplx_masked!", P._microkernel_cmplx_masked!, Tuple{Pd, Int, Pd, Pd, Pd, Pd, Int, Float64, Float64, Int, Int, V(P._CMR), V(NR), V(false), V(false), V(false), V(false), V(false)})
+    add!("_microkernel_cmplx_tri!", P._microkernel_cmplx_tri!, Tuple{Pd, Int, Pd, Pd, Pd, Pd, Int, Float64, Float64, Int, Int, Int, Bool, V(P._CMR), V(NR), V(false), V(false), V(false), V(false), V(false)})
+    add!("_microkernel2_cmplx!", P._microkernel2_cmplx!, Tuple{Pd, Int, Pd, Pd, Pd, Pd, Pd, Pd, Pd, Pd, Int, V(P._CMR), V(NR), V(false), V(false), V(false)})
+    # trsm / trmm tiles
+    add!("_microkernel_tri!", P._microkernel_tri!, Tuple{Pd, Int, Pd, Pd, Int, Float64, Int, Int, Int, Bool, V(MR), V(NR), V(false)})
+    add!("_microkernel2!", P._microkernel2!, Tuple{Pd, Int, Pd, Pd, Pd, Pd, Int, Float64, Int, Int, Int, Bool, V(MR), V(NR), V(:full), V(false)})
+    add!("_microkernel_u!", P._microkernel_u!, Tuple{Pd, Int, Pd, Pd, Int, Float64, Int, Int, Int, Bool, V(MR), V(NR), V(:full), V(false)})
+    add!("_trsm_tile_L_f64!", P._trsm_tile_L_f64!, Tuple{Bool, Bool, Pd, Int, Pd, Int, Int, Int})
+    add!("_trsm_tile_R_f64!", P._trsm_tile_R_f64!, Tuple{Bool, Bool, Bool, Pd, Int, Pd, Int, Int, Int})
+    add!("_gemmtrsm_u_slab!", P._gemmtrsm_u_slab!, Tuple{Pd, Int, Pd, Int, Pd, Int, Int, V(P._GT_MR), V(P._GT_NRV)})
+    add!("_zrt_tile!", P._zrt_tile!, Tuple{V(4), V(false), V(false), Pd, Int, Pd, Int, Pd, Int, Int, Int})
+    # L1
+    add!("_axpy_unrolled! U=4", P._axpy_unrolled!, Tuple{V(4), Int, Float64, Pd, Pd, Int})
+    add!("_axpy_phase!", P._axpy_phase!, Tuple{V(4), V(P._vwidth(Float64)), Int, Float64, Pd, Pd})
+    add!("_axpy_simd!", P._axpy_simd!, Tuple{Int, Float64, Pd, Pd, Int, Int})
+    add!("_scal_simd!", P._scal_simd!, Tuple{Int, Float64, Pd, Int})
+    add!("_dot_simd", P._dot_simd, Tuple{Int, Pd, Pd, Type{Float64}})
+    add!("_dot_blocked", P._dot_blocked, Tuple{Int, Pd, Pd, Type{Float64}})
+    add!("_dot_blocked_serial", P._dot_blocked_serial, Tuple{Int, Pd, Pd, Type{Float64}})
+    add!("_asum_simd", P._asum_simd, Tuple{Int, Pd, Type{Float64}})
+    add!("_sumsq_simd (nrm2)", P._sumsq_simd, Tuple{Int, Pd, Type{Float64}})
+    add!("_iamax_tree!", P._iamax_tree!, Tuple{V(4), Int, Pd, Float64})
+    add!("_iamax_thresh!", P._iamax_thresh!, Tuple{V(4), Int, Pd, Float64})
+    add!("_iamax_simd!", P._iamax_simd!, Tuple{Int, Pd})
+    Vc = Vector{ComplexF64}; Pc = Ptr{ComplexF64}
+    add!("_dot_pair_simd cplx", P._dot_pair_simd, Tuple{V(:cplx), Int, Vc, Vc, Type{Float64}, V(false)})
+    add!("_scal_pair_simd! cplx", P._scal_pair_simd!, Tuple{V(:cplx), Int, Float64, Float64, Vc})
+    # L2
+    for B0 in (false, true)
+        add!("_gemv_n_block! B0=$B0", P._gemv_n_block!, Tuple{Pd, Pd, Int, Pd, Int, Float64, Float64, V(4), V(B0)})
+    end
+    add!("_gemv_n_block_masked!", P._gemv_n_block_masked!, Tuple{Pd, Pd, Int, Pd, Int, Float64, Float64, Int, V(2), V(false)})
+    add!("_gemv_n_panel!", P._gemv_n_panel!, Tuple{Pd, Pd, Int, Pd, Int, Int, Int, Float64, V(2)})
+    add!("_gemv_n_panel_full!", P._gemv_n_panel_full!, Tuple{Pd, Pd, Int, Pd, Int, Int, Float64, V(4)})
+    add!("_gemv_n_panel_minner!", P._gemv_n_panel_minner!, Tuple{Pd, Pd, Int, Pd, Int, Int, Float64, V(4), V(2)})
+    for B0 in (false, true)
+        add!("_gemv_t_block! NC=4 B0=$B0", P._gemv_t_block!, Tuple{Pd, NTuple{4, Pd}, Pd, Int, Float64, Float64, V(4), V(B0), V(2), V(0)})
+    end
+    add!("_ger_panel!", P._ger_panel!, Tuple{Pd, Int, Pd, Pd, Int, Int, Float64, Int, V(4), V(2)})
+    add!("_symv_lowerpanel!", P._symv_lowerpanel!, Tuple{Int, Float64, Pd, Int, Pd, Pd, V(2), V(4)})
+    add!("_symv_upperpanel!", P._symv_upperpanel!, Tuple{Int, Float64, Pd, Int, Pd, Pd, V(2), V(4)})
+    add!("_gemv_n_block_cmplx!", P._gemv_n_block_cmplx!, Tuple{Pd, Pd, Int, Pd, Int, Int, Float64, Float64, V(2)})
+    add!("_gemv_n_pair_panel! cplx", P._gemv_n_pair_panel!, Tuple{V(:cplx), Pd, Pd, Int, Pd, Int, Int, Float64, Float64, V(2), V(false)})
+    add!("_gemv_tc_pair_block! cplx", P._gemv_tc_pair_block!, Tuple{V(:cplx), Pc, Pc, Int, Pc, Int, ComplexF64, ComplexF64, Bool, V(2), V(false), V(false)})
+    add!("_ger_pair_panel! cplx", P._ger_pair_panel!, Tuple{V(:cplx), Pc, Int, Pc, Pc, Int, Int, ComplexF64, V(2), V(false), V(2), V(false)})
+    # pack
+    Vd = Vector{Float64}; Md = Matrix{Float64}
+    add!("_pack_A_simd!", P._pack_A_simd!, Tuple{Vd, Md, Int, Int, Int, Int, Float64, Int})
+    add!("_pack_A_simd_T!", P._pack_A_simd_T!, Tuple{Vd, Md, Int, Int, Int, Int, Float64, Int})
+    add!("_pack_B_val!", P._pack_B_val!, Tuple{Vd, Md, Int, Int, Int, Int, Bool, V(NR), Int})
+    add!("_pack_B_dyn!", P._pack_B_dyn!, Tuple{Vd, Md, Int, Int, Int, Int, Bool, Int, Int})
+    add!("_pack_A_tri_simd!", P._pack_A_tri_simd!, Tuple{Vd, Md, Int, Int, Int, Int, Bool, Bool, Float64, Int})
+    add!("_pack_A_cmplx_simd!", P._pack_A_cmplx_simd!, Tuple{Vd, Vd, Matrix{ComplexF64}, Int, Int, Int, Int, Int})
+    add!("_pack_B_cmplx!", P._pack_B_cmplx!, Tuple{Vd, Vd, Matrix{ComplexF64}, Int, Int, Int, Int, Bool, Int})
+    return K
+end
 
-    const KERNELS = kernel_table(P)
+const KERNELS = kernel_table(P)
 
-    # Kernels that spill a full vector register (32-byte ymm, 64-byte zmm) in a loop or anywhere, per vector
-    # width. Measured on Zen3 (W=4, 16 ymm), Zen4 and Zen5 (W=8, 32 zmm; the two agree).
-    const KNOWN_WIDE_LOOP_SPILL = Set(
+# Kernels that spill a full vector register (32-byte ymm, 64-byte zmm) in a loop or anywhere, per vector
+# width. Measured on Zen3 (W=4, 16 ymm), Zen4 and Zen5 (W=8, 32 zmm; the two agree).
+const KNOWN_WIDE_LOOP_SPILL = Set(
+    [
+        (4, "_microkernel_unpacked_mrows!"), (4, "_microkernel_unpacked_split!"),
+        (8, "_microkernel_unpacked_split!"), (8, "_uker_cmplx! full"), (8, "_uker_cmplx! masked"),
+        (8, "_microkernel_cmplx!"), (8, "_microkernel_cmplx_masked!"),
+        (8, "_microkernel_cmplx_tri!"), (8, "_microkernel2_cmplx!"),
+    ]
+)
+const KNOWN_WIDE_SPILL = union(
+    KNOWN_WIDE_LOOP_SPILL,
+    Set(
         [
-            (4, "_microkernel_unpacked_mrows!"), (4, "_microkernel_unpacked_split!"),
-            (8, "_microkernel_unpacked_split!"), (8, "_uker_cmplx! full"), (8, "_uker_cmplx! masked"),
-            (8, "_uker_cmplx! tri"), (8, "_microkernel_cmplx!"), (8, "_microkernel_cmplx_masked!"),
-            (8, "_microkernel_cmplx_tri!"), (8, "_microkernel2_cmplx!"),
+            (4, "_microkernel! alpha B0=false"), (4, "_microkernel! alpha B0=true"), (4, "_uker_cmplx! masked"),
+            (4, "_uker_cmplx! MR=1"), (4, "_microkernel_tri!"), (4, "_microkernel_u!"),
+            (4, "_gemmtrsm_u_slab!"), (8, "_gemmtrsm_u_slab!"),
         ]
     )
-    const KNOWN_WIDE_SPILL = union(
-        KNOWN_WIDE_LOOP_SPILL,
-        Set(
-            [
-                (4, "_microkernel! alpha B0=false"), (4, "_microkernel! alpha B0=true"), (4, "_uker_cmplx! masked"),
-                (4, "_uker_cmplx! tri"), (4, "_uker_cmplx! MR=1"), (4, "_microkernel_tri!"), (4, "_microkernel_u!"),
-                (4, "_gemmtrsm_u_slab!"), (8, "_gemmtrsm_u_slab!"),
-            ]
-        )
+)
+
+native_lines(f, T) = split(sprint(io -> code_native(io, f, T; debuginfo = :none)), '\n')
+
+# Spans (first line, last line) of every loop, found as a label targeted by a later backward jump.
+function loopspans(ls)
+    lab = Dict{String, Int}()
+    for (i, l) in enumerate(ls)
+        m = match(r"^\s*([A-Za-z_.$][A-Za-z0-9_.$]*):", l)
+        m === nothing || (lab[m[1]] = i)
+    end
+    sp = Tuple{Int, Int}[]
+    for (i, l) in enumerate(ls)
+        m = match(r"^\s*j[a-z]*\s+([A-Za-z_.$][A-Za-z0-9_.$]*)\b", l)
+        m === nothing && continue
+        j = get(lab, m[1], 0)
+        0 < j <= i && push!(sp, (j, i))
+    end
+    return sp
+end
+
+const SPILL_RE = r"#.*\b(?:Spill|Reload)\b"
+const VREG_RE = r"\b(?:xmm|ymm|zmm)\d+\b"
+# Size of the spilled value in bytes, from LLVM's "N-byte Spill/Reload" comment: 32 = ymm, 64 = zmm.
+spill_bytes(l) = (m = match(r"# (\d+)-byte", l); m === nothing ? 0 : parse(Int, m[1]))
+
+# Native-code facts for one kernel. `wide` counts spill/reload lines of a full ymm/zmm value (32 or 64 bytes);
+# `spills` is `spill_report(f, T).vec_spills` (it also counts xmm lines, which carry spilled scalars).
+function analyze(f, T)
+    ls = native_lines(f, T)
+    sidx = [i for (i, l) in enumerate(ls) if occursin(SPILL_RE, l) && occursin(VREG_RE, l)]
+    widx = [i for i in sidx if spill_bytes(ls[i]) >= 32]
+    sp = loopspans(ls)
+    kr = StrictMode.kernel_report(f, T)
+    rr = StrictMode.register_report(f, T)
+    return (;
+        lines = length(ls),
+        vfma = count(l -> occursin(r"vfn?m(?:add|sub)\d+p[sd]", l), ls),
+        stub = any(l -> occursin("throw_methoderror", l), ls),
+        calls = count(l -> occursin(r"\bcall\b", l), ls),
+        spills = StrictMode.spill_report(f, T).vec_spills,
+        counted = length(sidx),
+        wide = length(widx),
+        wide_in_loop = count(i -> any(((a, b),) -> a <= i <= b, sp), widx),
+        vectorized = kr.vectorized, fp_ops = kr.fp_ops, mem_ops = kr.mem_ops, intensity = kr.intensity,
+        scalar = StrictMode.scalar_fp_loops(f, T),
+        zmm_used = rr.vec_regs_used, zmm_spills = rr.vec_spills,
     )
+end
 
-    native_lines(f, T) = split(sprint(io -> code_native(io, f, T; debuginfo = :none)), '\n')
+const CACHE = Dict{String, Any}()
+info(name) = get!(CACHE, name) do
+    i = findfirst(k -> k[1] == name, KERNELS)
+    i === nothing && error("no kernel named $name")
+    analyze(KERNELS[i][2], Tuple(KERNELS[i][3].parameters))
+end
+forwarder_info(f, T) = analyze(f, T)
 
-    # Spans (first line, last line) of every loop, found as a label targeted by a later backward jump.
-    function loopspans(ls)
-        lab = Dict{String, Int}()
-        for (i, l) in enumerate(ls)
-            m = match(r"^\s*([A-Za-z_.$][A-Za-z0-9_.$]*):", l)
-            m === nothing || (lab[m[1]] = i)
+# Kernels with no FMA by construction: scale, abs-sum, max-search and data movement.
+const FMA_FREE = Set(
+    [
+        "_scal_simd!", "_asum_simd", "_iamax_tree!", "_iamax_thresh!", "_iamax_simd!",
+        "_pack_A_simd!", "_pack_A_simd_T!", "_pack_B_val!", "_pack_B_dyn!", "_pack_A_tri_simd!",
+        "_pack_A_cmplx_simd!", "_pack_B_cmplx!",
+    ]
+)
+
+# --- positive controls ----------------------------------------------------------------------------
+# N vector accumulators that all stay live across the loop: more than the register file holds, so the
+# allocator must spill them inside the loop. The body is also spliced into a concrete method by the
+# `@strict_policy :no_spill` control in test/strictmode_tests.jl.
+function toy_spill_body(N)
+    V = P.Vec{W, Float64}
+    accs = [Symbol(:a, i) for i in 1:N]
+    init = [:($(a) = zero($V)) for a in accs]
+    upd = [:($(accs[i]) = muladd($(P.vload)($V, p + (k + $(i - 1)) * $(8W)), $(accs[i]), $(accs[i]) + $(P.vload)($V, p + (k + $(N + i - 1)) * $(8W)))) for i in 1:N]
+    st = [:($(P.vstore)($(accs[i]), p + $((i - 1) * 8W))) for i in 1:N]
+    return quote
+        $(init...)
+        k = 0
+        while k < n
+            $(upd...)
+            k += 1
         end
-        sp = Tuple{Int, Int}[]
-        for (i, l) in enumerate(ls)
-            m = match(r"^\s*j[a-z]*\s+([A-Za-z_.$][A-Za-z0-9_.$]*)\b", l)
-            m === nothing && continue
-            j = get(lab, m[1], 0)
-            0 < j <= i && push!(sp, (j, i))
-        end
-        return sp
-    end
-
-    const SPILL_RE = r"#.*\b(?:Spill|Reload)\b"
-    const VREG_RE = r"\b(?:xmm|ymm|zmm)\d+\b"
-    # Size of the spilled value in bytes, from LLVM's "N-byte Spill/Reload" comment: 32 = ymm, 64 = zmm.
-    spill_bytes(l) = (m = match(r"# (\d+)-byte", l); m === nothing ? 0 : parse(Int, m[1]))
-
-    # Native-code facts for one kernel. `wide` counts spill/reload lines of a full ymm/zmm value (32 or 64 bytes);
-    # `spills` is `spill_report(f, T).vec_spills` (it also counts xmm lines, which carry spilled scalars).
-    function analyze(f, T)
-        ls = native_lines(f, T)
-        sidx = [i for (i, l) in enumerate(ls) if occursin(SPILL_RE, l) && occursin(VREG_RE, l)]
-        widx = [i for i in sidx if spill_bytes(ls[i]) >= 32]
-        sp = loopspans(ls)
-        kr = StrictMode.kernel_report(f, T)
-        rr = StrictMode.register_report(f, T)
-        return (;
-            lines = length(ls),
-            vfma = count(l -> occursin(r"vfn?m(?:add|sub)\d+p[sd]", l), ls),
-            stub = any(l -> occursin("throw_methoderror", l), ls),
-            calls = count(l -> occursin(r"\bcall\b", l), ls),
-            spills = StrictMode.spill_report(f, T).vec_spills,
-            counted = length(sidx),
-            wide = length(widx),
-            wide_in_loop = count(i -> any(((a, b),) -> a <= i <= b, sp), widx),
-            vectorized = kr.vectorized, fp_ops = kr.fp_ops, mem_ops = kr.mem_ops, intensity = kr.intensity,
-            scalar = StrictMode.scalar_fp_loops(f, T),
-            zmm_used = rr.vec_regs_used, zmm_spills = rr.vec_spills,
-        )
-    end
-
-    const CACHE = Dict{String, Any}()
-    info(name) = get!(CACHE, name) do
-        i = findfirst(k -> k[1] == name, KERNELS)
-        i === nothing && error("no kernel named $name")
-        analyze(KERNELS[i][2], Tuple(KERNELS[i][3].parameters))
-    end
-    forwarder_info(f, T) = analyze(f, T)
-
-    # Kernels with no FMA by construction: scale, abs-sum, max-search and data movement.
-    const FMA_FREE = Set(
-        [
-            "_scal_simd!", "_asum_simd", "_iamax_tree!", "_iamax_thresh!", "_iamax_simd!",
-            "_pack_A_simd!", "_pack_A_simd_T!", "_pack_B_val!", "_pack_B_dyn!", "_pack_A_tri_simd!",
-            "_pack_A_cmplx_simd!", "_pack_B_cmplx!",
-        ]
-    )
-
-    # --- positive controls ----------------------------------------------------------------------------
-    # N vector accumulators that all stay live across the loop: more than the register file holds, so the
-    # allocator must spill them inside the loop. The body is also spliced into a concrete method by the
-    # `@strict_policy :no_spill` control in test/strictmode_tests.jl.
-    function toy_spill_body(N)
-        V = P.Vec{W, Float64}
-        accs = [Symbol(:a, i) for i in 1:N]
-        init = [:($(a) = zero($V)) for a in accs]
-        upd = [:($(accs[i]) = muladd($(P.vload)($V, p + (k + $(i - 1)) * $(8W)), $(accs[i]), $(accs[i]) + $(P.vload)($V, p + (k + $(N + i - 1)) * $(8W)))) for i in 1:N]
-        st = [:($(P.vstore)($(accs[i]), p + $((i - 1) * 8W))) for i in 1:N]
-        return quote
-            $(init...)
-            k = 0
-            while k < n
-                $(upd...)
-                k += 1
-            end
-            $(st...)
-            return nothing
-        end
-    end
-    # Defined after its generator: a `@generated` body runs in the world where the method was defined.
-    @generated toy_spill!(p::Ptr{Float64}, n::Int, ::Val{N}) where {N} = toy_spill_body(N)
-
-    # A loop-carried recurrence: no vector form exists, so this is a scalar FP loop and nothing vectorizes.
-    function toy_recurrence!(p::Ptr{Float64}, n::Int, a::Float64)
-        for i in 1:(n - 1)
-            unsafe_store!(p, muladd(a, unsafe_load(p, i), unsafe_load(p, i + 1)), i + 1)
-        end
+        $(st...)
         return nothing
     end
+end
+# Defined after its generator: a `@generated` body runs in the world where the method was defined.
+@generated toy_spill!(p::Ptr{Float64}, n::Int, ::Val{N}) where {N} = toy_spill_body(N)
 
-    # A pointer chase: each load's address is the previous load's value, so no vector form exists on any
-    # ISA. The `:vectorized` control.
-    function toy_chase(p::Ptr{Float64}, q::Ptr{Int}, n::Int)
-        s = 0.0
-        j = 1
-        for _ in 1:n
-            s += unsafe_load(p, j)
-            j = unsafe_load(q, j)
-        end
-        return s
+# A loop-carried recurrence: no vector form exists, so this is a scalar FP loop and nothing vectorizes.
+function toy_recurrence!(p::Ptr{Float64}, n::Int, a::Float64)
+    for i in 1:(n - 1)
+        unsafe_store!(p, muladd(a, unsafe_load(p, i), unsafe_load(p, i + 1)), i + 1)
     end
+    return nothing
+end
 
-    # A strict-order reduction: no reassociation is allowed, so its adds stay scalar. The scalar-loop
-    # control. Not a `:vectorized` control: on aarch64 its loads compile to 128-bit vector loads.
-    function toy_strict_sum(p::Ptr{Float64}, n::Int)
-        s = 0.0
-        for i in 1:n
-            s += unsafe_load(p, i)
-        end
-        return s
+# A pointer chase: each load's address is the previous load's value, so no vector form exists on any
+# ISA. The `:vectorized` control.
+function toy_chase(p::Ptr{Float64}, q::Ptr{Int}, n::Int)
+    s = 0.0
+    j = 1
+    for _ in 1:n
+        s += unsafe_load(p, j)
+        j = unsafe_load(q, j)
     end
+    return s
+end
 
-    # A correct SIMD dot product with the usual scalar remainder after the vector loops.
-    function toy_dot_tail(n::Int, x::Ptr{Float64}, y::Ptr{Float64})
-        V = P.Vec{W, Float64}
-        acc = zero(V)
-        i = 0
-        while i + W <= n
-            acc = muladd(P.vload(V, x + 8i), P.vload(V, y + 8i), acc)
-            i += W
-        end
-        s = sum(acc)
-        while i < n
-            s += unsafe_load(x, i + 1) * unsafe_load(y, i + 1)
-            i += 1
-        end
-        return s
+# A strict-order reduction: no reassociation is allowed, so its adds stay scalar. The scalar-loop
+# control. Not a `:vectorized` control: on aarch64 its loads compile to 128-bit vector loads.
+function toy_strict_sum(p::Ptr{Float64}, n::Int)
+    s = 0.0
+    for i in 1:n
+        s += unsafe_load(p, i)
     end
+    return s
+end
 
-    # A serial dependency chain of vector FMAs: its throughput is bound by FMA latency, not by registers.
-    function toy_chain!(p::Ptr{Float64}, n::Int)
-        V = P.Vec{W, Float64}
-        acc = P.vload(V, p)
-        b = P.vload(V, p + 8W)
-        for _ in 1:n
-            acc = muladd(acc, b, acc)
-        end
-        P.vstore(acc, p)
-        return nothing
+# A correct SIMD dot product with the usual scalar remainder after the vector loops.
+function toy_dot_tail(n::Int, x::Ptr{Float64}, y::Ptr{Float64})
+    V = P.Vec{W, Float64}
+    acc = zero(V)
+    i = 0
+    while i + W <= n
+        acc = muladd(P.vload(V, x + 8i), P.vload(V, y + 8i), acc)
+        i += W
     end
+    s = sum(acc)
+    while i < n
+        s += unsafe_load(x, i + 1) * unsafe_load(y, i + 1)
+        i += 1
+    end
+    return s
+end
 
-    # A defaulted-argument forwarder whose body is an out-of-line call: its own code is a call and a return.
-    toy_fwd!(p::Ptr{Float64}, n::Int, ::Val{B} = Val(false)) where {B} = (@noinline toy_chain!(p, n); nothing)
+# A serial dependency chain of vector FMAs: its throughput is bound by FMA latency, not by registers.
+function toy_chain!(p::Ptr{Float64}, n::Int)
+    V = P.Vec{W, Float64}
+    acc = P.vload(V, p)
+    b = P.vload(V, p + 8W)
+    for _ in 1:n
+        acc = muladd(acc, b, acc)
+    end
+    P.vstore(acc, p)
+    return nothing
+end
+
+# A defaulted-argument forwarder whose body is an out-of-line call: its own code is a call and a return.
+toy_fwd!(p::Ptr{Float64}, n::Int, ::Val{B} = Val(false)) where {B} = (@noinline toy_chain!(p, n); nothing)
 end
 
 @testitem "kernel: inspected bodies are real" tags = [:checks] setup = [KernelChecks] begin
