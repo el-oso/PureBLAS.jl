@@ -370,13 +370,8 @@ function _tgevc_right!(
             # Copy eigenvector to VR (back-transform if ilback)
             ieig -= nw
             if ilback
-                for jw in 0:(nw - 1)
-                    for jr in 1:n
-                        W[jr, 5 + jw] = W[1, 3 + jw] * VR[jr, 1]
-                    end
-                    for jc in 2:je, jr in 1:n
-                        W[jr, 5 + jw] += W[jc, 3 + jw] * VR[jr, jc]
-                    end
+                for jw in 0:(nw - 1)        # W[:, 5+jw] := VR[:, 1:je]·W[1:je, 3+jw]  (dgemv, as dtgevc)
+                    _gemv!(false, false, n, je, ONE, view(VR, :, 1:je), view(W, :, 3 + jw), 1, ZERO, view(W, :, 5 + jw), 1)
                 end
                 for jw in 0:(nw - 1), jr in 1:n
                     VR[jr, ieig + jw] = W[jr, 5 + jw]
@@ -510,14 +505,8 @@ function _tgevc_right!(
                     end
                 end
             end
-            if ilback
-                for jr in 1:n
-                    acc = CZERO
-                    for jc in 1:je
-                        acc += VR[jr, jc] * work[jc]
-                    end
-                    work[n + jr] = acc
-                end
+            if ilback                       # work[n+1:2n] := VR[:, 1:je]·work[1:je]  (zgemv, as ztgevc)
+                _gemv!(false, false, n, je, CONE, view(VR, :, 1:je), work, 1, CZERO, view(work, (n + 1):(2n)), 1)
                 isrc = n; iend = n
             else
                 isrc = 0; iend = je

@@ -1815,6 +1815,13 @@ function run_benchmarks()
             c -> (LinearAlgebra.LAPACK.geev!(TN, TN, c); c[1, 1]),
             c -> (PureBLAS.geev!(TN, TN, c); c[1, 1]); sizes = _cap(LPSZ, 1024)
         )
+        # Right eigenvectors ('N','V'): the path `eigen(A)` takes. It adds the eigenvector back-transform
+        # (trevc), about n³/2 more multiply-adds, to the values-only row above.
+        addh(
+            "geevV", s -> randn(Float64, s, s),
+            c -> (LinearAlgebra.LAPACK.geev!(TN, Char(86), c); c[1, 1]),
+            c -> (PureBLAS.geev!(TN, Char(86), c); c[1, 1]); sizes = _cap(LPSZ, 1024)
+        )
         # Banded LU: kd scales with n (a fixed narrow band makes this O(n) and hides the kernel).
         _gbd(s) = (
             kl = max(1, s ÷ 8); ku = kl; AB = zeros(Float64, 2kl + ku + 1, s);

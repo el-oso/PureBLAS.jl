@@ -252,15 +252,6 @@ end
     return sfmin
 end
 
-# index of max abs of x[1:m]
-@inline function _iamax(x::AbstractVector{R}, m::Int) where {R <: Real}
-    ii = 1; best = abs(x[1])
-    @inbounds for k in 2:m
-        a = abs(x[k])
-        a > best && (best = a; ii = k)
-    end
-    return ii
-end
 
 # ── DTREVC right eigenvectors (Reference-LAPACK verbatim), REAL quasi-triangular T ────────────────────
 function _dtrevc_right!(over::Bool, T::AbstractMatrix{R}, VR::AbstractMatrix{R}) where {R <: Real}
@@ -372,7 +363,7 @@ function _dtrevc_right!(over::Bool, T::AbstractMatrix{R}, VR::AbstractMatrix{R})
                         for k in 1:ki
                             VR[k, is] = xr[k]
                         end
-                        ii = _iamax(view(VR, :, is), ki)
+                        ii = _iamax(ki, view(VR, :, is), 1)
                         remax = ONE / abs(VR[ii, is])
                         for k in 1:ki
                             VR[k, is] *= remax
@@ -381,16 +372,9 @@ function _dtrevc_right!(over::Bool, T::AbstractMatrix{R}, VR::AbstractMatrix{R})
                             VR[k, is] = ZERO
                         end
                     else
-                        if ki > 1
-                            for row in 1:n
-                                acc = xr[ki] * VR[row, ki]
-                                for k in 1:(ki - 1)
-                                    acc += VR[row, k] * xr[k]
-                                end
-                                VR[row, ki] = acc
-                            end
-                        end
-                        ii = _iamax(view(VR, :, ki), n)
+                        # VR[:, ki] := VR[:, 1:ki-1]·x[1:ki-1] + x[ki]·VR[:, ki]  (dgemv, as dtrevc)
+                        ki > 1 && _gemv!(false, false, n, ki - 1, ONE, view(VR, :, 1:(ki - 1)), xr, 1, xr[ki], view(VR, :, ki), 1)
+                        ii = _iamax(n, view(VR, :, ki), 1)
                         remax = ONE / abs(VR[ii, ki])
                         for k in 1:n
                             VR[k, ki] *= remax
@@ -490,15 +474,9 @@ function _dtrevc_right!(over::Bool, T::AbstractMatrix{R}, VR::AbstractMatrix{R})
                         end
                     else
                         if ki > 2
-                            for row in 1:n
-                                accr = xr[ki - 1] * VR[row, ki - 1]
-                                acci = xi[ki] * VR[row, ki]
-                                for k in 1:(ki - 2)
-                                    accr += VR[row, k] * xr[k]
-                                    acci += VR[row, k] * xi[k]
-                                end
-                                VR[row, ki - 1] = accr; VR[row, ki] = acci
-                            end
+                            V = view(VR, :, 1:(ki - 2))
+                            _gemv!(false, false, n, ki - 2, ONE, V, xr, 1, xr[ki - 1], view(VR, :, ki - 1), 1)
+                            _gemv!(false, false, n, ki - 2, ONE, V, xi, 1, xi[ki], view(VR, :, ki), 1)
                         else
                             for row in 1:n
                                 VR[row, ki - 1] *= xr[ki - 1]
@@ -621,15 +599,8 @@ function _ztrevc_right!(over::Bool, T::AbstractMatrix{C}, VR::AbstractMatrix{C})
                 end
                 is -= 1
             else
-                if ki > 1
-                    for row in 1:n
-                        acc = x[ki] * VR[row, ki]
-                        for k in 1:(ki - 1)
-                            acc += VR[row, k] * x[k]
-                        end
-                        VR[row, ki] = acc
-                    end
-                end
+                # VR[:, ki] := VR[:, 1:ki-1]·x[1:ki-1] + x[ki]·VR[:, ki]  (zgemv, as ztrevc)
+                ki > 1 && _gemv!(false, false, n, ki - 1, one(C), view(VR, :, 1:(ki - 1)), x, 1, x[ki], view(VR, :, ki), 1)
                 ii = 1; best = cabs1(VR[1, ki])
                 for k in 2:n
                     c = cabs1(VR[k, ki]); c > best && (best = c; ii = k)
