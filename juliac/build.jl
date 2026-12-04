@@ -247,15 +247,15 @@ end
     end
     _had_localprefs || rm(LOCALPREFS; force = true)
 end
-# Strip DWARF debug info: juliac emits it (`-g1` default) and it dominates the file — ~110 MB of ~154 MB
-# is `.debug_*` sections, dead weight in a distributed drop-in. `--strip-debug` keeps the full symbol
-# table AND all 492 dynamic `_64_` exports (verified present after strip), so the library is functionally
-# identical; only the debug sections go (154 MB → ~48 MB). Best-effort: skip silently if `strip` is absent.
+# Strip the DWARF debug info and the static symbol table: juliac emits both, and in a distributed drop-in
+# they are dead weight. `--strip-unneeded` keeps the dynamic symbol table, so all 492 `_64_` exports stay
+# and `juliac/ctest.c` runs unchanged against the stripped file. Best-effort: skip silently if `strip` is
+# absent.
 if isfile(OUT) && Sys.which("strip") !== nothing
     presz = filesize(OUT)
     try
-        run(`strip --strip-debug $OUT`)
-        @info "PureBLAS: stripped debug info" before_MB = round(presz / 2^20; digits = 1) after_MB = round(filesize(OUT) / 2^20; digits = 1)
+        run(`strip --strip-unneeded $OUT`)
+        @info "PureBLAS: stripped debug info and static symbols" before_MB = round(presz / 2^20; digits = 1) after_MB = round(filesize(OUT) / 2^20; digits = 1)
     catch e
         @warn "PureBLAS: strip failed (keeping debug info)" exception = e
     end
