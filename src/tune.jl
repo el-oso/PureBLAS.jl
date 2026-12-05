@@ -111,6 +111,8 @@ const _TUNABLE_KEYS = (
     # datapath correction no detected const separates Zen4 (wants 4) from
     # Zen5-mobile (wants 8); see bench/calibrate.jl `calibrate_gemv_mr`.
     "gemv_mr",
+    # geqp3's unblocked-to-panels crossover area; set by the fixed cost of a panel's short calls.
+    "geqp3_blk_area",
     # The four ZA level-1 floors. Each calibrator decomposes its own crossover — it times the ZA
     # kernel against the one it displaces across a size grid, rather than duelling candidate values
     # through the public entry, which cannot work here because the entry takes the ZA route only at or
@@ -121,7 +123,8 @@ const _TUNABLE_KEYS = (
 
 # The tunable keys whose calibrator decomposes its own crossover instead of duelling candidate values
 # (see the notes in the list above), and so are not members of the multiple-comparison family.
-const _TUNE_DECOMPOSED_KEYS = ("sme_inplace_njp", "sme_dot_min", "sme_asum_min", "sme_scal_min", "sme_axpy_min")
+const _TUNE_DECOMPOSED_KEYS = ("sme_inplace_njp", "sme_dot_min", "sme_asum_min", "sme_scal_min", "sme_axpy_min",
+    "geqp3_blk_area")
 all(in(_TUNABLE_KEYS), _TUNE_DECOMPOSED_KEYS) ||
     error("PureBLAS: every `_TUNE_DECOMPOSED_KEYS` entry must also be listed in `_TUNABLE_KEYS`")
 # The Bonferroni denominator that splits `_TUNE_ALPHA` (cpuinfo.jl): the number of Measure-tier keys
