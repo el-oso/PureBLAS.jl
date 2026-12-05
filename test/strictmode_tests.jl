@@ -879,7 +879,7 @@ end
     a_getrf(A, A0, ip) = (copyto!(A, A0); @allocated P.getrf!(A, ip))
     a_geqrf(A, A0, tau) = (copyto!(A, A0); @allocated P.geqrf!(A, tau))
     a_gesvd(A, A0, U, S, Vt) = (copyto!(A, A0); @allocated P.gesvd!(A, U, S, Vt))
-    a_sygvd(A, A0, B, B0, w) = (copyto!(A, A0); copyto!(B, B0); @allocated P.sygvd!(1, 'V', 'L', A, B, w))
+    a_sygvd(A, A0, B, B0, w, jobz = 'V') = (copyto!(A, A0); copyto!(B, B0); @allocated P.sygvd!(1, jobz, 'L', A, B, w))
     a_hegvd(A, A0, B, B0, w) = (copyto!(A, A0); copyto!(B, B0); @allocated P.hegvd!(1, 'V', 'L', A, B, w))
     a_pocon(nrm, F) = @allocated P.pocon!(nrm, F; uplo = 'L')
     a_geev(A, A0, wr, wi, VL, VR, sc) = (copyto!(A, A0); @allocated P.geev!('N', 'V', A, wr, wi, VL, VR, sc))
@@ -956,7 +956,12 @@ end
         G0 = spd(Float64, n); B0 = spd(Float64, n); G = similar(G0); Bg = similar(B0); w = zeros(n)
         a_sygvd(G, G0, Bg, B0, w)
         @test zero_after(a_sygvd, G, G0, Bg, B0, w)
-        Gz0 = spd(ComplexF64, n); Bz0 = spd(ComplexF64, n); Gz = similar(Gz0); Bgz = similar(Bz0)
+        # Values only, at a size where Base's default `sort!` would take a scratch buffer.
+        nv = 300
+        V0 = spd(Float64, nv); Bv0 = spd(Float64, nv); V = similar(V0); Bv = similar(Bv0); wn = zeros(nv)
+        a_sygvd(V, V0, Bv, Bv0, wn, 'N')
+        @test zero_after(a_sygvd, V, V0, Bv, Bv0, wn, 'N')
+        Gz0 =spd(ComplexF64, n); Bz0 = spd(ComplexF64, n); Gz = similar(Gz0); Bgz = similar(Bz0)
         a_hegvd(Gz, Gz0, Bgz, Bz0, w)
         @test zero_after(a_hegvd, Gz, Gz0, Bgz, Bz0, w)
         F = copy(G0); P.potrf!(F; uplo = 'L')
