@@ -1251,6 +1251,10 @@ const RECT3SZ = (505, 758, 1420, 2880)
 # caps 64, 128 and 256 and releases 512; at six it caps 64 and 128; at four, 64 alone. So 512 sits
 # outside the cap at every count this box reaches and 64 sits inside it at all of them.
 const RBANDSZ = (64, 128, 256, 512)
+# Pivoted-QR aspect ladder: `s` is the LONG side against `_QP3_K` short-side columns (geqp3T) or rows
+# (geqp3W). 96 and 160 are near-square, 320 and 1000 are the aspects 5 and 15.6 least-squares callers use.
+const _QP3_K = 64
+const QP3SZ = (96, 160, 320, 1000)
 # LAPACK factorizations, to 4096. NON-PO2 entries (50/100/1000/2100) are one per RESIDENCY BAND, the
 # same set L2SZ/L3SZ use — and they matter MORE here than anywhere else: the panel kernels these ops
 # route through (`_trsm_rl_split_f64!`, `_trsm_right_lower_f64!`) handle a sub-W row tail and a
@@ -1834,6 +1838,20 @@ function run_benchmarks()
             "geqp3", s -> randn(s, s),
             c -> (LinearAlgebra.LAPACK.geqp3!(c); c[1, 1]),
             c -> (PureBLAS.geqp3!(c); c[1, 1]); sizes = _cap(LPSZ, 2048)
+        )
+        # Tall (`geqp3T`, s×_QP3_K) and wide (`geqp3W`, _QP3_K×s) pivoted QR. `s` is the long side. A
+        # square of side `_QP3_K` runs geqp3's unblocked loop; these operands take the blocked panels
+        # once their rows past two panel widths, times their columns past one, reach geqp3's entry
+        # area. The square row cannot show that choice, since there min = max.
+        addh(
+            "geqp3T", s -> randn(s, _QP3_K),
+            c -> (LinearAlgebra.LAPACK.geqp3!(c); c[1, 1]),
+            c -> (PureBLAS.geqp3!(c); c[1, 1]); sizes = QP3SZ
+        )
+        addh(
+            "geqp3W", s -> randn(_QP3_K, s),
+            c -> (LinearAlgebra.LAPACK.geqp3!(c); c[1, 1]),
+            c -> (PureBLAS.geqp3!(c); c[1, 1]); sizes = QP3SZ
         )
         addh(
             "gels", s -> (randn(s, s), randn(s, 1)),

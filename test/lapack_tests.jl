@@ -1131,8 +1131,19 @@ end
     using PureBLAS, LinearAlgebra
     import LinearAlgebra.LAPACK
     maxe(x, y) = maximum(abs.(x .- y)) / max(maximum(abs.(y)), 1.0e-300)
+    # The shapes sit on both sides of the entry rule, sized from its own terms: `w` is the narrowest
+    # panel and `s` the smallest square that takes the panels. Past the four small ones come the
+    # squares around `s` and one whose pivot count `w` does not divide; with a panel width of 8 or 16
+    # the last four are a tall and a wide operand that take the panels, then a tall one with too few
+    # columns for a panel and a wide one with too few rows for the rule.
+    w = PureBLAS._geqp3_nbmin()
+    blocked(m, n) = PureBLAS._geqp3_blocked(m, n, clamp(PureBLAS._qr_nb(m, n), 1, min(m, n)))
+    s = findfirst(n -> blocked(n, n), 1:1000)
     @testset "$T $m×$n" for T in (Float32, Float64, ComplexF32, ComplexF64),
-            (m, n) in ((6, 6), (40, 25), (25, 40), (64, 64))
+            (m, n) in (
+                (6, 6), (40, 25), (25, 40), (50, 50), (s - 1, s - 1), (s, s), (s + 5, s + 5),
+                (4s, 3w), (4w, 8s), (4s, 2w - 1), (2w, 8s),
+            )
 
         A0 = randn(T, m, n)
         F = copy(A0); jpvt = zeros(Int, n); tau = zeros(T, min(m, n))
@@ -1148,6 +1159,55 @@ end
         @test maxe(Q * R, A0[:, jpvt]) < 300 * eps(real(T))
         rdiag = [abs(R[i, i]) for i in 1:k]
         @test issorted(rdiag; rev = true) || maximum(diff(rdiag)) < 1.0e-6 * rdiag[1]  # non-increasing
+    end
+end
+
+@testitem "geqp3: the entry rule picks the path, and the force knob moves it" begin
+    using PureBLAS, LinearAlgebra, Random
+    w = PureBLAS._geqp3_nbmin(); area = PureBLAS._GEQP3_BLK_AREA
+    blocked(m, n) = PureBLAS._geqp3_blocked(m, n, clamp(PureBLAS._qr_nb(m, n), 1, min(m, n)))
+    nlast = 2w + w ÷ 2
+    knob = PureBLAS._FK["geqp3_blk_area"]
+    old = knob[]
+    try
+        knob[] = -1
+        # The rule itself: at least 2w pivots, and the rows past two panel widths times the columns
+        # past one reaching the area.
+        @test !PureBLAS._geqp3_blocked(2w - 1, 10^6, w)
+        @test !PureBLAS._geqp3_blocked(10^6, 2w - 1, w)
+        @test !PureBLAS._geqp3_blocked(2w, 10^6, w)
+        @test PureBLAS._geqp3_blocked(2w + 1, w + area, w)
+        @test !PureBLAS._geqp3_blocked(2w + 1, w + area - 1, w)
+        @test PureBLAS._geqp3_blocked(2w + cld(area, w), 2w, w)
+        @test !PureBLAS._geqp3_blocked(2w + cld(area, w) - 1, 2w, w)
+        s = findfirst(n -> blocked(n, n), 1:1000)
+        # The unblocked loop and the blocked panels round differently, so the bits of a factor tell
+        # which path produced it. Each shape is factored with the panels forced and with the unblocked
+        # loop forced, and the unforced call must equal the arm the rule names. The last shape is tall
+        # enough for a panel wider than `w`, with so few columns that its panel is narrowed to keep a
+        # trailing block as wide as itself.
+        @testset "$T $m×$n" for T in (Float32, Float64),
+                (m, n) in (
+                    (s - 1, s - 1), (s, s), (s + 5, s + 5), (4s, 3w), (4w, 8s), (4s, 2w - 1), (2w, 8s),
+                    (cld(3 * PureBLAS._L2_BYTES, 8nlast), nlast),
+                )
+
+            Random.seed!(170)
+            A0 = randn(T, m, n)
+            knob[] = typemax(Int)
+            U, ju, _ = PureBLAS.geqp3!(copy(A0))
+            knob[] = 0
+            @test iszero(PureBLAS._geqp3_blk_area())
+            B, jb, _ = PureBLAS.geqp3!(copy(A0))
+            @test (U != B) == (min(m, n) >= 2w)             # below 2w pivots no panel runs
+            @test ju == jb
+            @test isapprox(abs.(triu(U)), abs.(triu(B)); rtol = sqrt(eps(T)))
+            knob[] = -1
+            S, _, _ = PureBLAS.geqp3!(copy(A0))
+            @test S == (blocked(m, n) ? B : U)
+        end
+    finally
+        knob[] = old
     end
 end
 

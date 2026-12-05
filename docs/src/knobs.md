@@ -304,10 +304,10 @@ Each row is identified by its knob key.
 
 ## Tuning constants that are NOT knobs
 
-36 `const _X = <literal>` values in `src/` with no `@load_preference`.
+37 `const _X = <literal>` values in `src/` with no `@load_preference`.
 They are tuning constants that cannot be pinned or set by `tune!()`.
 
-**Tier:** 1 Measured · 32 Literal · 3 Unaudited.
+**Tier:** 1 Measured · 33 Literal · 3 Unaudited.
 
 
 ### BLAS-1 SIMD kernels
@@ -344,6 +344,12 @@ They are tuning constants that cannot be pinned or set by `tune!()`.
 | Const | Value | Tier | Why |
 |---|---|---|---|
 | `_STEDC_NB` | 25 | Literal | LAPACK's SMLSIZ: algorithm-intrinsic, machine-independent. tuning.md §4. |
+
+### LAPACK · geqp3
+
+| Const | Value | Tier | Why |
+|---|---|---|---|
+| `_GEQP3_BLK_AREA` | 4360 | Literal | geqp3 takes the panels once (m − 2nb)·(n − nbmin) reaches this area; fitted on Zen4, where 4240 to 4480 keeps every measured cell within 3% of the faster path, and with Zen3's nb it puts a square's crossover at 91 against a measured 80 to 96 |
 
 ### LAPACK · hessenberg
 

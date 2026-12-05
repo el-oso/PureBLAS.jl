@@ -1,6 +1,6 @@
 # Blocked pivoted-QR panel — LAPACK `dlaqps`, real types. Called by `geqp3!` (geqp3.jl) for
-# `T <: BlasReal && _strided1(A)` above `_QR_UNBLK_MAX`; the unblocked loop remains the fallback
-# (complex, generic/AD, non-strided) and factors the tail after the last full panel.
+# `T <: BlasReal && _strided1(A)` where `_geqp3_blocked` says the panels pay; the unblocked loop remains
+# the fallback (complex, generic/AD, non-strided) and factors the tail after the last panel.
 #
 # VERIFIED CORRECT: Q·R reconstruction vs A0[:,jpvt] — 11 shapes incl. rank-deficient, tall-skinny,
 # short-fat, both real types: relerr ≤1.8e-15 (F64) / ≤1.3e-06 (F32); |diag R| non-increasing;
