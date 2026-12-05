@@ -182,7 +182,9 @@ them; a knob whose winner differs between processes, or whose candidates are wit
 is left at its in-code default and reported. That is deliberate — an unwritten pin means "the default is
 adequate here", keeps `LocalPreferences.toml` minimal, and lets a future code change re-adjudicate.
 
-Takes a few minutes (measured ~2 min locked, ~3.5 min unlocked, for the current 5 knobs).
+One calibration process takes about 13 minutes (measured on Zen4, frequency-locked:
+`tune!(dryrun = true)`, which runs one process, took 802 s). `tune!()` runs `repeats` of them, so with
+the default 3 expect about 40 minutes, plus the wait for an idle machine before each one.
 
 ## Frequency
 
