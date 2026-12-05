@@ -149,9 +149,9 @@ html.dark .pbg-key{color:#98a1b3}
 <tr><th><code>gels</code></th><td class="ok"><span class="v">1.07</span></td><td class="ok"><span class="v">1.23</span></td><td class="ok"><span class="v">1.24</span></td><td class="h"><span class="n">2b48fb8</span></td><td class="hx"><span class="n">1.13.4 +?</span></td></tr>
 <tr><th><code>gelsd</code></th><td class="ok"><span class="v">1.4</span></td><td class="ok"><span class="v">1.4</span></td><td class="ok"><span class="v">1.24</span></td><td class="h"><span class="n">2b48fb8</span></td><td class="hx"><span class="n">1.13.4 +?</span></td></tr>
 <tr><th><code>gelsy</code></th><td class="ok"><span class="v">1.01</span></td><td class="ok"><span class="v">1.02</span></td><td class="ok"><span class="v">1.06</span></td><td class="h"><span class="n">2b48fb8</span></td><td class="hx"><span class="n">1.13.4 +?</span></td></tr>
-<tr><th><code>geqp3</code></th><td class="ok"><span class="v">1.1</span></td><td class="b2"><span class="v">0.962</span><span class="n">n=2048</span></td><td class="b3"><span class="v">0.928</span><span class="n">n=50</span></td><td class="hx"><span class="n">⚠ mixed</span></td><td class="hx"><span class="n">1.13.4 +?</span></td></tr>
-<tr><th><code>geqp3T</code></th><td><span class="n">—</span></td><td class="ok"><span class="v">1.22</span></td><td><span class="n">—</span></td><td class="h"><span class="n">0b5101d</span></td><td class="h"><span class="n">1.13.4</span></td></tr>
-<tr><th><code>geqp3W</code></th><td><span class="n">—</span></td><td class="ok"><span class="v">1.26</span></td><td><span class="n">—</span></td><td class="h"><span class="n">0b5101d</span></td><td class="h"><span class="n">1.13.4</span></td></tr>
+<tr><th><code>geqp3</code></th><td class="ok"><span class="v">1.11</span></td><td class="b2"><span class="v">0.962</span><span class="n">n=2048</span></td><td class="b3"><span class="v">0.928</span><span class="n">n=50</span></td><td class="hx"><span class="n">⚠ mixed</span></td><td class="hx"><span class="n">1.13.4 +?</span></td></tr>
+<tr><th><code>geqp3T</code></th><td><span class="n">—</span></td><td class="ok"><span class="v">1.22</span></td><td><span class="n">—</span></td><td class="hx"><span class="n">⚠ mixed</span></td><td class="hx"><span class="n">1.13.4 +?</span></td></tr>
+<tr><th><code>geqp3W</code></th><td><span class="n">—</span></td><td class="ok"><span class="v">1.26</span></td><td><span class="n">—</span></td><td class="hx"><span class="n">⚠ mixed</span></td><td class="hx"><span class="n">1.13.4 +?</span></td></tr>
 <tr><th><code>geqrf</code></th><td class="b2"><span class="v">0.95</span><span class="n">n=50</span></td><td class="b2"><span class="v">0.951</span><span class="n">n=32</span></td><td class="b3"><span class="v">0.949</span><span class="n">n=32</span></td><td class="hx"><span class="n">⚠ mixed</span></td><td class="hx"><span class="n">1.13.4 +?</span></td></tr>
 <tr><th><code>gesvd</code></th><td class="ok"><span class="v">1.13</span></td><td class="ok"><span class="v">1.0</span></td><td class="ok"><span class="v">1.01</span></td><td class="h"><span class="n">2b48fb8</span></td><td class="hx"><span class="n">1.13.4 +?</span></td></tr>
 <tr><th><code>getrf</code></th><td class="ok"><span class="v">1.02</span></td><td class="b2"><span class="v">0.959</span><span class="n">n=2100</span></td><td class="ok"><span class="v">1.0</span></td><td class="h"><span class="n">2b48fb8</span></td><td class="hx"><span class="n">1.13.4 +?</span></td></tr>
@@ -268,7 +268,7 @@ Reference is **LinearAlgebra's generic fallback** over `ForwardDiff.Dual{Tag,Flo
 | LU | getrf, gesv | s/d/c/z | ✅ | 1.02 | **0.96** | 0.998 | 1.29 / 1.03 | 1.48 / 0.96 |
 | LU solve | getrs | s/d/c/z | ✅ | 1.14 | 1.19 | 1.09 | 1.69 / 1.47 | 1.51 / 1.19 |
 | QR | geqrf, orgqr, ormqr | s/d/c/z | ✅ | **0.95** | **0.952** | **0.949** | 1.81 / 1.18 | 1.69 / 0.952 |
-| Pivoted QR | geqp3 | s/d/c/z | ✅ | 1.1 | **0.962** | **0.925** | 1.35 / 1.05 | 1.14 / 0.962 |
+| Pivoted QR | geqp3 | s/d/c/z | ✅ | 1.11 | **0.962** | **0.925** | 1.35 / 1.05 | 1.14 / 0.962 |
 | Bunch–Kaufman | sytrf, hetrf | s/d/c/z | ✅ | 1.14 | 1.01 | **0.9** | 1.48 / 1.09 | 1.44 / 1.01 |
 | Bunch–Kaufman solve | sytrs, hetrs | s/d/c/z | ✅ | 1.57 | 1.46 | 1.51 | 2.15 / 1.6 | 2.47 / 1.46 |
 | Triangular solve | trtrs | s/d/c/z | ✅ | 1.27 | 1.04 | 1.04 | 1.76 / 1.29 | 1.66 / 1.04 |
