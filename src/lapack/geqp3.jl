@@ -144,19 +144,62 @@ function _geqp3_norms!(A::AbstractMatrix{T}, m::Int, n::Int, vn1, vn2) where {T 
     return
 end
 
-# Largest k = min(m, n) that geqp3 factors with the unblocked loop; above it the blocked dlaqps panels
-# run. Square A, shipped blocked path ÷ unblocked loop (Chairmarks, 6 rotated rounds, base clock):
-#   n            33    50    64    80    96    112   128
-#   Zen4 F64   1.47  1.25  1.24  1.03  0.96  0.90  0.89
-#   Zen4 F32   1.28  1.16  1.04  0.97  0.94  0.89  0.90
-#   Zen3 F64   1.67  1.41  1.21  1.08  0.99  0.92  0.88
-#   Zen3 F32   1.48  1.29  1.08  1.02  1.00  0.98  0.94
-# The crossover sits at 96 on Zen3 for both types, 88 for Float64 and 70 for Float32 on Zen4. Neither
-# matrix bytes against L1 (which predicts Float32 crossing LATER than Float64) nor the SIMD width
-# orders those four, so no detected constant derives it. 64 is the largest bound at which the
-# unblocked loop wins on every box and type measured. Separate from `_QR_UNBLK_MAX`, which is geqrf's.
-# PDM: Literal — geqp3 unblocked/blocked crossover; no detected const orders the measured crossovers, 64 wins on Zen3 and Zen4 in F32 and F64 | tune: none
-const _GEQP3_UNBLK_MAX = 64   # req8-ok: falsified derivations and fleet table above
+# Which real strided operands take the blocked dlaqps panels, and how the panels are laid out.
+#
+# LAYOUT. A panel runs only while at least 2·nbmin pivots are left and takes at most half of them, so
+# every panel has a trailing block at least as wide as itself; the unblocked loop factors the rest.
+# `nbmin` is the narrowest panel `_qr_nb` hands out. A panel that leaves fewer columns than it factors
+# costs more than the unblocked loop does on those columns. Against a layout that runs a full panel
+# whenever more than nb pivots are left, time of that layout ÷ this one (Zen4, Float64):
+#   500×12 1.19    500×17 1.17    500×20 1.08    500×26 1.08     2000×17 1.15    17×500 1.07
+#   65×65 1.02     81×81 1.01     100×100 1.01   5000×60 1.04    20000×24 1.21   20000×40 1.18
+# and 1.00 where nb = nbmin divides min(m, n), where both layouts are the same panels.
+#
+# ENTRY. The panels are used when min(m, n) ≥ 2·nbmin and (m − 2nb)·(n − nbmin) ≥ `_GEQP3_BLK_AREA`:
+# the rows past two panel widths times the columns past one, nb being `_qr_nb`'s width for the shape.
+# Zen4, `geqp3!` with each path forced through `PUREBLAS_FORCE_geqp3_blk_area`, blocked time ÷
+# unblocked time, above 1 where the unblocked loop is faster (Chairmarks, median over 3 to 11 fresh
+# processes):
+#   Float64 m \ n    16    32    48    64    80    96   128   320  1000
+#             16   1.29  1.22  1.16  1.13  1.11  1.10  1.09  1.06  1.04
+#             32   1.28  1.30  1.19  1.13  1.11  1.10  1.09  1.03  1.01
+#             48   1.24  1.22  1.18  1.11  1.08  1.06  1.03  0.98  0.96
+#             64   1.22  1.16  1.12  1.10  1.06  1.03  0.99  0.94  0.92
+#             80   1.21  1.11  1.06  1.02  1.00  0.98  0.94  0.89  0.87
+#             96   1.18  1.07  1.02  0.97  0.95  0.93  0.90  0.85  0.85
+#            128   1.14  1.03  0.95  0.90  0.88  0.87  0.85  0.81  0.81
+#            320   0.97  0.81  0.73  0.69  0.67  0.66  0.64  0.64
+#           1000   0.94  0.78  0.71  0.67  0.65  0.63  0.61
+#   Float32 m \ n    16    32    48    64    80    96   128   320  1000
+#             16   1.18  1.01  1.09  1.07  1.05  1.04  1.03  1.01  1.00
+#             32   1.19  1.10  1.10  1.11  1.08  1.06  1.04  0.99  0.98
+#             48   1.20  1.10  1.10  1.07  1.06  1.03  1.01  0.97  0.95
+#             64   1.16  1.06  1.06  1.05  1.02  1.01  1.00  0.93  0.93
+#             80   1.16  1.05  1.02  1.01  1.01  0.99  0.97  0.91  0.89
+#             96   1.14  1.03  1.00  0.98  0.98  0.97  0.95  0.88  0.86
+#            128   1.13  1.02  0.97  0.94  0.92  0.91  0.89  0.83  0.83
+#            320   1.03  0.90  0.82  0.77  0.75  0.73  0.71  0.69
+#           1000   0.95  0.80  0.72  0.68  0.66  0.64  0.62
+# The rule picks the faster path, or one within 3% of it, in every cell of both tables and of a second
+# lattice sharing no dimension with them (12, 24, 40, 56, 72, 88, 112, 160, 500, 2000). A bound on
+# max(m, n) cannot: the best one, 96, is 14% off at 128×16.
+# nb and nbmin are derived; the area is fitted. Any area from 4240 to 4480 holds those cells within
+# 3%, and Float32 and Float64 cross along the same curve, so neither matrix bytes against a cache size
+# nor the SIMD lane count sets it. On Zen3, where nbmin is 16, the rule sends a square to the panels
+# from n = 91; a square Float64 A measured there crosses between 80 and 96.
+# Separate from `_QR_UNBLK_MAX`, which is geqrf's.
+# PDM: Literal — geqp3 takes the panels once (m − 2nb)·(n − nbmin) reaches this area; fitted on Zen4, where 4240 to 4480 keeps every measured cell within 3% of the faster path, and with Zen3's nb it puts a square's crossover at 91 against a measured 80 to 96 | tune: none
+const _GEQP3_BLK_AREA = 4360   # req8-ok: fitted on the tables above
+# `PUREBLAS_FORCE_geqp3_blk_area` replaces the area for one process, so the two paths can be timed
+# against each other through `geqp3!` itself: 0 takes the panels wherever the layout runs one, and an
+# area no shape reaches keeps the unblocked loop.
+@inline _geqp3_blk_area() = (f = _FKR_geqp3_blk_area[]; f >= 0 ? f : _GEQP3_BLK_AREA)
+# The narrowest panel `_qr_nb` hands out: its ramp is nondecreasing in m·n.
+@inline _geqp3_nbmin() = _qr_nb(1, 1)
+@inline function _geqp3_blocked(m::Int, n::Int, nb::Int)
+    area = _geqp3_blk_area(); nbmin = _geqp3_nbmin()
+    return min(m, n) >= 2nbmin && (iszero(area) || (m - 2nb) * (n - nbmin) >= area)
+end
 
 function geqp3!(
         A::AbstractMatrix{T}, jpvt::AbstractVector{<:Integer},
@@ -173,7 +216,7 @@ function geqp3!(
     tol3z = sqrt(eps(R))                                   # dlaqps recompute threshold (√ machine-eps)
     # ONE scope for the whole routine. vn1/vn2/hbuf are REAL and are borrowed together because all three
     # are needed on EVERY path; the blocked-panel trio is borrowed from the SAME token further down,
-    # inside the `nb > 1` arm, so it costs nothing on the paths that never take it. Being REAL next to
+    # inside the blocked arm, so it costs nothing on the paths that never take it. Being REAL next to
     # element-typed borrows needs no argument now — one arena, disjoint byte ranges — where the fields
     # needed "they live on a different `_l3ws` owner".
     # ESCAPE AUDIT: every handle is passed into `_geqp3_norms!` / `_laqps!` / `_geqp3_house_dd!` and
@@ -189,22 +232,25 @@ function geqp3!(
                 nrm = _nrm2(m, view(A, :, j), 1); vn1[j] = nrm; vn2[j] = nrm
             end
         end
-        # blocked dlaqps panels (laqps.jl) — real strided above the unblocked crossover; unblocked loop
-        # below factors the tail and remains the fallback (also the complex / non-strided path).
+        # blocked dlaqps panels (laqps.jl) — real strided where `_geqp3_blocked` says they pay; unblocked
+        # loop below factors the tail and remains the fallback (also the complex / non-strided path).
         j0 = 1
-        if T <: BlasReal && R === T && _strided1(A) && k > _GEQP3_UNBLK_MAX
+        if T <: BlasReal && R === T && _strided1(A)
             nb = clamp(_qr_nb(m, n), 1, k)
-            if nb > 1
-                # Blocked-panel scratch, borrowed from the enclosing scope. Reached only when `nb > 1`,
-                # which is why an allocation audit at a single small n cannot see it (F/auxv/wrow are
-                # ~94% of the bytes at n=129). ABOVE the `while` panel loop, where it already sat — the
-                # shape does not depend on the panel index, so nothing needed hoisting. `F` is EXACTLY
-                # n×nb (`ld == n`), matching the incumbent field's unpadded stride policy.
+            if _geqp3_blocked(m, n, nb)
+                # Blocked-panel scratch, borrowed from the enclosing scope. Reached only on the blocked
+                # path, which is why an allocation audit at a single small n cannot see it (F/auxv/wrow
+                # are ~94% of the bytes at n=129). ABOVE the `while` panel loop, where it already sat —
+                # the shape does not depend on the panel index, so nothing needed hoisting. `F` is
+                # EXACTLY n×nb (`ld == n`), matching the incumbent field's unpadded stride policy.
                 F = borrow!(arn, T, n, nb)
                 auxv = borrow!(arn, T, nb)
                 wrow = borrow!(arn, T, n)
-                while k - j0 + 1 > nb
-                    jb = min(nb, k - j0 + 1)
+                # Each panel takes at most half of the pivots that are left, so its trailing block is at
+                # least as wide as the panel; below 2·nbmin pivots the unblocked loop finishes.
+                nbmin = _geqp3_nbmin()
+                while k - j0 + 1 >= 2nbmin
+                    jb = min(nb, (k - j0 + 1) >> 1)
                     fjb = _laqps!(
                         m, n - j0 + 1, j0 - 1, jb, view(A, 1:m, j0:n),
                         view(jpvt, j0:n), view(tau, j0:k),

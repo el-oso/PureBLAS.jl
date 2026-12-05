@@ -349,7 +349,7 @@ They are tuning constants that cannot be pinned or set by `tune!()`.
 
 | Const | Value | Tier | Why |
 |---|---|---|---|
-| `_GEQP3_UNBLK_MAX` | 64 | Literal | geqp3 unblocked/blocked crossover; no detected const orders the measured crossovers, 64 wins on Zen3 and Zen4 in F32 and F64 |
+| `_GEQP3_BLK_AREA` | 4360 | Literal | geqp3 takes the panels once (m − 2nb)·(n − nbmin) reaches this area; fitted on Zen4, where 4240 to 4480 keeps every measured cell within 3% of the faster path, and with Zen3's nb it puts a square's crossover at 91 against a measured 80 to 96 |
 
 ### LAPACK · hessenberg
 
