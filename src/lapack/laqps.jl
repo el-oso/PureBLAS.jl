@@ -153,6 +153,54 @@ end
     return
 end
 
+# Norm downdate of columns j0+1 : j0+nc against their new pivot-row heads h[1:nc], dlaqps's formula.
+# A column whose downdated norm fails the tol3z test is chained onto `lsticc` through vn2 for the exact
+# recompute after the panel, in ascending column order. Full-width chunks run as SIMD — the per-column
+# divides and square root are the cost here, and IEEE div/sqrt give the same bits in a vector lane —
+# and a chunk holding a flagged column runs the scalar formula instead, so the chain is unchanged.
+# Returns the new chain head.
+@inline function _qp_dd1(vn1, vn2, j::Int, h::T, tol3z::T, lsticc::Int) where {T}
+    @inbounds if !iszero(vn1[j])
+        temp = one(T) - (abs(h) / vn1[j])^2
+        temp = max(temp, zero(T))
+        temp2 = temp * (vn1[j] / vn2[j])^2
+        if temp2 <= tol3z
+            vn2[j] = T(lsticc)                           # dlaqps chains flagged columns through vn2
+            lsticc = j
+        else
+            vn1[j] *= sqrt(temp)
+        end
+    end
+    return lsticc
+end
+
+function _qp_downdate!(vn1, vn2, h, j0::Int, nc::Int, tol3z::T, lsticc::Int) where {T <: BlasReal}
+    W = _vwidth(T); V = Vec{W, T}
+    j = 1
+    GC.@preserve vn1 vn2 h @inbounds begin
+        while j + W - 1 <= nc
+            v1 = vload(V, pointer(vn1, j0 + j)); v2 = vload(V, pointer(vn2, j0 + j))
+            q = abs(vload(V, pointer(h, j))) / v1
+            temp = max(one(T) - q * q, zero(T))
+            r = v1 / v2
+            zero1 = v1 == zero(T)                        # vn1 == 0 lanes are skipped, as in the scalar form
+            if any((temp * (r * r) <= tol3z) & !zero1)
+                for l in 0:(W - 1)
+                    lsticc = _qp_dd1(vn1, vn2, j0 + j + l, h[j + l], tol3z, lsticc)
+                end
+            else
+                vstore(vifelse(zero1, v1, v1 * sqrt(temp)), pointer(vn1, j0 + j))
+            end
+            j += W
+        end
+        while j <= nc
+            lsticc = _qp_dd1(vn1, vn2, j0 + j, h[j], tol3z, lsticc)
+            j += 1
+        end
+    end
+    return lsticc
+end
+
 # A is the m×n sub-block (all m rows, the not-yet-finished columns); offset = rows already factored
 # above this panel, so rk = offset+k is the pivot row of panel column k. jpvt/tau/vn1/vn2 are the
 # matching sub-views; F is n×nb (ldf = n of the sub-block), auxv length ≥ nb.
@@ -251,21 +299,13 @@ function _laqps!(
             if rk < lastrk
                 # dlaqps guards the downdate with RK < LASTRK: on the last row the trailing
                 # vectors below rk are empty and the downdate is meaningless.
+                # The strided pass leaves each new head in wrow, so the downdate reads it contiguously.
                 @inbounds for j in (k + 1):n
                     aj = A[rk, j] + wrow[j - k]
                     A[rk, j] = aj
-                    if !iszero(vn1[j])
-                        temp = one(T) - (abs(aj) / vn1[j])^2
-                        temp = max(temp, zero(T))
-                        temp2 = temp * (vn1[j] / vn2[j])^2
-                        if temp2 <= tol3z
-                            vn2[j] = T(lsticc)      # dlaqps chains flagged columns through vn2
-                            lsticc = j
-                        else
-                            vn1[j] *= sqrt(temp)
-                        end
-                    end
+                    wrow[j - k] = aj
                 end
+                lsticc = _qp_downdate!(vn1, vn2, wrow, k, n - k, tol3z, lsticc)
             else
                 @inbounds for j in (k + 1):n
                     A[rk, j] += wrow[j - k]

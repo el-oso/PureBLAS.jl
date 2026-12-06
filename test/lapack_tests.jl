@@ -1135,10 +1135,9 @@ end
     # panel and `s` the smallest square that takes the panels. Past the four small ones come the
     # squares around `s` and one whose pivot count `w` does not divide; with a panel width of 8 or 16
     # the last four are a tall and a wide operand that take the panels, then a tall one with too few
-    # columns for a panel and a wide one with too few rows for the rule.
+    # columns for a panel and a wide one with the fewest rows a panel can run on.
     w = PureBLAS._geqp3_nbmin()
-    blocked(m, n) = PureBLAS._geqp3_blocked(m, n, clamp(PureBLAS._qr_nb(m, n), 1, min(m, n)))
-    s = findfirst(n -> blocked(n, n), 1:1000)
+    s = findfirst(n -> PureBLAS._geqp3_blocked(n, n), 1:1000)
     @testset "$T $m×$n" for T in (Float32, Float64, ComplexF32, ComplexF64),
             (m, n) in (
                 (6, 6), (40, 25), (25, 40), (50, 50), (s - 1, s - 1), (s, s), (s + 5, s + 5),
@@ -1164,22 +1163,26 @@ end
 
 @testitem "geqp3: the entry rule picks the path, and the force knob moves it" begin
     using PureBLAS, LinearAlgebra, Random
-    w = PureBLAS._geqp3_nbmin(); area = PureBLAS._GEQP3_BLK_AREA
-    blocked(m, n) = PureBLAS._geqp3_blocked(m, n, clamp(PureBLAS._qr_nb(m, n), 1, min(m, n)))
+    w = PureBLAS._geqp3_nbmin()
+    blocked(m, n) = PureBLAS._geqp3_blocked(m, n)
     nlast = 2w + w ÷ 2
     knob = PureBLAS._FK["geqp3_blk_area"]
     old = knob[]
     try
+        # The rule itself: at least 2w pivots, and, for a positive area, the rows times the columns
+        # past 2w reaching it. Area 0 takes the panels wherever there are 2w pivots.
+        knob[] = 0
+        @test !blocked(2w - 1, 10^6)
+        @test !blocked(10^6, 2w - 1)
+        @test blocked(2w, 2w)
+        a = 3w^2
+        knob[] = a
+        @test !blocked(10^6, 2w)                         # no columns past the narrowest layout
+        @test blocked(a, 2w + 1)
+        @test !blocked(a - 1, 2w + 1)
+        @test blocked(2w, 2w + cld(a, 2w))
+        @test !blocked(2w, 2w + cld(a, 2w) - 1)
         knob[] = -1
-        # The rule itself: at least 2w pivots, and the rows past two panel widths times the columns
-        # past one reaching the area.
-        @test !PureBLAS._geqp3_blocked(2w - 1, 10^6, w)
-        @test !PureBLAS._geqp3_blocked(10^6, 2w - 1, w)
-        @test !PureBLAS._geqp3_blocked(2w, 10^6, w)
-        @test PureBLAS._geqp3_blocked(2w + 1, w + area, w)
-        @test !PureBLAS._geqp3_blocked(2w + 1, w + area - 1, w)
-        @test PureBLAS._geqp3_blocked(2w + cld(area, w), 2w, w)
-        @test !PureBLAS._geqp3_blocked(2w + cld(area, w) - 1, 2w, w)
         s = findfirst(n -> blocked(n, n), 1:1000)
         # The unblocked loop and the blocked panels round differently, so the bits of a factor tell
         # which path produced it. Each shape is factored with the panels forced and with the unblocked

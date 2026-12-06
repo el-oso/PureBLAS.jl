@@ -155,50 +155,32 @@ end
 #   65×65 1.02     81×81 1.01     100×100 1.01   5000×60 1.04    20000×24 1.21   20000×40 1.18
 # and 1.00 where nb = nbmin divides min(m, n), where both layouts are the same panels.
 #
-# ENTRY. The panels are used when min(m, n) ≥ 2·nbmin and (m − 2nb)·(n − nbmin) ≥ `_GEQP3_BLK_AREA`:
-# the rows past two panel widths times the columns past one, nb being `_qr_nb`'s width for the shape.
-# Zen4, `geqp3!` with each path forced through `PUREBLAS_FORCE_geqp3_blk_area`, blocked time ÷
-# unblocked time, above 1 where the unblocked loop is faster (Chairmarks, median over 3 to 11 fresh
-# processes):
-#   Float64 m \ n    16    32    48    64    80    96   128   320  1000
-#             16   1.29  1.22  1.16  1.13  1.11  1.10  1.09  1.06  1.04
-#             32   1.28  1.30  1.19  1.13  1.11  1.10  1.09  1.03  1.01
-#             48   1.24  1.22  1.18  1.11  1.08  1.06  1.03  0.98  0.96
-#             64   1.22  1.16  1.12  1.10  1.06  1.03  0.99  0.94  0.92
-#             80   1.21  1.11  1.06  1.02  1.00  0.98  0.94  0.89  0.87
-#             96   1.18  1.07  1.02  0.97  0.95  0.93  0.90  0.85  0.85
-#            128   1.14  1.03  0.95  0.90  0.88  0.87  0.85  0.81  0.81
-#            320   0.97  0.81  0.73  0.69  0.67  0.66  0.64  0.64
-#           1000   0.94  0.78  0.71  0.67  0.65  0.63  0.61
-#   Float32 m \ n    16    32    48    64    80    96   128   320  1000
-#             16   1.18  1.01  1.09  1.07  1.05  1.04  1.03  1.01  1.00
-#             32   1.19  1.10  1.10  1.11  1.08  1.06  1.04  0.99  0.98
-#             48   1.20  1.10  1.10  1.07  1.06  1.03  1.01  0.97  0.95
-#             64   1.16  1.06  1.06  1.05  1.02  1.01  1.00  0.93  0.93
-#             80   1.16  1.05  1.02  1.01  1.01  0.99  0.97  0.91  0.89
-#             96   1.14  1.03  1.00  0.98  0.98  0.97  0.95  0.88  0.86
-#            128   1.13  1.02  0.97  0.94  0.92  0.91  0.89  0.83  0.83
-#            320   1.03  0.90  0.82  0.77  0.75  0.73  0.71  0.69
-#           1000   0.95  0.80  0.72  0.68  0.66  0.64  0.62
-# The rule picks the faster path, or one within 3% of it, in every cell of both tables and of a second
-# lattice sharing no dimension with them (12, 24, 40, 56, 72, 88, 112, 160, 500, 2000). A bound on
-# max(m, n) cannot: the best one, 96, is 14% off at 128×16.
-# nb and nbmin are derived; the area is fitted. Any area from 4240 to 4480 holds those cells within
-# 3%, and Float32 and Float64 cross along the same curve, so neither matrix bytes against a cache size
-# nor the SIMD lane count sets it. On Zen3, where nbmin is 16, the rule sends a square to the panels
-# from n = 91; a square Float64 A measured there crosses between 80 and 96.
+# ENTRY. The panels are used when min(m, n) ≥ 2·nbmin and m·(n − 2·nbmin) ≥ `_GEQP3_BLK_AREA`: the
+# rows times the columns past the narrowest layout, two panels of nbmin.
+#
+# A panel step makes about five more short BLAS-2 calls than an unblocked step, and it reads the
+# trailing columns once per panel where the unblocked loop reads them once per step. Each of those
+# calls has a fixed cost that does not shrink with the operand (Zen4, Float64: 100 to 200 cycles), so
+# the panels pay only once the rows times the trailing columns are large enough for the saved reads to
+# cover the calls; with only 2·nbmin columns the last panel has nothing left to save on. Against the
+# per-shape faster path over both sides in 16..128 (Zen4, Float64), this form's best area misroutes no
+# shape by more than 6%, where (m − 2nb)·(n − nbmin) misroutes 16×128 by 13%.
+# The fixed cost is not a detected constant, and Float32 and Float64 cross along the same curve, so
+# neither matrix bytes against a cache size nor the SIMD lane count sets the area: it is measured on
+# the host by `tune!()` (`calibrate_geqp3_blk_area` in bench/calibrate.jl). Untuned, it is 0, and the
+# panels run wherever the layout has one.
 # Separate from `_QR_UNBLK_MAX`, which is geqrf's.
-# PDM: Literal — geqp3 takes the panels once (m − 2nb)·(n − nbmin) reaches this area; fitted on Zen4, where 4240 to 4480 keeps every measured cell within 3% of the faster path, and with Zen3's nb it puts a square's crossover at 91 against a measured 80 to 96 | tune: none
-const _GEQP3_BLK_AREA = 4360   # req8-ok: fitted on the tables above
+# PDM: Measured — crossover where the trailing reads a panel saves cover its extra per-call cost, which no detected const sets | tune: < 8 s
+const _GEQP3_BLK_AREA = @load_preference("geqp3_blk_area", 0)::Int
 # `PUREBLAS_FORCE_geqp3_blk_area` replaces the area for one process, so the two paths can be timed
 # against each other through `geqp3!` itself: 0 takes the panels wherever the layout runs one, and an
 # area no shape reaches keeps the unblocked loop.
 @inline _geqp3_blk_area() = (f = _FKR_geqp3_blk_area[]; f >= 0 ? f : _GEQP3_BLK_AREA)
 # The narrowest panel `_qr_nb` hands out: its ramp is nondecreasing in m·n.
 @inline _geqp3_nbmin() = _qr_nb(1, 1)
-@inline function _geqp3_blocked(m::Int, n::Int, nb::Int)
+@inline function _geqp3_blocked(m::Int, n::Int)
     area = _geqp3_blk_area(); nbmin = _geqp3_nbmin()
-    return min(m, n) >= 2nbmin && (iszero(area) || (m - 2nb) * (n - nbmin) >= area)
+    return min(m, n) >= 2nbmin && (iszero(area) || m * (n - 2nbmin) >= area)
 end
 
 function geqp3!(
@@ -237,7 +219,7 @@ function geqp3!(
         j0 = 1
         if T <: BlasReal && R === T && _strided1(A)
             nb = clamp(_qr_nb(m, n), 1, k)
-            if _geqp3_blocked(m, n, nb)
+            if _geqp3_blocked(m, n)
                 # Blocked-panel scratch, borrowed from the enclosing scope. Reached only on the blocked
                 # path, which is why an allocation audit at a single small n cannot see it (F/auxv/wrow
                 # are ~94% of the bytes at n=129). ABOVE the `while` panel loop, where it already sat —
