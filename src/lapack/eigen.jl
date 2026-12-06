@@ -502,7 +502,7 @@ function _steqr!(
 
     # ------ order eigenvalues (and eigenvector columns) ascending -------------------------
     if !wantz || isnothing(Z)
-        sort!(view(d, 1:n))
+        sort!(view(d, 1:n); alg = QuickSort)               # the default allocates; see `_sterf!`
     else
         @inbounds for ii in 2:n                            # selection sort, swap Z columns
             i = ii - 1; k = i; p = d[i]
@@ -1141,7 +1141,8 @@ function _sterf!(d::AbstractVector{T}, e::AbstractVector{T}) where {T <: Real}
         end
     end
 
-    sort!(view(d, 1:n))
+    # QuickSort: the default algorithm allocates scratch above a few hundred elements.
+    sort!(view(d, 1:n); alg = QuickSort)
     return 0
 end
 
