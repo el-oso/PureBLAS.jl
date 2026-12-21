@@ -135,6 +135,10 @@ quietly rotting.
 Singular vectors only work for Float64 and complex. Ask the generic path for vectors and it raises an
 error rather than quietly handing back less than you asked for.
 
+Precompiling PureBLAS peaks at about 16 GB of memory. With `JULIA_IMAGE_THREADS=1` and
+`JULIA_HEAP_SIZE_HINT=2G` set, it peaks at about 7 GB and takes about twice as long; see "Installing on a
+machine with little memory" in the guide.
+
 After `activate()`, `LinearAlgebra.BLAS.set_num_threads` does not control PureBLAS; use
 `PureBLAS.set_num_threads` instead ([#143](https://github.com/el-oso/PureBLAS.jl/issues/143)).
 

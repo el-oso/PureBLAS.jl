@@ -60,6 +60,22 @@ than swapping the loaded library, and `get_config()` reports libraries, so it ca
 Use `PureBLAS.is_active()` or `PureBLAS.status()` to check, or compare `BLAS.lbt_get_forward(sym, …)`
 before and after — a changed pointer means PureBLAS is handling it.
 
+## Installing on a machine with little memory
+
+Precompiling PureBLAS peaks at about 16 GB of memory, in its last step, when Julia compiles the saved
+code to machine code on several threads at once. Two environment variables lower the peak to about 7 GB,
+at the cost of a precompilation about twice as long (12 minutes instead of 6):
+
+```bash
+export JULIA_IMAGE_THREADS=1      # compile the saved code on one thread
+export JULIA_HEAP_SIZE_HINT=2G    # collect garbage earlier
+julia -e 'using PureBLAS'
+```
+
+Set them before the first `using PureBLAS` after an install or an update; later sessions load the saved
+result and do not need them. These figures were measured with Julia 1.13 on an x86-64 machine with
+AVX-512.
+
 ## Building the shared library
 
 ```bash
