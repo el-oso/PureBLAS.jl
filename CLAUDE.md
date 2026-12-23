@@ -634,6 +634,9 @@ Zen5 native-AVX512 / future M5 ARM — the 1.0× gate is evaluated per machine).
   optimal, broke n=16 AVX-512). Diagnostic: a *flat* few-% under gate across all sizes ⇒ microkernel
   gap ⇒ diff vs a sibling that gates. Build the loop with the block `quote…end` form (inline
   `:(@simd for…;…;end)` is a ParseError). See kb `pureblas-gemm-microkernel-simd-prefetch`.
+- **ON A MAC, USE ACCELERATE OR PUREBLAS AS THE BLAS, NEVER OPENBLAS.** This covers the library that
+  code runs on. OpenBLAS stays in the Apple benchmarks and on the Apple results page as a comparison
+  arm; do not remove it there.
 - No Python anywhere (global rule). Native lib via `ccall` or CLI subprocess if external is needed.
 - `isnothing(x)` / `!isnothing(x)`, never `=== nothing`.
 - Commit author email: `15278831+el-oso@users.noreply.github.com` (never a real address).
