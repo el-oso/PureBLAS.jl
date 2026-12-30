@@ -234,7 +234,7 @@ end
 
 function _spmv!(up::Bool, n::Integer, α::Number, AP, x, incx::Integer, β::Number, y, incy::Integer)
     _scale_y!(Int(n), β, y, incy)
-    iszero(α) && return y
+    _exactzero(α) && return y
     if _pk2_simd_ok(AP, x, y, incx, incy)
         T = eltype(AP)                                        # panel once AP is streaming-bound (AP ≥ L1); tiny n stays per-column
         return (Int(n) * (Int(n) + 1) ÷ 2 * sizeof(T) >= _SPMV_PANEL_MINAP) ?
@@ -292,11 +292,11 @@ function _hpmv!(up::Bool, n::Integer, α::Number, AP, x, incx::Integer, β::Numb
     if incx == 1 && incy == 1 && eltype(AP) <: BlasComplex && eltype(x) === eltype(AP) && eltype(y) === eltype(AP) &&
             _dense1(AP) &&
             _dense1(x) && _dense1(y)
-        _scale_y!(Int(n), convert(eltype(AP), β), y, 1); iszero(α) && return y
+        _scale_y!(Int(n), convert(eltype(AP), β), y, 1); _exactzero(α) && return y
         return _hpmv_cmplx_simd!(up, Int(n), convert(eltype(AP), α), AP, x, y)
     end
     _scale_y!(Int(n), β, y, incy)
-    iszero(α) && return y
+    _exactzero(α) && return y
     n = Int(n); sx = _start(n, incx); sy = _start(n, incy); s0 = zero(_et(AP)) * zero(_et(x))
     @inbounds for j in 1:n
         tmp = α * _ld(x, sx + (j - 1) * incx); s = s0
@@ -512,7 +512,7 @@ end
     sz = sizeof(T)
     @inbounds for j in 1:m
         xj = unsafe_load(xp, j)
-        iszero(xj) || _axpy_simd!(m - j + 1, α * xj, xp + (j - 1) * sz, Ap + _pkL(j, m) * sz)
+        _exactzero(xj) || _axpy_simd!(m - j + 1, α * xj, xp + (j - 1) * sz, Ap + _pkL(j, m) * sz)
     end
     return nothing
 end
@@ -527,14 +527,14 @@ end
                 # Packed column j is AP[_pkU(j)+1 : _pkU(j)+j] — j elements. A wrong `_pkU` lands the
                 # whole column in the wrong place and `_axpy_simd!` cannot see it (raw Ptr operands),
                 # so the extent is validated here, where the offset is computed.
-                iszero(xj) || _axpy_simd!(j, α * xj, xp, _seg(AP, Ap, _pkU(j), j))
+                _exactzero(xj) || _axpy_simd!(j, α * xj, xp, _seg(AP, Ap, _pkU(j), j))
             end
         else
             @inbounds for j in 1:n
                 xj = unsafe_load(xp, j)
                 # Packed column j is AP[_pkL(j,n)+1 : … + (n-j+1)] — n-j+1 elements. Both operands
                 # validated: the x run too, since it is offset by (j-1) from a different array.
-                iszero(xj) || _axpy_simd!(
+                _exactzero(xj) || _axpy_simd!(
                     n - j + 1, α * xj, _seg(x, xp, j - 1, n - j + 1),
                     _seg(AP, Ap, _pkL(j, n), n - j + 1)
                 )
@@ -544,12 +544,12 @@ end
     return AP
 end
 function _spr!(up::Bool, n::Integer, α::Number, x, incx::Integer, AP)
-    iszero(α) && return AP
+    _exactzero(α) && return AP
     _pk_simd_ok(AP, x, incx) && return _spr_simd!(up, Int(n), convert(eltype(AP), α), AP, x)
     n = Int(n); sx = _start(n, incx)
     @inbounds for j in 1:n
         xj = _ld(x, sx + (j - 1) * incx)
-        if !iszero(xj)
+        if !_exactzero(xj)
             tmp = α * xj; base = up ? _pkU(j) : _pkL(j, n)
             for i in (up ? (1:j) : (j:n))
                 k = up ? base + i : base + (i - j) + 1
@@ -567,7 +567,7 @@ end
         Ap = pointer(AP); xp = _ptr(x); yp = _ptr(y)
         @inbounds for j in 1:n
             xj = unsafe_load(xp, j); yj = unsafe_load(yp, j)
-            (iszero(xj) && iszero(yj)) && continue
+            (_exactzero(xj) && _exactzero(yj)) && continue
             if up
                 cp = Ap + _pkU(j) * sz
                 _axpy_simd!(j, α * yj, xp, cp); _axpy_simd!(j, α * xj, yp, cp)
@@ -580,12 +580,12 @@ end
     return AP
 end
 function _spr2!(up::Bool, n::Integer, α::Number, x, incx::Integer, y, incy::Integer, AP)
-    iszero(α) && return AP
+    _exactzero(α) && return AP
     _pk2_simd_ok(AP, x, y, incx, incy) && return _spr2_simd!(up, Int(n), convert(eltype(AP), α), AP, x, y)
     n = Int(n); sx = _start(n, incx); sy = _start(n, incy)
     @inbounds for j in 1:n
         xj = _ld(x, sx + (j - 1) * incx); yj = _ld(y, sy + (j - 1) * incy)
-        if !(iszero(xj) && iszero(yj))
+        if !(_exactzero(xj) && _exactzero(yj))
             t1 = α * yj; t2 = α * xj; base = up ? _pkU(j) : _pkL(j, n)
             for i in (up ? (1:j) : (j:n))
                 k = up ? base + i : base + (i - j) + 1
@@ -601,12 +601,12 @@ function _hpr!(up::Bool, n::Integer, α::Number, x, incx::Integer, AP)
     # α==0 ⇒ AP untouched (reference zhpr returns immediately), which its siblings `_spr!`/`_spr2!`/
     # `_hpr2!` all do. Without it the diagonal store below still runs and strips the imaginary part of
     # every AP diagonal entry, and any Inf/NaN in x yields `x[i]*tmp = Inf*0 = NaN` in the off-diagonals.
-    iszero(α) && return AP
+    _exactzero(α) && return AP
     n = Int(n); sx = _start(n, incx); a = real(α)
     @inbounds for j in 1:n
         xj = _ld(x, sx + (j - 1) * incx)
         base = up ? _pkU(j) : _pkL(j, n); kd = up ? base + j : base + 1
-        if !iszero(xj)
+        if !_exactzero(xj)
             tmp = a * conj(xj)
             up && for i in 1:(j - 1)
                 k = base + i; _st!(AP, k, _ld(AP, k) + _ld(x, sx + (i - 1) * incx) * tmp)
@@ -624,12 +624,12 @@ end
 
 # hpr2:  A := α·x·yᴴ + ᾱ·y·xᴴ + A  (A Hermitian; diagonal forced real)
 function _hpr2!(up::Bool, n::Integer, α::Number, x, incx::Integer, y, incy::Integer, AP)
-    iszero(α) && return AP
+    _exactzero(α) && return AP
     n = Int(n); sx = _start(n, incx); sy = _start(n, incy)
     @inbounds for j in 1:n
         xj = _ld(x, sx + (j - 1) * incx); yj = _ld(y, sy + (j - 1) * incy)
         base = up ? _pkU(j) : _pkL(j, n); kd = up ? base + j : base + 1
-        if !(iszero(xj) && iszero(yj))
+        if !(_exactzero(xj) && _exactzero(yj))
             t1 = α * conj(yj); t2 = conj(α * xj)
             up && for i in 1:(j - 1)
                 k = base + i

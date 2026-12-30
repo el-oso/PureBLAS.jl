@@ -361,17 +361,18 @@ end
 function _gbmv!(tr::Bool, cj::Bool, m::Integer, n::Integer, kl::Integer, ku::Integer, α::Number, AB, x, incx::Integer, β::Number, y, incy::Integer)
     m = Int(m); n = Int(n); kl = Int(kl); ku = Int(ku)
     ylen = tr ? n : m
+    cj &= !(eltype(AB) <: Real)          # conj is the identity on a real band: 'C' is 'T'
     if !cj && _l2_simd_ok(AB, x, y, incx, incy)
         αT = convert(eltype(AB), α); βT = convert(eltype(AB), β)
         if tr
             # α==0 ⇒ y := βy, AB and x unreferenced. The T kernel fuses β, so it is entered before any
             # α check — unlike the N arm below and the generic arm at the bottom, which both guard.
-            if iszero(α)
+            if _exactzero(α)
                 _scale_y!(ylen, βT, y, 1); return y
             end
             return _gbmv_t_simd!(m, n, kl, ku, αT, AB, x, βT, y)         # β fused (no pre-scale pass)
         else
-            _scale_y!(ylen, βT, y, 1); iszero(α) && return y
+            _scale_y!(ylen, βT, y, 1); _exactzero(α) && return y
             # β is already applied, so the threaded bands only ACCUMULATE and are write-disjoint in
             # `y`. Each `y[i]` keeps its whole column chain on one worker in the same ascending order
             # the unsplit sweep uses, so this is bit-identical at any worker count with no partial,
@@ -388,11 +389,11 @@ function _gbmv!(tr::Bool, cj::Bool, m::Integer, n::Integer, kl::Integer, ku::Int
         end
     elseif !tr && !cj && _l2c_simd_ok(AB, x, y, incx, incy)              # complex non-trans → complex axpy band
         αT = convert(eltype(AB), α); βT = convert(eltype(AB), β)
-        _scale_y!(ylen, βT, y, 1); iszero(α) && return y
+        _scale_y!(ylen, βT, y, 1); _exactzero(α) && return y
         return _gbmv_n_cmplx_simd!(m, n, kl, ku, αT, AB, x, y)
     end
     _scale_y!(ylen, β, y, incy)
-    iszero(α) && return y
+    _exactzero(α) && return y
     sx = _start(tr ? m : n, incx); sy = _start(ylen, incy); s0 = zero(_et(AB)) * zero(_et(x))
     @inbounds for j in 1:n
         ilo = max(1, j - ku); ihi = min(m, j + kl)
@@ -475,7 +476,7 @@ end
 # Generic symmetric/Hermitian banded (herm=true ⇒ conj + real diagonal). Covers sbmv complex & hbmv.
 function _sbmv_generic!(up::Bool, herm::Bool, n::Int, k::Int, α::Number, AB, x, incx::Integer, β::Number, y, incy::Integer)
     _scale_y!(n, β, y, incy)
-    iszero(α) && return y
+    _exactzero(α) && return y
     sx = _start(n, incx); sy = _start(n, incy); s0 = zero(_et(AB)) * zero(_et(x))
     @inbounds for j in 1:n
         tmp = α * _ld(x, sx + (j - 1) * incx); s = s0
@@ -495,14 +496,14 @@ function _sbmv!(up::Bool, n::Integer, k::Integer, α::Number, AB, x, incx::Integ
     n = Int(n); k = Int(k)
     if _l2_simd_ok(AB, x, y, incx, incy)
         _scale_y!(n, β, y, incy)
-        iszero(α) && return y
+        _exactzero(α) && return y
         return _sbmv_simd!(up, n, k, convert(eltype(AB), α), AB, x, y)
     end
     return _sbmv_generic!(up, false, n, k, α, AB, x, incx, β, y, incy)
 end
 function _hbmv!(up, n, k, α, AB, x, incx, β, y, incy)
     if _l2c_simd_ok(AB, x, y, incx, incy)                        # complex contiguous → fused hemv-col band kernel
-        _scale_y!(Int(n), convert(eltype(AB), β), y, 1); iszero(α) && return y
+        _scale_y!(Int(n), convert(eltype(AB), β), y, 1); _exactzero(α) && return y
         return _hbmv_cmplx_simd!(up, Int(n), Int(k), convert(eltype(AB), α), AB, x, y)
     end
     return _sbmv_generic!(up, true, Int(n), Int(k), α, AB, x, incx, β, y, incy)
@@ -595,14 +596,15 @@ function _tb_generic!(solve::Bool, up::Bool, tr::Bool, cj::Bool, unit::Bool, n::
     return x
 end
 
+# `_l2v_simd_ok` admits real element types only, where conj is the identity: `cj` does not gate it.
 function _tbmv!(up::Bool, tr::Bool, cj::Bool, unit::Bool, n::Integer, k::Integer, AB, x, incx::Integer)
-    if !cj && _l2v_simd_ok(AB, x, incx)
+    if _l2v_simd_ok(AB, x, incx)
         return _tb_simd!(false, up, tr, unit, Int(n), Int(k), AB, x)
     end
     return _tb_generic!(false, up, tr, cj, unit, Int(n), Int(k), AB, x, incx)
 end
 function _tbsv!(up::Bool, tr::Bool, cj::Bool, unit::Bool, n::Integer, k::Integer, AB, x, incx::Integer)
-    if !cj && _l2v_simd_ok(AB, x, incx)
+    if _l2v_simd_ok(AB, x, incx)
         return _tb_simd!(true, up, tr, unit, Int(n), Int(k), AB, x)
     end
     return _tb_generic!(true, up, tr, cj, unit, Int(n), Int(k), AB, x, incx)
