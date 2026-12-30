@@ -570,3 +570,81 @@ end
     n = 202
     @test dualcheck(randn(rng, n, n), [randn(rng, n, n)], 1.0e-5)
 end
+
+@testitem "geev/gees on dual numbers: normal matrices, eigenvectors, repeated eigenvalues, nested duals" setup = [EdgeGeevDual] begin
+    using PureBLAS, LinearAlgebra, Random, ForwardDiff
+    using ForwardDiff: Dual, value, partials
+    rng = MersenneTwister(74)
+    pmax(M) = maximum(x -> maximum(abs, partials(x).values), M)
+    vmax(M) = maximum(abs ∘ value, M)
+    # Normal matrices, whose QR iteration converges in value long before it converges in the partials.
+    n = 202
+    cyc = zeros(n, n)
+    p = randperm(rng, n)
+    for k in 1:n
+        cyc[p[mod1(k + 1, n)], p[k]] = 1.0
+    end
+    S = randn(rng, n, n); S = S + transpose(S)
+    for A0 in (cyc, S)
+        @test dualcheck(A0, [randn(rng, n, n) for _ in 1:3], 1.0e-9)
+        # Schur form and vectors: A = Z·T·Zᵀ and ZᵀZ = I in value and in the partials.
+        E = randn(rng, n, n)
+        A = Dual{Nothing}.(A0, E)
+        T, Z, _ = PureBLAS.gees!('V', copy(A))
+        Rm = Z * T * transpose(Z) - A
+        Om = transpose(Z) * Z - I
+        @test vmax(Rm) <= 1.0e-11 * opnorm(A0, 1) && pmax(Rm) <= 1.0e-11 * opnorm(E, 1)
+        @test vmax(Om) <= 1.0e-12 && pmax(Om) <= 1.0e-10
+        @test all(iszero, tril(T, -2)) && iszero(pmax(tril(T, -2)))
+    end
+    # hseqr! called directly on a dual Hessenberg matrix with orthogonal values: compz = 'I' and 'V'.
+    Fh = hessenberg(cyc)
+    Q0 = Matrix(Fh.Q); H0 = triu(Matrix(Fh.H), -1)
+    H = Dual{Nothing}.(H0, triu(randn(rng, n, n), -1))
+    Hc = copy(H); Zi = zeros(eltype(H), n, n); w = zeros(Complex{eltype(H)}, n)
+    @test iszero(PureBLAS.hseqr!('S', 'I', Hc, 1, n, w, Zi))
+    Rm = Zi * Hc * transpose(Zi) - H
+    @test vmax(Rm) <= 1.0e-11 && pmax(Rm) <= 1.0e-10
+    @test all(iszero, tril(Hc, -2)) && iszero(pmax(tril(Hc, -2)))
+    Hc = copy(H); Zv = Dual{Nothing}.(Q0, zeros(n, n)); w2 = zeros(Complex{eltype(H)}, n)
+    @test iszero(PureBLAS.hseqr!('S', 'V', Hc, 1, n, w2, Zv))
+    Rm = Zv * Hc * transpose(Zv) - Q0 * H * transpose(Q0)
+    @test vmax(Rm) <= 1.0e-11 && pmax(Rm) <= 1.0e-10
+    Hc = copy(H); w3 = zeros(Complex{eltype(H)}, n)
+    @test iszero(PureBLAS.hseqr!('E', 'N', Hc, 1, n, w3, zeros(eltype(H), n, 0)))
+    @test w3 == w
+    @test partials(sum(real, w), 1) ≈ sum(i -> partials(H[i, i], 1), 1:n)
+    # Eigenvectors: A·v = λ·v in value and partials, complex pairs included (columns j, j+1 = Re, Im).
+    for A0 in (randn(rng, 20, 20), [0.0 0.0 1.0; 1.0 0.0 0.0; 0.0 1.0 0.0])
+        m = size(A0, 1)
+        A = Dual{Nothing}.(A0, randn(rng, m, m))
+        wr, wi, _, VR = PureBLAS.geev!('N', 'V', copy(A))
+        @test any(!iszero ∘ value, wi)
+        j = 1
+        while j <= m
+            if iszero(value(wi[j]))
+                r = A * VR[:, j] - wr[j] * VR[:, j]
+                j += 1
+            else
+                x = VR[:, j]; y = VR[:, j + 1]
+                r = vcat(A * x - (wr[j] * x - wi[j] * y), A * y - (wi[j] * x + wr[j] * y))
+                j += 2
+            end
+            @test vmax(r) <= 1.0e-12 * m && pmax(r) <= 1.0e-11 * m
+        end
+    end
+    # A repeated eigenvalue has no derivative: positive info when the partials couple the two, and the
+    # plain result when they do not.
+    @test_throws LinearAlgebra.LAPACKException PureBLAS.geev!('N', 'N', Dual{Nothing}.(Matrix(1.0I, 3, 3), randn(rng, 3, 3)))
+    wr, wi, _, _ = PureBLAS.geev!('N', 'N', Dual{Nothing}.(Matrix(1.0I, 3, 3), zeros(3, 3)))
+    @test all(x -> value(x) == 1 && iszero(partials(x, 1)), wr) && all(iszero ∘ value, wi)
+    # Nested dual numbers (second derivatives): Σλᵢ² = tr(A²), whose Hessian in (x₁, x₂) for
+    # A = A0 + x₁E₁ + x₂E₂ is 2·tr(EᵢEⱼ).
+    A0 = randn(rng, 6, 6); E1 = randn(rng, 6, 6); E2 = randn(rng, 6, 6)
+    f(x) = begin
+        wr, wi, _, _ = PureBLAS.geev!('N', 'N', A0 .+ x[1] .* E1 .+ x[2] .* E2)
+        sum(abs2, wr) - sum(abs2, wi)
+    end
+    Hs = ForwardDiff.hessian(f, [0.0, 0.0])
+    @test Hs ≈ 2 .* [tr(E1 * E1) tr(E1 * E2); tr(E2 * E1) tr(E2 * E2)] rtol = 1.0e-7
+end

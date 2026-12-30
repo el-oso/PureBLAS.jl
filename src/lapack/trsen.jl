@@ -13,86 +13,6 @@
 
 using LinearAlgebra: givensAlgorithm
 
-# ── DLANV2 (Reference-LAPACK verbatim) — standardize real 2×2 [a b; c d] to Schur form ────────────────
-function _exc_dlanv2(a::R, b::R, c::R, d::R) where {R <: Real}
-    Z0 = zero(R); ONE = one(R); HALF = R(0.5); TWO = R(2); MULTPL = R(4)
-    eps_p = eps(R)
-    safmin = _syl_safmin(R)
-    safmn2 = TWO^trunc(Int, log(safmin / eps_p) / log(TWO) / 2)
-    safmx2 = ONE / safmn2
-    cs = ONE; sn = Z0
-    if c == Z0
-    elseif b == Z0
-        cs = Z0; sn = ONE
-        temp = d; d = a; a = temp; b = -c; c = Z0
-    elseif (a - d) == Z0 && copysign(ONE, b) != copysign(ONE, c)
-    else
-        temp = a - d
-        p = HALF * temp
-        bcmax = max(abs(b), abs(c))
-        bcmis = min(abs(b), abs(c)) * copysign(ONE, b) * copysign(ONE, c)
-        scale = max(abs(p), bcmax)
-        z = (p / scale) * p + (bcmax / scale) * bcmis
-        if z >= MULTPL * eps_p
-            z = p + copysign(sqrt(scale) * sqrt(z), p)
-            a = d + z
-            d = d - (bcmax / z) * bcmis
-            tau = hypot(c, z)
-            cs = z / tau; sn = c / tau
-            b = b - c; c = Z0
-        else
-            count = 0
-            sigma = b + c
-            while true
-                count += 1
-                scale = max(abs(temp), abs(sigma))
-                if scale >= safmx2
-                    sigma *= safmn2; temp *= safmn2
-                    count <= 20 && continue
-                end
-                if scale <= safmn2
-                    sigma *= safmx2; temp *= safmx2
-                    count <= 20 && continue
-                end
-                break
-            end
-            p = HALF * temp
-            tau = hypot(sigma, temp)
-            cs = sqrt(HALF * (ONE + abs(sigma) / tau))
-            sn = -(p / (tau * cs)) * copysign(ONE, sigma)
-            aa = a * cs + b * sn; bb = -a * sn + b * cs
-            cc = c * cs + d * sn; dd = -c * sn + d * cs
-            a = aa * cs + cc * sn; b = bb * cs + dd * sn
-            c = -(aa * sn) + cc * cs; d = -bb * sn + dd * cs
-            temp = HALF * (a + d); a = temp; d = temp
-            if c != Z0
-                if b != Z0
-                    if copysign(ONE, b) == copysign(ONE, c)
-                        sab = sqrt(abs(b)); sac = sqrt(abs(c))
-                        p = copysign(sab * sac, c)
-                        tau = ONE / sqrt(abs(b + c))
-                        a = temp + p; d = temp - p
-                        b = b - c; c = Z0
-                        cs1 = sab * tau; sn1 = sac * tau
-                        temp2 = cs * cs1 - sn * sn1
-                        sn = cs * sn1 + sn * cs1; cs = temp2
-                    end
-                else
-                    b = -c; c = Z0
-                    temp2 = cs; cs = -sn; sn = temp2
-                end
-            end
-        end
-    end
-    rt1r = a; rt2r = d
-    if c == Z0
-        rt1i = Z0; rt2i = Z0
-    else
-        rt1i = sqrt(abs(b)) * sqrt(abs(c)); rt2i = -rt1i
-    end
-    return a, b, c, d, rt1r, rt1i, rt2r, rt2i, cs, sn
-end
-
 # ── DLARFG on a short real vector: alpha (scalar) over x (essential tail, mutated to v) ────────────────
 function _exc_larfg!(alpha::R, x::AbstractVector{R}) where {R <: Real}
     xnorm = _hqr_xnorm(x, eachindex(x))                 # DNRM2-safe (hseqr.jl)
@@ -262,7 +182,7 @@ function _dlaexc!(
         end
         # ---- restandardize the swapped blocks (dlanv2 + rotations) ----
         if n2 == 2
-            a, b, c, d, _, _, _, _, cs, sn = _exc_dlanv2(T[j1, j1], T[j1, j2], T[j2, j1], T[j2, j2])
+            a, b, c, d, _, _, _, _, cs, sn = _dlanv2(T[j1, j1], T[j1, j2], T[j2, j1], T[j2, j2])
             T[j1, j1] = a; T[j1, j2] = b; T[j2, j1] = c; T[j2, j2] = d
             _exc_rot_rows!(T, j1, j2, j1 + 2, n, cs, sn)
             _exc_rot_cols!(T, j1, j2, 1, j1 - 1, cs, sn)
@@ -270,7 +190,7 @@ function _dlaexc!(
         end
         if n1 == 2
             j3b = j1 + n2; j4b = j3b + 1
-            a, b, c, d, _, _, _, _, cs, sn = _exc_dlanv2(T[j3b, j3b], T[j3b, j4b], T[j4b, j3b], T[j4b, j4b])
+            a, b, c, d, _, _, _, _, cs, sn = _dlanv2(T[j3b, j3b], T[j3b, j4b], T[j4b, j3b], T[j4b, j4b])
             T[j3b, j3b] = a; T[j3b, j4b] = b; T[j4b, j3b] = c; T[j4b, j4b] = d
             j3b + 2 <= n && _exc_rot_rows!(T, j3b, j4b, j3b + 2, n, cs, sn)
             _exc_rot_cols!(T, j3b, j4b, 1, j3b - 1, cs, sn)

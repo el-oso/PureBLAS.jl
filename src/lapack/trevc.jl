@@ -263,8 +263,14 @@ end
 end
 
 # ── DTREVC right eigenvectors (Reference-LAPACK verbatim), REAL quasi-triangular T ────────────────────
+# dtrevc reads a 2×2 block [a b; c d] as standardized: a = d, eigenvalues a ± i·√|b|·√|c|. A dual block
+# is standardized in value only (see `_dlanv2`), so for a non-float element type (`gen`) the pair is
+# taken from the general block: with p = (a − d)/2, λ = (a + d)/2 + i·wi, wi = √(−p² − b·c), and the
+# eigenvector of the block is [1; (−p + i·wi)/b] or [(−wi + i·p)/c; i]. For a float, p is exactly zero
+# and these are dtrevc's own formulas.
 function _dtrevc_right!(over::Bool, T::AbstractMatrix{R}, VR::AbstractMatrix{R}) where {R <: Real}
     ZERO = zero(R); ONE = one(R)
+    gen = !_plainfloat(R)
     n = size(T, 1)
     n == 0 && return VR
     unfl = _dtrevc_safmin(R)
@@ -307,6 +313,12 @@ function _dtrevc_right!(over::Bool, T::AbstractMatrix{R}, VR::AbstractMatrix{R})
             if !skip
                 wr = T[ki, ki]; wi = ZERO
                 ip != 0 && (wi = sqrt(abs(T[ki, ki - 1])) * sqrt(abs(T[ki - 1, ki])))
+                ph = ZERO
+                if gen && ip != 0
+                    ph = (T[ki - 1, ki - 1] - T[ki, ki]) / 2
+                    wr = (T[ki - 1, ki - 1] + T[ki, ki]) / 2
+                    wi = sqrt(abs(ph * ph + T[ki, ki - 1] * T[ki - 1, ki]))
+                end
                 smin = max(ulp * (abs(wr) + abs(wi)), smlnum)
 
                 if ip == 0
@@ -410,6 +422,17 @@ function _dtrevc_right!(over::Bool, T::AbstractMatrix{R}, VR::AbstractMatrix{R})
                         xr[k] = -xr[ki - 1] * T[k, ki - 1]
                         xi[k] = -xi[ki] * T[k, ki]
                     end
+                    if gen
+                        if abs(T[ki - 1, ki]) >= abs(T[ki, ki - 1])
+                            xr[ki] = -ph / T[ki - 1, ki]
+                        else
+                            xi[ki - 1] = ph / T[ki, ki - 1]
+                        end
+                        for k in 1:(ki - 2)
+                            xr[k] -= xr[ki] * T[k, ki]
+                            xi[k] -= xi[ki - 1] * T[k, ki - 1]
+                        end
+                    end
                     jnxt = ki - 2
                     j = ki - 2
                     while j >= 1
@@ -489,7 +512,18 @@ function _dtrevc_right!(over::Bool, T::AbstractMatrix{R}, VR::AbstractMatrix{R})
                             VR[k, is - 1] = ZERO; VR[k, is] = ZERO
                         end
                     else
-                        if ki > 2
+                        if gen
+                            for row in 1:n
+                                v1 = VR[row, ki - 1]; v2 = VR[row, ki]
+                                accr = xr[ki - 1] * v1 + xr[ki] * v2
+                                acci = xi[ki - 1] * v1 + xi[ki] * v2
+                                for k in 1:(ki - 2)
+                                    accr += VR[row, k] * xr[k]
+                                    acci += VR[row, k] * xi[k]
+                                end
+                                VR[row, ki - 1] = accr; VR[row, ki] = acci
+                            end
+                        elseif ki > 2
                             for row in 1:n
                                 accr = xr[ki - 1] * VR[row, ki - 1]
                                 acci = xi[ki] * VR[row, ki]

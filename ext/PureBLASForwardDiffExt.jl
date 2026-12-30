@@ -24,5 +24,7 @@ PureBLAS._exactone(d::Dual) = PureBLAS._exactone(value(d)) && all(PureBLAS._exac
 # Σ|partials| as a plain real (nested duals included); see `_pnegl` in src/lapack/hseqr.jl.
 PureBLAS._dpart(d::Dual) = PureBLAS._dpart(value(d)) +
     sum(p -> PureBLAS._l1v(p) + PureBLAS._dpart(p), partials(d).values; init = zero(PureBLAS._l1v(value(d))))
+# See the notes above `_eig_firstorder` in src/lapack/geev.jl.
+PureBLAS._eig_firstorder(::Type{Dual{T, V, N}}) where {T, V <: BlasReal, N} = true
 
 end

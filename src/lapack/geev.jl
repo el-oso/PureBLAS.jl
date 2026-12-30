@@ -285,6 +285,163 @@ function _eig_mix!(A::AbstractMatrix, ilo::Int, ihi::Int)
     return A
 end
 
+# ── Schur form of a dual matrix: the Schur form of its values, corrected to first order ──────────────
+# The QR iteration on dual numbers is not a reliable way to a derivative. A subdiagonal entry converges
+# in value before it converges in its partials (at once for a normal matrix), and the sweeps that would
+# reduce the partials then build their reflectors from values at rounding level; measured on a 202×202
+# permutation matrix, the eigenvalue derivatives come out wrong in the second digit. So for a real dual
+# element type with float values the drivers do this instead:
+#   1. Z0, T0 := Schur vectors and form of the values of A (float arithmetic, the usual pipeline).
+#   2. B := Z0ᵀ·A·Z0 in dual arithmetic. Its values are T0; its partials fill the whole matrix.
+#   3. For each diagonal block I of T0, last to first, with J = the columns before it: solve
+#      T0[I,I]·X − X·T0[J,J] = −B[I,J] (`trsyl`), where X has partials only, and apply the rotation
+#      I + (X − Xᵀ) to B and Z. It is orthogonal to first order, which in dual arithmetic is exact, and
+#      it clears B[I,J].
+# B is then quasi-triangular in value and partials, and A = Z·B·Zᵀ to first order. The equation in 3 is
+# singular when I shares an eigenvalue with an earlier block; with nonzero partials in B[I,J] the
+# eigenvalues then have no derivative and the positive `info` says so.
+# The 2×2 blocks of B are standardized in value only (see `_dlanv2`).
+#
+# `_eig_firstorder(T)`: is `T` a dual number whose value is a plain float? True for every type of the pair
+# protocol; the ForwardDiff extension adds `Dual` with any number of partials. Nested dual numbers need
+# the correction to higher order and take the QR iteration, as do all other element types.
+@inline _eig_firstorder(::Type{T}) where {T} = _pairT(T)
+@inline _eig_fval(x::Real) = signbit(x) ? -_l1v(x) : _l1v(x)
+
+# A := the Schur form, w := its eigenvalues, Z := the Schur vectors when `wantz`. Returns `info`: zero,
+# or hseqr!'s positive value when the QR iteration on the values failed, or the last row of the block
+# whose equation in step 3 was singular. A holds no Schur form when `info > 0`.
+function _schur_firstorder!(
+        A::AbstractMatrix{T}, ilo::Int, ihi::Int, w::AbstractVector{<:Complex},
+        Z::AbstractMatrix{T}, wantz::Bool
+    ) where {T <: Real}
+    n = size(A, 1)
+    F = typeof(_l1v(zero(T)))
+    info = 0
+    # Arena borrows; none outlives this call, and the callees write through them without keeping them.
+    @scope arn begin
+        A0 = borrow!(arn, F, n, n); Z0 = borrow!(arn, F, n, n)
+        tau = borrow!(arn, F, max(n - 1, 0)); w0 = borrow!(arn, Complex{F}, n)
+        Tv = borrow!(arn, T, n, n); W = borrow!(arn, T, n, n)
+        ZD = wantz ? Z : borrow!(arn, T, n, n)
+        for j in 1:n, i in 1:n
+            A0[i, j] = _eig_fval(A[i, j])
+        end
+        gehrd!(A0, ilo, ihi, tau)
+        _orghr_into!(Z0, A0, ilo, ihi, tau)
+        _geev_clear_hess!(A0, ilo, ihi)
+        info = hseqr!('S', 'V', A0, ilo, ihi, w0, Z0)
+        if iszero(info)
+            for j in 1:n, i in 1:n
+                ZD[i, j] = Z0[i, j]
+                Tv[i, j] = A0[i, j]
+            end
+            gemm!(W, A, ZD; alpha = one(T), beta = zero(T))
+            gemm!(A, ZD, W; transA = 'T', alpha = one(T), beta = zero(T))
+            e = n
+            while e >= 1
+                s = (e > 1 && !iszero(A0[e, e - 1])) ? e - 1 : e
+                m = s - 1
+                # X, in place of B[I,J]. The values of B[I,J] are rounding noise and are removed.
+                live = false
+                for j in 1:m, r in s:e
+                    x = A[r, j]
+                    x -= convert(T, _eig_fval(x))
+                    live |= !_exactzero(x)
+                    A[r, j] = -x
+                end
+                if live
+                    _, scale, sinfo = _trsyl_info!('N', 'N', -1, view(Tv, s:e, s:e), view(Tv, 1:m, 1:m), view(A, s:e, 1:m))
+                    if !iszero(sinfo) || !_exactone(scale)
+                        info = e
+                        break
+                    end
+                    _schur_firstorder_rot!(A, ZD, s, e, wantz)
+                end
+                for j in 1:m, r in s:e
+                    A[r, j] = zero(T)
+                end
+                if s == e
+                    w[e] = Complex(A[e, e], zero(T))
+                else
+                    _, _, _, _, r1r, r1i, r2r, r2i, _, _ = _dlanv2(A[s, s], A[s, e], A[e, s], A[e, e])
+                    w[s] = Complex(r1r, r1i); w[e] = Complex(r2r, r2i)
+                end
+                e = s - 1
+            end
+        end
+    end
+    info > 0 && fill!(w, zero(eltype(w)))
+    return info
+end
+
+# hseqr! for a dual H. Entries below the subdiagonal are not part of H. `accum`: Z := Z·(Schur vectors)
+# (compz = 'V'); otherwise Z := the Schur vectors when `wantz`.
+function _hseqr_firstorder!(
+        wantz::Bool, accum::Bool, H::AbstractMatrix{T}, ilo::Int, ihi::Int,
+        w::AbstractVector{<:Complex}, Z::AbstractMatrix{T}
+    ) where {T <: Real}
+    n = size(H, 1)
+    _hqr_clear_lower!(H, n)
+    accum || return _schur_firstorder!(H, ilo, ihi, w, Z, wantz)
+    info = 0
+    @scope arn begin
+        Zs = borrow!(arn, T, n, n); W = borrow!(arn, T, n, n)
+        info = _schur_firstorder!(H, ilo, ihi, w, Zs, true)
+        if iszero(info)
+            gemm!(W, Z, Zs; alpha = one(T), beta = zero(T))
+            copyto!(Z, W)
+        end
+    end
+    return info
+end
+
+# B := (I − Y)·B·(I + Y) and Z := Z·(I + Y) for Y = X − Xᵀ, where X = B[s:e, 1:s-1] has zero values (so
+# every product of two entries of X is exactly zero, and the order of the updates below does not matter).
+function _schur_firstorder_rot!(B::AbstractMatrix{T}, Z::AbstractMatrix{T}, s::Int, e::Int, wantz::Bool) where {T}
+    n = size(B, 1)
+    m = s - 1
+    for r in s:e
+        for j in 1:m                                   # B[J,J] += B[J,r]·X[r,J]
+            x = B[r, j]
+            _exactzero(x) && continue
+            for i in 1:m
+                B[i, j] += B[i, r] * x
+            end
+        end
+    end
+    for c in s:n
+        for r in s:e                                   # B[J,c] += X[r,J]ᵀ·B[r,c] ; B[r,c] −= X[r,J]·B[J,c]
+            brc = B[r, c]
+            acc = zero(T)
+            for k in 1:m
+                acc += B[r, k] * B[k, c]
+                B[k, c] += B[r, k] * brc
+            end
+            B[r, c] = brc - acc
+        end
+    end
+    for r in s:e
+        for j in 1:m                                   # B[J,r] −= B[J,J]·X[r,J]ᵀ
+            x = B[r, j]
+            _exactzero(x) && continue
+            for i in 1:m
+                B[i, r] -= B[i, j] * x
+            end
+        end
+    end
+    wantz || return nothing
+    for r in s:e, j in 1:m                             # Z[:,J] += Z[:,r]·X[r,J] ; Z[:,r] −= Z[:,J]·X[r,J]ᵀ
+        x = B[r, j]
+        _exactzero(x) && continue
+        for i in 1:n
+            Z[i, j] += Z[i, r] * x
+            Z[i, r] -= Z[i, j] * x
+        end
+    end
+    return nothing
+end
+
 # Size checks shared by every geev/gees entry, made before A is written: `nw` eigenvalue slots, an n×n
 # vector matrix when vectors are wanted, and `scale` for gebal!.
 function _geev_check(name::String, n::Int, nw::Int, V::AbstractMatrix, wantv::Bool, scale::AbstractVector)
@@ -332,10 +489,21 @@ function _geev_info!(
         tau = borrow!(arn, T, max(n - 1, 0))                        # fully written by gehrd! on every path
         w = borrow!(arn, Complex{T}, n)                             # complex eigenvalue staging for a REAL T
         Z0 = borrow!(arn, T, n, 0)                                  # unreferenced Z for compz='N'
-        mix = _eig_mixes(T, ilo, ihi)
+        fo = _eig_firstorder(T)
+        mix = !fo && _eig_mixes(T, ilo, ihi)
         mix && _eig_mix!(A, ilo, ihi)
-        gehrd!(A, ilo, ihi, tau)
-        if wantvr
+        fo || gehrd!(A, ilo, ihi, tau)
+        if fo
+            info = _schur_firstorder!(A, ilo, ihi, w, VR, wantvr)  # Schur T in A; VR := Schur vectors
+            @inbounds for i in 1:n
+                wr[i] = real(w[i]); wi[i] = imag(w[i])
+            end
+            if wantvr && iszero(info)
+                trevc!('R', 'B', A, VL, VR)
+                gebak!(balanc, 'R', ilo, ihi, scale, VR)
+                _geev_normalize_real!(VR, wi, n)
+            end
+        elseif wantvr
             _orghr_into!(VR, A, ilo, ihi, tau)                     # reflectors → Q, straight into VR
             mix && _eig_mix_rows!(VR, ilo, ihi, 1:n)               # Q0·Q: the mixing similarity, if applied
             _geev_clear_hess!(A, ilo, ihi)                         # scrub reflectors → clean Hessenberg
@@ -519,10 +687,14 @@ function _gees_info!(
     @scope arn begin
         tau = borrow!(arn, T, max(n - 1, 0))
         Z0 = borrow!(arn, T, n, 0)
-        mix = _eig_mixes(T, ilo, ihi)
+        fo = _eig_firstorder(T)
+        mix = !fo && _eig_mixes(T, ilo, ihi)
         mix && _eig_mix!(A, ilo, ihi)
-        gehrd!(A, ilo, ihi, tau)
-        if wantvs
+        fo || gehrd!(A, ilo, ihi, tau)
+        if fo
+            info = _schur_firstorder!(A, ilo, ihi, w, VS, wantvs)
+            wantvs && gebak!('P', 'R', ilo, ihi, scale, VS)
+        elseif wantvs
             _orghr_into!(VS, A, ilo, ihi, tau)
             mix && _eig_mix_rows!(VS, ilo, ihi, 1:n)
             _geev_clear_hess!(A, ilo, ihi)

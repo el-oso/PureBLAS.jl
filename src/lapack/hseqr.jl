@@ -199,8 +199,19 @@ end
 # opposite sign (b·c < 0). Follows dlanv2.f branch for branch. The structural zero tests are
 # `_exactzero`, so a dual entry with value zero and a nonzero partial takes the general branch and its
 # partial reaches the eigenvalues.
+#
+# Two differences for a dual element type, both in the complex-pair case. (1) The rotation that makes
+# a = d is computed from the values alone, so it carries no partials. Its angle depends on the ratio
+# (a − d)/(b + c), which for a block that is normal or nearly so (every 2×2 block of an orthogonal
+# matrix) is a ratio of rounding-level numbers with partials of order 1/ε; applying those would destroy
+# the partials of the block and of its rows and columns. A rotation without partials is still an exact
+# similarity. The block then has a = d in value only. (2) The eigenvalues are computed from the block
+# as passed in, (a+d)/2 ± i·√(−((a−d)/2)² − b·c), which is differentiable wherever the pair is simple.
+# `_valonly(x)` is x with its partials removed.
+@inline _valonly(x::R) where {R <: Real} = _plainfloat(R) ? x : convert(R, signbit(x) ? -_l1v(x) : _l1v(x))
 function _dlanv2(a::R, b::R, c::R, d::R) where {R <: Real}
     Z0 = zero(R); ONE = one(R); HALF = R(0.5); TWO = R(2); MULTPL = R(4)
+    a0 = a; b0 = b; c0 = c; d0 = d
     eps_p = eps(R)
     safmin = _hqr_safmin(R)
     safmn2 = TWO^trunc(Int, log(safmin / eps_p) / log(TWO) / 2)
@@ -236,6 +247,8 @@ function _dlanv2(a::R, b::R, c::R, d::R) where {R <: Real}
             sigma = b + c
             # `rot` is false when 20 rescalings did not bring `scale` into range (it is zero, or not
             # finite); dlanv2 then leaves the block as it is.
+            # The rotation is built from values alone (see the header): a no-op for a float.
+            temp = _valonly(temp); sigma = _valonly(sigma)
             rot = true
             while true
                 count += 1
@@ -265,7 +278,10 @@ function _dlanv2(a::R, b::R, c::R, d::R) where {R <: Real}
                 c = -(aa * sn) + (cc * cs)
                 d = -bb * sn + dd * cs
                 temp = HALF * (a + d)
-                a = temp; d = temp
+                # A dual complex pair keeps its own a and d: they agree in value, not in partials.
+                if _plainfloat(R) || _exactzero(c) || _exactzero(b) || copysign(ONE, b) == copysign(ONE, c)
+                    a = temp; d = temp
+                end
                 if !_exactzero(c)
                     if !_exactzero(b)
                         if copysign(ONE, b) == copysign(ONE, c)
@@ -301,6 +317,14 @@ function _dlanv2(a::R, b::R, c::R, d::R) where {R <: Real}
     else
         rt1i = sqrt(abs(b)) * sqrt(abs(c))
         rt2i = -rt1i
+        if !_plainfloat(R)
+            p0 = HALF * (a0 - d0)
+            w = -(p0 * p0 + b0 * c0)
+            if !_valzero(w) && w > Z0
+                rt1r = HALF * (a0 + d0); rt2r = rt1r
+                rt1i = sqrt(w); rt2i = -rt1i
+            end
+        end
     end
     return a, b, c, d, rt1r, rt1i, rt2r, rt2i, cs, sn
 end
@@ -830,6 +854,8 @@ function hseqr!(
             Z[i, i] = one(T)
         end
     end
+    # A dual H: the Schur form of the values, corrected to first order (geev.jl).
+    _eig_firstorder(T) && return _hseqr_firstorder!(wantz, compz === 'V', H, Int(ilo), Int(ihi), w, Z)
     # Arena borrows (arena.jl): the real/imaginary halves of the eigenvalue staging, live SIMULTANEOUSLY
     # across the whole QR call, so two borrows. No fill! on entry (see the info>0 branch below); hseqr!
     # is on the geev hot path, so the borrow is taken at entry and the scope spans the rest of the body.
