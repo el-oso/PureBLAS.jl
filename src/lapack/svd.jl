@@ -710,7 +710,11 @@ mutable struct SVDWorkspace{T}
     gebrd_X::Matrix{T}; gebrd_Y::Matrix{T}                         # dlabrd panels
     labrd_arow::Vector{T}; labrd_tmp::Vector{T}                    # dlabrd contiguous row/col temps
     Lvec::Matrix{T}; Rvec::Matrix{T}                               # B's left/right singular vectors (N×N)
-    dc_diag::Vector{T}; dc_subdiag::Vector{T}; dc_U::Matrix{T}     # bdsdc D&C staging (dc_U is (N+1)²)
+    dc_diag::Vector{T}; dc_subdiag::Vector{T}                      # bdsdc: working copies of d and e
+    dc_z::Vector{T}; dc_dsig::Vector{T}; dc_zw::Vector{T}          # bdsdc merge: z, secular poles, saved z
+    dc_U2::Matrix{T}; dc_V2::Matrix{T}; dc_Q::Matrix{T}            # bdsdc merge: grouped vectors (N×N), secular vectors
+    dc_idxq::Vector{Int}; dc_idxp::Vector{Int}; dc_idxc::Vector{Int}   # bdsdc merge: orderings
+    dc_coltyp::Vector{Int}; dc_col::Vector{Int}                    # bdsdc merge: column type and source column
     UApad::Matrix{T}; VQ::Matrix{T}                                # U back-transform: padded accumulator + Q reflectors
     Vpad::Matrix{T}; VP::Matrix{T}                                 # V back-transform: padded accumulator + P reflectors
     bt_T::Matrix{T}; bt_G::Matrix{T}; bt_W::Matrix{T}; bt_Yb::Matrix{T}   # compact-WY back-transform blocks
@@ -719,10 +723,11 @@ mutable struct SVDWorkspace{T}
     dqds_Z::Vector{Float64}; dqds_st::_DqdsState                  # dqds (dlasq) values path: 4n qd-array + state
 end
 function SVDWorkspace{T}() where {T}
-    ev() = T[]; em() = Matrix{T}(undef, 0, 0)
+    ev() = T[]; em() = Matrix{T}(undef, 0, 0); iv() = Int[]
     return SVDWorkspace{T}(
         ev(), ev(), ev(), ev(), em(), em(), ev(), ev(), em(), em(),
-        ev(), ev(), em(), em(), em(), em(), em(), em(), em(), em(), em(), em(), em(), em(), em(), em(),
+        ev(), ev(), ev(), ev(), ev(), em(), em(), em(), iv(), iv(), iv(), iv(), iv(),
+        em(), em(), em(), em(), em(), em(), em(), em(), em(), em(), em(), em(), em(),
         Float64[], _DqdsState()
     )
 end
@@ -757,11 +762,14 @@ end
     (size(b, 1) < r || size(b, 2) < c) ? Matrix{T}(undef, max(r, size(b, 1)), max(c, size(b, 2))) : b
 @noinline _gv(b::Vector{T}, n::Int) where {T} = length(b) < n ? Vector{T}(undef, n) : b
 
-# Grow ONLY the divide-and-conquer staging buffers `bdsdc!` reads (`_svd_grow!` also grows them, but it
+# Grow ONLY the divide-and-conquer scratch `bdsdc!` uses (`_svd_grow!` also grows it, but it
 # sizes the whole m≥n vector path — far more than the bidiagonal-SVD entry needs on its own).
 @noinline function _svd_grow_dc!(ws::SVDWorkspace{T}, N::Int) where {T}
     ws.dc_diag = _gv(ws.dc_diag, N); ws.dc_subdiag = _gv(ws.dc_subdiag, N)
-    ws.dc_U = _gm(ws.dc_U, N + 1, N + 1)
+    ws.dc_z = _gv(ws.dc_z, N + 1); ws.dc_dsig = _gv(ws.dc_dsig, N); ws.dc_zw = _gv(ws.dc_zw, N)
+    ws.dc_U2 = _gm(ws.dc_U2, N, N); ws.dc_V2 = _gm(ws.dc_V2, N, N); ws.dc_Q = _gm(ws.dc_Q, N, N)
+    ws.dc_idxq = _gv(ws.dc_idxq, N); ws.dc_idxp = _gv(ws.dc_idxp, N); ws.dc_idxc = _gv(ws.dc_idxc, N)
+    ws.dc_coltyp = _gv(ws.dc_coltyp, N); ws.dc_col = _gv(ws.dc_col, N)
     return ws
 end
 
@@ -775,7 +783,7 @@ end
     ws.gebrd_X = _gm(ws.gebrd_X, M, nbb); ws.gebrd_Y = _gm(ws.gebrd_Y, N, nbb)
     ws.labrd_arow = _gv(ws.labrd_arow, N); ws.labrd_tmp = _gv(ws.labrd_tmp, max(N, 4 * nbb))  # 4·nb: fused complex _labrd!
     ws.Lvec = _gm(ws.Lvec, N, N); ws.Rvec = _gm(ws.Rvec, N, N)
-    ws.dc_diag = _gv(ws.dc_diag, N); ws.dc_subdiag = _gv(ws.dc_subdiag, N); ws.dc_U = _gm(ws.dc_U, N + 1, N + 1)
+    _svd_grow_dc!(ws, N)
     ws.UApad = _gm(ws.UApad, ldu, nu); ws.VQ = _gm(ws.VQ, M, N)
     ws.Vpad = _gm(ws.Vpad, ldv, N); ws.VP = _gm(ws.VP, N, max(N - 1, 1))
     ws.bt_T = _gm(ws.bt_T, nbt, nbt); ws.bt_G = _gm(ws.bt_G, nbt, nbt)
@@ -1693,7 +1701,7 @@ function _gesvd_core!(
         end
         info = _bdsqr_info!(d, e, Lvec, Rvec)    # B = Lvec·diag(d)·Rvecᵀ
     else
-        info = _bdsdc_info!(d, e, Lvec, Rvec, ws)   # svals→d; Lvec=Vl (left), Rvec=Ul (right)
+        info = _bdsdc_info!(d, e, Lvec, Rvec, ws)   # B = Lvec·diag(d)·Rvecᵀ
     end
     iszero(info) || return info
     s = d
@@ -2019,9 +2027,9 @@ function _zgesvd_core!(
     # only `_zapply_reflectors_left!`, which uses them as reflector panels and returns its `C` argument.
     # `_svd_sort!` permutes in place and returns nothing borrowed.
     #
-    # Every callee takes `AbstractVector`/`AbstractMatrix`, so a PtrMatrix is accepted, and the two
-    # rotation kernels these reach, `_rot_cols!` (this file) and `_jac_right!` (svd_dc.jl), test
-    # `_strided1` rather than `isa StridedMatrix`, so a PtrMatrix keeps their SIMD path.
+    # Every callee takes `AbstractVector`/`AbstractMatrix`, so a PtrMatrix is accepted, and the
+    # rotation kernel these reach, `_rot_cols!` (this file), tests
+    # `_strided1` rather than `isa StridedMatrix`, so a PtrMatrix keeps its SIMD path.
     @scope arn begin
         d = borrow!(arn, Float64, n); fill!(d, 0.0)
         e = borrow!(arn, Float64, max(n - 1, 0)); fill!(e, 0.0)
@@ -2038,9 +2046,8 @@ function _zgesvd_core!(
             end
             info = _bdsqr_info!(d, e, Lvec, Rvec)
         else
-            rws = _svdws()                                  # grow the Float64 D&C staging on the real workspace
-            rws.dc_diag = _gv(rws.dc_diag, n); rws.dc_subdiag = _gv(rws.dc_subdiag, n)
-            rws.dc_U = _gm(rws.dc_U, n + 1, n + 1)
+            rws = _svdws()                                  # the D&C scratch lives on the Float64 workspace
+            _svd_grow_dc!(rws, n)
             info = _bdsdc_info!(d, e, Lvec, Rvec, rws)
         end
         iszero(info) || return info

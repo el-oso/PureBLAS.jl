@@ -56,7 +56,7 @@ _srcfiles() = sort!(
     ]
 )
 
-# EVERY GKH-owned scratch struct, not just L3Workspace. `SVDWorkspace`, `_DCWork`, `_EDCWork`, `_TRDWork`
+# EVERY GKH-owned scratch struct, not just L3Workspace. `SVDWorkspace`, `_EDCWork`, `_TRDWork`
 # and `_GVDWork` hold reusable buffers with exactly the same self-alias hazard, and covering only
 # L3Workspace left ~70 roles unwatched (kb `gkh-borrow-design`, ranked item #2). Roles are keyed
 # `<Struct>.<field>` because field names COLLIDE across them — n, e, W, Z, tmp all recur — and merging
@@ -64,7 +64,6 @@ _srcfiles() = sort!(
 const _OWNER_CALLS = Dict(
     "L3Workspace" => "_l3ws(",
     "SVDWorkspace" => "_svdws(",
-    "_DCWork" => "_get_dcwork(",
     "_EDCWork" => "_edcws(",
     "_TRDWork" => "_trdws(",
     "_GVDWork" => "_gvdws("
@@ -80,8 +79,8 @@ function _ws_fields()
     out = Dict{String, Set{String}}()
     for p in _srcfiles()
         src = read(p, String)
-        # `mutable` and the type parameters are both optional: `_DCWork` is a plain immutable `struct`
-        # with no parameters, and it is exactly the recursion-shared workspace most at risk here.
+        # `mutable` and the type parameters are both optional, so a plain immutable `struct` with no
+        # parameters is matched too.
         for m in eachmatch(r"(?:mutable\s+)?struct (\w+)(?:\{[^{}]*\})?\n(.*?)\nend"s, src)
             name, body = m.captures[1], m.captures[2]
             haskey(_OWNER_CALLS, name) || continue

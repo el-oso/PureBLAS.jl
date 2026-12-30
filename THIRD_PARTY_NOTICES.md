@@ -7,9 +7,8 @@ kernels from the projects below. Their licenses apply to those parts and are rep
 
 <https://codeberg.org/sarah-quinones/faer>
 
-Ported parts: the register-blocked Float64 Cholesky kernels in `src/lapack/lapack.jl`, the unblocked
-Householder QR panel in `src/lapack/qr.jl`, and the divide-and-conquer bidiagonal SVD in
-`src/lapack/svd_dc.jl`.
+Ported parts: the register-blocked Float64 Cholesky kernels in `src/lapack/lapack.jl` and the unblocked
+Householder QR panel in `src/lapack/qr.jl`.
 
 ```
 MIT License

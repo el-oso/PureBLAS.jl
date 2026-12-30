@@ -40,7 +40,7 @@ include("lapack/wy.jl")            # compact-WY block-reflector kernels (dlarft/
 include("lapack/lu.jl")            # LAPACK: LU (getrf) — pivoted panel + gemm!/trsm! trailing
 include("lapack/svd_dqds.jl")      # LAPACK: dqds (dlasq1-6) — fast bidiagonal singular VALUES (values-only path)
 include("lapack/svd.jl")           # LAPACK: SVD (gesvd) — gebrd + bidiagonal implicit-QR + back-transform
-include("lapack/svd_dc.jl")        # LAPACK: SVD divide-and-conquer bidiagonal solver (bdsdc, faer port)
+include("lapack/svd_dc.jl")        # LAPACK: SVD divide-and-conquer bidiagonal solver (dbdsdc, dlasd0-5)
 include("lapack/eigen.jl")         # LAPACK: symmetric/Hermitian eigensolver (syev/heev) — sytrd/hetrd + steqr + ormtr/unmtr
 include("lapack/eigen_dc.jl")      # LAPACK: symmetric tridiagonal divide-and-conquer (stedc, Cuppen) — jobz='V' path
 include("lapack/lq.jl")            # LAPACK: LQ (gelqf/orglq/ormlq) — row-wise dual of QR, generic s/d/c/z
