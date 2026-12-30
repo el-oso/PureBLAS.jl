@@ -33,6 +33,9 @@ end
 # dropped. A partial that never becomes negligible (NaN, or an eigenvalue with no derivative) ends in the
 # iteration limit and `info > 0`. For `BlasFloat`, `_pnegl` is the constant `true`.
 @inline _dpart(x::Real) = zero(x)
+# Is `T` an IEEE-style float (real or complex), as opposed to a dual or other number type?
+_plainfloat(::Type{<:Union{AbstractFloat, Complex{<:AbstractFloat}}}) = true
+_plainfloat(::Type) = false
 @inline function _pnegl(x::Real, tol::Real)
     p = _dpart(x)
     return iszero(p) || p <= _l1v(tol) + _dpart(tol)
@@ -90,7 +93,13 @@ end
 # ── DLARFG on a short (nr = 2 or 3) vector, REAL — the bulge-chase reflector generator ────────────────
 # Mirrors Reference-LAPACK DLARFG including the KNT rescale for a below-safmin β. On return v[1]=β,
 # v[2:nr] hold the essential reflector, and τ is returned (H = I − τ·v·vᵀ, v[1]≡1).
-@inline function _hqr_larfg!(v::AbstractVector{R}, nr::Int) where {R <: Real}
+#
+# `H, k, smlnum, ulp` are read only when a dual `v` is zero in value in every entry: they give the size
+# below which a partial is rounding noise, `_hqr_negltol`. `H = nothing` says `v` is scaled to order one.
+@inline _hqr_negltol(::Nothing, k::Int, smlnum::Real, ulp::Real) = ulp
+@inline _hqr_negltol(H::AbstractMatrix, k::Int, smlnum::Real, ulp::Real) =
+    @inbounds max(smlnum, ulp * (abs(H[k, k]) + abs(H[k + 1, k + 1])))
+@inline function _hqr_larfg!(v::AbstractVector{R}, nr::Int, H, k::Int, smlnum::Real, ulp::Real) where {R <: Real}
     nr <= 1 && return zero(R)
     @inbounds begin
         α = v[1]
@@ -104,7 +113,18 @@ end
                 tailzero &= _exactzero(v[i])
             end
             tailzero && return zero(R)
-            _valzero(α) && throw(ArgumentError("hseqr!: a reflector column is zero in value but not in its partials; the QR sweep has no derivative at this matrix"))
+            if _valzero(α)
+                # The whole column is zero in value, so no reflector is a differentiable function of
+                # it. Partials at rounding level (an underflowed value keeps them) are dropped like
+                # any other negligible entry. Larger ones mean H splits into two blocks that are
+                # coupled only through partials, which the bulge chase cannot carry across.
+                tol = _hqr_negltol(H, k, smlnum, ulp)
+                for i in 2:nr
+                    _pnegl(v[i], tol) || throw(ArgumentError("hseqr!: H is block triangular in value with partials that couple the blocks; use geev!/gees!, which accept such a matrix"))
+                    v[i] = zero(R)
+                end
+                return zero(R)
+            end
         end
         β = -copysign(hypot(α, xnorm), α)
         safmn = _hqr_safmin(R) / (eps(R) / 2)     # DLAMCH('S')/DLAMCH('E')
@@ -445,7 +465,8 @@ function _dlahqr!(
                         v[r] = H[k + r - 1, k - 1]
                     end
                 end
-                t1 = _hqr_larfg!(v, nr)
+                # At k == m, v is the shift vector, scaled to order one; later it is a column of H.
+                t1 = k > m ? _hqr_larfg!(v, nr, H, k, smlnum, ulp) : _hqr_larfg!(v, nr, nothing, k, smlnum, ulp)
                 if k > m
                     H[k, k - 1] = v[1]
                     H[k + 1, k - 1] = Z0

@@ -150,12 +150,12 @@ function _dlaqr5!(
                 k = krcol + 2 * (m22 - 1)
                 if k == ktop - 1
                     _dlaqr1!(view(V, :, m22), 2, H, k + 1, sr[2 * m22 - 1], si[2 * m22 - 1], sr[2 * m22], si[2 * m22])
-                    τ = _hqr_larfg!(view(V, :, m22), 2)
+                    τ = _hqr_larfg!(view(V, :, m22), 2, H, k + 1, smlnum, ulp)
                     V[1, m22] = τ
                 else
                     V[1, m22] = H[k + 1, k]
                     V[2, m22] = H[k + 2, k]
-                    τ = _hqr_larfg!(view(V, :, m22), 2)
+                    τ = _hqr_larfg!(view(V, :, m22), 2, H, k + 1, smlnum, ulp)
                     β = V[1, m22]
                     V[1, m22] = τ
                     H[k + 1, k] = β
@@ -188,7 +188,7 @@ function _dlaqr5!(
                 k = krcol + 2 * (m - 1)
                 if k == ktop - 1
                     _dlaqr1!(view(V, :, m), 3, H, ktop, sr[2 * m - 1], si[2 * m - 1], sr[2 * m], si[2 * m])
-                    τ = _hqr_larfg!(view(V, :, m), 3)
+                    τ = _hqr_larfg!(view(V, :, m), 3, H, k + 1, smlnum, ulp)
                     V[1, m] = τ
                 else
                     # Delayed transformation of the row below the m-th bulge.
@@ -201,7 +201,7 @@ function _dlaqr5!(
                     V[1, m] = H[k + 1, k]
                     V[2, m] = H[k + 2, k]
                     V[3, m] = H[k + 3, k]
-                    τ = _hqr_larfg!(view(V, :, m), 3)
+                    τ = _hqr_larfg!(view(V, :, m), 3, H, k + 1, smlnum, ulp)
                     β = V[1, m]
                     V[1, m] = τ
                     # A bulge may collapse through vigilant deflation or destructive underflow.
@@ -213,7 +213,7 @@ function _dlaqr5!(
                         # Collapsed: try restarting the bulge from the shifts, and keep whichever of the
                         # two leaves only negligible fill.
                         _dlaqr1!(vt, 3, H, k + 1, sr[2 * m - 1], si[2 * m - 1], sr[2 * m], si[2 * m])
-                        τv = _hqr_larfg!(vt, 3)
+                        τv = _hqr_larfg!(vt, 3, H, k + 1, smlnum, ulp)
                         vt[1] = τv
                         t1 = vt[1]; t2 = t1 * vt[2]; t3 = t1 * vt[3]
                         refsum = H[k + 1, k] + H[k + 2, k] * vt[2] + H[k + 3, k] * vt[3]
@@ -526,7 +526,7 @@ function _aed!(
             @inbounds for t in 1:ns
                 wk[t] = Vw[1, t]
             end
-            τ = _hqr_larfg!(view(wk, 1:ns), ns)
+            τ = _hqr_larfg!(view(wk, 1:ns), ns, nothing, 0, smlnum, ulp)   # a row of the orthogonal Vw
             @inbounds wk[1] = one(R)
             @inbounds for c in 1:(jw - 2), r in (c + 2):jw
                 Tw[r, c] = zero(R)

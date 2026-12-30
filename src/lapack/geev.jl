@@ -218,6 +218,73 @@ function _eig_unscale!(x::AbstractArray, f)
     return x
 end
 
+# ── Mixing similarity for dual (non-float) element types ──────────────────────────────────────────────
+# A matrix that is block triangular in value, with partials below the blocks (a diagonal or triangular
+# matrix with a dense perturbation is the common case), has no differentiable Hessenberg form: gehrd!
+# meets a column that is zero in value and not in its partials. Its eigenvalues are differentiable when
+# they are simple. `_eig_mix!` applies the similarity Q0·A·Q0 with the fixed reflector
+# Q0 = I − (2/wᵀw)·w·wᵀ on rows and columns ilo:ihi. Q0 is a constant, so the similarity is exact in
+# value and in every partial, and Q0·e₁ has a component along every eigenvector for all but a
+# measure-zero set of matrices; the Hessenberg form of the result is then unreduced in value whenever no
+# eigenvalue has geometric multiplicity above one. `w` is a fixed scrambled sequence in [0.5, 1.5): the
+# same on every machine and at every thread count, and with no structure a matrix is likely to share.
+@inline function _eig_mix_w(i::Int)
+    h = (i % UInt64) * 0x9e3779b97f4a7c15     # req8-ok: integer hash constants, not tuning knobs
+    h ⊻= h >> 32
+    h *= 0xd6e8feb86659fd93                   # req8-ok: integer hash constant
+    h ⊻= h >> 32
+    return 0.5 + (h >> 11) * 0x1.0p-53
+end
+# Rows ilo:ihi of the columns `cols` of `M` := Q0 · (those rows).
+function _eig_mix_rows!(M::AbstractMatrix{T}, ilo::Int, ihi::Int, cols) where {T}
+    R = real(T)
+    ww = zero(R)
+    for i in ilo:ihi
+        ww += convert(R, _eig_mix_w(i - ilo + 1))^2
+    end
+    c = (one(R) + one(R)) / ww
+    for j in cols
+        s = zero(T)
+        for i in ilo:ihi
+            s += convert(R, _eig_mix_w(i - ilo + 1)) * M[i, j]
+        end
+        s *= c
+        for i in ilo:ihi
+            M[i, j] -= s * convert(R, _eig_mix_w(i - ilo + 1))
+        end
+    end
+    return M
+end
+# Columns ilo:ihi of the rows `rows` of `M` := (those columns) · Q0.
+function _eig_mix_cols!(M::AbstractMatrix{T}, ilo::Int, ihi::Int, rows) where {T}
+    R = real(T)
+    ww = zero(R)
+    for j in ilo:ihi
+        ww += convert(R, _eig_mix_w(j - ilo + 1))^2
+    end
+    c = (one(R) + one(R)) / ww
+    for i in rows
+        s = zero(T)
+        for j in ilo:ihi
+            s += M[i, j] * convert(R, _eig_mix_w(j - ilo + 1))
+        end
+        s *= c
+        for j in ilo:ihi
+            M[i, j] -= s * convert(R, _eig_mix_w(j - ilo + 1))
+        end
+    end
+    return M
+end
+# Does this element type and active block get the mixing similarity? Floats never do: for them a zero
+# column is exactly zero and gehrd! skips it. A block of two rows needs no reflector.
+_eig_mixes(::Type{T}, ilo::Int, ihi::Int) where {T} = !_plainfloat(T) && ihi - ilo >= 2
+# A := Q0·A·Q0 for the balanced n×n `A` whose active block is ilo:ihi (zero below it, to its left).
+function _eig_mix!(A::AbstractMatrix, ilo::Int, ihi::Int)
+    _eig_mix_rows!(A, ilo, ihi, ilo:size(A, 2))
+    _eig_mix_cols!(A, ilo, ihi, 1:ihi)
+    return A
+end
+
 # Size checks shared by every geev/gees entry, made before A is written: `nw` eigenvalue slots, an n×n
 # vector matrix when vectors are wanted, and `scale` for gebal!.
 function _geev_check(name::String, n::Int, nw::Int, V::AbstractMatrix, wantv::Bool, scale::AbstractVector)
@@ -265,9 +332,12 @@ function _geev_info!(
         tau = borrow!(arn, T, max(n - 1, 0))                        # fully written by gehrd! on every path
         w = borrow!(arn, Complex{T}, n)                             # complex eigenvalue staging for a REAL T
         Z0 = borrow!(arn, T, n, 0)                                  # unreferenced Z for compz='N'
+        mix = _eig_mixes(T, ilo, ihi)
+        mix && _eig_mix!(A, ilo, ihi)
         gehrd!(A, ilo, ihi, tau)
         if wantvr
             _orghr_into!(VR, A, ilo, ihi, tau)                     # reflectors → Q, straight into VR
+            mix && _eig_mix_rows!(VR, ilo, ihi, 1:n)               # Q0·Q: the mixing similarity, if applied
             _geev_clear_hess!(A, ilo, ihi)                         # scrub reflectors → clean Hessenberg
             info = hseqr!('S', 'V', A, ilo, ihi, w, VR)            # Schur T in A; VR := Schur vectors
             @inbounds for i in 1:n
@@ -354,9 +424,12 @@ function _geev_info!(
     @scope arn begin
         tau = borrow!(arn, T, max(n - 1, 0))
         Z0 = borrow!(arn, T, n, 0)
+        mix = _eig_mixes(T, ilo, ihi)
+        mix && _eig_mix!(A, ilo, ihi)
         gehrd!(A, ilo, ihi, tau)
         if wantvr
             _orghr_into!(VR, A, ilo, ihi, tau)
+            mix && _eig_mix_rows!(VR, ilo, ihi, 1:n)
             _geev_clear_hess!(A, ilo, ihi)
             info = hseqr!('S', 'V', A, ilo, ihi, w, VR)
             if iszero(info)                                        # A is a Schur form only on success
@@ -446,9 +519,12 @@ function _gees_info!(
     @scope arn begin
         tau = borrow!(arn, T, max(n - 1, 0))
         Z0 = borrow!(arn, T, n, 0)
+        mix = _eig_mixes(T, ilo, ihi)
+        mix && _eig_mix!(A, ilo, ihi)
         gehrd!(A, ilo, ihi, tau)
         if wantvs
             _orghr_into!(VS, A, ilo, ihi, tau)
+            mix && _eig_mix_rows!(VS, ilo, ihi, 1:n)
             _geev_clear_hess!(A, ilo, ihi)
             info = hseqr!('S', 'V', A, ilo, ihi, w, VS)
             gebak!('P', 'R', ilo, ihi, scale, VS)
@@ -495,9 +571,12 @@ function _gees_info!(
     @scope arn begin
         tau = borrow!(arn, T, max(n - 1, 0))
         Z0 = borrow!(arn, T, n, 0)
+        mix = _eig_mixes(T, ilo, ihi)
+        mix && _eig_mix!(A, ilo, ihi)
         gehrd!(A, ilo, ihi, tau)
         if wantvs
             _orghr_into!(VS, A, ilo, ihi, tau)
+            mix && _eig_mix_rows!(VS, ilo, ihi, 1:n)
             _geev_clear_hess!(A, ilo, ihi)
             info = hseqr!('S', 'V', A, ilo, ihi, w, VS)
             gebak!('P', 'R', ilo, ihi, scale, VS)

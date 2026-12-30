@@ -521,6 +521,49 @@ end
     end
 end
 
+@testitem "geev on dual numbers: zero values below the subdiagonal with live partials" setup = [EdgeGeevDual] begin
+    using PureBLAS, LinearAlgebra, Random, ForwardDiff
+    using ForwardDiff: Dual, value, partials
+    rng = MersenneTwister(73)
+    # Matrices that are block triangular in value, with simple eigenvalues, perturbed by dense partials:
+    # the Hessenberg reduction of such a matrix meets columns that are zero in value only.
+    function cases(n)
+        d = collect(1.0:n) .+ 0.25 .* rand(rng, n)                 # distinct, well separated
+        U = triu(randn(rng, n, n), 1) ./ n                         # small, so the eigenvectors stay well conditioned
+        h = n ÷ 2
+        blk = zeros(n, n)
+        blk[1:h, 1:h] .= 0.3 .* randn(rng, h, h) + Diagonal(d[1:h])
+        blk[(h + 1):n, (h + 1):n] .= 0.3 .* randn(rng, n - h, n - h) - Diagonal(d[(h + 1):n])
+        cyc = zeros(n, n)                                          # one n-cycle: eigenvalues are the roots of unity
+        p = randperm(rng, n)
+        for k in 1:n
+            cyc[p[mod1(k + 1, n)], p[k]] = 1.0
+        end
+        return (Matrix(Diagonal(d)), Diagonal(d) + U, Matrix(transpose(Diagonal(d) + U)), blk, cyc)
+    end
+    for np in (1, 3), n in (3, 5, 20), A0 in cases(n)
+        @test dualcheck(A0, [randn(rng, n, n) for _ in 1:np], 1.0e-7)
+    end
+    big = cases(202)                    # diagonal, triangular, transposed triangular, block diagonal, cycle
+    for A0 in (big[1], big[2], big[5])
+        @test dualcheck(A0, [randn(rng, 202, 202)], 1.0e-5)
+    end
+    @test dualcheck(big[4], [randn(rng, 202, 202) for _ in 1:3], 1.0e-5)
+    # The Schur form of such a matrix: T, Z and the eigenvalues satisfy A = Z·T·Zᵀ in value and partials.
+    n = 20
+    A0 = cases(n)[2]; E = randn(rng, n, n)
+    A = Dual{Nothing}.(A0, E)
+    T, Z, _ = PureBLAS.gees!('V', copy(A))
+    Rm = Z * T * transpose(Z) - A
+    @test maximum(abs ∘ value, Rm) <= 1.0e-10 * opnorm(A0, 1)
+    @test maximum(x -> abs(partials(x, 1)), Rm) <= 1.0e-9 * (opnorm(E, 1) + opnorm(A0, 1))
+    Om = transpose(Z) * Z - I
+    @test maximum(abs ∘ value, Om) <= 1.0e-12 && maximum(x -> abs(partials(x, 1)), Om) <= 1.0e-10
+    @test all(iszero, tril(T, -2))
+    # Called directly, gehrd! has no differentiable result for such a matrix and says so.
+    @test_throws "Hessenberg form has no derivative" PureBLAS.gehrd!(Dual{Nothing}.(Matrix(Diagonal(1.0:4)), randn(rng, 4, 4)))
+end
+
 @testitem "geev on dual numbers above the multishift threshold" setup = [EdgeGeevDual] begin
     using LinearAlgebra, Random
     rng = MersenneTwister(72)

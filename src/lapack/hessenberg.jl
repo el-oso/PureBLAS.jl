@@ -349,10 +349,20 @@ function _gehd2!(
             m = ihi - i                                  # reflector length (rows i+1:ihi)
             β, τ = _larfg!(view(A, (i + 1):ihi, i))          # essential v now in A[i+2:ihi,i]; A[i+1,i] left as α
             # `_larfg!` returns the identity reflector for a dual column that is zero in value but not in
-            # its partials. Those partials would stay below the subdiagonal and be read as reflector
-            # storage, so the reduction stops instead. For BlasFloat τ = 0 means the tail is exactly zero.
-            _exactzero(τ) && !_larfg_tail_exactzero(view(A, (i + 1):ihi, i)) &&
-                throw(ArgumentError("gehrd!: a column is zero below the diagonal in value but not in its partials; the Hessenberg reduction has no derivative at this matrix"))
+            # its partials, and leaves the column as it is. No reflector is a differentiable function of
+            # such a column: the Hessenberg form itself has no derivative there, although the eigenvalues
+            # may (geev!/gees! first apply `_eig_mix!`, after which this happens only for a matrix with
+            # an eigenvalue of geometric multiplicity above one). Partials at rounding level are dropped;
+            # larger ones would be read as reflector storage, so the reduction stops.
+            # For BlasFloat τ = 0 means the tail is exactly zero.
+            if _exactzero(τ) && !_larfg_tail_exactzero(view(A, (i + 1):ihi, i))
+                tol = eps(real(T)) * (abs(A[i, i]) + abs(A[i + 1, i + 1]))
+                for r in (i + 2):ihi
+                    (_pnegl(real(A[r, i]), tol) && _pnegl(imag(A[r, i]), tol)) ||
+                        throw(ArgumentError(lazy"gehrd!: column $i is zero below the diagonal in value but not in its partials, so the Hessenberg form has no derivative at this matrix"))
+                    A[r, i] = zero(T)
+                end
+            end
             tau[i] = τ
             v[1] = one(T)
             for r in 2:m
