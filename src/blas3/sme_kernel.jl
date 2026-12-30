@@ -18,6 +18,10 @@
 #      emits prologue calls to the Arm SME ABI routines (`__arm_tpidr2_save` and friends), which
 #      live as private-external symbols inside `libclang_rt.osx.a` and are exported by no system
 #      dylib, so the JIT cannot resolve them.
+#      A CONSEQUENCE FOR A NON-JULIA HOST: no kernel reads `TPIDR2_EL0`, so the lazy-save protocol
+#      of the SME ABI is not honored. A host that keeps ZA live across a call into `libpureblas`
+#      finds ZA off and its contents gone when the call returns. Inside a Julia process nothing
+#      else owns ZA.
 #
 # Target features are `+sme,+sme2,+sme-f64f64` and deliberately NOT `+sve`: with `+sve` LLVM uses
 # SVE for ordinary operations OUTSIDE streaming mode, and this hardware has no non-streaming SVE.
@@ -1062,12 +1066,16 @@ end
 # Float64, op(A)=A, op(B)=B, unit row stride on all three. Scratch comes from the shared Level-3
 # workspace.
 #
-# Below `_SME_MIN` the problem is too small for the packed panels to pay for themselves and the
+# Below a crossover the problem is too small for the packed panels to pay for themselves and the
 # existing SIMD routes are better. It is a MEASURED crossover, not a residency formula: it depends on
 # packing throughput against kernel throughput, neither predictable from a cache size.
 #
-# THE CROSSOVER IS NOT A THRESHOLD IN n, IT IS GOVERNED BY TILE OCCUPANCY, so there are two cuts
-# below and a predicate that uses both. Square Float64, SME against the SIMD path it displaces,
+# `_SME_MIN` IS READ BY NO ROUTE. `_sme_tile_ok` decides from `2 * _SME_MR` and `_SME_MIN_EXACT`
+# alone, so the `sme_min` preference changes no routing; the constant records the size from which
+# every remainder pays, per the table below.
+#
+# THE CROSSOVER IS NOT A THRESHOLD IN n, IT IS GOVERNED BY TILE OCCUPANCY, which is why the table
+# has two cuts. Square Float64, SME against the SIMD path it displaces,
 # measured at EVERY n in one process on one set of operands (`bench/probes/sme_min_crossover.jl`):
 #
 #     rem = n % MR       n=47   48   49   63   64   65   79   80   81   95   96   97
@@ -1134,12 +1142,17 @@ end
 # and no symptom. (Nor can the `try` above catch an instruction-selection failure: `Cannot select`
 # is `report_fatal_error`, a process abort, not a Julia exception.)
 #
-# So both kernels answer a known question before their pointers are published. The data is
+# So every Float64 kernel whose entry built -- gemm, gemv, gemv-T, ger, dot, asum, axpy, scal --
+# answers a known question before any route can reach it. The data is
 # ASYMMETRIC and row/column distinguishable -- `i + 1000j` -- because a transposed or row-permuted
 # geometry is invisible on symmetric input, which is exactly the bug class this is here to catch.
 # Shapes are chosen to reach the edge paths: a ragged gemm exercises the predicated edge tiles and
 # the predicated ZA transpose, and a gemv row count that is a sum of several ladder blocks plus a
 # scrap exercises the block halving and the overlapping tail.
+#
+# NOT CHECKED HERE: gemv-T's multi-by-multi arm. It is selected by a matrix larger than
+# `_SME_GEMVT_RESIDENT_MAX`, megabytes that every load of the package would have to allocate; the
+# test suite reaches it instead.
 #
 # A MISMATCH THROWS. It means the hardware model in this file is wrong for this machine, which is a
 # bug to report rather than a condition to degrade around; falling back silently would leave a wrong
@@ -1161,6 +1174,7 @@ function _sme_selftest()
     gen(m, n) = [i + 1000.0 * j for i in 1:m, j in 1:n]
     worst = 0.0
     for (m, n, k) in ((2 * _SME_MR, 2 * _SME_NR, L), (2 * _SME_MR + 1, 2 * _SME_NR + 3, L + 1))
+        _SME_ENTRY[] !== C_NULL || break
         A = gen(m, k); B = gen(k, n)
         for a in (1.5,), b in (0.0, 0.5)
             C = gen(m, n)
@@ -1169,12 +1183,23 @@ function _sme_selftest()
             _gemm_sme!(got, A, B, a, b, m, n, k, false, false)
             worst = max(worst, maximum(abs, got .- want) / maximum(abs, want))
         end
+        # The same product with A, then B, handed over transposed: the transposing packers and
+        # the strides they read.
+        At = [A[i, p] for p in 1:k, i in 1:m]; Bt = [B[p, j] for j in 1:n, p in 1:k]
+        Ct = gen(m, n)
+        wantt = ref(m, n, k, 1.5, 0.5, A, B, Ct)
+        for (tA, tB) in ((true, false), (false, true))
+            gott = copy(Ct)
+            _gemm_sme!(gott, tA ? At : A, tB ? Bt : B, 1.5, 0.5, m, n, k, tA, tB)
+            worst = max(worst, maximum(abs, gott .- wantt) / maximum(abs, wantt))
+        end
     end
     # gemv: several ladder blocks plus a scrap below one group, and an accumulate form
     for (m, bet) in (
             (_SME_GEMV_BLK * _SME_GEMV_NGMAX + _SME_GEMV_BLK * 2 + 5, 0.0),
             (_SME_GEMV_BLK * 3, 0.5),
         )
+        _SME_GEMV_ENTRY[] !== C_NULL || break
         n = 7
         A = gen(m, n); x = [1.0 + 0.25 * j for j in 1:n]; y0 = gen(m, 1)[:, 1]
         want = copy(y0)
@@ -1195,6 +1220,7 @@ function _sme_selftest()
             (_SME_GEMVT_MINM + 4 * _SME_L + 5, _SME_GEMVT_NC * 3 + 1, 0.0),
             (_SME_GEMVT_MINM, _SME_GEMVT_NC * 2, 0.5),
         )
+        _SME_GEMVT_ENTRY[] !== C_NULL || break
         A = gen(m, n); x = [1.0 + 0.25 * i for i in 1:m]; y0 = gen(n, 1)[:, 1]
         want = copy(y0)
         for j in 1:n
@@ -1208,7 +1234,55 @@ function _sme_selftest()
         _sme_gemvt!(m, n, 1.25, A, x, bet, got)
         worst = max(worst, maximum(abs, got .- want) / maximum(abs, want))
     end
+    # ger: two whole row blocks plus one vector of scrap rows, and a column count that leaves a
+    # tail past the last column group.
+    if _SME_GER_ENTRY[] !== C_NULL
+        mg = 9 * L; ng = 2 * _SME_GER_G + 1
+        Ag = gen(mg, ng); xg = [1.0 + 0.25 * i for i in 1:mg]; yg = [2.0 + 0.125 * j for j in 1:ng]
+        wantg = [muladd(xg[i], 1.25 * yg[j], Ag[i, j]) for i in 1:mg, j in 1:ng]
+        _sme_ger!(mg, ng, 1.25, xg, yg, Ag)
+        worst = max(worst, maximum(abs, Ag .- wantg) / maximum(abs, wantg))
+    end
+    # The level-1 kernels: lengths with whole blocks for every ZA group and a remainder below one.
+    n1 = 2 * _SME_L1_G * _SME_L1_BLK + 7
+    x1 = [(isodd(i) ? -1.0 : 1.0) * (1.0 + 0.25 * i) for i in 1:n1]
+    y1 = [0.5 + 0.125 * i for i in 1:n1]
+    if _SME_DOT_ENTRY[] !== C_NULL
+        wd = 0.0; sd = 0.0
+        for i in 1:n1
+            wd = muladd(x1[i], y1[i], wd); sd += abs(x1[i] * y1[i])
+        end
+        worst = max(worst, abs(_sme_dot(n1, x1, y1) - wd) / sd)
+    end
+    if _SME_ASUM_ENTRY[] !== C_NULL
+        wa = 0.0
+        for i in 1:n1
+            wa += abs(x1[i])
+        end
+        worst = max(worst, abs(_sme_asum(n1, x1) - wa) / wa)
+    end
+    n2 = 2 * _SME_RMW_G * _SME_L1_BLK + L + 3
+    x2 = [(isodd(i) ? -1.0 : 1.0) * (1.0 + 0.25 * i) for i in 1:n2]
+    if _SME_AXPY_ENTRY[] !== C_NULL
+        y2 = [0.5 + 0.125 * i for i in 1:n2]
+        want2 = [muladd(1.25, x2[i], y2[i]) for i in 1:n2]
+        _sme_axpy!(n2, 1.25, x2, y2)
+        worst = max(worst, maximum(abs, y2 .- want2) / maximum(abs, want2))
+    end
+    if _SME_SCAL_ENTRY[] !== C_NULL
+        want3 = [1.25 * x2[i] for i in 1:n2]
+        _sme_scal!(n2, 1.25, x2)
+        worst = max(worst, maximum(abs, x2 .- want3) / maximum(abs, want3))
+    end
     return worst
+end
+
+# Every Float64 entry pointer back to null: after a failed self-test no route may reach a kernel.
+function _sme_unpublish_f64!()
+    _SME_ENTRY[] = C_NULL; _SME_GEMV_ENTRY[] = C_NULL; _SME_GEMVT_ENTRY[] = C_NULL
+    _SME_GER_ENTRY[] = C_NULL; _SME_DOT_ENTRY[] = C_NULL; _SME_ASUM_ENTRY[] = C_NULL
+    _SME_AXPY_ENTRY[] = C_NULL; _SME_SCAL_ENTRY[] = C_NULL
+    return nothing
 end
 
 # The Float32 route answers the same known question before its pointer is published, and for the
@@ -1314,16 +1388,18 @@ function _sme_init!()
     catch
         _SME_SCAL_ENTRY[] = C_NULL
     end
-    # Both pointers are live now, so the kernels can be asked a question with a known answer.
-    if _SME_ENTRY[] !== C_NULL && _SME_GEMV_ENTRY[] !== C_NULL && _SME_GEMVT_ENTRY[] !== C_NULL
+    # The pointers are live now, so every kernel that built can be asked a question with a known
+    # answer. `_sme_selftest` checks each published entry by itself and skips one that is null, so a
+    # kernel that failed to build does not excuse the others from the check.
+    if _SME_F64
         err = try
             _sme_selftest()
         catch e
-            _SME_ENTRY[] = C_NULL; _SME_GEMV_ENTRY[] = C_NULL; _SME_GEMVT_ENTRY[] = C_NULL
+            _sme_unpublish_f64!()
             rethrow(e)
         end
         if !(err < 1.0e-12)
-            _SME_ENTRY[] = C_NULL; _SME_GEMV_ENTRY[] = C_NULL; _SME_GEMVT_ENTRY[] = C_NULL
+            _sme_unpublish_f64!()
             # The message carries NO interpolated value and prints nothing. `__init__` is in the
             # trim graph, where `error("...$x...")` lowers to `print_to_string` over a
             # `Vararg{Any}` tuple and `--trim=safe` rejects it as an unresolved call; and IO here
@@ -1447,8 +1523,11 @@ end
 # base SME where the 64-bit one is an extension -- so neither implies the other and neither arm may
 # borrow the other's guard. `T === Float64` and `T === Float32` are compile-time tests, so a call
 # site of either precision keeps exactly one branch and no runtime type check.
+#
+# `_all_eltype`: the drivers pass `pointer(A)` to a `ccall` slot typed `Ptr{T}`, and a pointer of
+# another element type converts to it by reinterpretation, so all three operands must hold `T`.
 @inline _sme_eligible(::Type{T}, m, n, k, tA, tB, cA, cB, C, A, B) where {T} =
-    !cA && !cB && _strided1(C) && _strided1(A) && _strided1(B) && (
+    !cA && !cB && _all_eltype(T, C, A, B) && _strided1(C) && _strided1(A) && _strided1(B) && (
     (T === Float64 && _SME_F64 && _sme_tile_ok(m, n) && _SME_ENTRY[] !== C_NULL) ||
         (T === Float32 && _SME_F32 && _sme_tile_ok32(m, n) && _SME_ENTRY32[] !== C_NULL)
 )
@@ -1849,7 +1928,10 @@ const _SME_GEMV_RBW = (379, 207, 123, 106, 100)   # req8-ok: measured rate curve
     end
     wide = ng * _SME_GEMV_BLK
     nbw = m ÷ wide
-    wide_c = (nbw * wide + (nbw * wide < m ? wide : 0)) * _SME_GEMV_RBW[1 + trailing_zeros(ng)]
+    # The weights are measured for the group counts of an 8-lane vector; a longer vector has wider
+    # groups than the table, and those take the widest measured weight.
+    wide_c = (nbw * wide + (nbw * wide < m ? wide : 0)) *
+        _SME_GEMV_RBW[min(1 + trailing_zeros(ng), length(_SME_GEMV_RBW))]
     best_rb = wide
     g = 1
     i = 1
@@ -1884,8 +1966,8 @@ function _sme_gemv_cabi(
     # m=100 1.71x, m=1000 1.28x, m=64 2.64x, and unchanged where the ladder already issued one block.
     #
     # Sound only in STORE mode, for the same reason the tail below is: the overlapped rows are
-    # rewritten with the value they already hold. Accumulate mode keeps the ladder, where `m` is a
-    # multiple of the block anyway because `_sme_gemv_shape_ok` demands it once beta is nonzero.
+    # rewritten with the value they already hold. Accumulate mode keeps the ladder; `m` need not be
+    # a multiple of the block there, and the rows the ladder leaves go to the scalar tail below.
     if st
         rb = _sme_gemv_store_rb(m)
         nb = m ÷ rb
@@ -2741,7 +2823,9 @@ function _sme_gemvt_cabi(
     mb = (m ÷ rb) * rb                    # rows the kernel's row loop covers
     # ⚠ THE ARM DECIDES THE BLOCK WIDTH, so `nb` cannot be computed before the route. The resident arm
     # reduces inside ZA and is fixed at 8 columns by that layout; the DRAM arm keeps `_SME_GEMVT_NC`.
-    resident = m * n * 8 <= _SME_GEMVT_RESIDENT_MAX
+    # `_gemvt_za_ir` lays its groups, its vertical reads and its store of `y` out for 8 lanes, so at
+    # any other streaming vector length every shape takes the DRAM arm, which follows `_SME_L`.
+    resident = _SME_L == 8 && m * n * 8 <= _SME_GEMVT_RESIDENT_MAX
     nc = resident ? _SME_GEMVT_ZA_NC : _SME_GEMVT_NC
     nb = (n ÷ nc) * nc                    # columns the kernel covers
     kern = mb > 0 && nb > 0
@@ -2804,9 +2888,9 @@ const _SME_GEMVT_ENTRY = Ref{Ptr{Cvoid}}(C_NULL)
     _strided1(A) && _dense1(x) && _dense1(y) &&
     m >= _SME_GEMVT_MINM && n > 0 && _SME_GEMVT_ENTRY[] !== C_NULL
 
-# Mode 1 hands `x` and `y` as RAW POINTERS (`cabi_l2.jl` wraps only A, as a `PtrMatrix`), and
-# `_dense1` admits those by design, so the operands here are `Ptr` or `Vector` depending on which
-# mode called. `pointer` covers the array cases; the `Ptr` identity covers the C ABI.
+# Mode 1 hands `x` and `y` as `PtrVector`s (`_cabi_vec` in `cabi_l2.jl`) and A as a `PtrMatrix`;
+# `_dense1` also admits a raw `Ptr`. So an operand here is a `Ptr`, a `PtrVector`, a `PtrMatrix` or
+# an array: `pointer` covers all but the first, and the `Ptr` identity covers that one.
 @inline _sme_p(v::Ptr{Float64}) = v
 @inline _sme_p(v) = pointer(v)
 
@@ -2892,8 +2976,13 @@ end
 # more than the entire operation; and ordinary floating-point work between streaming calls carries
 # its own ~50 ns whichever side it sits on.
 #
-# `alpha*y[j]` is hoisted and applied as one fused multiply-add, which is exactly what `_ger_simd!`
-# does through `_axpy_simd!`, so the result is bit-for-bit the shipped arithmetic.
+# `alpha*y[j]` is hoisted and applied as one fused multiply-add, the operation `_ger_simd!` performs
+# through `_axpy_simd!`. The two differ on special values only:
+#   * `_ger_simd!` skips a column whose `alpha*y[j]` is zero, as reference `dger` does. This kernel
+#     updates every column, so with a non-finite `x[i]` it stores `A[i,j] + x[i]*0 = NaN` where the
+#     skip leaves `A[i,j]`.
+#   * A is loaded into a zeroed ZA group as `0 + A*1`, so an `A[i,j]` of `-0.0` enters the update as
+#     `+0.0`, and a result that would be `-0.0` is `+0.0`.
 function _sme_ger_ir(G::Int)
     q = Char(34)
     SC = "target($(q)aarch64.svcount$(q))"

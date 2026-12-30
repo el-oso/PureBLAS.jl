@@ -55,6 +55,7 @@ const _KC = @load_preference("gemm_kc", _at_gemm_kc(_HW))::Int   # B micropanel 
 # C lies in exactly one block and accumulates its whole k chain in the order `kc = min(_KC, k)` fixes
 # — a function of the problem, never of the blocking or the worker count.
 @inline function _gemm_nc(n::Int, nr::Int)
+    n > 0 || return nr   # no columns: any positive width ends the caller's `jc` loop; `cap` would be 0
     cap = min(max(nr, (_NC ÷ nr) * nr), cld(n, nr) * nr)
     nb = cld(n, cap)
     return min(cap, cld(cld(n, nb), nr) * nr)
@@ -1004,42 +1005,12 @@ end
 function _blocked_pc_sweep!(
         ::Val{B0}, ::Val{DB}, Cp0::Ptr{T}, App::Ptr{T}, Bpp::Ptr{T}, Bp0::Ptr{T},
         Ap, A, jc::Int, pc::Int, m::Int, nce::Int, kce::Int, mc::Int, mr::Int, nr::Int, W::Int,
-        ldc::Int, ldb::Int, sz::Int, tA::Bool, alpha::T, kcmax::Int = 0, nw::Int = 1, wi::Int = 1
+        ldc::Int, ldb::Int, sz::Int, tA::Bool, alpha::T, shp::Ptr{T} = Ptr{T}(0), blk::Int = 0
     ) where {T, B0, DB}
-    # COOPERATIVE A-PACK. A packed block is a function of `(ic, pc)` and of nothing else — not of the
-    # columns of C a worker owns — so a column-split threaded gemm has every worker pack all of A.
-    # Measured by stubbing `_pack_A!`: 0.91 ms of the 2.98 ms that threaded classical gemm loses
-    # against perfect scaling at n=1024, and 4.16 ms of 18.54 ms at n=2048.
-    #
-    # So deal the `ic` blocks of this `pc` panel out across the workers, into one shared buffer, and
-    # meet once before anyone reads it. Every worker then sweeps its own columns over ALL blocks.
-    # Lock-step is free here: each worker's `jc` loop runs exactly once (its `nc` is capped at its own
-    # slice width), so they already walk the same `(pc, ic)` sequence and arrive at the same barriers.
-    #
-    # The shared slot hangs off a `const` pool and is therefore permanently reachable, the same reason
-    # `_str_fit!`'s handles need no `GC.@preserve`.
-    # STRIDE FROM THE MAX k-BLOCK, not this panel's. The transposed pack writes whole vectors and
-    # runs past the logical end of a short final panel — harmless in the old oversized private buffer,
-    # out of bounds in an exactly-sized view, which is why only `tA=T` failed. Matches `_gpack_prefit!`.
-    blk = cld(mc, mr) * mr * max(kcmax, kce)
-    nblk = cld(m, mc)
-    # `_EXPINT[12]` is the A/B arm: 1 sends every worker down the private per-worker pack instead, which
-    # `Ap` is already sized for (one `mc`x`kc` block, independent of `nw`). `_EXPINT[13]` witnesses which
-    # branch ran, because an A/B whose arm was never in the call graph produces a believable null.
-    coop = nw > 1 && iszero(@inbounds _EXPINT[12])
-    @inbounds _EXPINT[13] = coop ? 1 : 2
-    shp = App
-    if coop
-        sh = _gpack_shared(T, nblk, blk)
-        b = wi - 1
-        while b < nblk
-            icb = b * mc
-            _pack_A!(view(sh, (b * blk + 1):((b + 1) * blk)), A, icb, pc, min(mc, m - icb), kce, tA, alpha, mr)
-            b += nw
-        end
-        _pool_barrier(_gemm_pool(T), nw) || return nothing
-        shp = pointer(sh)
-    end
+    # A non-null `shp` is the shared A-pack of this `pc` panel, complete before this call: block `b`
+    # of the `ic` loop starts at element `b * blk`. The sweep then only reads it. With a null `shp`
+    # the sweep packs each block into the private `Ap` itself. See `_gemm_blocked_coop!`.
+    coop = shp != Ptr{T}(0)
     ic = 0
     blkno = 0
     while ic < m
@@ -1123,11 +1094,107 @@ function _blocked_pc_sweep!(
         end
         ic += mc; blkno += 1
     end
-    # MEET BEFORE LEAVING. The shared buffer is reused by the NEXT `pc` panel, and without this a
-    # worker that finished its columns starts packing panel p+1 over data another worker is still
-    # multiplying against. Measured as a WRONG ANSWER, not a rounding difference: threaded against
-    # serial at m=n=k=512 differed by 90.6 absolute, at 1024 by 177.8.
-    coop && _pool_barrier(_gemm_pool(T), nw)
+    return nothing
+end
+
+# The sweep with `b0` (overwrite store) and `db` (direct B) as runtime flags: each arm calls a
+# concrete `Val` pair, so no `Union{Val}` reaches dispatch (trim-safe).
+@inline function _blocked_sweep!(
+        b0::Bool, db::Bool, Cp0::Ptr{T}, App::Ptr{T}, Bpp::Ptr{T}, Bp0::Ptr{T},
+        Ap, A, jc::Int, pc::Int, m::Int, nce::Int, kce::Int, mc::Int, mr::Int, nr::Int, W::Int,
+        ldc::Int, ldb::Int, sz::Int, tA::Bool, alpha::T, shp::Ptr{T} = Ptr{T}(0), blk::Int = 0
+    ) where {T}
+    if db
+        if b0
+            _blocked_pc_sweep!(
+                Val(true), Val(true), Cp0, App, Bpp, Bp0, Ap, A, jc, pc,
+                m, nce, kce, mc, mr, nr, W, ldc, ldb, sz, tA, alpha, shp, blk
+            )
+        else
+            _blocked_pc_sweep!(
+                Val(false), Val(true), Cp0, App, Bpp, Bp0, Ap, A, jc, pc,
+                m, nce, kce, mc, mr, nr, W, ldc, ldb, sz, tA, alpha, shp, blk
+            )
+        end
+    else
+        if b0
+            _blocked_pc_sweep!(
+                Val(true), Val(false), Cp0, App, Bpp, Bp0, Ap, A, jc, pc,
+                m, nce, kce, mc, mr, nr, W, ldc, ldb, sz, tA, alpha, shp, blk
+            )
+        else
+            _blocked_pc_sweep!(
+                Val(false), Val(false), Cp0, App, Bpp, Bp0, Ap, A, jc, pc,
+                m, nce, kce, mc, mr, nr, W, ldc, ldb, sz, tA, alpha, shp, blk
+            )
+        end
+    end
+    return nothing
+end
+
+# COOPERATIVE A-PACK: the loop nest of a worker `wi` of `nw` that share one packed copy of A.
+#
+# A packed block is a function of `(ic, pc)` and of nothing else — not of the columns of C a worker
+# owns — so a column-split gemm in which every worker packs for itself packs all of A `nw` times.
+# Measured by stubbing `_pack_A!`: 0.91 ms of the 2.98 ms that threaded classical gemm loses against
+# perfect scaling at n=1024, and 4.16 ms of 18.54 ms at n=2048. Here the `ic` blocks of one `pc`
+# panel are dealt out across the workers into one shared buffer instead.
+#
+# THE `pc` LOOP IS THE OUTER ONE, AND THE BARRIERS BELONG TO IT. Per `pc` panel a worker packs its
+# share of the blocks, meets the others, sweeps ALL of its own `jc` blocks against the shared pack,
+# and meets the others again. Its barrier visits are therefore `2 * cld(k, kc)`, and `k` and `kc`
+# are the same for every worker of a job: a column split leaves `k` whole and `kc = min(_KC, k)`.
+# The width of a worker's slice decides how many `jc` blocks it runs between two barriers and never
+# how many barriers it reaches. With `jc` outside, a slice wider than one `nc` block would visit the
+# barriers once more per extra block than its neighbors do, and `_pool_barrier` would wait forever
+# for arrivals that never come.
+#
+# THE SECOND MEETING PROTECTS THE BUFFER. The next panel is packed over this one, so no worker may
+# start packing before every worker has finished reading: without the meeting the product is wrong
+# by O(1) (threaded against serial at m=n=k=512 differed by 90.6 absolute, at 1024 by 177.8).
+#
+# Results equal the `jc`-outer order bit for bit: every element of C still receives its `pc` panels
+# in ascending order, and the `b0` overwrite store still lands on the first panel for every column.
+#
+# The caller guarantees what the count rests on: every one of the `nw` workers runs this function
+# for the same `(m, k, alpha)` (see `_gemm_coop_nw`). The shared slot is sized by the driver
+# (`_gpack_prefit!`) and hangs off a `const` pool, so it is permanently reachable.
+function _gemm_blocked_coop!(
+        b0first::Bool, db::Bool, Cp0::Ptr{T}, App::Ptr{T}, Bpp::Ptr{T}, Bp0::Ptr{T}, Ap, Bp, A, B,
+        m::Int, n::Int, k::Int, mc::Int, kc::Int, nc::Int, mr::Int, nr::Int, W::Int,
+        ldc::Int, ldb::Int, tA::Bool, tB::Bool, alpha::T, nw::Int, wi::Int
+    ) where {T}
+    p = _gemm_pool(T)
+    sz = sizeof(T)
+    # The stride of a block is the largest panel's, `kc`, not this panel's `kce`: the transposed
+    # pack writes whole vectors and runs past the logical end of a short final panel.
+    blk = cld(mc, mr) * mr * kc
+    nblk = cld(m, mc)
+    sh = _gpack_shared(T, nblk, blk)
+    shp = pointer(sh)
+    pc = 0
+    while pc < k
+        kce = min(kc, k - pc)
+        b = wi - 1
+        while b < nblk
+            icb = b * mc
+            _pack_A!(view(sh, (b * blk + 1):((b + 1) * blk)), A, icb, pc, min(mc, m - icb), kce, tA, alpha, mr)
+            b += nw
+        end
+        _pool_barrier(p, nw) || return nothing
+        jc = 0
+        while jc < n
+            nce = min(nc, n - jc)
+            db || _pack_B!(Bp, B, pc, jc, kce, nce, tB, nr)
+            _blocked_sweep!(
+                b0first && iszero(pc), db, Cp0, App, Bpp, Bp0, Ap, A, jc, pc,
+                m, nce, kce, mc, mr, nr, W, ldc, ldb, sz, tA, alpha, shp, blk
+            )
+            jc += nc
+        end
+        _pool_barrier(p, nw) || return nothing
+        pc += kc
+    end
     return nothing
 end
 
@@ -1145,11 +1212,14 @@ end
 
 # `nw`/`wi` say which of a threaded call's workers this is, so the `ic` blocks of each `pc` panel can
 # be dealt out across them instead of every worker packing all of A. Both default to the serial call.
+# `nw > 1` is a promise by the caller that all `nw` workers make this call with the same `m`, `k`
+# and `alpha` and a nonempty column slice each; `_gemm_coop_nw` is where the pool's chunks keep it.
 function _gemm_blocked!(
         tA::Bool, tB::Bool, m::Int, n::Int, k::Int,
         alpha::T, A, B, beta::T, C, nw::Int = 1, wi::Int = 1
     ) where {T <: BlasReal}
-    if iszero(alpha) || k == 0
+    (iszero(m) || iszero(n)) && return C   # no element of C exists; the block sizes below divide by n
+    if iszero(alpha) || iszero(k)
         _scale_C!(C, m, n, beta)   # nothing to accumulate ⇒ C := βC (or 0)
         return C
     end
@@ -1163,9 +1233,23 @@ function _gemm_blocked!(
     mc = _at_mc_kc(_HW, T, kc, mr, cld(m, mr) * mr)
     nc = _gemm_nc(n, nr)
     Ap, Bp = _gemm_scratch(T, cld(mc, mr) * mr * kc, db ? 0 : cld(nc, nr) * nr * kc)
-    ldc = stride(C, 2); ldb = stride(B, 2); sz = sizeof(T)
+    # `stride(B, 2)` only where B is read through a pointer: a B without strides (a `Symmetric`, a
+    # view with a vector index) is packed element by element and has no leading dimension to ask for.
+    ldc = stride(C, 2); ldb = db ? stride(B, 2) : 0; sz = sizeof(T)
+    # `_EXPINT[12]` is the A/B arm: 1 sends every worker down the private per-worker pack instead, which
+    # `Ap` is already sized for (one `mc`x`kc` block, independent of `nw`). `_EXPINT[13]` witnesses which
+    # branch ran, because an A/B whose arm was never in the call graph produces a believable null.
+    coop = nw > 1 && iszero(@inbounds _EXPINT[12])
+    @inbounds _EXPINT[13] = coop ? 1 : 2
     GC.@preserve C Ap Bp B begin
         Cp0 = pointer(C); App = pointer(Ap); Bpp = pointer(Bp); Bp0 = db ? pointer(B) : Bpp
+        if coop
+            _gemm_blocked_coop!(
+                b0first, db, Cp0, App, Bpp, Bp0, Ap, Bp, A, B,
+                m, n, k, mc, kc, nc, mr, nr, W, ldc, ldb, tA, tB, alpha, nw, wi
+            )
+            return C
+        end
         jc = 0
         while jc < n
             nce = min(nc, n - jc)
@@ -1173,32 +1257,10 @@ function _gemm_blocked!(
             while pc < k
                 kce = min(kc, k - pc)
                 db || _pack_B!(Bp, B, pc, jc, kce, nce, tB, nr)
-                b0 = b0first && pc == 0     # concrete-Val dispatch (trim-safe: no Union{Val}→Any)
-                if db
-                    if b0
-                        _blocked_pc_sweep!(
-                            Val(true), Val(true), Cp0, App, Bpp, Bp0, Ap, A, jc, pc,
-                            m, nce, kce, mc, mr, nr, W, ldc, ldb, sz, tA, alpha, kc, nw, wi
-                        )
-                    else
-                        _blocked_pc_sweep!(
-                            Val(false), Val(true), Cp0, App, Bpp, Bp0, Ap, A, jc, pc,
-                            m, nce, kce, mc, mr, nr, W, ldc, ldb, sz, tA, alpha, kc, nw, wi
-                        )
-                    end
-                else
-                    if b0
-                        _blocked_pc_sweep!(
-                            Val(true), Val(false), Cp0, App, Bpp, Bp0, Ap, A, jc, pc,
-                            m, nce, kce, mc, mr, nr, W, ldc, ldb, sz, tA, alpha, kc, nw, wi
-                        )
-                    else
-                        _blocked_pc_sweep!(
-                            Val(false), Val(false), Cp0, App, Bpp, Bp0, Ap, A, jc, pc,
-                            m, nce, kce, mc, mr, nr, W, ldc, ldb, sz, tA, alpha, kc, nw, wi
-                        )
-                    end
-                end
+                _blocked_sweep!(
+                    b0first && iszero(pc), db, Cp0, App, Bpp, Bp0, Ap, A, jc, pc,
+                    m, nce, kce, mc, mr, nr, W, ldc, ldb, sz, tA, alpha
+                )
                 pc += kc
             end
             jc += nc
@@ -1871,10 +1933,13 @@ function _gemm_generic!(
         alpha, A, B, beta, C
     )
     Tc = eltype(C)
+    # `_exactzero`, not `iszero`: a dual α or β with zero value and a nonzero partial still carries a
+    # derivative term (α_p·A·B, β_p·C), and `iszero` on a dual may compare the value alone.
+    b0 = _exactzero(beta)
     @inbounds for j in 1:n, i in 1:m
-        C[i, j] = iszero(beta) ? zero(Tc) : beta * C[i, j]
+        C[i, j] = b0 ? zero(Tc) : beta * C[i, j]
     end
-    iszero(alpha) && return C
+    _exactzero(alpha) && return C
     @inbounds for j in 1:n
         for p in 1:k
             bpj = tB ? (cB ? conj(B[j, p]) : B[j, p]) : B[p, j]
@@ -2718,6 +2783,7 @@ function _gemm_cmplx_impl!(
         ::Val{SA}, ::Val{SB}, ::Val{NR}, ::Val{A1}, ::Val{AR}, tA::Bool, tB::Bool,
         m::Int, n::Int, k::Int, alpha, A, B, beta, C
     ) where {SA, SB, NR, A1, AR}
+    (iszero(m) || iszero(n)) && return C   # no element of C exists
     Tc = eltype(C); T = real(Tc)
     b0 = iszero(beta)
     b0 || _scale_C!(C, m, n, convert(Tc, beta))   # beta=0 ⇒ first kc-block overwrites (no scale pass)
@@ -3583,6 +3649,9 @@ function _combine_dual!(C, P1, P2, αv::Tr, αp::Tr, βv::Tr, βp::Tr, b0::Bool,
 end
 function _gemm_dual3!(tA::Bool, tB::Bool, m::Int, n::Int, k::Int, alpha::P, A, B, beta::P, C) where {P}
     Tr = _pairvT(P)
+    # α zero in value AND partial: C := β·C with A and B not referenced, as reference ?gemm has it
+    # (they may hold NaN or Inf). The generic loop scales C and returns before it reads either.
+    _exactzero(alpha) && return _gemm_generic!(tA, tB, false, false, m, n, k, alpha, A, B, beta, C)
     ra = size(A, 1); ca = size(A, 2); rb = size(B, 1); cb = size(B, 2)   # stored dims (trans folded by sub-gemm)
     t = _gemm_3m_scratch(Tr, ra * ca, rb * cb, m * n)
     GC.@preserve t begin
@@ -4106,10 +4175,15 @@ every piece to route from the undivided width; a caller whose `C` is the whole u
     # guard stands because no complex trailing update has a measured threaded figure, and req#9 makes
     # an unmeasured path a liability rather than a feature.
     nw = (T <: BlasReal && !cB) ? _gemm_workers(m, nroute < 0 ? n : nroute, k) : 1
+    # A piece narrower than the update it belongs to has fewer `_NR` blocks than `nroute` suggests.
+    nroute < 0 || (nw = min(nw, max(1, cld(n, _NR))))
     if nw > 1 && _strided1(C) && _strided1(A) && _strided1(B)
         rA = _root(A); rB = _root(B); rC = _root(C)
+        # `nroute` rides in the panel descriptor's route slot, which the chunks read as the n-route
+        # (`lanroute`); -1 there means the job's own column count, as it does here.
         GC.@preserve rA rB rC _gemm_threaded!(
-            _pm(C), _pm(A), _pm(B), alpha, beta, tA, tB, false, false, nw
+            _pm(C), _pm(A), _pm(B), alpha, beta, tA, tB, false, false, nw,
+            _MT_KIND_GEMM, false, false, false, LuPanel{T}(Ptr{T}(0), 1, 0, 0, Ptr{Int}(0), 0, 0, nroute)
         )
         return C
     end
@@ -4146,7 +4220,11 @@ end
     if T <: Union{BlasReal, BlasComplex} && (iszero(alpha) || k == 0)
         return _gemm_scale_only!(C, m, n, beta)   # @noinline: keep `_gemm_core!`'s inlined body small
     end
-    if T <: BlasReal && _strided1(C)
+    # `eltype(A) === T && eltype(B) === T` on both typed branches: their kernels read A and B through
+    # `Ptr{T}`, so an operand of another element type (a `Float64` A into a `ComplexF64` C, a `Float32`
+    # A into a `Float64` C) would be reinterpreted, not converted. Such a call takes the generic loop,
+    # which promotes element by element. Both tests are compile-time constants.
+    if T <: BlasReal && _strided1(C) && eltype(A) === T && eltype(B) === T
         if max(mrt, nrt, krt) <= _GEMM_TINY && !cA && !cB
             return _gemm_tiny!(C, A, B, alpha, beta, tA, tB, m, n, k)
         end
@@ -4281,7 +4359,8 @@ end
         # instead, a column slice could enter 3M where the whole problem took the unpacked kernel, and
         # Karatsuba's three-product form rounds differently from a direct complex multiply — so the split
         # would not be bitwise reproducible across thread counts (req #11).
-    elseif T <: BlasComplex && _strided1(C) && max(m, nrt, k) > _fh_cgemm_tiny()
+    elseif T <: BlasComplex && _strided1(C) && eltype(A) === T && eltype(B) === T &&
+            max(m, nrt, k) > _fh_cgemm_tiny()
         # `_strided1(A)/(B)` is REQUIRED, not defensive: `_split3!` honours an arbitrary COLUMN stride via
         # `ldm` but hardcodes ROW stride 1 (`unsafe_load(pm, (j-1)*ldm*2 + 2i - 1)`). Its docstring says
         # "any column stride", which is exactly true and exactly why the row assumption reads as covered.
@@ -4339,6 +4418,9 @@ end
 @noinline _throw_gemm_n(n::Int) = throw(DimensionMismatch(lazy"gemm!: op(B) cols ≠ size(C,2)=$n"))
 @noinline _throw_gemm_k(k::Int) =
     throw(DimensionMismatch(lazy"gemm!: inner dimensions disagree (k=$k)"))
+@inline _gemm_trans_ok(c::Char) = (c == 'N') | (c == 'T') | (c == 'C')
+@noinline _throw_gemm_trans(a::Char, b::Char) =
+    throw(ArgumentError(lazy"gemm!: transA and transB must each be 'N', 'T' or 'C'; got '$a' and '$b'"))
 
 # ══ M4: THREADED GEMM ═══════════════════════════════════════════════════════════════════════════════
 # ONE split, in ONE place: the COLUMNS of C. Chunk `jr` is `C[:,jr] := α·op(A)·op(B)[:,jr] + β·C[:,jr]`,
@@ -5025,6 +5107,20 @@ end
 end
 @inline _gemm_chunk(n::Int, nw::Int, i::Int) = _gemm_chunk(n, nw, i, _NR)
 
+# The worker count a chunk of an `nw`-way `_gemm_chunk(n, nw, i)` split passes to `_gemm_core!` as
+# "one of this many workers sharing the A-pack": `nw` when all of them will take part, else 1, the
+# private pack. The shared pack meets at `_pool_barrier`, which releases only when all `nw` arrive,
+# and a chunk with no columns returns before its product and never arrives.
+#
+# Every chunk is nonempty exactly when `cld(n, _NR) >= nw`. With `blocks = cld(n, _NR)`, chunk `i`
+# holds blocks `(i-1)*blocks ÷ nw` up to `i*blocks ÷ nw`; the two quotients are of numbers
+# `blocks / nw >= 1` apart, so they differ by at least one, and the chunk starts below `n`.
+# With `blocks < nw` there are more chunks than blocks and one is empty.
+#
+# A function of the job's `n` and `nw` alone, so all workers of a job get the same answer; packing
+# is a copy, so the answer does not change a bit of C.
+@inline _gemm_coop_nw(n::Int, nw::Int) = cld(n, _NR) >= nw ? nw : 1
+
 # The band granularity gemv-T needs: a multiple of every column-group width its sweep can run, so
 # that no band boundary moves a column between two groupings (req#11). The sweep takes one of
 # `_GEMVT_NC_ARMS` and the deep arm always takes `_GEMVT_NC_DEEP`; their least common multiple covers
@@ -5132,7 +5228,7 @@ end
     # both must route from the full trailing width or the pair is not the single update it replaces.
     _gemm_core!(
         Cc, Ac, _gemm_bchunk(p, j0, len), p.alpha, p.beta, p.tA, p.tB, p.cA, p.cB,
-        (-1, p.lanroute >= 0 ? p.lanroute : p.n, -1), _STR_OFF, nw, i
+        (-1, p.lanroute >= 0 ? p.lanroute : p.n, -1), _STR_OFF, _gemm_coop_nw(p.n, nw), i
     )
     return nothing
 end
@@ -5193,10 +5289,11 @@ end
     len > 0 || return nothing
     j0 += c1
     Cc = PtrMatrix{T}(p.Cp + j0 * p.ldc * sizeof(T), p.m, len, p.ldc)
-    # `p.n` is the whole update's width: route from the problem, compute on the slice.
+    # `p.n` is the whole update's width: route from the problem, compute on the slice. The A-pack is
+    # shared among the `nw - 1` update workers, whose split is of `p.n - c1` columns.
     _gemm_core!(
         Cc, Ac, _gemm_bchunk(p, j0, len), p.alpha, p.beta, p.tA, p.tB, p.cA, p.cB,
-        (-1, p.lanroute, -1), _STR_OFF, nw - 1, i - 1
+        (-1, p.lanroute, -1), _STR_OFF, _gemm_coop_nw(p.n - c1, nw - 1), i - 1
     )
     return nothing
 end
@@ -7298,9 +7395,10 @@ end
 # 28.7 ns at n=1e4 (see its own note); the serial path must pay one atomic read and one compare for this,
 # never a second body to inline.
 #
-# TWO METHODS, because `_simd2` admits exactly two operand shapes: raw pointers (the C-ABI boundary and
-# the reinterpreted complex/dual buffers, where the CALLER already holds the GC root) and dense arrays
-# (the native API, where the root is the array itself).
+# TWO METHODS PER ENTRY. The pointer method does the work. The other takes every carrier `_simd1` and
+# `_simd2` admit (`_RealArg`: a raw pointer, a `PtrVector`, a dense array), in any mix, and reduces
+# each to its pointer. `GC.@preserve` roots a dense array for the call; a `Ptr` or a `PtrVector` owns
+# nothing, and its caller holds the root.
 @noinline function _axpy_threaded!(n::Int, a::T, x::Ptr{T}, y::Ptr{T}, nw::Int) where {T <: BlasReal}
     _gemm_threaded!(
         PtrMatrix{T}(y, n, 1, n), PtrMatrix{T}(x, n, 1, n), PtrMatrix{T}(x, n, 1, n),
@@ -7308,8 +7406,8 @@ end
     )
     return y
 end
-@noinline function _axpy_threaded!(n::Int, a::T, x::DenseArray{T}, y::DenseArray{T}, nw::Int) where {T <: BlasReal}
-    GC.@preserve x y _axpy_threaded!(n, a, pointer(x), pointer(y), nw)
+@noinline function _axpy_threaded!(n::Int, a::T, x::_RealArg{T}, y::_RealArg{T}, nw::Int) where {T <: BlasReal}
+    GC.@preserve x y _axpy_threaded!(n, a, _ptr(x), _ptr(y), nw)
     return y
 end
 
@@ -7322,8 +7420,8 @@ end
         one(T), zero(T), false, false, false, false, nw, _MT_KIND_DOT
     )
 end
-@noinline function _dot_threaded(n::Int, x::DenseArray{T}, y::DenseArray{T}, nw::Int) where {T <: BlasReal}
-    return GC.@preserve x y _dot_threaded(n, pointer(x), pointer(y), nw)
+@noinline function _dot_threaded(n::Int, x::_RealArg{T}, y::_RealArg{T}, nw::Int) where {T <: BlasReal}
+    return GC.@preserve x y _dot_threaded(n, _ptr(x), _ptr(y), nw)
 end
 
 # `asum` takes ONE operand. It still rides as two `PtrMatrix` because the job struct has two pointers and
@@ -7334,8 +7432,8 @@ end
         one(T), zero(T), false, false, false, false, nw, _MT_KIND_ASUM
     )
 end
-@noinline function _asum_threaded(n::Int, x::DenseArray{T}, nw::Int) where {T <: BlasReal}
-    return GC.@preserve x _asum_threaded(n, pointer(x), nw)
+@noinline function _asum_threaded(n::Int, x::_RealArg{T}, nw::Int) where {T <: BlasReal}
+    return GC.@preserve x _asum_threaded(n, _ptr(x), nw)
 end
 
 @noinline function _sumsq_threaded(n::Int, x::Ptr{T}, nw::Int) where {T <: BlasReal}
@@ -7344,8 +7442,8 @@ end
         one(T), zero(T), false, false, false, false, nw, _MT_KIND_SUMSQ
     )
 end
-@noinline function _sumsq_threaded(n::Int, x::DenseArray{T}, nw::Int) where {T <: BlasReal}
-    return GC.@preserve x _sumsq_threaded(n, pointer(x), nw)
+@noinline function _sumsq_threaded(n::Int, x::_RealArg{T}, nw::Int) where {T <: BlasReal}
+    return GC.@preserve x _sumsq_threaded(n, _ptr(x), nw)
 end
 
 # iamax rides the same one-operand shape as asum. The pool's return type is `T`, so the winning index
@@ -7358,8 +7456,8 @@ end
     )
     return Int(v)
 end
-@noinline function _iamax_threaded(n::Int, x::DenseArray{T}, nw::Int) where {T <: BlasReal}
-    return GC.@preserve x _iamax_threaded(n, pointer(x), nw)
+@noinline function _iamax_threaded(n::Int, x::_RealArg{T}, nw::Int) where {T <: BlasReal}
+    return GC.@preserve x _iamax_threaded(n, _ptr(x), nw)
 end
 
 # ger: `C` is the m×n matrix the chunks write, `A` is x and `B` is y. The caller holds the
@@ -7549,8 +7647,8 @@ end
     )
     return x
 end
-@noinline function _scal_threaded!(n::Int, a::T, x::DenseArray{T}, nw::Int) where {T <: BlasReal}
-    GC.@preserve x _scal_threaded!(n, a, pointer(x), nw)
+@noinline function _scal_threaded!(n::Int, a::T, x::_RealArg{T}, nw::Int) where {T <: BlasReal}
+    GC.@preserve x _scal_threaded!(n, a, _ptr(x), nw)
     return x
 end
 
@@ -7564,8 +7662,8 @@ end
     )
     return y
 end
-@noinline function _copy_threaded!(n::Int, x::DenseArray{T}, y::DenseArray{T}, nw::Int) where {T <: BlasReal}
-    GC.@preserve x y _copy_threaded!(n, pointer(x), pointer(y), nw)
+@noinline function _copy_threaded!(n::Int, x::_RealArg{T}, y::_RealArg{T}, nw::Int) where {T <: BlasReal}
+    GC.@preserve x y _copy_threaded!(n, _ptr(x), _ptr(y), nw)
     return y
 end
 
@@ -7576,8 +7674,8 @@ end
     )
     return nothing
 end
-@noinline function _swap_threaded!(n::Int, x::DenseArray{T}, y::DenseArray{T}, nw::Int) where {T <: BlasReal}
-    GC.@preserve x y _swap_threaded!(n, pointer(x), pointer(y), nw)
+@noinline function _swap_threaded!(n::Int, x::_RealArg{T}, y::_RealArg{T}, nw::Int) where {T <: BlasReal}
+    GC.@preserve x y _swap_threaded!(n, _ptr(x), _ptr(y), nw)
     return nothing
 end
 
@@ -8227,6 +8325,7 @@ end
 @inline function _gemm_strided!(
         C, A, B, α::T, β::T, tA::Bool, tB::Bool, cA::Bool, cB::Bool, m::Int, n::Int, k::Int, nw::Int
     ) where {T}
+    (iszero(m) || iszero(n)) && return C   # reference ?gemm quick return: C has no element
     _gemm_as_gemv!(C, A, B, α, β, tA, tB, m, n, k) && return C
     _gemm_rows_dot!(C, A, B, α, β, tA, tB, m, n, k) && return C
     _gemm_rows_split!(C, A, B, α, β, tA, tB, m, n, k, nw) && return C
@@ -8252,6 +8351,9 @@ function gemm!(
         alpha = one(eltype(C)), beta = zero(eltype(C)), transA::Char = 'N', transB::Char = 'N'
     )
     Base.require_one_based_indexing(C, A, B)
+    # Every test below is `!= 'N'` or `== 'C'`, so any other character would select the transpose.
+    transA = _upper_ascii(transA); transB = _upper_ascii(transB)
+    (_gemm_trans_ok(transA) && _gemm_trans_ok(transB)) || _throw_gemm_trans(transA, transB)
     # Fold a lazy `A'` / `transpose(A)` operand into the trans char. gemm accepts 'N'/'T'/'C', so every
     # wrapper is expressible here (unlike syrk/herk -- see `_lazyop`). Only when the caller's own flag
     # is 'N': composing a wrapper with an explicit flag is left alone rather than guessed at.
@@ -8271,6 +8373,7 @@ function gemm!(
     (tA ? size(A, 2) : size(A, 1)) == m || _throw_gemm_m(m)
     (tB ? size(B, 1) : size(B, 2)) == n || _throw_gemm_n(n)
     (tB ? size(B, 2) : size(B, 1)) == k || _throw_gemm_k(k)
+    (iszero(m) || iszero(n)) && return C   # reference ?gemm quick return: C has no element
     # `_strided1(C)`, NOT `C isa StridedMatrix && stride(C,1)==1`. The two agree for every argument the
     # closed StridedMatrix Union covers (`_strided1` adds only `isbitstype(eltype)`, which `T<:BlasFloat`
     # already implies here), and they differ on exactly one thing: `PtrMatrix`, which is not in that Union
@@ -8353,6 +8456,7 @@ Allocating GEMM: returns `op(A)·op(B)`.
 function gemm(A::AbstractMatrix, B::AbstractMatrix; transA::Char = 'N', transB::Char = 'N')
     Base.require_one_based_indexing(A, B)
     T = promote_type(eltype(A), eltype(B))
+    transA = _upper_ascii(transA); transB = _upper_ascii(transB)   # C is sized from the letters
     m = transA != 'N' ? size(A, 2) : size(A, 1)
     n = transB != 'N' ? size(B, 1) : size(B, 2)
     C = zeros(T, m, n)
