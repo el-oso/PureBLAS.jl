@@ -1,5 +1,6 @@
-# SIMD.jl fast paths for the bandwidth-bound Level-1 kernels, real (`Float32`/`Float64`),
-# unit-stride, dense memory. Everything else falls back to the generic scalar loops in
+# SIMD.jl fast paths for the bandwidth-bound Level-1 kernels over unit-stride dense memory: real
+# (`Float32`/`Float64`), complex over the interleaved `[re im …]` buffer, and pair types (dual numbers
+# with one partial) over `[value partial …]`. Everything else falls back to the generic scalar loops in
 # level1.jl. Pointer-based `vload`/`vstore` over `GC.@preserve`d buffers; vector remainders: binary pieces for read-modify-write kernels, masked loads for reductions.
 
 using SIMD: Vec, vload, vstore, vifelse, shufflevector
@@ -72,7 +73,9 @@ end
 @inline _vec(::Type{T}) where {T} = Vec{_vwidth(T), T}
 
 # Eligibility: unit-stride + dense + real. `Ptr` inputs come from the C ABI (already raw); dense
-# arrays expose a pointer. Complex deliberately excluded (interleaved re/im SIMD is M2 work).
+# arrays expose a pointer. Complex and pair element types have their own predicates below
+# (`_cplx_re`/`_cplx2`, `_pairalg`/`_pair2`). Any mix of the three carriers is accepted, so every
+# kernel and threaded wrapper reached through these predicates must take all of them.
 const _RealArg{T} = Union{Ptr{T}, PtrVector{T}, DenseArray{T}}
 @inline _simd1(::_RealArg{T}) where {T <: BlasReal} = true
 @inline _simd1(@nospecialize(_)) = false
@@ -166,18 +169,18 @@ function pair_make end
 @inline _pairT(::Type{P}) where {P} = _pair_ok(P, pair_eltype(P))
 @inline _pair_ok(::Type, ::Nothing) = false
 @inline _pair_ok(::Type{P}, @nospecialize(V)) where {P} =
-    throw(ArgumentError("pair_eltype($P) = $V, but the SIMD pair paths support only Float32 and Float64 planes"))
+    throw(ArgumentError(lazy"pair_eltype($P) = $V, but the SIMD pair paths support only Float32 and Float64 planes"))
 # THE LAYOUT FACT every pair kernel rests on, checked per type at the point of use (const-folded).
 @inline function _pair_ok(::Type{P}, ::Type{V}) where {P, V <: BlasReal}
     # A non-concrete eltype (e.g. a `Vector{D{V,K} where K}`) stores boxed elements: no interleaved buffer exists.
     isconcretetype(P) || return false
     np = pair_nplanes(P)
-    np == 2 || throw(ArgumentError("pair_nplanes($P) = $np, but the SIMD pair paths support only 2 planes (a value and one partial)"))
+    np == 2 || throw(ArgumentError(lazy"pair_nplanes($P) = $np, but the SIMD pair paths support only 2 planes (a value and one partial)"))
     (
         isbitstype(P) && fieldcount(P) == 2 && sizeof(P) == np * sizeof(V) && fieldoffset(P, 2) == sizeof(V) &&
             fieldtype(P, 1) === V && _planes_of(fieldtype(P, 2), V)
     ) ||
-        throw(ArgumentError("pair_eltype($P) = $V, but $P is not an isbits struct of two fields, a $V value and a partial built only from $V (such as `$V` or `NTuple{1,$V}`), at byte offsets 0 and sizeof($V)"))
+        throw(ArgumentError(lazy"pair_eltype($P) = $V, but $P is not an isbits struct of two fields, a $V value and a partial built only from $V (such as `$V` or `NTuple{1,$V}`), at byte offsets 0 and sizeof($V)"))
     return true
 end
 # `T` holds nothing but `V`s: `V` itself, or an isbits wrapper (ForwardDiff's `Partials{1,V}`) of such fields.
@@ -194,15 +197,18 @@ Base.@assume_effects :foldable _planes_of(@nospecialize(T), @nospecialize(V)) =
 @inline _pair2(x, y) = _pairalg(x) && _pairalg(y) && _et(x) === _et(y)
 # CODEGEN CONSTANTS OF THE MULTIPLY RULE — the tag the shared axpy/scal bodies take (`ALG` ∈ :cplx, :dual;
 # docs/src/dual.md step 3). Over the interleaved buffer, with `ar`/`ai` the scalar's two parts,
-#     muladd(shufflevector(x, Val(shuf)), sgn, x·ar)  ==  (ar + i·ai)·x   :cplx  swap-adjacent, [−ai, +ai, …]
-#                                                    ==  (ar + ε·ai)·x   :dual  duplicate-even, [0, +ai, …]
+#     muladd(cross(x), sgn, x·ar)  ==  (ar + i·ai)·x   :cplx  cross = swap-adjacent,   sgn = [−ai, +ai, …]
+#                                  ==  (ar + ε·ai)·x   :dual  cross = [0, x_v, 0, x_v, …], sgn = [−0, +ai, …]
 # so the two algebras differ ONLY in these two constants; the complex instantiation is the byte-identical body
-# it always was (guarded by bench/probes/dual_step3_native.jl). :dual duplicates the VALUE lane instead of
-# swapping so that the zeroed product lands on x_v, never on x_p: an infinite partial then cannot poison the
-# value lane (the NaN-hygiene argument in dual.md), and `0·x_v` only misbehaves when the value is already Inf.
+# it always was (guarded by bench/probes/dual_step3_native.jl). `cross` is `_pair_oddsel` below. For :dual
+# its value lane is a ZERO, not a copy of x_v, and `sgn`'s value lane is −0: the lane adds `0·(−0) = −0` to
+# `x_v·ar`, which changes no bit of it — not for an infinite x_v or partial, and not for a `−0.0` product.
+#
+# `_pair_shuf` is the single-source shuffle: swap-adjacent for :cplx, duplicate-even `[x_v, x_v, …]` for
+# :dual. A kernel that multiplies the duplicated value lane by a zero gets NaN where x_v is Inf.
 _pair_shuf(ALG, N) = Expr(:tuple, (ALG === :cplx ? (isodd(l) ? l - 1 : l + 1) : 2 * (l ÷ 2) for l in 0:(N - 1))...)
 _pair_sgn(ALG, N, V, ::Type{T}) where {T} =
-    :($V($(Expr(:tuple, (iseven(l) ? (ALG === :cplx ? :(-ali) : zero(T)) : :ali for l in 0:(N - 1))...))))
+    :($V($(Expr(:tuple, (iseven(l) ? (ALG === :cplx ? :(-ali) : -zero(T)) : :ali for l in 0:(N - 1))...))))
 # THE ODD-LANE SELECT (gemv-N, docs/src/dual_l2.md §2.1): the cross-lane term of an accumulator `q = Σ a·c`
 # must land on the odd lane. :cplx has the sign pre-folded into `c` and swaps; :dual takes q's EVEN lanes onto
 # the odd lanes and ZERO onto the even lanes through a two-source shuffle — one shuffle-class op either way, and
@@ -652,7 +658,7 @@ end
 @inline _scal_cmplx_simd!(n::Int, alr::T, ali::T, x) where {T <: BlasReal} = _scal_pair_simd!(Val(:cplx), n, alr, ali, x)
 @generated function _scal_pair_simd!(::Val{ALG}, n::Int, alr::T, ali::T, x) where {ALG, T <: BlasReal}
     W = _vwidth(T); V2 = Vec{2W, T}; sz = sizeof(T); Wc = 2 * W          # reals per Vec = 2W; W complex
-    swp = _pair_shuf(ALG, 2W); sgn = _pair_sgn(ALG, 2W, V2, T)           # swap-adjacent [−ali,ali,…] / dup-even [0,ali,…]
+    crs = _pair_oddsel(ALG, V2, 2W, :v); sgn = _pair_sgn(ALG, 2W, V2, T)  # swap-adjacent·[−ali,ali,…] / [0,x_v,…]·[−0,ali,…]
     tr = ALG === :cplx ? :(alr * re - ali * im) : :(alr * re)
     return quote
         px = _pairreal(x); arv = $V2(alr); sv = $sgn; step = 4 * $W       # 4 vectors = 4W complex/step
@@ -661,13 +667,13 @@ end
             while i + step <= n
                 @inbounds for u in 0:3
                     o = (i + u * $W) * 2 * $sz; v = vload($V2, px + o)
-                    vstore(muladd(shufflevector(v, Val($swp)), sv, v * arv), px + o)
+                    vstore(muladd($crs, sv, v * arv), px + o)
                 end
                 i += step
             end
             while i + $W <= n
                 o = i * 2 * $sz; v = vload($V2, px + o)
-                vstore(muladd(shufflevector(v, Val($swp)), sv, v * arv), px + o)
+                vstore(muladd($crs, sv, v * arv), px + o)
                 i += $W
             end
             while i < n
@@ -700,9 +706,9 @@ end
 #   n=4096  130.0 / 113.4 / 112.8 / 129.2      n=3e5  105.0 / 110.5 / 103.2 / 109.9
 #   n=1e4   128.8 / 117.4 / 118.6 / 126.4      n=1e6   69.5 /  69.9 /  69.2 /  70.7
 #   n=3e4   114.2 / 106.9 / 107.8 / 111.8
-# The phase shape is CATASTROPHIC while resident (78.6 vs 129.7 at n=1e3) and the narrow width only pays
-# once a stream leaves L2 — applying it globally cost zaxpy 0.952→0.877 and, because complex `ger` calls
-# this per COLUMN at exactly those short lengths, zgeru 0.909→0.754. Do not hoist the switch.
+# The n=1e3 column of this table is not reproducible with the current `@generated`/`@inline` bodies (the
+# two arms tie there; see the residency note above `_axpy_cmplx_simd!`, which is the rule that selects the
+# arm). The narrow width pays once a stream leaves L2.
 #
 # `U` = vector groups per block, a `Val` so each arm is straight-line code (same as real `_axpy_phase!`).
 # It was a hardcoded 4 here while the real kernel ships a U=8 band arm (`_axpy_simd!`'s 208 case), so the
@@ -714,14 +720,14 @@ end
     _axpy_pair_phase!(Val(:cplx), l, u, n, alr, ali, x, y)
 @generated function _axpy_pair_phase!(::Val{ALG}, ::Val{LANES}, ::Val{U}, n::Int, alr::T, ali::T, x, y) where {ALG, LANES, U, T <: BlasReal}
     V = Vec{LANES, T}; sz = sizeof(T); cpx = LANES ÷ 2
-    swp = _pair_shuf(ALG, LANES); sgn = _pair_sgn(ALG, LANES, V, T)
+    crs = _pair_oddsel(ALG, V, LANES, :xv); sgn = _pair_sgn(ALG, LANES, V, T)
     tr = ALG === :cplx ? :(unsafe_load(py, 2j - 1) + alr * xr - ali * xi) : :(unsafe_load(py, 2j - 1) + alr * xr)
     lx = [:($(Symbol(:xv, u)) = vload($V, px + (i + $u * $cpx) * 2 * $sz)) for u in 0:(U - 1)]
     ly = [:($(Symbol(:yv, u)) = vload($V, py + (i + $u * $cpx) * 2 * $sz)) for u in 0:(U - 1)]
     cp = [
         :(
             $(Symbol(:rv, u)) = muladd(
-                shufflevector($(Symbol(:xv, u)), Val($swp)), sv,
+                $(_pair_oddsel(ALG, V, LANES, Symbol(:xv, u))), sv,
                 muladd($(Symbol(:xv, u)), arv, $(Symbol(:yv, u)))
             )
         ) for u in 0:(U - 1)
@@ -742,7 +748,7 @@ end
             @inbounds while i + $cpx <= n
                 o = i * 2 * $sz; xv = vload($V, px + o)
                 t = muladd(xv, arv, vload($V, py + o))
-                vstore(muladd(shufflevector(xv, Val($swp)), sv, t), py + o); i += $cpx
+                vstore(muladd($crs, sv, t), py + o); i += $cpx
             end
             @inbounds while i < n
                 j = i + 1; xr = unsafe_load(px, 2j - 1); xi = unsafe_load(px, 2j)
@@ -880,7 +886,7 @@ end
 @inline _axpy_cmplx_wide!(n::Int, alr::T, ali::T, x, y) where {T <: BlasReal} = _axpy_pair_wide!(Val(:cplx), n, alr, ali, x, y)
 @generated function _axpy_pair_wide!(::Val{ALG}, n::Int, alr::T, ali::T, x, y) where {ALG, T <: BlasReal}
     W = _vwidth(T); V2 = Vec{2W, T}; sz = sizeof(T)
-    swp = _pair_shuf(ALG, 2W); sgn = _pair_sgn(ALG, 2W, V2, T)             # the multiply-rule tag, see `_pair_shuf`
+    crs = _pair_oddsel(ALG, V2, 2W, :xv); sgn = _pair_sgn(ALG, 2W, V2, T)  # the multiply-rule tag, see `_pair_sgn`
     tr = ALG === :cplx ? :(unsafe_load(py, 2j - 1) + alr * xr - ali * xi) : :(unsafe_load(py, 2j - 1) + alr * xr)
     return quote
         px = _pairreal(x); py = _pairreal(y); arv = $V2(alr); sv = $sgn; step = 4 * $W
@@ -890,14 +896,14 @@ end
                 @inbounds for u in 0:3
                     o = (i + u * $W) * 2 * $sz; xv = vload($V2, px + o)
                     t = muladd(xv, arv, vload($V2, py + o))                      # y + arv·x
-                    vstore(muladd(shufflevector(xv, Val($swp)), sv, t), py + o)  # + swap(x)·sv
+                    vstore(muladd($crs, sv, t), py + o)                          # + cross(x)·sv
                 end
                 i += step
             end
             while i + $W <= n
                 o = i * 2 * $sz; xv = vload($V2, px + o)
                 t = muladd(xv, arv, vload($V2, py + o))
-                vstore(muladd(shufflevector(xv, Val($swp)), sv, t), py + o); i += $W
+                vstore(muladd($crs, sv, t), py + o); i += $W
             end
             while i < n
                 j = i + 1; xr = unsafe_load(px, 2j - 1); xi = unsafe_load(px, 2j)
@@ -2091,8 +2097,9 @@ the block grid is coarse, so one worker holding only a ragged tail sets the crit
     end
 end
 
-# Complex iamax (icamax/izamax): 1-based index of the first element with maximal |re|+|im|. Same 4-chain
-# argmax machinery as the real kernel, but each Vec{2W} load is W complex elements — deinterleave → re/im,
+# Complex iamax (icamax/izamax): 1-based index of the first element with maximal |re|+|im|. A 4-chain
+# argmax (the shape of the real `_iamax_chain4!`; the real kernel takes other arms on 32-byte and wider
+# x86 vectors, this one does not), where each Vec{2W} load is W complex elements — deinterleave → re/im,
 # magnitude = |re|+|im| → Vec{W}. `n` counts COMPLEX elements; xp points at the interleaved [r i r i…]
 # buffer (Ptr{T}, T the real type). Was a scalar loop (~0.6× OB); this vectorizes the magnitude + argmax.
 # |re|+|im| in the INTERLEAVED domain: abs, then add each real to its swapped partner (within-128-bit-lane

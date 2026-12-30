@@ -67,7 +67,7 @@ end
         a = V(1.7)
         @test all(PureBLAS.axpy!(copy(y), a, x) .≃ (y .+ a .* x))
         @test all(PureBLAS.scal!(a, copy(x)) .≃ (a .* x))
-        ad = Dual{Nothing}(V(1.7), V(0.3))                                # dual alpha: generic loop
+        ad = Dual{Nothing}(V(1.7), V(0.3))                                # dual alpha: the pair kernels (_axpy_pair_simd!/_scal_pair_simd!)
         @test all(PureBLAS.axpy!(copy(y), ad, x) .≃ (y .+ ad .* x))
         @test all(PureBLAS.scal!(ad, copy(x)) .≃ (ad .* x))
         @test PureBLAS.blascopy!(similar(x), x) == x

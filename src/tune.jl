@@ -147,7 +147,26 @@ needs several minutes to fall back under calibrate.jl's 1.5 threshold. Measured 
 zero julia processes running and the 1-min average still read 2.69 (5-min 1.71, 15-min 0.70). A 180 s
 cap therefore expired while the box was still "busy" by the very guard this exists to satisfy, and the
 next run refused. `below` sits just under calibrate.jl's threshold so satisfying this satisfies that.
+
+The load comes from `Sys.loadavg()` (libuv), which works on every OS Julia runs on without reading an
+OS file. Windows has no load average and libuv reports 0 there, so the wait returns at once and
+calibrate.jl's own guard is the only one — the same outcome as anywhere the value is unavailable.
 """
+function _wait_idle(; below::Float64 = 1.4, maxsecs::Int = 600)
+    t0 = time()
+    while time() - t0 < maxsecs
+        la = try
+            first(Sys.loadavg())
+        catch
+            return nothing        # unavailable: calibrate.jl's own guard still applies
+        end
+        la < below && return nothing
+        sleep(5)
+    end
+    @warn "tune!: machine still busy after $(maxsecs)s; the next run may refuse to measure."
+    return nothing
+end
+
 # Why a calibration subprocess failed, from its exit code. The codes are `bench/calibrate.jl`'s refusals.
 function _calib_failure(e)
     e isa ProcessFailedException || return sprint(showerror, e)
@@ -156,21 +175,6 @@ function _calib_failure(e)
     code == 4 && return "refused: clock not frequency-locked; use `tune!(unlocked = true)`"
     code == 5 && return "refused: achieved clock above the requested cpufreq cap"
     return "exited with code $code; its output above has the error"
-end
-
-function _wait_idle(; below::Float64 = 1.4, maxsecs::Int = 600)
-    t0 = time()
-    while time() - t0 < maxsecs
-        la = try
-            parse(Float64, first(split(read("/proc/loadavg", String))))
-        catch
-            return nothing        # unreadable (non-Linux): calibrate.jl's own guard still applies
-        end
-        la < below && return nothing
-        sleep(5)
-    end
-    @warn "tune!: machine still busy after $(maxsecs)s; the next run may refuse to measure."
-    return nothing
 end
 
 """

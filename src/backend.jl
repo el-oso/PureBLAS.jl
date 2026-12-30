@@ -1,7 +1,8 @@
 # The M1 backend. High-level `AbstractVector` operations satisfying the `AbstractBLAS1` contract,
 # delegating to the shared low-level kernels (level1.jl). Native arrays are indexed *logically*
-# (increment 1 over 1:n); a dense real vector still reaches the SIMD fast path through `pointer`,
-# while strided/complex/AD-element vectors take the generic scalar loop. Return-type annotations
+# (increment 1 over 1:n); a dense real, complex or one-partial dual vector still reaches the SIMD fast
+# paths through `pointer`, while strided vectors, mixed element types and every other element type take
+# the generic scalar loop. Return-type annotations
 # are explicit so inference matches the contract (zero-cost typeasserts).
 
 struct SIMDBackend <: AbstractLAPACK end

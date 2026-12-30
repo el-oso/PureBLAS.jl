@@ -104,9 +104,9 @@ result, and the anchor still owns that decision.
 const MAXLOAD = something(tryparse(Float64, get(ENV, "PUREBLAS_TUNE_MAXLOAD", "")), 1.5)
 function contention()
     la = try
-        parse(Float64, first(split(read("/proc/loadavg", String))))
+        first(Sys.loadavg())
     catch
-        0.0    # unreadable (non-Linux): do not block, `with_anchor` still guards each knob
+        0.0    # no load figure on this OS: do not block, `with_anchor` still guards each knob
     end
     return (la, la > MAXLOAD)
 end

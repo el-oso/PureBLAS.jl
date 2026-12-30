@@ -6,8 +6,9 @@
 #   * Mode 2 (native/AD):  arguments are `AbstractVector{T}` (incl. ForwardDiff.Dual elements).
 # No copying, no allocation — `_ld`/`_st!` inline to `unsafe_load`/`getindex` respectively.
 
-# Element types BLAS names cover. `BlasReal` get the SIMD.jl fast path; everything else
-# (complex, and any other `T<:Number` such as ForwardDiff.Dual) uses the generic scalar loop.
+# Element types BLAS names cover. Dense unit-stride vectors of these, and of pair types such as
+# `ForwardDiff.Dual{Tag,V,1}` (simd_kernels.jl), take SIMD.jl fast paths; every other `T<:Number`
+# and every strided input uses the generic scalar loop.
 const BlasReal = Union{Float32, Float64}
 const BlasComplex = Union{ComplexF32, ComplexF64}
 const BlasFloat = Union{Float32, Float64, ComplexF32, ComplexF64}
@@ -238,11 +239,39 @@ end
 # `iamax` is getrf's pivot selector, so that would make the LU pivot sequence seed-dependent. Decision
 # recorded in docs/src/dual.md. The scalar loop here and the SIMD kernel must agree, hence one accessor.
 @inline _l1v(x::T) where {T} = _pairT(T) ? abs(first(pair_parts(x))) : _l1(x)
+# Complex: |value of Re| + |value of Im|, so a complex number with dual parts also compares on values.
+@inline _l1v(z::Complex) = _l1v(real(z)) + _l1v(imag(z))
+
+# ── ZERO TESTS FOR SHORTCUTS AND FOR SINGULARITY ─────────────────────────────────────────────────────
+# A dual number can have value 0 and a nonzero partial, and `iszero` on it depends on the ForwardDiff
+# version (0.10 compares values, 1.x compares values and partials). So kernels ask one of two questions:
+#   `_exactzero(x)` — may the term be SKIPPED? True only if value and every partial are zero.
+#   `_valzero(x)`   — is dividing by it a division by zero? True if the value is zero.
+# On `BlasFloat` both are `iszero`. The ForwardDiff extension adds the methods for `Dual`.
+@inline _exactzero(x::Number) = iszero(x)
+@inline _exactzero(z::Complex) = _exactzero(real(z)) & _exactzero(imag(z))
+@inline _exactone(x::Number) = isone(x)
+@inline _exactone(z::Complex) = _exactone(real(z)) & _exactzero(imag(z))
+@inline _valzero(x::Number) = iszero(_l1v(x))
+@inline _valzero(z::Complex) = _valzero(real(z)) & _valzero(imag(z))
+
+# BLAS and LAPACK read option letters in either case. ASCII only: `uppercase(::Char)` is not trim-safe.
+@inline _upper_ascii(c::Char) = 'a' <= c <= 'z' ? c - 32 : c
+
+# Do all operands have element type `T`? A route that hands raw pointers to a kernel for `T` needs this
+# on EVERY operand: a pointer to another type is reinterpreted, not converted.
+@inline _all_eltype(::Type{T}) where {T} = true
+@inline _all_eltype(::Type{T}, x, rest...) where {T} = _et(x) === T && _all_eltype(T, rest...)
 
 # One step of the LAPACK `lassq` scaled sum-of-squares (overflow/underflow safe) — the
 # correctness boundary for nrm2. Returns the updated (scale, ssq).
+#
+# An element is skipped when its VALUE is zero (`_valzero`), not when `iszero` says so: a dual number
+# with value 0 and a nonzero partial would otherwise become the scale and the next step would divide
+# 0 by 0. Such an element adds nothing to the norm's value or first derivative; `_nrm2_zacc` collects
+# what it adds at higher order.
 @inline function _lassq(scale::R, ssq::R, a::R) where {R <: Real}
-    if !iszero(a)
+    if !_valzero(a)
         absa = abs(a)
         if scale < absa
             ssq = one(R) + ssq * (scale / absa)^2
@@ -258,6 +287,17 @@ end
     scale, ssq = _lassq(scale, ssq, real(z))
     return _lassq(scale, ssq, imag(z))
 end
+# Σ a² over the elements `_lassq` skips although they are not exactly zero: value 0, some partial
+# nonzero. For a first-order dual the square is exactly zero; for a nested dual it carries the second
+# derivative. `BlasFloat` has no such element, so `z` stays the constant zero it started as.
+@inline _nrm2_zacc(z, ::BlasReal) = z
+@inline _nrm2_zacc(z, ::BlasComplex) = z
+@inline _nrm2_zacc(z, a::Real) = (_valzero(a) && !_exactzero(a)) ? z + a * a : z
+@inline _nrm2_zacc(z, a::Complex) = _nrm2_zacc(_nrm2_zacc(z, real(a)), imag(a))
+# ‖x‖ from the scaled sum and the `_nrm2_zacc` remainder: √(scale²·ssq + z) = scale·√(ssq + z/scale²).
+# With every value zero the norm is not differentiable and the result is the zero `scale·√ssq` gives.
+@inline _nrm2_fin(scale, ssq, z) =
+    (_exactzero(z) || _valzero(scale)) ? scale * sqrt(ssq) : scale * sqrt(ssq + (z / scale) / scale)
 
 # ── TRIM-SAFE ERROR PATHS: USE `lazy"…"`, NOT `"…"` ──────────────────────────────────────────────────
 # ROOT CAUSE (2026-08-16, Julia 1.13; three wrong hypotheses discarded before this one). An interpolated

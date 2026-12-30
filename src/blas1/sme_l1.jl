@@ -215,8 +215,10 @@ end
 
 @inline _sme_l1_chunk(n::Int) = ((n ÷ _SME_L1_G) ÷ _SME_L1_BLK) * _SME_L1_BLK
 
+# The kernel reads both operands through `Ptr{Float64}`, so BOTH must hold `Float64`: `_dense1` says
+# nothing about the element type, and a pointer to another type is reinterpreted, not converted.
 @inline _sme_dot_ok(::Type{T}, n::Int, x, y) where {T} =
-    T === Float64 && _SME_F64 && n >= _SME_DOT_MIN &&
+    T === Float64 && _all_eltype(Float64, x, y) && _SME_F64 && n >= _SME_DOT_MIN &&
     _dense1(x) && _dense1(y) && _SME_DOT_ENTRY[] !== C_NULL
 @inline _sme_asum_ok(::Type{T}, n::Int, x) where {T} =
     T === Float64 && _SME_F64 && n >= _SME_ASUM_MIN &&
@@ -284,7 +286,11 @@ end
 #
 # which is where the floors below come from. `axpy` seeds the cleared
 # group with `y` at weight one and then accumulates `a*x` into it, so both operands arrive through
-# the same fused multiply-add the NEON kernel uses and the result is bit-for-bit `muladd(a, x, y)`.
+# the same fused multiply-add the NEON kernel uses and the result equals `muladd(a, x, y)` in every
+# bit EXCEPT THE SIGN OF A ZERO. The group starts at `+0.0`, and `+0.0 + (-0.0)` is `+0.0`, so in the
+# blocks the groups cover `scal` stores `+0.0` where `a*x` is `-0.0`, and `axpy` stores `+0.0` where
+# `y` and `a*x` are both `-0.0`. The `whilelt` remainder below is a plain `fmul`/`fma` and keeps
+# `-0.0`, as the NEON and x86 kernels do everywhere.
 #
 # ⛔ THE KERNEL COVERS THE WHOLE VECTOR, DOWN TO THE LAST ELEMENT, and that is a performance
 # requirement, not tidiness. Ordinary floating-point work in a function that also calls a
@@ -507,8 +513,9 @@ const _SME_AXPY_MIN = @load_preference("sme_axpy_min", 131072)::Int  # req8-ok: 
 @inline _sme_scal_ok(::Type{T}, n::Int, x) where {T} =
     T === Float64 && _SME_F64 && n >= _SME_SCAL_MIN &&
     _dense1(x) && _SME_SCAL_ENTRY[] !== C_NULL
+# Both operands must hold `Float64`, as for `_sme_dot_ok`: the kernel WRITES `n` doubles through `y`.
 @inline _sme_axpy_ok(::Type{T}, n::Int, x, y) where {T} =
-    T === Float64 && _SME_F64 && n >= _SME_AXPY_MIN &&
+    T === Float64 && _all_eltype(Float64, x, y) && _SME_F64 && n >= _SME_AXPY_MIN &&
     _dense1(x) && _dense1(y) && _SME_AXPY_ENTRY[] !== C_NULL
 
 @noinline function _sme_scal!(n::Int, a::Float64, x)
