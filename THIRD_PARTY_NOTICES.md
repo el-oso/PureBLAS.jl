@@ -9,8 +9,8 @@ kernels from the projects below. Their licenses apply to those parts and are rep
 
 Ported parts: the register-blocked Float64 Cholesky kernels in `src/lapack/lapack.jl`, the unblocked
 Householder QR panel in `src/lapack/qr.jl`, the wide-panel structure of its blocked QR loop for
-matrices larger than the cache (`_geqrf_wyd!`, structure only), and the divide-and-conquer bidiagonal SVD in
-`src/lapack/svd_dc.jl`.
+matrices larger than the cache (`_geqrf_wyd!`, structure only), and the shift-count, window and
+deflation-threshold tables of the multishift QR iteration in `src/lapack/laqr.jl`.
 
 ```
 MIT License
