@@ -1,7 +1,7 @@
 # LAPACK GENERALIZED eigenvector kernel (companion to qz.jl):
 #   tgevc — generalized eigenvectors of a (quasi-)upper-triangular pencil (S,P) by back-substitution.
 # CORRECTNESS-FIRST port of Reference-LAPACK dtgevc/ztgevc, SIDE='R' (right eigenvectors — the common
-# case, needed by `eigen(A,B)`). Requires qz.jl included first (uses its _lag2/_ladiv/_zladiv/_qz_safmin).
+# case, needed by `eigen(A,B)`). Uses qz.jl's _lag2/_ladiv/_zladiv/_qz_safmin and its argument checks.
 #
 # HOWMNY: 'A' overwrite VR with eigenvectors of the pencil (S,P); 'B' back-transform — VR holds the
 # right generalized Schur vectors Z on input and receives the eigenvectors of the original pencil (Z·x).
@@ -419,6 +419,10 @@ function _tgevc_right!(
         VR::AbstractMatrix{C}
     ) where {C <: Complex}
     R = real(C); n = size(S, 1)
+    # ztgevc reads only the real part of diag(P), so a complex diagonal would give wrong vectors.
+    for j in 1:n
+        iszero(imag(P[j, j])) || throw(ArgumentError("tgevc!: the diagonal of a complex P must be real"))
+    end
     ONE = one(R); ZERO = zero(R); CZERO = zero(C); CONE = one(C)
     cabs1(z) = abs(real(z)) + abs(imag(z))
     safmin = _qz_safmin(R); ulp = eps(R)
@@ -549,7 +553,12 @@ Generalized eigenvectors of a (quasi-)upper-triangular pencil `(S,P)` (LAPACK dt
 `side='R'` (right eigenvectors) is implemented — the common case for `eigen(A,B)`. `howmny='A'` writes
 the eigenvectors of `(S,P)` into `VR`; `howmny='B'` back-transforms — `VR` must hold the right
 generalized Schur vectors `Z` on entry and receives `Z·x` (eigenvectors of the original pencil).
-Generic over `T` (s/d/c/z). Returns `info` (0 = success). `VL` is accepted but unused (`side='R'`).
+Generic over `T` (s/d/c/z). `VL` is accepted but unused (`side='R'`).
+
+Returns `info`: 0 on success, or for real `S` the index `j` when the 2×2 block `(j, j+1)` of `(S,P)`
+has real eigenvalues, that is, the pencil is not in standardized Schur form; `VR` is then incomplete
+and the caller must test `info`. Throws `DimensionMismatch` unless `S`, `P` and `VR` are n×n. An empty
+pencil returns 0 at once.
 """
 function tgevc!(
         side::AbstractChar, howmny::AbstractChar, S::AbstractMatrix{T}, P::AbstractMatrix{T},
@@ -558,6 +567,9 @@ function tgevc!(
     Base.require_one_based_indexing(S, P, VL, VR)
     side === 'R' || throw(ArgumentError("tgevc!: only side='R' (right eigenvectors) is implemented"))
     (howmny === 'A' || howmny === 'B') || throw(ArgumentError("tgevc!: howmny must be 'A' or 'B'"))
+    n = size(S, 1)
+    _qz_square(:tgevc!, "S", S, n); _qz_square(:tgevc!, "P", P, n); _qz_square(:tgevc!, "VR", VR, n)
+    iszero(n) && return 0
     ilback = howmny === 'B'
     return _tgevc_right!(ilback, S, P, VR)
 end

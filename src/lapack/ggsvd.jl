@@ -20,10 +20,10 @@
 # Norm imbalance is handled the way LAPACK handles it: A and B are never stacked, each matrix is
 # transformed by its own rotations, so ‖A‖≪‖B‖ (or ≫) does not degrade the smaller matrix.
 #
-# Self-contained on purpose (own _ggs_* Householder/rotation kernels, no gesvd!/gemm! dependency):
-# the reflector conventions (real-β zlarfg, RQ row reflectors) must match LAPACK's bit-for-bit
-# semantics, and the validation harness runs this file standalone against the OpenBLAS oracle.
-# Trim-safe: no eval, no captured-mutated closures, static throw strings.
+# Own _ggs_* Householder/rotation kernels on purpose (no gesvd!/gemm! dependency): the reflector
+# conventions (real-β zlarfg, RQ row reflectors) must match LAPACK's semantics. Scratch comes from the
+# arena (arena.jl) and `_ggs_larfg!` uses `_qz_safmin` (qz.jl), so the file is part of the PureBLAS
+# module. Trim-safe: no eval, no captured-mutated closures, static throw strings.
 
 # ── scaled 2-norm (lassq-style; overflow/underflow safe) ─────────────────────────────────────────
 function _ggs_nrm2(x::AbstractVector{T}) where {T}
@@ -31,7 +31,7 @@ function _ggs_nrm2(x::AbstractVector{T}) where {T}
     scl = zero(RT); ssq = one(RT)
     @inbounds for xi in x
         axi = abs(xi)
-        if axi != 0
+        if !_valzero(axi)                # on the value: axi divides below
             if scl < axi
                 ssq = one(RT) + ssq * (scl / axi)^2
                 scl = axi
@@ -59,22 +59,40 @@ end
 
 # ── Householder reflector (dlarfg/zlarfg, real-β convention) ─────────────────────────────────────
 # On exit x[1] = β (real, stored in T), x[2:end] = v tail (v₁ ≡ 1 implicit); returns τ.
-# H = I - τ·v·vᴴ satisfies Hᴴ·x = β·e₁. (LAPACK's subnormal rescale loop is skipped: inputs at the
-# driver level are pre-scaled by the caller's data, and β is formed via scaled hypot/nrm2.)
+# H = I - τ·v·vᴴ satisfies Hᴴ·x = β·e₁. A β below safmin/ε is rescaled first (dlarfg's KNT loop), so
+# that 1/(α-β) cannot overflow on a column of subnormal norm.
 function _ggs_larfg!(x::AbstractVector{T}) where {T}
     RT = real(T)
     n = length(x)
-    n == 0 && return zero(T)
+    iszero(n) && return zero(T)
     alpha = x[1]
     xnorm = n > 1 ? _ggs_nrm2(view(x, 2:n)) : zero(RT)
-    if xnorm == 0 && imag(alpha) == 0
+    if _valzero(xnorm) && _valzero(imag(alpha))
         return zero(T)
     end
     beta = -copysign(hypot(real(alpha), imag(alpha), xnorm), real(alpha))
+    safmn = _qz_safmin(RT) / (eps(RT) / 2)
+    knt = 0
+    if abs(beta) < safmn
+        rsafmn = one(RT) / safmn
+        while true
+            knt += 1
+            @inbounds for i in 2:n
+                x[i] *= rsafmn
+            end
+            beta *= rsafmn; alpha *= rsafmn
+            (abs(beta) < safmn && knt < 20) || break
+        end
+        xnorm = n > 1 ? _ggs_nrm2(view(x, 2:n)) : zero(RT)
+        beta = -copysign(hypot(real(alpha), imag(alpha), xnorm), real(alpha))
+    end
     tau = (T(beta) - alpha) / beta
     scal = one(T) / (alpha - T(beta))
     @inbounds for i in 2:n
         x[i] *= scal
+    end
+    for _ in 1:knt
+        beta *= safmn
     end
     x[1] = T(beta)
     return tau
@@ -949,14 +967,15 @@ function _ggs_tgsja!(
 end
 
 # ── shared core: everything except the R extraction (whose shape depends on the k, l this returns) ──
-# Writes U, V, Q, alpha, beta in place and returns (k, l). Reproduces the convenience form's
+# Writes U, V, Q, alpha, beta in place and returns (k, l, info) with dggsvd's INFO: 0, or 1 when the
+# Jacobi sweeps of `_ggs_tgsja!` did not converge. Reproduces the convenience form's
 # `zeros(T, …)` outputs exactly: on the job=='N' branches NOTHING in _ggs_ggsvp!/_ggs_tgsja! writes
 # the corresponding matrix (every writer is `want*`-guarded), so the documented "skipped outputs are
 # zero matrices" behaviour depends entirely on that fill — hence the three `fill!`s below. On the
 # job!='N' branches the buffer IS fully overwritten (`_ggs_formQ!` and the Q=P / U=I branches each
 # `fill!` first), so no second zeroing is needed. `alpha`/`beta` are left uninitialised on purpose:
 # _ggs_tgsja!'s four endgame write ranges union to exactly 1:n in both the m-k<l and m-k≥l cases.
-function _ggsvd_core!(
+function _ggsvd_info!(
         jobu::AbstractChar, jobv::AbstractChar, jobq::AbstractChar,
         A::AbstractMatrix{T}, B::AbstractMatrix{T}, U::AbstractMatrix{T},
         V::AbstractMatrix{T}, Q::AbstractMatrix{T},
@@ -981,7 +1000,18 @@ function _ggsvd_core!(
 
     k, l = _ggs_ggsvp!(wantu, wantv, wantq, A, B, tola, tolb, U, V, Q)
     info = _ggs_tgsja!(wantu, wantv, wantq, m, p, n, k, l, A, B, tola, tolb, alpha, beta, U, V, Q)
-    info == 0 || throw(ErrorException("ggsvd!: the Jacobi-type procedure failed to converge"))
+    return k, l, info
+end
+
+# `_ggsvd_info!` for the native API: a failure is thrown, as `LinearAlgebra.LAPACK.ggsvd!` throws it.
+function _ggsvd_core!(
+        jobu::AbstractChar, jobv::AbstractChar, jobq::AbstractChar,
+        A::AbstractMatrix{T}, B::AbstractMatrix{T}, U::AbstractMatrix{T},
+        V::AbstractMatrix{T}, Q::AbstractMatrix{T},
+        alpha::AbstractVector, beta::AbstractVector
+    ) where {T}
+    k, l, info = _ggsvd_info!(jobu, jobv, jobq, A, B, U, V, Q, alpha, beta)
+    iszero(info) || throw(LAPACKException(info))
     return k, l
 end
 
@@ -1042,6 +1072,9 @@ returns garbage (`_ggs_formQ!` `fill!`s `U` and then reads `A`; the `Q = P` bran
 while `B` is still live; the `R` extraction reads `A`/`B` while writing). An overlap `Base.mightalias`
 can see is rejected up front. The `R` size is checked only once `k+l` is known — a late throw costs
 the caller nothing, since `A` and `B` are destroyed by this routine either way.
+
+Throws `LAPACKException(1)`, as `LinearAlgebra.LAPACK.ggsvd!` does, when the Jacobi sweeps do not
+converge (LAPACK `info = 1`); `alpha`, `beta` and `R` then hold no result.
 """
 function ggsvd!(
         jobu::AbstractChar, jobv::AbstractChar, jobq::AbstractChar,
@@ -1089,7 +1122,8 @@ rank-deficient `A`, `B`, and `[A; B]`. `jobu`/`jobv`/`jobq` are `'U'`/`'V'`/`'Q'
 corresponding matrix or `'N'` to skip it (skipped outputs are returned as zero matrices).
 `A` and `B` are overwritten (LAPACK semantics). Generalized singular values are
 `alpha[k+1:k+l] ./ beta[k+1:k+l]`. Element types: `Float32`/`Float64`/`ComplexF32`/`ComplexF64`;
-`alpha`/`beta` are always `real(T)`.
+`alpha`/`beta` are always `real(T)`. Throws `LAPACKException(1)` when the Jacobi sweeps do not
+converge.
 
 This form allocates its own outputs, so it is not allocation-free; the scratch is owned, so the
 allocation is exactly the eight returned objects. `ggsvd!(jobu, jobv, jobq, A, B, U, V, Q, alpha,

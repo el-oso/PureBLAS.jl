@@ -1,8 +1,8 @@
 # Least-squares / minimum-norm solve (LAPACK gels):  solve  min‖op(A)·x − b‖₂  for the
 # overdetermined case (rows ≥ cols, via QR:  x = R⁻¹·Qᴴ·b) and the minimum-norm solution of the
 # underdetermined case (rows < cols, via LQ = QR-of-adjoint:  x = Q·[L⁻¹·b; 0]). Composed from
-# PureBLAS's existing QR (`geqrf!`, qr.jl — the tuned blocked path for Float64/complex; a tiny
-# unblocked `_geqr2!` fills the Float32-real gap qr.jl doesn't cover), the reflector kernel
+# PureBLAS's existing QR (`geqrf!`, qr.jl — the blocked path, used for Float64 and complex; Float32
+# takes the unblocked `_geqr2!` below), the reflector kernel
 # `_house_left!` (svd.jl) for the Q/Qᴴ back-transforms, and `trsm!` (level3.jl) for the triangular
 # solve. Generic over Float32/Float64/ComplexF32/ComplexF64.  op(A): trans='N' → A, 'T' → Aᵀ,
 # 'C' → Aᴴ (trans='T' is rejected for complex, matching LAPACK).
@@ -10,14 +10,16 @@
 # B is sized max(rows,cols of op(A)) × nrhs (LAPACK ldb convention): on input its first `rows` rows
 # hold b; on output its first `cols` rows hold the solution x.
 
-# ---- factorization: route through the tuned geqrf! where it exists, else the unblocked core ----
+# ---- factorization: which element types `gels!` factors with `geqrf!`; the rest take `_geqr2!` ----
+# `geqrf!` accepts Float32 too; `gels!` has not been timed on that route, so Float32 stays unblocked.
 @inline _fast_geqrf(::Type{Float64}) = true
 @inline _fast_geqrf(::Type{ComplexF64}) = true
 @inline _fast_geqrf(::Type{ComplexF32}) = true
 @inline _fast_geqrf(::Type{T}) where {T} = false
 
 # Unblocked Householder QR (LAPACK geqr2), standard τ convention — composes _larfg!/_house_left!.
-# Only needed for Float32-real (qr.jl's real geqrf! is Float64-only); kept generic for safety.
+# The `gels!` factorization for Float32, and the complex `qr_unblocked!` panel for a matrix without
+# contiguous columns (qr.jl). Generic over the element type.
 function _geqr2!(A::AbstractMatrix{T}, tau::AbstractVector{T}) where {T}
     m, n = size(A); k = min(m, n)
     @inbounds for i in 1:k
@@ -73,6 +75,7 @@ end
 
 function gels!(trans::Char, A::AbstractMatrix{T}, B::AbstractMatrix{T}) where {T <: BlasFloat}
     Base.require_one_based_indexing(A, B)
+    trans = _upper_ascii(trans)
     trans === 'N' || trans === 'T' || trans === 'C' ||
         _throw_trans_ntc(:gels!, trans)
     (T <: Complex && trans === 'T') &&
@@ -107,6 +110,17 @@ function gels!(trans::Char, A::AbstractMatrix{T}, B::AbstractMatrix{T}) where {T
             @inbounds for j in 1:q, i in 1:p
                 M[i, j] = conj(A[j, i])
             end
+        end
+        # dgels: for a zero matrix (and for an empty one) the solution is zero, and no factorization runs.
+        anz = false
+        @inbounds for j in 1:q, i in 1:p
+            anz |= !iszero(M[i, j])
+        end
+        if !anz
+            @inbounds for j in 1:nrhs, r in 1:max(p, q)
+                B[r, j] = zero(T)
+            end
+            return A, B
         end
         if p >= q
             # overdetermined:  x = R⁻¹·(Qᴴ·b)[1:q]

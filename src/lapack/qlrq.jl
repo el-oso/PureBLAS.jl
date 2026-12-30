@@ -135,8 +135,13 @@ function ormql!(
     ) where {T}
     Base.require_one_based_indexing(A, tau, C)
     m, n = size(C); k = length(tau)
+    side = _upper_ascii(side); trans = _upper_ascii(trans)
+    _orm_chars(:ormql!, side, trans, T)
     left = side == 'L'; notran = trans == 'N'
     nq = left ? m : n
+    size(A, 1) == nq || _throw_orm_eq(:ormql!, "size(A, 1)", size(A, 1), nq)
+    k <= size(A, 2) || _throw_orm_dim(:ormql!, "length(tau)", k, "size(A, 2)", size(A, 2))
+    k <= nq || _throw_orm_dim(:ormql!, "length(tau)", k, "the order of Q", nq)
     if (left && notran) || (!left && !notran)                # Q=H(k)…H(1): apply H(1) first for Q·left/Qᴴ·right
         i1, i2, i3 = 1, k, 1
     else
@@ -249,8 +254,13 @@ function ormrq!(
     ) where {T}
     Base.require_one_based_indexing(A, tau, C)
     m, n = size(C); k = length(tau)
+    side = _upper_ascii(side); trans = _upper_ascii(trans)
+    _orm_chars(:ormrq!, side, trans, T)
     left = side == 'L'; notran = trans == 'N'
     nq = left ? m : n
+    size(A, 2) == nq || _throw_orm_eq(:ormrq!, "size(A, 2)", size(A, 2), nq)
+    k <= size(A, 1) || _throw_orm_dim(:ormrq!, "length(tau)", k, "size(A, 1)", size(A, 1))
+    k <= nq || _throw_orm_dim(:ormrq!, "length(tau)", k, "the order of Q", nq)
     if (left && !notran) || (!left && notran)
         i1, i2, i3 = 1, k, 1
     else

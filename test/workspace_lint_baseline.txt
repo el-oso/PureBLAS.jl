@@ -73,21 +73,11 @@
 # This is the third time a phantom self-edge was baselined with a confident reason. Same lesson as the
 # header: re-derive, do not re-read.
 
-# --- SVD: claim ONCE at the public entry, then THREAD THE WORKSPACE DOWN as an explicit argument. This is
-# the case the header calls "claim-once-and-thread-it-down", and it is legal by construction: the callee
-# never re-fetches the owner. `gesvd!` (svd.jl:1505) does `ws = _svdws()` + `_svd_grow!`, then passes it —
-# `_gesvd_core!(At, Usc, S, Vtsc, ws; …)` (:1517) and `_gesvd_core!(A, U, S, Vt, ws; …)` (:1522).
-# `gesvd_vals!` (:1589) likewise: `_svals_core!(At, S, ws)` (:1595) / `_svals_core!(A, S, ws)` (:1597).
-# Neither `_gesvd_core!` (:1409) nor `_svals_core!` (:1487) calls `_svdws()`; both take `ws` as a
-# parameter, so there is exactly ONE claim per call and the lint is seeing the caller's own claim
-# reflected through the callee. RE-READ THIS if either core ever fetches its own workspace.
-SVDWorkspace.dc_U  gesvd! -> _gesvd_core!
-SVDWorkspace.dc_diag  gesvd! -> _gesvd_core!
-SVDWorkspace.dc_subdiag  gesvd! -> _gesvd_core!
-SVDWorkspace.gebrd_X  gesvd_vals! -> _svals_core!
-SVDWorkspace.gebrd_Y  gesvd_vals! -> _svals_core!
-SVDWorkspace.labrd_arow  gesvd_vals! -> _svals_core!
-SVDWorkspace.labrd_tmp  gesvd_vals! -> _svals_core!
+# --- SVD: `gesvd!(A; want_vectors)` allocates its outputs and then calls ONE of the in-place forms, so the
+# two claims are in exclusive branches and nothing is live when the callee claims. The in-place forms claim
+# once in `_gesvd_info!` / `_gesvd_vals_info!` and pass the workspace down as an argument; the cores never
+# fetch it. RE-READ THIS if `gesvd!(A; want_vectors)` ever claims before it calls `gesvd_vals!`.
+SVDWorkspace.trbuf  gesvd! -> gesvd_vals!
 
 # --- 2026-09-04, stage 4 of the arena conversion: the two
 #       L3Workspace.padf  _potrf_gen! -> _potrf_upper_lever_{cmplx,real}!

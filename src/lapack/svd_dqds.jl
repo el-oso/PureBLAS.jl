@@ -2,10 +2,11 @@
 # Faithful port of dlasq1/2/3/4/5/6 (netlib reference). This is the algorithm OpenBLAS's dbdsqr
 # delegates to when no singular vectors are wanted (verified: dbdsqr → DLASQ1 for ncvt=nru=ncc=0):
 # a sqrt-free O(n)-per-step recurrence (add + div + fma), vs the QR sweep's 2 sqrt + 2 div per k.
-# It is why values-only SVD is ~1.7× faster than our Golub-Kahan QR bdsqr! — an algorithm gap, not a
-# tuning one. Float64-only (the bidiagonal is always real, even for complex A). IEEE arithmetic assumed
+# That per-step cost is why the values-only SVD uses it instead of the QR iteration (`bdsqr!`).
+# Float64-only (the bidiagonal is always real, even for complex A). IEEE arithmetic assumed
 # (all target hardware is IEEE-conformant → we keep only the IEEE dlasq5 path). On any non-convergence
-# (info≠0) the caller falls back to the QR bdsqr! on the still-intact (abs-d, e) bidiagonal.
+# (info≠0) the caller falls back to the QR iteration (`_bdsqr_info!`) on the still-intact (abs-d, e)
+# bidiagonal.
 
 # Persistent dqds scalars threaded between DLASQ3 calls (the reference's "saved between calls" args).
 mutable struct _DqdsState

@@ -669,10 +669,9 @@ function trevc!(
     over = howmny === 'B'
     n = size(T, 1)
     size(T, 2) == n || throw(DimensionMismatch("trevc!: T must be square"))
-    if !over
-        (size(VR, 1) == n && size(VR, 2) >= n) ||
-            throw(DimensionMismatch("trevc!: VR must be at least n×n for howmny='A'"))
-    end
+    # Both modes write n columns of n rows; 'B' also reads the Schur vectors from them.
+    (size(VR, 1) == n && size(VR, 2) >= n) ||
+        throw(DimensionMismatch(lazy"trevc!: VR must be $n×m with m ≥ $n, got $(size(VR, 1))×$(size(VR, 2))"))
     return _trevc_dispatch!(over, T, VR)
 end
 

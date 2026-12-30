@@ -1,0 +1,529 @@
+# Edge cases of the nonsymmetric eigenvalue routines (gebal/gehrd/orghr/ormhr/hseqr/trevc/geev/gees,
+# trexc/trsen/trsyl): large matrices that take the multishift QR path, convergence failure, argument
+# checks, option letters, empty input, views and dual numbers.
+
+@testmodule EdgeGeev begin
+    using LinearAlgebra
+    export cvecs, setdist, hasiso, quasitri
+
+    # Complex eigenvector matrix from dgeev's real-packed layout (a pair occupies two columns: re, im).
+    function cvecs(VR::AbstractMatrix{T}, wi::AbstractVector) where {T <: Real}
+        n = size(VR, 1)
+        V = zeros(Complex{T}, n, n)
+        j = 1
+        while j <= n
+            if iszero(wi[j])
+                V[:, j] .= VR[:, j]
+                j += 1
+            else
+                V[:, j] .= complex.(VR[:, j], VR[:, j + 1])
+                V[:, j + 1] .= complex.(VR[:, j], .-VR[:, j + 1])
+                j += 2
+            end
+        end
+        return V
+    end
+
+    # Two-sided distance between two eigenvalue sets: every value of one has a partner in the other.
+    oneside(a, b) = maximum(x -> minimum(y -> abs(x - y), b), a)
+    setdist(a, b) = max(oneside(a, b), oneside(b, a))
+
+    # A dense matrix whose first column and last row are zero off the diagonal, so balancing isolates
+    # two eigenvalues (ilo > 1 or ihi < n).
+    function hasiso(rng, n)
+        A = randn(rng, n, n)
+        A[2:n, 1] .= 0
+        A[n, 1:(n - 1)] .= 0
+        return A
+    end
+
+    # Real Schur form with diagonal 1:n and standardized 2×2 blocks starting at the rows in `blocks`.
+    function quasitri(rng, n, blocks)
+        M = triu(randn(rng, n, n), 1) + Diagonal(1.0:n)
+        for k in blocks
+            M[k + 1, k + 1] = M[k, k]
+            M[k, k + 1] = 1.5
+            M[k + 1, k] = -0.5
+        end
+        return M
+    end
+end
+
+@testitem "geev n > 200: eigenvalues and eigenvectors through the multishift path" setup = [EdgeGeev] begin
+    using PureBLAS, LinearAlgebra, Random
+    P = PureBLAS
+    rng = MersenneTwister(20261230)
+    @test P._LAQR_NMIN == 200          # the sizes below are chosen to exceed it
+    for n in (201, 256, 600)
+        A = randn(rng, n, n)
+        nrm = opnorm(A, 1)
+        ref = eigvals(A)
+        wr, wi, _, _ = P.geev!('N', 'N', copy(A))
+        @test setdist(complex.(wr, wi), ref) <= 1.0e-8 * nrm
+        @test sum(wr) ≈ tr(A) atol = 1.0e-9 * nrm * n
+        @test abs(sum(wi)) <= 1.0e-9 * nrm * n
+        wr2, wi2, _, VR = P.geev!('N', 'V', copy(A))
+        w2 = complex.(wr2, wi2)
+        @test setdist(w2, ref) <= 1.0e-8 * nrm
+        V = cvecs(VR, wi2)
+        @test opnorm(A * V - V * Diagonal(w2), 1) <= 1.0e-9 * nrm * n
+        @test all(j -> isapprox(norm(view(V, :, j)), 1; atol = 1.0e-10), 1:n)
+    end
+    # Isolated eigenvalues: the active block is smaller than the matrix and still above the threshold.
+    n = 260
+    A = hasiso(rng, n)
+    ilo, ihi, _ = P.gebal!(copy(A); job = 'B')
+    @test ilo > 1 || ihi < n
+    @test ihi - ilo + 1 > P._LAQR_NMIN
+    wr, wi, _, VR = P.geev!('N', 'V', copy(A))
+    w = complex.(wr, wi)
+    @test setdist(w, eigvals(A)) <= 1.0e-8 * opnorm(A, 1)
+    V = cvecs(VR, wi)
+    @test opnorm(A * V - V * Diagonal(w), 1) <= 1.0e-9 * opnorm(A, 1) * n
+end
+
+@testitem "gees n > 200: real Schur form and Schur vectors through the multishift path" setup = [EdgeGeev] begin
+    using PureBLAS, LinearAlgebra, Random
+    P = PureBLAS
+    rng = MersenneTwister(77)
+    for A in (randn(rng, 201, 201), randn(rng, 256, 256), randn(rng, 600, 600), hasiso(rng, 260))
+        n = size(A, 1)
+        nrm = opnorm(A, 1)
+        T, Z, w = P.gees!('V', copy(A))
+        @test istriu(T, -1)
+        @test opnorm(Z' * Z - I, 1) <= 1.0e-11 * n
+        @test opnorm(Z * T * Z' - A, 1) <= 1.0e-11 * nrm * n
+        @test setdist(w, eigvals(A)) <= 1.0e-8 * nrm
+        # w agrees with the diagonal blocks of T: a real eigenvalue sits on the diagonal, and no two
+        # consecutive subdiagonal entries are nonzero.
+        @test all(k -> iszero(T[k + 1, k]) || iszero(T[k + 2, k + 1]), 1:(n - 2))
+        @test all(k -> !iszero(imag(w[k])) || isapprox(real(w[k]), T[k, k]; atol = 1.0e-10 * nrm), 1:n)
+        T2, _, w2 = P.gees!('N', copy(A))
+        @test istriu(T2, -1)
+        @test setdist(w2, eigvals(A)) <= 1.0e-8 * nrm
+    end
+end
+
+@testitem "hseqr from gehrd/orghr returns a Schur form with a clean lower triangle" begin
+    using PureBLAS, LinearAlgebra, Random
+    P = PureBLAS
+    rng = MersenneTwister(5)
+    # No manual cleanup of the reflectors gehrd! leaves below the subdiagonal: hseqr!('S') returns a
+    # matrix that is upper (quasi-)triangular in every entry. n = 230 takes the multishift path.
+    for T in (Float64, ComplexF64), n in (10, 230)
+        T <: Complex && n > 100 && continue
+        A = randn(rng, T, n, n)
+        H = copy(A); tau = zeros(T, n - 1)
+        P.gehrd!(H, 1, n, tau)
+        Q = copy(H); P.orghr!(Q, 1, n, tau)
+        w = zeros(Complex{real(T)}, n)
+        info = P.hseqr!('S', 'V', H, 1, n, w, Q)
+        @test iszero(info)
+        @test istriu(H, T <: Complex ? 0 : -1)
+        @test opnorm(Q * H * Q' - A, 1) <= 1.0e-11 * opnorm(A, 1) * n
+        @test opnorm(Q' * Q - I, 1) <= 1.0e-11 * n
+    end
+end
+
+@testitem "geev/gees/hseqr: a QR iteration that does not converge is reported" begin
+    using PureBLAS, LinearAlgebra
+    P = PureBLAS
+    n = 3
+    for T in (Float64, ComplexF64)
+        A0 = fill(T(NaN), n, n)
+        @test_throws LAPACKException P.gees!('N', copy(A0))
+        @test_throws LAPACKException P.gees!('V', copy(A0))
+        @test P._gees_info!('V', copy(A0))[end] > 0
+        H = triu(copy(A0), -1)
+        w = zeros(Complex{real(T)}, n)
+        @test P.hseqr!('E', 'N', H, 1, n, w, zeros(T, n, 0)) > 0
+    end
+    # geev balances with job = 'B', which rejects NaN before the iteration starts.
+    @test_throws ArgumentError P.geev!('N', 'V', fill(NaN, n, n))
+    # The same internals report info = 0 for a healthy matrix, with the public tuple shapes in front.
+    A = [2.0 1.0; -1.0 3.0]
+    r = P._geev_info!('B', 'N', 'V', copy(A))
+    @test length(r) == 9 && iszero(r[end])
+    @test P._geev_run!('B', 'N', 'V', copy(A)) == Base.front(r)
+    g = P._gees_info!('V', copy(A))
+    @test length(g) == 4 && iszero(g[end])
+    rc = P._geev_info!('B', 'N', 'V', complex.(A))
+    @test length(rc) == 8 && iszero(rc[end])
+    @test length(P._gees_info!('V', complex.(A))) == 3
+end
+
+@testitem "nonsymmetric eigen routines: bad arguments throw before any write" begin
+    using PureBLAS, LinearAlgebra, Random
+    P = PureBLAS
+    rng = MersenneTwister(3)
+    n = 5
+    A = randn(rng, n, n); A0 = copy(A)
+    z(k...) = zeros(k...)
+    # geev!/gees! output sizes
+    @test_throws DimensionMismatch P.geev!('N', 'N', A, z(n - 1), z(n), z(n, 0), z(n, 0), z(n))
+    @test_throws DimensionMismatch P.geev!('N', 'N', A, z(n), z(n - 1), z(n, 0), z(n, 0), z(n))
+    @test_throws DimensionMismatch P.geev!('N', 'V', A, z(n), z(n), z(n, 0), z(n, n - 1), z(n))
+    @test_throws DimensionMismatch P.geev!('N', 'N', A, z(n), z(n), z(n, 0), z(n, 0), z(n - 1))
+    @test_throws "eigenvalue vectors need length" P.geev!('N', 'N', A, z(n - 1), z(n), z(n, 0), z(n, 0), z(n))
+    @test_throws DimensionMismatch P.gees!('V', A, z(ComplexF64, n - 1), z(n, n), z(n))
+    @test_throws DimensionMismatch P.gees!('V', A, z(ComplexF64, n), z(n - 1, n), z(n))
+    Ac = complex.(A); Ac0 = copy(Ac)
+    @test_throws DimensionMismatch P.geev!('N', 'V', Ac, z(ComplexF64, n - 1), z(ComplexF64, n, 0), z(ComplexF64, n, n), z(n))
+    @test Ac == Ac0
+    # hseqr!
+    w = z(ComplexF64, n)
+    H = triu(A, -1); H0 = copy(H)
+    @test_throws ArgumentError P.hseqr!('S', 'N', H, 0, n, w, z(n, 0))
+    @test_throws ArgumentError P.hseqr!('S', 'N', H, 1, n + 1, w, z(n, 0))
+    @test_throws ArgumentError P.hseqr!('S', 'N', H, 4, 2, w, z(n, 0))
+    @test_throws DimensionMismatch P.hseqr!('S', 'N', H, 1, n, z(ComplexF64, n - 1), z(n, 0))
+    @test_throws DimensionMismatch P.hseqr!('S', 'V', H, 1, n, w, z(n, n - 1))
+    @test_throws DimensionMismatch P.hseqr!('S', 'I', H, 1, n, w, z(n - 1, n - 1))
+    @test H == H0
+    # gehrd!/orghr!/ormhr!
+    tau = z(n - 1)
+    @test_throws ArgumentError P.gehrd!(A, 0, n, tau)
+    @test_throws ArgumentError P.gehrd!(A, 1, n + 1, tau)
+    @test_throws "need 1 ≤ ilo ≤ ihi ≤ n" P.gehrd!(A, 3, 2, tau)
+    @test_throws ArgumentError P.orghr!(A, 0, n, tau)
+    @test_throws ArgumentError P.orghr!(A, 1, n + 1, tau)
+    @test_throws DimensionMismatch P.orghr!(A, 1, n, z(n - 2))
+    C = randn(rng, n, 3); C0 = copy(C)
+    @test_throws ArgumentError P.ormhr!('X', 'N', 1, n, A, tau, C)
+    @test_throws ArgumentError P.ormhr!('L', 'X', 1, n, A, tau, C)
+    @test_throws ArgumentError P.ormhr!('L', 'N', 0, n, A, tau, C)
+    @test_throws DimensionMismatch P.ormhr!('R', 'N', 1, n, A, tau, C)       # C has 3 columns, Q is 5×5
+    @test_throws ArgumentError P.ormhr!('L', 'T', 1, n, Ac, z(ComplexF64, n - 1), complex.(C))
+    @test C == C0
+    @test P.ormhr!('l', 'n', 1, n, A, tau, copy(C)) == P.ormhr!('L', 'N', 1, n, A, tau, copy(C))
+    # gebak!
+    V = randn(rng, n, n); V0 = copy(V)
+    sc = ones(n)
+    @test_throws ArgumentError P.gebak!('B', 'R', 0, n, sc, V)
+    @test_throws ArgumentError P.gebak!('B', 'R', 1, n + 1, sc, V)
+    @test_throws DimensionMismatch P.gebak!('B', 'R', 1, n, ones(n - 1), V)
+    bad = ones(n); bad[1] = n + 3                # a permutation entry that is not a row of V
+    @test_throws ArgumentError P.gebak!('P', 'R', 2, n, bad, V)
+    @test_throws ArgumentError P.gebak!('B', 'R', 2, n, bad, V)
+    @test P.gebak!('S', 'R', 2, n, bad, copy(V)) == V       # 'S' does not read the permutation entry
+    @test V == V0
+    # trevc! with back-transformation needs the full Schur-vector matrix
+    Tq = triu(A)
+    @test_throws DimensionMismatch P.trevc!('R', 'B', Tq, z(n, 0), z(n, n - 1))
+    @test_throws DimensionMismatch P.trevc!('R', 'B', Tq, z(n, 0), z(n - 1, n))
+    @test_throws DimensionMismatch P.trevc!('R', 'A', Tq, z(n, 0), z(n, n - 1))
+    # trexc!/trsen! with a Q of the wrong size
+    Tq0 = copy(Tq)
+    @test_throws DimensionMismatch P.trexc!('V', Tq, z(2, 2), 1, 3)
+    @test_throws DimensionMismatch P.trsen!('N', 'V', [true, false, true, false, false], Tq, z(n, n - 1))
+    @test Tq == Tq0
+    @test A == A0
+    # trsyl!: the complex routine has no plain transpose
+    Tc = triu(randn(rng, ComplexF64, 3, 3)); Cc = randn(rng, ComplexF64, 3, 3)
+    @test_throws ArgumentError P.trsyl!('T', 'N', 1, Tc, Tc, copy(Cc))
+    @test_throws ArgumentError P.trsyl!('N', 'T', 1, Tc, Tc, copy(Cc))
+    @test_throws ArgumentError P.trsyl!('n', 'N', 1, Tc, Tc, copy(Cc))
+end
+
+@testitem "nonsymmetric eigen routines: empty input" begin
+    using PureBLAS, LinearAlgebra
+    P = PureBLAS
+    for T in (Float64, ComplexF64)
+        E = zeros(T, 0, 0)
+        @test all(isempty, P.geev!('N', 'V', copy(E)))
+        Ts, Z, w = P.gees!('V', copy(E))
+        @test isempty(Ts) && isempty(Z) && isempty(w)
+        @test iszero(P.hseqr!('S', 'I', copy(E), 1, 0, zeros(Complex{real(T)}, 0), copy(E)))
+        @test isempty(P.gehrd!(copy(E), 1, 0, T[]))
+        @test isempty(P.gebak!('B', 'R', 1, 0, real(T)[], copy(E)))
+        @test P.trexc!('V', copy(E), copy(E), 1, 1) == (E, E)
+    end
+end
+
+@testitem "geev/gees: Float32, ComplexF32 and ComplexF64" setup = [EdgeGeev] begin
+    using PureBLAS, LinearAlgebra, Random
+    P = PureBLAS
+    rng = MersenneTwister(9)
+    n = 24
+    for T in (Float32, ComplexF32, ComplexF64)
+        R = real(T)
+        A = randn(rng, T, n, n)
+        tol = 200 * n * eps(R) * opnorm(A, 1)
+        if T <: Real
+            wr, wi, _, VR = P.geev!('N', 'V', copy(A))
+            w = complex.(wr, wi); V = cvecs(VR, wi)
+        else
+            w, _, V = P.geev!('N', 'V', copy(A))
+        end
+        @test opnorm(A * V - V * Diagonal(w), 1) <= tol
+        Ts, Z, ws = P.gees!('V', copy(A))
+        @test istriu(Ts, T <: Real ? -1 : 0)
+        @test opnorm(Z * Ts * Z' - A, 1) <= tol
+        @test opnorm(Z' * Z - I, 1) <= 200 * n * eps(R)
+        @test setdist(ws, w) <= sqrt(eps(R)) * opnorm(A, 1)
+    end
+end
+
+@testitem "geev/gees on a view with a row step leave the parent's other entries alone" setup = [EdgeGeev] begin
+    using PureBLAS, LinearAlgebra, Random
+    P = PureBLAS
+    rng = MersenneTwister(13)
+    n = 12
+    M = randn(rng, 2n + 1, n + 4); M0 = copy(M)
+    rows = 2:2:(2n); cols = 3:(n + 2)
+    A = Matrix(view(M, rows, cols))
+    wr, wi, _, VR = P.geev!('N', 'V', view(M, rows, cols))
+    w = complex.(wr, wi); V = cvecs(VR, wi)
+    @test opnorm(A * V - V * Diagonal(w), 1) <= 1.0e-11 * opnorm(A, 1)
+    @test setdist(w, eigvals(A)) <= 1.0e-9 * opnorm(A, 1)
+    keep = trues(size(M)); keep[rows, cols] .= false
+    @test M[keep] == M0[keep]
+    copyto!(M, M0)
+    Ts, Z, ws = P.gees!('V', view(M, rows, cols))
+    @test opnorm(Z * Ts * Z' - A, 1) <= 1.0e-11 * opnorm(A, 1)
+    @test M[keep] == M0[keep]
+end
+
+@testitem "geev!/gees! in place do not allocate at steady state" begin
+    using PureBLAS, LinearAlgebra, Random
+    rng = MersenneTwister(21)
+    n = 32
+    A0 = randn(rng, n, n); A = copy(A0)
+    wr = zeros(n); wi = zeros(n); VL = zeros(n, 0); VR = zeros(n, n); sc = zeros(n)
+    w = zeros(ComplexF64, n)
+    fv(A, A0, wr, wi, VL, VR, sc) = (copyto!(A, A0); @allocated PureBLAS.geev!('N', 'V', A, wr, wi, VL, VR, sc))
+    fs(A, A0, w, VR, sc) = (copyto!(A, A0); @allocated PureBLAS.gees!('V', A, w, VR, sc))
+    fv(A, A0, wr, wi, VL, VR, sc); fv(A, A0, wr, wi, VL, VR, sc)
+    fs(A, A0, w, VR, sc); fs(A, A0, w, VR, sc)
+    @test iszero(fv(A, A0, wr, wi, VL, VR, sc))
+    @test iszero(fs(A, A0, w, VR, sc))
+end
+
+@testitem "gebal permutation, gebak sides and jobs" begin
+    using PureBLAS, LinearAlgebra, Random
+    P = PureBLAS
+    rng = MersenneTwister(31)
+    n = 7
+    # Block upper triangular after a permutation, with badly scaled rows inside the active block.
+    B = randn(rng, n, n)
+    B[2:n, 1] .= 0; B[n, 1:(n - 1)] .= 0
+    B[3, :] .*= 1.0e4; B[:, 3] .*= 1.0e-4
+    p = [4, 1, 6, 7, 2, 5, 3]
+    A = B[p, p]
+    for job in ('N', 'P', 'S', 'B')
+        Ab = copy(A)
+        ilo, ihi, scale = P.gebal!(Ab; job)
+        if job === 'P' || job === 'B'
+            @test ilo > 1 || ihi < n
+            @test all(iszero, view(Ab, (ihi + 1):n, 1:ihi)) && all(iszero, view(Ab, ilo:n, 1:(ilo - 1)))
+        else
+            @test (ilo, ihi) == (1, n)
+        end
+        F = eigen(Ab; permute = false, scale = false)
+        # Right vectors: A·(P·D·V) = (P·D·V)·Λ
+        Vr = P.gebak!(job, 'R', ilo, ihi, scale, copy(F.vectors))
+        @test opnorm(A * Vr - Vr * Diagonal(F.values), 1) <= 1.0e-9 * opnorm(A, 1) * opnorm(Vr, 1)
+        # Left vectors of the balanced matrix transform with the inverse scaling.
+        Fl = eigen(copy(transpose(Ab)); permute = false, scale = false)
+        Vl = P.gebak!(job, 'L', ilo, ihi, scale, copy(Fl.vectors))
+        @test opnorm(transpose(A) * Vl - Vl * Diagonal(Fl.values), 1) <= 1.0e-9 * opnorm(A, 1) * opnorm(Vl, 1)
+    end
+    wr, wi, _, _ = P.geev!('N', 'N', copy(A))
+    @test sort(wr) ≈ sort(real.(eigvals(A))) rtol = 1.0e-8
+    @test_throws ArgumentError P.gebak!('X', 'R', 1, n, ones(n), randn(rng, n, n))
+    @test_throws ArgumentError P.gebak!('B', 'X', 1, n, ones(n), randn(rng, n, n))
+end
+
+@testitem "ormhr: both sides, transposed, and a partial ilo:ihi range" begin
+    using PureBLAS, LinearAlgebra, Random
+    P = PureBLAS
+    rng = MersenneTwister(41)
+    n = 8
+    for T in (Float64, ComplexF64), (ilo, ihi) in ((1, n), (2, n - 2))
+        A = randn(rng, T, n, n)
+        H = copy(A); tau = zeros(T, n - 1)
+        P.gehrd!(H, ilo, ihi, tau)
+        Q = copy(H); P.orghr!(Q, ilo, ihi, tau)
+        @test opnorm(Q' * Q - I, 1) <= 1.0e-12 * n
+        H0 = copy(H)
+        CL = randn(rng, T, n, 3); CR = randn(rng, T, 4, n)
+        @test P.ormhr!('L', 'N', ilo, ihi, H, tau, copy(CL)) ≈ Q * CL
+        @test P.ormhr!('L', 'C', ilo, ihi, H, tau, copy(CL)) ≈ Q' * CL
+        @test P.ormhr!('R', 'N', ilo, ihi, H, tau, copy(CR)) ≈ CR * Q
+        @test P.ormhr!('R', 'C', ilo, ihi, H, tau, copy(CR)) ≈ CR * Q'
+        if T <: Real
+            @test P.ormhr!('L', 'T', ilo, ihi, H, tau, copy(CL)) ≈ Q' * CL
+            @test P.ormhr!('R', 'T', ilo, ihi, H, tau, copy(CR)) ≈ CR * Q'
+        end
+        @test H == H0                                  # the reflector store is read only
+    end
+end
+
+@testitem "trexc moving a block up, trsen with a selection that is not leading" setup = [EdgeGeev] begin
+    using PureBLAS, LinearAlgebra, Random
+    P = PureBLAS
+    rng = MersenneTwister(51)
+    n = 9
+    for T in (Float64, ComplexF64)
+        A = randn(rng, T, n, n)
+        S = schur(A)
+        # move the last block to the front
+        Tm = Matrix(S.T); Qm = Matrix(S.Z)
+        last_ev = S.values[n]
+        P.trexc!('V', Tm, Qm, n, 1)
+        @test istriu(Tm, T <: Real ? -1 : 0)
+        @test opnorm(Qm * Tm * Qm' - A, 1) <= 1.0e-11 * opnorm(A, 1) * n
+        @test opnorm(Qm' * Qm - I, 1) <= 1.0e-12 * n
+        first_ev = (T <: Real && !iszero(Tm[2, 1])) ? eigvals(Tm[1:2, 1:2]) : [complex(Tm[1, 1])]
+        @test minimum(abs.(first_ev .- last_ev)) <= 1.0e-9 * opnorm(A, 1)
+        # select the eigenvalues in the right half plane, wherever they sit
+        sel = real.(S.values) .> 0
+        m = count(sel)
+        @test 0 < m < n
+        for job in ('N', 'B')
+            Ts = Matrix(S.T); Qs = Matrix(S.Z)
+            _, _, w, s, sep = P.trsen!(job, 'V', sel, Ts, Qs)
+            @test istriu(Ts, T <: Real ? -1 : 0)
+            @test opnorm(Qs * Ts * Qs' - A, 1) <= 1.0e-10 * opnorm(A, 1) * n
+            @test all(>(0), real.(w[1:m])) && all(<=(0), real.(w[(m + 1):n]))
+            @test setdist(w, S.values) <= 1.0e-9 * opnorm(A, 1)
+            if job === 'B'
+                @test 0 < s <= 1 && sep > 0
+            end
+        end
+    end
+end
+
+@testitem "trsyl with 2×2 blocks; a nearly singular 2×2 solve sets info" setup = [EdgeGeev] begin
+    using PureBLAS, LinearAlgebra, Random
+    P = PureBLAS
+    rng = MersenneTwister(61)
+    A = quasitri(rng, 7, (2, 5))
+    B = quasitri(rng, 6, (1, 4))
+    C = randn(rng, 7, 6)
+    op(M, t) = t === 'N' ? M : transpose(M)
+    for ta in ('N', 'T', 'C'), tb in ('N', 'T', 'C'), isgn in (1, -1)
+        Bs = isgn == 1 ? B : B - 9I                                   # keep the spectra apart
+        X, scale = P.trsyl!(ta, tb, isgn, A, Bs, copy(C))
+        @test op(A, ta) * X + isgn * X * op(Bs, tb) ≈ scale * C rtol = 1.0e-9
+        @test iszero(P._trsyl_info!(ta, tb, isgn, A, Bs, copy(C))[3])
+    end
+    # (A − λI)x = c with A − λI below the perturbation threshold: dlaln2 perturbs and reports it.
+    @test P._syl_dlaln2(false, 1.0e-10, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0)[4] == 1
+    @test iszero(P._syl_dlaln2(false, 1.0e-10, 2.0, 1.0, -1.0, 2.0, 1.0, 1.0, 0.5)[4])
+    A2 = [1.0 1.0e-200; -1.0e-200 1.0]; B1 = fill(1.0, 1, 1)
+    @test P._trsyl_info!('N', 'N', -1, A2, B1, ones(2, 1))[3] == 1
+    @test P._trsyl_info!('N', 'N', -1, B1, A2, ones(1, 2))[3] == 1
+end
+
+@testitem "gees: 2×2 blocks that lost an off-diagonal entry to underflow are made triangular" begin
+    using PureBLAS, LinearAlgebra
+    P = PureBLAS
+    # Block 2:3 has a zero subdiagonal entry, block 4:5 a zero superdiagonal entry; block 6:7 is intact.
+    T0 = [
+        1.0 2.0 3.0 4.0 5.0 6.0 7.0
+        0.0 2.0 9.0 1.0 2.0 3.0 4.0
+        0.0 0.0 2.0 5.0 6.0 7.0 8.0
+        0.0 0.0 0.0 3.0 0.0 1.0 2.0
+        0.0 0.0 0.0 4.0 3.0 3.0 4.0
+        0.0 0.0 0.0 0.0 0.0 5.0 2.0
+        0.0 0.0 0.0 0.0 0.0 -2.0 5.0
+    ]
+    n = 7
+    w0 = ComplexF64[1, 2 + 1im, 2 - 1im, 3 + 1im, 3 - 1im, 5 + 2im, 5 - 2im]
+    Z0 = Matrix(qr(reshape(sin.(1.0:(n * n)), n, n)).Q)
+    A0 = Z0 * T0 * Z0'
+    T = copy(T0); Z = copy(Z0); w = copy(w0)
+    P._gees_fix_underflow!(T, w, Z, true)
+    @test istriu(view(T, 1:5, 1:5))
+    @test T[7, 6] == -2.0
+    @test w == ComplexF64[1, 2, 2, 3, 3, 5 + 2im, 5 - 2im]
+    @test Z * T * Z' ≈ A0
+    @test T[4, 5] == 4.0 && iszero(T[5, 4])
+    # Without vectors the Schur form gets the same fix and Z is left alone.
+    T2 = copy(T0); Z = copy(Z0); w = copy(w0)
+    P._gees_fix_underflow!(T2, w, Z, false)
+    @test Z == Z0 && T2 == T
+end
+
+@testitem "geev on dual numbers: a negligible subdiagonal still carries its derivative" begin
+    using PureBLAS, LinearAlgebra, ForwardDiff
+    using ForwardDiff: Dual, value, partials
+    P = PureBLAS
+    for np in (1, 3)
+        seed = ntuple(i -> Float64(i), np)
+        sv = collect(seed)
+        d(v, s = 0.0) = Dual{Nothing}(v, (s .* seed)...)
+        pv(x) = collect(partials(x).values)
+        # [1 1; t 2] at t = 1e-300: λ = (3 ∓ √(1 + 4t))/2, so dλ/dt = ∓1.
+        A = [d(1.0) d(1.0); d(1.0e-300, 1.0) d(2.0)]
+        wr, wi, _, _ = P.geev!('N', 'N', copy(A))
+        q = sortperm(value.(wr))
+        @test value.(wr[q]) ≈ [1.0, 2.0]
+        @test pv(wr[q[1]]) ≈ -sv
+        @test pv(wr[q[2]]) ≈ sv
+        @test all(iszero ∘ value, wi)
+        # [1 t; t 2] at t = 0: λ = (3 ∓ √(1 + 4t²))/2, so dλ/dt = 0, and nothing is NaN.
+        A = [d(1.0) d(0.0, 1.0); d(0.0, 1.0) d(2.0)]
+        wr, wi, _, _ = P.geev!('N', 'N', copy(A))
+        q = sortperm(value.(wr))
+        @test value.(wr[q]) ≈ [1.0, 2.0]
+        @test all(x -> all(y -> abs(y) <= 1.0e-12, pv(x)), wr)
+        # The first matrix through gees: the diagonal of the Schur form carries the same derivatives.
+        A = [d(1.0) d(1.0); d(1.0e-300, 1.0) d(2.0)]
+        T, _, _ = P.gees!('N', copy(A))
+        dg = [T[1, 1], T[2, 2]]; q = sortperm(value.(dg))
+        @test pv(dg[q[1]]) ≈ -sv && pv(dg[q[2]]) ≈ sv
+        # A triangular matrix whose strict upper part is zero in value and nonzero in its partials.
+        A = [d(1.0, 1.0) d(0.0, 1.0) d(0.0, 2.0); d(0.0) d(2.0, -1.0) d(0.0, 1.0); d(0.0) d(0.0) d(4.0, 0.5)]
+        wr, _, _, _ = P.geev!('N', 'N', copy(A))
+        q = sortperm(value.(wr))
+        @test value.(wr[q]) ≈ [1.0, 2.0, 4.0]
+        @test pv(wr[q[1]]) ≈ sv && pv(wr[q[2]]) ≈ -sv && pv(wr[q[3]]) ≈ 0.5 .* sv
+    end
+end
+
+@testmodule EdgeGeevDual begin
+    using PureBLAS, LinearAlgebra, ForwardDiff
+    using ForwardDiff: Dual, value, partials
+    export dualcheck
+
+    # geev on A0 + Σ t_k·Es[k] against first-order perturbation theory: dλ_i/dt_k = (V⁻¹ E_k V)_ii for
+    # simple eigenvalues.
+    function dualcheck(A0, Es, tol)
+        n = size(A0, 1)
+        A = [Dual{Nothing}(A0[i, j], ntuple(k -> Es[k][i, j], length(Es))...) for i in 1:n, j in 1:n]
+        wr, wi, _, _ = PureBLAS.geev!('N', 'N', A)
+        F = eigen(A0)
+        lam = complex.(value.(wr), value.(wi))
+        ok = maximum(x -> minimum(y -> abs(x - y), F.values), lam) <= 1.0e-8 * opnorm(A0, 1)
+        for (k, E) in enumerate(Es)
+            dref = diag(F.vectors \ (E * F.vectors))
+            for i in 1:n
+                j = argmin(abs.(F.values .- lam[i]))
+                dl = complex(partials(wr[i], k), partials(wi[i], k))
+                ok &= isapprox(dl, dref[j]; atol = tol * (1 + maximum(abs, dref)))
+            end
+        end
+        return ok
+    end
+end
+
+@testitem "geev on dual numbers: derivatives match first-order perturbation theory" setup = [EdgeGeevDual] begin
+    using LinearAlgebra, Random
+    rng = MersenneTwister(71)
+    for np in (1, 3), n in (2, 3, 6, 12)
+        A0 = randn(rng, n, n)
+        Es = [randn(rng, n, n) for _ in 1:np]
+        @test dualcheck(A0, Es, 1.0e-7)
+        # A Hessenberg matrix: zero in value below the subdiagonal, with nonzero partials there.
+        @test dualcheck(triu(A0, -1), Es, 1.0e-7)
+    end
+end
+
+@testitem "geev on dual numbers above the multishift threshold" setup = [EdgeGeevDual] begin
+    using LinearAlgebra, Random
+    rng = MersenneTwister(72)
+    n = 202
+    @test dualcheck(randn(rng, n, n), [randn(rng, n, n)], 1.0e-5)
+end

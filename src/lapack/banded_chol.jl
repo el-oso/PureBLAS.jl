@@ -43,6 +43,7 @@
 function pbtrf!(AB::AbstractMatrix; uplo::AbstractChar = 'L', kd::Integer = size(AB, 1) - 1)
     Base.require_one_based_indexing(AB)
     n = size(AB, 2)
+    kd >= 0 || throw(ArgumentError(lazy"pbtrf!: kd = $kd must be ≥ 0"))
     size(AB, 1) >= kd + 1 || throw(DimensionMismatch("pbtrf!: size(AB,1) must be ≥ kd+1"))
     (uplo == 'L' || uplo == 'U') || throw(ArgumentError("pbtrf!: uplo must be 'L' or 'U'"))
     T = eltype(AB)
@@ -55,12 +56,18 @@ function pbtrf!(AB::AbstractMatrix; uplo::AbstractChar = 'L', kd::Integer = size
     return uplo == 'L' ? _pbtf2_L!(AB, n, Int(kd)) : _pbtf2_U!(AB, n, Int(kd))
 end
 
+# Is a Cholesky pivot positive? Judged on the VALUE: a ForwardDiff Dual whose value is 0 is not a
+# positive pivot whatever its partials (`>` on duals can order a value tie by the partials). Shared by
+# the band, packed and tridiagonal kernels. False for NaN.
+@inline _pospiv(x::BlasReal) = x > 0
+@inline _pospiv(x) = (x > 0) & !_valzero(x)
+
 # ── unblocked kernels (dpbtf2.f, right-looking) — VERBATIM the previous pbtrf! loop bodies ────────
 # Do not touch: these are the narrow-band gate win and must stay bit-identical.
 function _pbtf2_L!(AB::AbstractMatrix, n::Int, kd::Int)
     @inbounds for j in 1:n
         ajj = real(AB[1, j])                          # diagonal is real (Hermitian)
-        ajj > 0 || throw(PosDefException(j))
+        _pospiv(ajj) || throw(PosDefException(j))
         ajj = sqrt(ajj); AB[1, j] = ajj; invd = inv(ajj)
         kn = min(kd, n - j)
         for i in 1:kn                                 # scale L[j+1:j+kn, j] by 1/√ajj
@@ -78,7 +85,7 @@ end
 function _pbtf2_U!(AB::AbstractMatrix, n::Int, kd::Int)
     @inbounds for j in 1:n
         ajj = real(AB[kd + 1, j])
-        ajj > 0 || throw(PosDefException(j))
+        _pospiv(ajj) || throw(PosDefException(j))
         ajj = sqrt(ajj); AB[kd + 1, j] = ajj; invd = inv(ajj)
         kn = min(kd, n - j)
         for ir in 1:kn                                # scale row U[j, j+1:j+kn] by 1/√ajj
@@ -299,9 +306,10 @@ end
 #                    argument (measured: 56 spill writes at m=32) — harmless dense, but through the
 #                    ld-1 band view "upper triangle" is other columns' band entries ⇒ corruption
 #                    (this was a real observed 4e-4 factor error before the scratch);
-#                (b) potrf!'s PosDefException.info is NOT the failing column (measured: always 1),
-#                    so on failure the pristine band data is re-factored with the scalar
-#                    dpotf2-ordered _potf2L_col! to recover the exact LAPACK info column.
+#                (b) on a PosDefException the band data is still pristine, so it is re-factored
+#                    with the scalar dpotf2-ordered _potf2L_col!. That is the reference's own pivot
+#                    sequence for the diagonal block, so the reported column is the LAPACK info;
+#                    the `info` carried by potrf!'s exception is not used.
 #                The scratch also gives trsm a contiguous ld=nb triangle (locality bonus).
 #   A21 (i2×ib), i2 = min(kd-ib, n-i-ib+1) — the sub-diagonal panel fully inside the band, ld-1 view.
 #   A31 (i3×ib), i3 = min(ib, n-i-kd+1)    — the CORNER: block rows i+kd… fall outside the band on
@@ -621,7 +629,11 @@ function pbtrs!(
     )
     Base.require_one_based_indexing(AB, B)
     n = size(AB, 2)
-    Bm = _gt_asmat(B); size(Bm, 1) == n || throw(DimensionMismatch("pbtrs!: size(B,1) must equal n"))
+    kd >= 0 || throw(ArgumentError(lazy"pbtrs!: kd = $kd must be ≥ 0"))
+    size(AB, 1) >= kd + 1 ||
+        throw(DimensionMismatch(lazy"pbtrs!: size(AB,1) = $(size(AB, 1)) must be ≥ kd+1 = $(kd + 1)"))
+    size(B, 1) == n || throw(DimensionMismatch("pbtrs!: size(B,1) must equal n"))
+    Bm = B                                                # a vector is indexed as Bm[i, 1], not reshaped
     nrhs = size(Bm, 2)
     if uplo == 'L'
         @inbounds for j in 1:nrhs

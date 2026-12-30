@@ -1,9 +1,11 @@
-# LAPACK symmetric eigensolver (M-E1) — REAL Float64. Minimal correct chain:
-#   sytrd (tridiagonalize) → steqr (tridiagonal QL/QR eigensolver) → ormtr (back-transform vectors).
-# Built from three separately-validated kernels; integrated onto PureBLAS BLAS (symv!) and the module's
-# SIMD Givens (_givens/_rot_cols!/_swap_cols! from svd.jl). Routes eigen(Symmetric)/eigvals(Symmetric)
-# after activate() via the C-ABI syev/syevd/syevr shims (cabi_lapack.jl). Complex/Float32 and the O(n²)
-# sterf eigvals path and the divide-and-conquer stedc are LATER milestones (M-E2/M-E3) — out of scope.
+# LAPACK symmetric / Hermitian eigensolvers. Real (`_syev!`, any `T<:Real`) and complex Hermitian
+# (`_heev!`) share one chain:
+#   sytrd/hetrd (tridiagonalize) → tridiagonal solver → ormtr/unmtr (back-transform vectors).
+# The tridiagonal solver is `_sterf!` for values only and `_stedc!` (divide and conquer, eigen_dc.jl)
+# for vectors; `_steqr!` (implicit QL/QR) is the D&C base case and the stev/stegr kernel. Built on
+# PureBLAS BLAS (symv!, syr2k!, gemm!) and the module's Givens (_givens/_rot_cols!/_swap_cols!, svd.jl).
+# Routes eigen(Symmetric)/eigvals(Symmetric) after activate() via the C-ABI syev/syevd/syevr shims
+# (cabi_lapack.jl).
 
 # ── Stage 1: unblocked symmetric tridiagonalization (LAPACK dsytd2, LOWER) ─────────────────────────
 # Reduces the lower triangle of symmetric A to tridiagonal T = QᵀAQ: d = diagonal, e = subdiagonal.
@@ -291,16 +293,16 @@ end
 # compz ∈ {'N' no vectors, 'V' rotate given Z, 'I' Z := I then eigenvectors}. d[1:n] diag → eigenvalues
 # ascending; e[1:n-1] subdiag → destroyed; Z n×n (unused if 'N'). Wilkinson shift; the module's SIMD
 # Givens (_givens/_rot_cols!/_swap_cols!, svd.jl — verified identical sign convention). Generic over T<:Real.
+# Returns dsteqr's `info`: 0 when every eigenvalue converged; otherwise the number of off-diagonals that
+# did not reach zero within 30·n iterations, with `d`, `e` (and `Z`) left as the unsorted partial
+# reduction — still an orthogonal similarity of the input.
 function _steqr!(
         compz::Char, d::AbstractVector{T}, e::AbstractVector{T},
         Z::Union{AbstractMatrix{T}, Nothing}
     ) where {T <: Real}
     n = length(d)
     wantz = compz == 'V' || compz == 'I'
-    n == 0 && return d
-    if n == 1
-        return d
-    end
+    n <= 1 && return 0
     if compz == 'I' && !isnothing(Z)
         fill!(Z, zero(T))
         @inbounds for i in 1:n
@@ -497,7 +499,14 @@ function _steqr!(
                 e[i] *= f
             end
         end
-        jtot >= nmaxit && break                            # non-convergence guard
+        if jtot >= nmaxit                                  # iteration limit: report what did not deflate
+            info = 0
+            for i in 1:nm1
+                _valzero(e[i]) || (info += 1)
+            end
+            info > 0 && return info
+            break
+        end
     end
 
     # ------ order eigenvalues (and eigenvector columns) ascending -------------------------
@@ -515,7 +524,7 @@ function _steqr!(
             end
         end
     end
-    return d
+    return 0
 end
 
 # ── Stage 3: back-transform eigenvectors by Q from the (LOWER) reduction (LAPACK dormtr) ───────────
@@ -744,12 +753,6 @@ function _hetrd!(
 end
 
 # ── Apply Q from _hetrd! (LAPACK zunmtr, side='L', LOWER) to C ────────────────────────────────────────
-# Q = H_1·H_2·⋯·H_{n-1}, H_i = I − τ_i·v_i·v_iᴴ acts on rows i+1:n.  *** Uses ALL n-1 reflectors ***
-# — unlike REAL _ormtr! (which safely skips i=n-1 because real _larfg! HARDCODES τ=0 for a length-1
-# vector). Complex _larfg! has no such hardcode: tau[n-1] is GENERICALLY nonzero for Hermitian data and
-# its reflector is NOT a no-op on other columns of C. Dropping it gives O(1) reconstruction error.
-#   trans='N':  C := Q·C  = H_1·(⋯·(H_{n-1}·C))    → apply i = n-1 … 1  (decreasing)
-#   trans='C':  C := Qᴴ·C = H_{n-1}ᴴ·(⋯·(H_1ᴴ·C))  → apply i = 1 … n-1  (increasing), τ → conj(τ)
 # Q = H_1·H_2·⋯·H_{n-1}, H_i = I − τ_i·v_i·v_iᴴ acts on rows i+1:n.  *** Uses ALL n-1 reflectors ***
 # — unlike REAL _ormtr! (which safely skips i=n-1 because real _larfg! HARDCODES τ=0 for a length-1
 # vector). Complex _larfg! has no such hardcode: tau[n-1] is GENERICALLY nonzero for Hermitian data and
@@ -1171,7 +1174,9 @@ function _syev_core!(
     @inbounds for j in 1:n, i in j:n
         anrm = max(anrm, abs(A[i, j]))                # max abs of the lower triangle
     end
-    rmin = sqrt(floatmin(T)) / eps(T)                 # algorithm constants (req8-ok: LAPACK dsyev scaling band)
+    # req8-ok: algorithm constants. dsyev's band is [√(safmin/eps), √(eps/safmin)]; this one is narrower
+    # by a factor 1/√eps at each end, so a few more matrices are scaled.
+    rmin = sqrt(floatmin(T)) / eps(T)
     rmax = one(T) / rmin
     sigma = one(T)
     if anrm > zero(T) && anrm < rmin
@@ -1193,7 +1198,7 @@ function _syev_core!(
         @inbounds for i in 1:n
             Z[i, i] = one(T)
         end
-        _stedc!(d, e, Z)                              # divide-and-conquer eigenvectors of T (ascending)
+        info = _stedc!(d, e, Z)                       # divide-and-conquer eigenvectors of T (ascending)
         _ormtr!(A, tau, Z; side = 'L', trans = 'N')  # V = Q·Z_T = eigenvectors of A (already ordered)
     else
         info = _sterf!(d, e)                          # O(n²) values-only (dsterf); info>0 = non-convergence
@@ -1213,7 +1218,15 @@ function _syev!(jobz::Char, uplo::Char, A::AbstractMatrix{T}) where {T <: Real}
     if n == 0
         return T[], Matrix{T}(undef, 0, 0), 0
     end
-    _pairT(T) && _strided1(A) && return _syev_pair!(jobz, uplo, A)   # dual pairs: planar, below
+    if _pairT(T)                                      # dual pairs: planar, below
+        _strided1(A) && return _syev_pair!(jobz, uplo, A)
+        # The planar route reads A through a pointer; any other layout is copied to a dense matrix first.
+        Ad = Matrix{T}(undef, n, n)
+        @inbounds for j in 1:n, i in 1:n
+            Ad[i, j] = A[i, j]
+        end
+        return _syev_pair!(jobz, uplo, Ad)
+    end
     wantz = jobz == 'V'
     d = Vector{T}(undef, n)
     e = Vector{T}(undef, max(n - 1, 1))
@@ -1345,7 +1358,7 @@ function _heev_core!(
         @inbounds for i in 1:n
             Zr[i, i] = one(R)
         end
-        _stedc!(d, e, Zr)
+        info = _stedc!(d, e, Zr)                      # info>0 = non-convergence
         @inbounds for j in 1:n, i in 1:n
             Z[i, j] = T(Zr[i, j])
         end

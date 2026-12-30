@@ -16,6 +16,7 @@
 # Overwrites B with X.
 function potrs!(A::AbstractMatrix{T}, B::AbstractVecOrMat; uplo::AbstractChar = 'L') where {T}
     Base.require_one_based_indexing(A, B)
+    uplo = _upper_ascii(Char(uplo))
     n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("potrs!: A must be square"))
     Bm = _gt_asmat(B)
@@ -38,10 +39,15 @@ function trtrs!(
         uplo::AbstractChar = 'U', trans::AbstractChar = 'N', diag::AbstractChar = 'N'
     ) where {T}
     Base.require_one_based_indexing(A, B)
+    uplo = _upper_ascii(Char(uplo)); trans = _upper_ascii(Char(trans)); diag = _upper_ascii(Char(diag))
     n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("trtrs!: A must be square"))
     Bm = _gt_asmat(B)
     size(Bm, 1) == n || throw(DimensionMismatch("trtrs!: size(B,1) must equal n"))
+    (uplo == 'U' || uplo == 'L') || throw(ArgumentError("trtrs!: uplo must be 'U' or 'L'"))
+    (trans == 'N' || trans == 'T' || trans == 'C') ||
+        throw(ArgumentError("trtrs!: trans must be 'N', 'T' or 'C'"))
+    (diag == 'N' || diag == 'U') || throw(ArgumentError("trtrs!: diag must be 'N' or 'U'"))
     # dtrtrs: an exact zero on a non-unit diagonal is reported as SingularException(i), the first such
     # i, before any solve, so B is left untouched. The C-ABI shim turns it into info = i.
     diag != 'U' && _throw_if_zero_diag(A, n)
@@ -83,6 +89,7 @@ function getrs!(
         trans::AbstractChar = 'N'
     ) where {T}
     Base.require_one_based_indexing(A, ipiv, B)
+    trans = _upper_ascii(Char(trans))
     n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("getrs!: A must be square"))
     length(ipiv) >= n || throw(DimensionMismatch("getrs!: length(ipiv) < n"))

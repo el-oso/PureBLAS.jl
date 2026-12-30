@@ -149,9 +149,14 @@ function ormlq!(
     ) where {T}
     Base.require_one_based_indexing(A, tau, C)
     m, n = size(C); k = length(tau)
+    side = _upper_ascii(side); trans = _upper_ascii(trans)
+    _orm_chars(:ormlq!, side, trans, T)
     left = side == 'L'
     notran = trans == 'N'
     nq = left ? m : n
+    size(A, 2) == nq || _throw_orm_eq(:ormlq!, "size(A, 2)", size(A, 2), nq)
+    k <= size(A, 1) || _throw_orm_dim(:ormlq!, "length(tau)", k, "size(A, 1)", size(A, 1))
+    k <= nq || _throw_orm_dim(:ormlq!, "length(tau)", k, "the order of Q", nq)
     # Forward order when applying Q from left or Qᴴ from right; reverse otherwise (dorml2/zunml2).
     if (left && notran) || (!left && !notran)
         i1, i2, i3 = 1, k, 1

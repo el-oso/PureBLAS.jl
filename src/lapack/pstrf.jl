@@ -317,7 +317,9 @@ end
 Cholesky with complete (diagonal) pivoting of a Hermitian positive-semidefinite `A` (LAPACK
 {d,z}pstf2). Overwrites the `uplo` triangle of A with the (rank-truncated) Cholesky factor; `piv`
 (preallocated length ≥ n) receives the pivot permutation, `rank` the numerical rank, `info` = 0 if
-full-rank else 1. `tol < 0` ⇒ default LAPACK stop = n·eps·max_diagonal.
+full-rank else 1. `tol < 0` ⇒ default LAPACK stop = n·ε·max_diagonal, with ε = `eps/2` (LAPACK's
+`dlamch('Epsilon')`). When the largest diagonal entry is not positive (or is NaN) the rank is 0 and
+`A` is returned unmodified.
 
 `Pᵀ·A·P` reconstructs from the factor: LOWER ⇒ L(:,1:rank)·L(:,1:rank)ᴴ, UPPER ⇒ U(1:rank,:)ᴴ·U(1:rank,:),
 with P defined by `piv`.
@@ -364,11 +366,8 @@ function pstrf!(A::AbstractMatrix{T}, piv::AbstractVector{<:Integer}, tol::Real;
         @inbounds for i in 2:n
             d = real(A[i, i]); (d > ajj) && (ajj = d; pvt = i)
         end
-        if ajj <= zero(R) || isnan(ajj)
-            @inbounds A[1, 1] = T(ajj)
-            return A, piv, 0, 1
-        end
-        dstop = tol < 0 ? n * eps(R) * ajj : R(tol)
+        (ajj <= zero(R) || isnan(ajj)) && return A, piv, 0, 1
+        dstop = tol < 0 ? n * (eps(R) / 2) * ajj : R(tol)
         # Blocked BLAS-3 path (dpstrf) once there is a trailing block worth a syrk; the unblocked kernel
         # below stays for small n and for non-BLAS element types (generic/AD, where syrk!/gemv! have no
         # SIMD path anyway). Identical results — the blocked form only defers the same updates.

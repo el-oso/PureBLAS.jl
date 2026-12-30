@@ -120,6 +120,7 @@ Query PureBLAS's own derived QR panel width for an m×n problem (the `geqrf!`/`_
 logic, made queryable — design_qr_m5b.md §A7.1: PureSparse's frontal block width must be
 PureBLAS-derived, never a PureSparse literal, mirroring `faer`'s own `recommended_block_size`
 query as precedent, not spec). Float64 only (the tuned path); returns the same cache-residency-
-derived panel width `geqrf!` uses (`_qr_nb`, `qr.jl`) — grows `_vwidth`→`4·_vwidth` with m·n vs L2.
+derived panel width `geqrf!` uses (`_qr_nb`, `qr.jl`): `256 ÷ _NVREG` while the matrix fits L2, one
+more such step per further L2 size the matrix spans, capped at 32.
 """
 qr_block_size(m::Int, n::Int) = _qr_nb(m, n)

@@ -9,22 +9,31 @@
 #   ipiv[k] = ipiv[k+1] < 0 (uplo='U')  : 2×2 pivot in (k-1,k); rows/cols k-1 and -ipiv[k] interchanged.
 #
 # The pivot decision copies LAPACK's `dsytf2`/`zhetf2`/`zsytf2` EXACTLY: the α=(1+√17)/8 threshold and
-# the 1×1-vs-2×2 selection (ABSAKK ≥ α·COLMAX → 1×1; else the ROWMAX branch). This is the UNBLOCKED
-# Bunch-Kaufman (partial pivoting, LAPACK default `dsytrf`'s base case). Generic scalar loops keep the
-# path AD-traceable and trim-safe over any T<:Number; the rank-1/rank-2 trailing updates are written as
-# explicit triangular loops (the LAPACK `dsyr`/`dsyr2`/`dger` calls).
+# the 1×1-vs-2×2 selection (ABSAKK ≥ α·COLMAX → 1×1; else the ROWMAX branch).
+#
+# Two kernels, chosen by `_bk_factor!`:
+#   • `_sytf2_lower!`/`_sytf2_upper!` — the UNBLOCKED factorization (`dsytf2`/`zhetf2`/`zsytf2`). Generic
+#     scalar loops over any T<:Number, so the path is AD-traceable and trim-safe; the rank-1/rank-2
+#     trailing updates are explicit triangular loops (the LAPACK `dsyr`/`dsyr2`/`dger` calls).
+#   • `_sytrf_blocked_lower!`/`_sytrf_blocked_upper!` — the BLOCKED factorization (`dsytrf` over
+#     `dlasyf`/`zlasyf`/`zlahef` panels) for T<:BlasFloat with unit row stride, real and complex,
+#     symmetric and Hermitian.
 #
 # `sytrs!`/`hetrs!` solve A·X=B from the factors (mirrors `dsytrs`/`zhetrs`/`zsytrs`).
-#
-# ponytail: scalar-generic, not SIMD-tuned — correctness-first standalone kernel; the trailing update is
-# the syr/ger hot spot to vectorize later when assembled behind the L2 fast paths.
 
-# LAPACK CABS1 / IDAMAX-IZAMAX magnitude: |re|+|im| (== abs on reals). Used for all off-diagonal
-# comparisons and the column/row index-max, matching idamax (real) and izamax (complex).
+# LAPACK CABS1 / IDAMAX-IZAMAX magnitude: |re|+|im| (== abs on reals).
 @inline _bk_cabs1(x::Real) = abs(x)
 @inline _bk_cabs1(x::Complex) = abs(real(x)) + abs(imag(x))
 
+# CABS1 of the VALUE: equal to `_bk_cabs1` on every plain number, and a plain real number for a
+# ForwardDiff Dual (`_l1v`). Every pivot COMPARISON uses it, so that the pivot sequence, `ipiv` and
+# `info` are decided by the values alone and do not depend on the partials.
+@inline _cabs1v(x::Real) = _l1v(x)
+@inline _cabs1v(x::Complex) = _l1v(real(x)) + _l1v(imag(x))
+
 const _BK_ALPHA = (1 + sqrt(17.0)) / 8   # (1+√17)/8 ≈ 0.6403882, the Bunch-Kaufman pivot threshold
+# α in the type of the pivot magnitudes (`real(T)` for plain numbers, the value type for a Dual).
+@inline _bk_alpha(::Type{T}) where {T} = oftype(_cabs1v(zero(T)), _BK_ALPHA)
 
 # ---------------------------------------------------------------------------------------------------
 # Factorization
@@ -32,9 +41,9 @@ const _BK_ALPHA = (1 + sqrt(17.0)) / 8   # (1+√17)/8 ≈ 0.6403882, the Bunch-
 
 # Index of the max |·| (CABS1) entry among A[rows, col]; returns the row index. rows must be non-empty.
 @inline function _bk_colmax(A, rows::UnitRange{Int}, col::Int)
-    imax = first(rows); cmax = _bk_cabs1(A[imax, col])
+    imax = first(rows); cmax = _cabs1v(A[imax, col])
     @inbounds for i in rows
-        v = _bk_cabs1(A[i, col])
+        v = _cabs1v(A[i, col])
         if v > cmax
             cmax = v; imax = i
         end
@@ -43,9 +52,9 @@ const _BK_ALPHA = (1 + sqrt(17.0)) / 8   # (1+√17)/8 ≈ 0.6403882, the Bunch-
 end
 # Index of the max |·| entry among A[row, cols] (a row scan); returns the col index.
 @inline function _bk_rowmax(A, row::Int, cols::UnitRange{Int})
-    jmax = first(cols); rmax = _bk_cabs1(A[row, jmax])
+    jmax = first(cols); rmax = _cabs1v(A[row, jmax])
     @inbounds for j in cols
-        v = _bk_cabs1(A[row, j])
+        v = _cabs1v(A[row, j])
         if v > rmax
             rmax = v; jmax = j
         end
@@ -57,16 +66,16 @@ end
 function _sytf2_lower!(A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}, herm::Bool) where {T}
     n = size(A, 1)
     Tr = real(T)
-    alpha = Tr(_BK_ALPHA)
+    alpha = _bk_alpha(T)
     info = 0
     k = 1
     @inbounds while k <= n
         kstep = 1
-        absakk = herm ? abs(real(A[k, k])) : _bk_cabs1(A[k, k])
+        absakk = herm ? _cabs1v(real(A[k, k])) : _cabs1v(A[k, k])
         if k < n
             imax, colmax = _bk_colmax(A, (k + 1):n, k)
         else
-            imax = k; colmax = zero(Tr)
+            imax = k; colmax = zero(alpha)
         end
         kp = k
         if max(absakk, colmax) == 0 || isnan(absakk)     # dsytf2: a NaN pivot is singular, step 1×1
@@ -85,7 +94,7 @@ function _sytf2_lower!(A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}, he
                 end
                 if absakk >= alpha * colmax * (colmax / rowmax)
                     kp = k                               # 1×1 pivot
-                elseif (herm ? abs(real(A[imax, imax])) : _bk_cabs1(A[imax, imax])) >= alpha * rowmax
+                elseif (herm ? _cabs1v(real(A[imax, imax])) : _cabs1v(A[imax, imax])) >= alpha * rowmax
                     kp = imax                            # 1×1 pivot, interchange k <-> imax
                 else
                     kp = imax; kstep = 2                 # 2×2 pivot
@@ -201,16 +210,16 @@ end
 function _sytf2_upper!(A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}, herm::Bool) where {T}
     n = size(A, 1)
     Tr = real(T)
-    alpha = Tr(_BK_ALPHA)
+    alpha = _bk_alpha(T)
     info = 0
     k = n
     @inbounds while k >= 1
         kstep = 1
-        absakk = herm ? abs(real(A[k, k])) : _bk_cabs1(A[k, k])
+        absakk = herm ? _cabs1v(real(A[k, k])) : _cabs1v(A[k, k])
         if k > 1
             imax, colmax = _bk_colmax(A, 1:(k - 1), k)
         else
-            imax = k; colmax = zero(Tr)
+            imax = k; colmax = zero(alpha)
         end
         kp = k
         if max(absakk, colmax) == 0 || isnan(absakk)     # dsytf2: a NaN pivot is singular, step 1×1
@@ -228,7 +237,7 @@ function _sytf2_upper!(A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}, he
                 end
                 if absakk >= alpha * colmax * (colmax / rowmax)
                     kp = k
-                elseif (herm ? abs(real(A[imax, imax])) : _bk_cabs1(A[imax, imax])) >= alpha * rowmax
+                elseif (herm ? _cabs1v(real(A[imax, imax])) : _cabs1v(A[imax, imax])) >= alpha * rowmax
                     kp = imax
                 else
                     kp = imax; kstep = 2
@@ -388,7 +397,7 @@ function _lasyf_lower!(
         if k < n
             imax, colmax = _bk_colmax(W, (k + 1):n, k)
         else
-            imax = k; colmax = zero(Tr)
+            imax = k; colmax = zero(alpha)
         end
 
         if max(absakk, colmax) == zero(Tr) || isnan(absakk)     # dlasyf: a NaN pivot is singular, 1×1
@@ -601,7 +610,7 @@ function _lahef_lower!(
         if k < n
             imax, colmax = _bk_colmax(W, (k + 1):n, k)
         else
-            imax = k; colmax = zero(Tr)
+            imax = k; colmax = zero(alpha)
         end
 
         if max(absakk, colmax) == zero(Tr) || isnan(absakk)     # dlasyf: a NaN pivot is singular, 1×1
@@ -783,7 +792,7 @@ function _lasyf_upper!(
         if k > 1
             imax, colmax = _bk_colmax(W, 1:(k - 1), kw)
         else
-            imax = k; colmax = zero(Tr)
+            imax = k; colmax = zero(alpha)
         end
 
         if max(absakk, colmax) == zero(Tr) || isnan(absakk)     # dlasyf: a NaN pivot is singular, 1×1
@@ -1013,7 +1022,7 @@ function _lahef_upper!(
         if k > 1
             imax, colmax = _bk_colmax(W, 1:(k - 1), kw)
         else
-            imax = k; colmax = zero(Tr)
+            imax = k; colmax = zero(alpha)
         end
 
         if max(absakk, colmax) == zero(Tr) || isnan(absakk)     # dlasyf: a NaN pivot is singular, 1×1
@@ -1291,13 +1300,12 @@ end
 # Dispatch. Gated on `_strided1`, NOT `A isa StridedMatrix`: cabi_lapack.jl calls sytrf!/hetrf! with
 # a PtrMatrix, so a StridedMatrix gate would leave Mode 1 and the .so on the unblocked kernel — the
 # port would be invisible exactly where LBT users live.
-# REAL (symmetric) is blocked in BOTH triangles. Complex is NOT: `zlahef` is not `dlasyf` plus a few
-# conjugations — it stores conj(W) so the trailing update can stay a plain transpose ("note that
-# conjg(W) is actually stored"), and it realifies the diagonal and conjugates the crossing strip at
-# points that have no symmetric counterpart. That is a separate kernel and gets its own port, not a
-# Val{HERM} thread through this one. Complex-symmetric (herm=false, T<:Complex) is also excluded: the
-# real panel's `_bk_cabs1`/α logic carries over but the syr2k-based trailing update does not without
-# the same care, so it stays on the validated unblocked path until measured.
+# Every T<:BlasFloat is blocked in BOTH triangles: real and complex-symmetric through the `_lasyf_*`
+# panels, complex Hermitian (`herm`) through the `_lahef_*` panels. `zlahef` is not `dlasyf` plus a
+# few conjugations — it stores conj(W) so the trailing update can stay a plain transpose, and it
+# realifies the diagonal and conjugates the crossing strip at points that have no symmetric
+# counterpart — which is why it is a separate kernel. Any other T, a non-unit row stride, and
+# n ≤ nb take the unblocked kernel.
 @inline function _bk_factor!(A::AbstractMatrix{T}, ipiv, lower::Bool, herm::Bool) where {T}
     n = size(A, 1)
     if T <: BlasFloat && _strided1(A)
@@ -1543,6 +1551,7 @@ function sytrs!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer}, B::AbstractV
     n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("sytrs!: A must be square"))
     size(B, 1) == n || throw(DimensionMismatch("sytrs!: size(B,1) must equal size(A,1)"))
+    length(ipiv) == n || throw(DimensionMismatch("sytrs!: length(ipiv) must equal size(A,1)"))
     (uplo == 'L' || uplo == 'U') || throw(ArgumentError("sytrs!: uplo must be 'L' or 'U'"))
     # B goes to the kernels AS GIVEN — no `reshape(B, n, 1)` for a vector RHS. The kernels touch B only
     # through `size(B,2)` (== 1 for a vector), `axes(B,2)` and `B[i,j]`, all legal on an AbstractVector
@@ -1563,6 +1572,7 @@ function hetrs!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer}, B::AbstractV
     n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("hetrs!: A must be square"))
     size(B, 1) == n || throw(DimensionMismatch("hetrs!: size(B,1) must equal size(A,1)"))
+    length(ipiv) == n || throw(DimensionMismatch("hetrs!: length(ipiv) must equal size(A,1)"))
     (uplo == 'L' || uplo == 'U') || throw(ArgumentError("hetrs!: uplo must be 'L' or 'U'"))
     herm = eltype(A) <: Complex
     uplo == 'L' ? _sytrs_lower!(A, ipiv, B, herm) : _sytrs_upper!(A, ipiv, B, herm)   # see sytrs!

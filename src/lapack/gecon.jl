@@ -113,7 +113,9 @@ function _lacn2!(applyop!, ::Type{T}, n::Int) where {T}
             applyop!(x, true)                           # x ← opᴴ·x  (KASE 2, JUMP 4)
             jlast = j
             j = _cond_iamax(x)
-            if abs(x[jlast]) != abs(x[j]) && iter < itmax
+            # DLACON compares the signed X(JLAST) with |X(J)|; ZLACON compares the two moduli.
+            xlast = T <: Real ? real(x[jlast]) : abs(x[jlast])
+            if xlast != abs(x[j]) && iter < itmax
                 iter += 1
                 continue
             end
@@ -136,11 +138,37 @@ function _lacn2!(applyop!, ::Type{T}, n::Int) where {T}
     end
 end
 
-@inline _cond_onenorm(norm::Char) = (norm == '1' || norm == 'O' || norm == 'o')
+# true for the 1-norm ('1' or 'O'), false for the ∞-norm ('I'); any other letter throws.
+@inline function _cond_onenorm(norm::Char)
+    (norm == '1' || norm == 'O' || norm == 'o') && return true
+    (norm == 'I' || norm == 'i') || throw(ArgumentError("norm must be '1', 'O' or 'I'"))
+    return false
+end
 
-# Apply the LU row permutation P (getrf ipiv, LAPACK convention) to x: forward for A/Aᴴ solves.
+@inline _cond_check_uplo(uplo::Char) =
+    (uplo == 'U' || uplo == 'L') || throw(ArgumentError("uplo must be 'U' or 'L'"))
+
+# true when every entry of the lower (`lo`) and/or upper (`up`) triangle of A, diagonal included, is finite.
+function _cond_finite(A::AbstractMatrix, lo::Bool, up::Bool)
+    n = size(A, 1); ok = true
+    for j in 1:n, i in (up ? 1 : j):(lo ? n : j)
+        ok &= isfinite(A[i, j])
+    end
+    return ok
+end
+
+# rcond from the estimate `ainv` of ‖A⁻¹‖. The solves behind the estimate are unscaled, so on a nearly
+# singular factor it can overflow to Inf, or to NaN through Inf − Inf. With finite factors both mean
+# ‖A⁻¹‖ is beyond the floating-point range, and rcond is 0. A NaN already in the factors stays a NaN.
+@inline function _cond_rcond(ainv::R, anorm, A::AbstractMatrix, lo::Bool, up::Bool) where {R}
+    isnan(ainv) && _cond_finite(A, lo, up) && return zero(R)
+    return iszero(ainv) ? zero(R) : (one(R) / ainv) / anorm
+end
+
+# Apply the LU row permutation P (getrf ipiv, LAPACK convention) to x: forward for A/Aᴴ solves. Only
+# ipiv[1:length(x)] is read; `gecon!` checks that those pivots lie in 1:length(x) before the first call.
 @inline function _cond_perm_fwd!(x, ipiv)
-    @inbounds for i in eachindex(ipiv)
+    @inbounds for i in eachindex(x)
         p = ipiv[i]; if p != i
             x[i], x[p] = x[p], x[i]
         end
@@ -148,7 +176,7 @@ end
     return x
 end
 @inline function _cond_perm_bwd!(x, ipiv)          # Pᵀ (reverse order), for the adjoint solve
-    @inbounds for i in length(ipiv):-1:1
+    @inbounds for i in reverse(eachindex(x))
         p = ipiv[i]; if p != i
             x[i], x[p] = x[p], x[i]
         end
@@ -163,6 +191,7 @@ Estimate the reciprocal condition number `1/(‖A‖·‖A⁻¹‖)` of a genera
 factorization (`A_lu`, `ipiv` as returned by `getrf!`). `normA` is `‖A‖₁` (norm='1'/'O') or `‖A‖_∞`
 (norm='I') of the ORIGINAL `A`. Estimates `‖A⁻¹‖` with the Higham–Hager estimator, applying `A⁻¹`
 via getrs-style solves (Px → L⁻¹ → U⁻¹) through the stored factors. Generic over s/d/c/z.
+Only `ipiv[1:n]` is used. Returns 1 for an empty matrix and 0 when `normA` is 0, as `dgecon` does.
 """
 function gecon!(
         normA::Real, A_lu::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer};
@@ -171,7 +200,11 @@ function gecon!(
     Base.require_one_based_indexing(A_lu, ipiv)
     n = size(A_lu, 1)
     size(A_lu, 2) == n || throw(DimensionMismatch("gecon!: A_lu must be square"))
-    (n == 0 || normA <= 0) && return zero(real(T))
+    length(ipiv) >= n || throw(DimensionMismatch("gecon!: length(ipiv) < n"))
+    one1 = _cond_onenorm(norm)
+    iszero(n) && return one(real(T))
+    normA <= 0 && return zero(real(T))
+    _check_ipiv(:gecon!, ipiv, n, n)
 
     # A⁻¹·y = U⁻¹ L⁻¹ P y ; A⁻ᴴ·y = Pᵀ L⁻ᴴ U⁻ᴴ y
     solveA!(x) = (
@@ -185,12 +218,11 @@ function gecon!(
         _cond_perm_bwd!(x, ipiv); x
     )
 
-    one1 = _cond_onenorm(norm)
     # norm='1': op=A⁻¹. norm='I': ‖A⁻¹‖_∞ = ‖A⁻ᴴ‖₁ ⇒ op=A⁻ᴴ. adj flips which solve runs.
     applyop!(x, adj) = ((one1 ? !adj : adj) ? solveA!(x) : solveAH!(x))
 
     ainv = _lacn2!(applyop!, T, n)
-    return iszero(ainv) ? zero(real(T)) : (one(real(T)) / ainv) / real(normA)
+    return _cond_rcond(ainv, real(normA), A_lu, true, true)
 end
 
 # 1-norm / ∞-norm of a triangular matrix (with unit-diagonal handling), for trcon's own ‖A‖.
@@ -228,10 +260,13 @@ diagonal if `diag='U'`). `‖A‖` is computed directly; `‖A⁻¹‖` via the 
 """
 function trcon!(A::AbstractMatrix{T}; uplo::Char = 'U', diag::Char = 'N', norm::Char = '1') where {T <: BlasFloat}
     Base.require_one_based_indexing(A)
+    uplo = _upper_ascii(uplo); diag = _upper_ascii(diag)
     n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("trcon!: A must be square"))
-    n == 0 && return one(real(T))
+    _cond_check_uplo(uplo)
+    (diag == 'N' || diag == 'U') || throw(ArgumentError("trcon!: diag must be 'N' or 'U'"))
     one1 = _cond_onenorm(norm)
+    iszero(n) && return one(real(T))
     anorm = _cond_trnorm(A, uplo, diag, one1)
     anorm <= 0 && return zero(real(T))
 
@@ -240,7 +275,7 @@ function trcon!(A::AbstractMatrix{T}; uplo::Char = 'U', diag::Char = 'N', norm::
     applyop!(x, adj) = ((one1 ? !adj : adj) ? solveA!(x) : solveAH!(x))
 
     ainv = _lacn2!(applyop!, T, n)
-    return iszero(ainv) ? zero(real(T)) : (one(real(T)) / ainv) / anorm
+    return _cond_rcond(ainv, anorm, A, uplo == 'L', uplo == 'U')
 end
 
 """
@@ -252,9 +287,13 @@ factor (`A_chol`: `A = L·Lᴴ` if `uplo='L'`, `A = Uᴴ·U` if `uplo='U'`). `no
 """
 function pocon!(normA::Real, A_chol::AbstractMatrix{T}; uplo::Char = 'L', norm::Char = '1') where {T <: BlasFloat}
     Base.require_one_based_indexing(A_chol)
+    uplo = _upper_ascii(uplo)
     n = size(A_chol, 1)
     size(A_chol, 2) == n || throw(DimensionMismatch("pocon!: A_chol must be square"))
-    (n == 0 || normA <= 0) && return zero(real(T))
+    _cond_check_uplo(uplo)
+    _cond_onenorm(norm)                                # validates the letter; both norms coincide here
+    iszero(n) && return one(real(T))
+    normA <= 0 && return zero(real(T))
 
     # A⁻¹ = L⁻ᴴ L⁻¹ (lower) or U⁻¹ U⁻ᴴ (upper); Hermitian ⇒ same operator for op and opᴴ.
     # One closure type: a ternary choosing between two lambdas has a `Union` type, which `_lacn2!` then
@@ -272,5 +311,5 @@ function pocon!(normA::Real, A_chol::AbstractMatrix{T}; uplo::Char = 'L', norm::
     end
 
     ainv = _lacn2!(applyop!, T, n)
-    return iszero(ainv) ? zero(real(T)) : (one(real(T)) / ainv) / real(normA)
+    return _cond_rcond(ainv, real(normA), A_chol, lower, !lower)
 end

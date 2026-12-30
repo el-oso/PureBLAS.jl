@@ -82,7 +82,7 @@ const _CPOTRF_BASE = @load_preference("cpotrf_base", _at_cpotrf_base(_HW))::Int 
 function _potf2_lower!(A, n::Int)
     @inbounds for j in 1:n
         d = real(A[j, j])
-        d > 0 || return j                       # failing column, LOCAL to this block; 0 = success
+        _pospiv(d) || return j                       # failing column, LOCAL to this block; 0 = success
         ajj = sqrt(d); A[j, j] = ajj; invd = inv(ajj)
         for i in (j + 1):n
             A[i, j] *= invd
@@ -100,7 +100,7 @@ end
 function _potf2_upper!(A, n::Int)
     @inbounds for j in 1:n
         d = real(A[j, j])
-        d > 0 || return j                       # failing column, LOCAL to this block; 0 = success
+        _pospiv(d) || return j                       # failing column, LOCAL to this block; 0 = success
         ajj = sqrt(d); A[j, j] = ajj; invd = inv(ajj)
         for i in (j + 1):n
             A[j, i] *= invd
@@ -235,7 +235,9 @@ end
 # this leaf returns, so the enclosing recursion never holds more than ONE of these at a time — the
 # depth-summed footprint is one n×n block, not one per level.
 @inline function _potf2b_lower!(A, n::Int)
-    if eltype(A) <: BlasComplex                                         # SIMD Hermitian base (via contig buf if aliased)
+    # SIMD Hermitian base (via contig buf if aliased). `_cpotf2_lower!` addresses rows through a raw
+    # pointer at unit row stride, so any other complex layout takes the indexed `_potf2_lower!` below.
+    if eltype(A) <: BlasComplex && _strided1(A)
         if n >= 8 && _potf2_needs_buf(A, n)
             @scope arn begin
                 buf = borrow!(arn, eltype(A), n, n)                     # exact: ld = n, genuinely contiguous
@@ -1385,8 +1387,10 @@ end
 # generic AD-traceable recursion.
 function potrf!(A::AbstractMatrix; uplo::Char = 'L')
     Base.require_one_based_indexing(A)
+    uplo = _upper_ascii(uplo)
     n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("potrf!: A must be square"))
+    (uplo == 'L' || uplo == 'U') || throw(ArgumentError("potrf!: uplo must be 'L' or 'U'"))
     if uplo == 'L' && _strided1(A)
         (eltype(A) === Float64 || eltype(A) === Float32) && return _potrf_f64_lower!(A)
         # n≤base: one vectorized base call (fast ≤64, single contiguous factor). n>base: right-looking

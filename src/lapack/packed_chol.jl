@@ -327,7 +327,7 @@ function pptrf!(AP::AbstractVector; uplo::AbstractChar = 'L')
                     ajj -= abs2(AP[jc + i])
                 end
             end
-            ajj > 0 || throw(PosDefException(j))
+            _pospiv(ajj) || throw(PosDefException(j))
             AP[jc + j] = sqrt(ajj)
         end
     elseif uplo == 'L'
@@ -371,7 +371,7 @@ function _pptrf_lower!(AP::AbstractVector, n::Int, cut::Int)
     cplx = eltype(AP) <: Complex
     @inbounds for j in 1:n
         ajj = real(AP[_pp_l(j, j, n)])
-        ajj > 0 || throw(PosDefException(j))
+        _pospiv(ajj) || throw(PosDefException(j))
         ajj = sqrt(ajj); AP[_pp_l(j, j, n)] = ajj; invd = inv(ajj)
         m = n - j
         m == 0 && continue
@@ -417,7 +417,8 @@ end
 function pptrs!(AP::AbstractVector, B::AbstractVecOrMat; uplo::AbstractChar = 'L')
     Base.require_one_based_indexing(AP, B)
     n = _pp_order(length(AP))
-    Bm = _gt_asmat(B); size(Bm, 1) == n || throw(DimensionMismatch("pptrs!: size(B,1) must equal n"))
+    size(B, 1) == n || throw(DimensionMismatch("pptrs!: size(B,1) must equal n"))
+    Bm = B                                                # a vector is indexed as Bm[i, 1], not reshaped
     nrhs = size(Bm, 2)
     if uplo == 'U'
         @inbounds for j in 1:nrhs

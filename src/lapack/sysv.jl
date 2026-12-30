@@ -16,9 +16,9 @@
 # complex square must NOT be an abs). herm=true (zhetri) forces the real diagonal (real(A[k,k]), real of
 # the diagonal-correcting dot) and the conjugated (Hermitian) dot/symv/swap.
 #
-# `syconv!` (dsyconv, the LDLᵀ-packed ⇄ separated-D storage converter) is NOT implemented: neither the
-# classic dsytri nor the dsytrs/sysv solve path needs it — they read D straight out of A's stored
-# triangle + ipiv. syconv only feeds the Aasen (dsytrf_aa) / rook variants, which PureBLAS does not use.
+# `syconv!` (dsyconv, the LDLᵀ-packed ⇄ separated-D storage converter) lives in syconv.jl. Nothing here
+# calls it: the classic dsytri and the dsytrs/sysv solve path read D straight out of A's stored
+# triangle + ipiv.
 #
 # ponytail: scalar-generic driver reusing the gated L2 symv/hemv; correctness-first, matching
 # bunchkaufman.jl. The symv/dot per column are the hot spots (already the gated kernels).
@@ -64,11 +64,12 @@
 # conflicts with the next read. But it INVERTS off the pathology — 111.9 us vs 56.3 at lda = n+8, 2x
 # WORSE — so it is gated on `_alias_ld` (level3.jl), the same full-L1-way-period predicate the trsm and
 # hessenberg po2 paths use. `work` is the sytri arena borrow, dead at swap time (its symv and dots are
-# done for this k), so staging costs no extra memory.
+# done for this k), so staging costs no extra memory. `_strided1` comes first: `stride` has no method for
+# a matrix without strided storage (an index-vector view, say), and that one takes the plain loop.
 @inline function _strip_swap!(A, work, jlo::Int, jhi::Int, kc::Int, kr::Int, herm::Bool)
     ns = jhi - jlo + 1
     ns <= 0 && return nothing
-    @inbounds if _alias_ld(stride(A, 2))
+    @inbounds if _strided1(A) && _alias_ld(stride(A, 2))
         for t in 1:ns                                     # gather the strided row side
             work[t] = A[kr, jlo + t - 1]
         end

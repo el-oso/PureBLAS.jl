@@ -32,6 +32,10 @@ function trrfs!(
     size(A, 1) == n || throw(DimensionMismatch("trrfs!: A must be square"))
     nrhs = size(B, 2)
     size(X, 2) == nrhs || throw(DimensionMismatch("trrfs!: second dimensions of B and X must match"))
+    size(B, 1) == n || throw(DimensionMismatch("trrfs!: size(B,1) must equal n"))
+    size(X, 1) == n || throw(DimensionMismatch("trrfs!: size(X,1) must equal n"))
+    length(Ferr) >= nrhs || throw(DimensionMismatch("trrfs!: length(Ferr) < size(B,2)"))
+    length(Berr) >= nrhs || throw(DimensionMismatch("trrfs!: length(Berr) < size(B,2)"))
     (uplo == 'U' || uplo == 'L') || throw(ArgumentError("trrfs!: uplo must be 'U' or 'L'"))
     (trans == 'N' || trans == 'T' || trans == 'C') ||
         throw(ArgumentError("trrfs!: trans must be 'N', 'T' or 'C'"))
@@ -50,7 +54,7 @@ function trrfs!(
     transt = notran ? op : 'N'
     transn = notran ? 'N' : op
     nz = n + 1
-    eps_p = eps(R)
+    eps_p = eps(R) / 2                               # dlamch('Epsilon'): half the spacing of 1
     safmin = _syl_safmin(R)
     safe1 = R(nz) * safmin
     safe2 = safe1 / eps_p

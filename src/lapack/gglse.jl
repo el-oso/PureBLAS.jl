@@ -122,14 +122,14 @@ end
 
 Solve the equality-constrained least-squares problem  minimize ‖A·x − c‖₂  subject to  B·x = d.
 `A` is m×n, `B` is p×n, `c` length m, `d` length p, requiring `p ≤ n ≤ m+p`. Returns the solution
-`x` (length n) and the residual norm `res = ‖A·x − c‖₂`. `A`, `B`, `c`, `d` are overwritten (LAPACK
-dgglse convention). Matches `LinearAlgebra.LAPACK.gglse!`, including its errors: `LAPACKException(1)`
-if B does not have full row rank, `LAPACKException(2)` if `[A; B]` does not have full column rank.
+`x` (length n) and the residual norm `res = ‖A·x − c‖₂` (`LinearAlgebra.LAPACK.gglse!` returns its
+square). `B` and `c` are overwritten; `A` and `d` are left unchanged. On exit `c[n-p+1:m]` holds the
+residual in the form dgglse leaves it: the sum of squares of those entries is `‖A·x − c‖₂²`; the
+entries `c[1:n-p]` are scratch. Errors as `LinearAlgebra.LAPACK.gglse!`: `LAPACKException(1)` if B
+does not have full row rank, `LAPACKException(2)` if `[A; B]` does not have full column rank.
 
 The five-argument form writes the solution into the caller-provided `x` (length ≥ n) and allocates
-nothing. `x` must not alias `A` or `c`: both are read AFTER `x` is formed, to compute the returned
-residual ‖A·x − c‖₂, so an aliased `x` silently corrupts it (`B` and `d` are fully consumed before
-`x` is written, so they are not restricted).
+nothing. `x` must not alias `A` or `c`.
 """
 function gglse!(
         A::AbstractMatrix{T}, c::AbstractVector{T}, B::AbstractMatrix{T},
@@ -143,14 +143,14 @@ function gglse!(
     (p <= n && n <= m + p) || _throw_gglse_dims(m, n, p)
     length(x) >= n || throw(DimensionMismatch("gglse!: length(x) must be ≥ cols(A)"))
     (Base.mightalias(x, A) || Base.mightalias(x, c)) &&
-        throw(ArgumentError("gglse!: `x` must not alias `A` or `c` (both are read after x is formed, for the residual)"))
+        throw(ArgumentError("gglse!: `x` must not alias `A` or `c`"))
     np = n - p                                           # y₁ length
-    # Six borrows live across the whole driver. `ĉ` stays an m×1 MATRIX, not a vector: `_ggl_apply_Zh!`
+    # Five borrows live across the whole driver. `ĉ` stays an m×1 MATRIX, not a vector: `_ggl_apply_Zh!`
     # wants a matrix, and taking one directly avoids a `reshape` — `reshape(::SubArray, m, 1)` routes to
     # Base._throw_dmrs, which `juliac --trim=safe` rejects. Matrix roles (`G` n×n, `Atil` m×n) take the
     # default exact ld, same criterion as gels!/gelsd!: `_wsgrow` already gave ld = row count at every
     # new high-water mark, so this reproduces today's stride and makes it independent of call history;
-    # `_odd_ld` padding would be a new stride and is not taken without a measurement. None of the six
+    # `_odd_ld` padding would be a new stride and is not taken without a measurement. None of the five
     # escapes — `x` is the caller's buffer and the returned residual is a scalar.
     @scope arn begin
         G = borrow!(arn, T, n, n)
@@ -158,7 +158,6 @@ function gglse!(
         tauz = borrow!(arn, T, min(m, n))
         ĉ = borrow!(arn, T, m, 1)
         y = borrow!(arn, T, n)
-        r = borrow!(arn, T, m)
 
         # 1) RQ of B, explicit orthonormal factor G (Q = Gᴴ):  B_orig = R·Gᴴ,  R = B[1:p, np+1:n].
         _ggl_gerq2_accumG!(B, G)
@@ -201,16 +200,25 @@ function gglse!(
             _ggl_trsv_upper!(view(Atil, 1:np, 1:np), view(y, 1:np), np)
         end
 
-        # 7) x = Qᴴ·y = G·y.   (gemv! wants an exactly-n destination, so take the leading block of x.)
+        # 7) c on exit, as dgglse leaves it: c[1:np] = y₁ and c[np+1:m] = (Zᴴc − T·y)[np+1:m]. Z is unitary
+        #    and rows 1:np of Zᴴc − T·y are zero, so the sum of squares of c[np+1:m] is ‖A·x − c‖₂².
+        #    T is upper triangular; below its diagonal Ã stores the reflectors, hence j ≥ i.
+        res = zero(real(T))
+        @inbounds for i in 1:np
+            c[i] = y[i]
+        end
+        @inbounds for i in (np + 1):m
+            s = ĉ[i, 1]
+            for j in i:n
+                s -= Atil[i, j] * y[j]
+            end
+            c[i] = s
+            res += abs2(s)
+        end
+
+        # 8) x = Qᴴ·y = G·y.   (gemv! wants an exactly-n destination, so take the leading block of x.)
         xv = view(x, 1:n)
         gemv!(xv, G, y)
-
-        # residual ‖A·x − c‖₂, computed directly (A and c are untouched by the steps above).
-        gemv!(r, A, xv)                                   # r = A·x
-        res = zero(real(T))
-        @inbounds for i in 1:m
-            res += abs2(r[i] - c[i])
-        end
         return x, sqrt(res)
     end
 end

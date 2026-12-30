@@ -1,10 +1,10 @@
 # LAPACK GENERALIZED nonsymmetric-eigen QZ kernels (A·x = λ·B·x):
 #   gghrd  — reduce (A,B) to generalized upper Hessenberg-triangular form  [dgghrd/zgghrd]
 #   hgeqz  — QZ iteration → generalized (real/complex) Schur form           [dhgeqz/zhgeqz]
-#   tgevc  — generalized eigenvectors by back-substitution (SIDE='R')       [dtgevc/ztgevc]  (in tgevc.jl)
-# CORRECTNESS-FIRST unblocked ports of Reference-LAPACK, transcribed line-for-line. This file is
-# STANDALONE (not part of the PureBLAS module): every auxiliary (lartg/zlartg, lag2, lasv2, laln2,
-# ladiv, lapy2/3) is a local port so the file `include`s cleanly on its own for validation.
+#   tgevc  — generalized eigenvectors by back-substitution (SIDE='R')       [dtgevc/ztgevc]  (in tgevc_gen.jl)
+# CORRECTNESS-FIRST unblocked ports of Reference-LAPACK, transcribed line-for-line. The auxiliaries
+# (lartg/zlartg, lag2, lasv2, ladiv, lapy2/3) are local ports; scratch comes from the arena (arena.jl)
+# and `_qz_larfg!` uses `_hqr_xnorm` (hseqr.jl), so the file is part of the PureBLAS module.
 #
 # REAL path (T<:Real): real generalized Schur — S quasi-upper-triangular (2×2 blocks for
 # complex-conjugate eigenvalue pairs), T upper-triangular; eigenvalues λ = (αr+iαi)/β.
@@ -27,7 +27,7 @@ end
 @inline _lapy2(x::R, y::R) where {R <: Real} = hypot(x, y)
 @inline function _lapy3(x::R, y::R, z::R) where {R <: Real}
     w = max(abs(x), abs(y), abs(z))
-    w == zero(R) && return abs(x) + abs(y) + abs(z)
+    _valzero(w) && return abs(x) + abs(y) + abs(z)    # on the value: w divides below
     return w * sqrt((x / w)^2 + (y / w)^2 + (z / w)^2)
 end
 
@@ -203,8 +203,33 @@ end
     end
 end
 
+# ── Argument checks of gghrd!/hgeqz!/tgevc! (the INFO = -k conditions of the reference routines). They
+# run at the public entry, before the first write: every loop behind them is `@inbounds`.
+@noinline _qz_throw_dim(op::Symbol, what::String, n::Int, r::Int, c::Int) =
+    throw(DimensionMismatch(lazy"$op: $what must be $n×$n, got $r×$c"))
+@noinline _qz_throw_len(op::Symbol, what::String, n::Int, len::Int) =
+    throw(DimensionMismatch(lazy"$op: $what must have length ≥ $n, got $len"))
+@noinline _qz_throw_range(op::Symbol, ilo::Int, ihi::Int, n::Int) =
+    throw(ArgumentError(lazy"$op: need 1 ≤ ilo and ilo-1 ≤ ihi ≤ n, got ilo=$ilo, ihi=$ihi, n=$n"))
+@noinline _qz_throw_opt(op::Symbol, what::String, allowed::String, c::Char) =
+    throw(ArgumentError(lazy"$op: $what must be $allowed, got '$c'"))
+
+@inline function _qz_square(op::Symbol, what::String, M::AbstractMatrix, n::Int)
+    (size(M, 1) == n && size(M, 2) == n) || _qz_throw_dim(op, what, n, size(M, 1), size(M, 2))
+    return nothing
+end
+# Validates a compq/compz letter and returns whether the matrix is accumulated.
+@inline function _qz_comp(op::Symbol, what::String, c::AbstractChar)
+    (c == 'N' || c == 'I' || c == 'V') || _qz_throw_opt(op, what, "'N', 'I' or 'V'", Char(c))
+    return c != 'N'
+end
+@inline function _qz_range(op::Symbol, ilo::Int, ihi::Int, n::Int)
+    (ilo >= 1 && ihi <= n && ihi >= ilo - 1) || _qz_throw_range(op, ilo, ihi, n)
+    return nothing
+end
+
 @inline function _qz_init_qz!(comp::AbstractChar, Q::AbstractMatrix{T}, n::Int) where {T}
-    if comp === 'I'
+    if comp == 'I'
         fill!(Q, zero(T))
         @inbounds for i in 1:n
             Q[i, i] = one(T)
@@ -223,6 +248,10 @@ Reduce a pair `(A,B)` (`B` already upper triangular) to generalized upper Hessen
 `A ← Qᴴ·A·Z` upper Hessenberg, `B ← Qᴴ·B·Z` upper triangular, via Givens rotations. `compq`/`compz`
 ∈ `'N'`/`'I'`/`'V'` control accumulation of `Q`/`Z` (`'I'` initialises to `I`, `'V'` post-multiplies the
 given matrix). Reference-LAPACK dgghrd/zgghrd. Generic over `T<:Number`.
+
+Throws `ArgumentError` for a `compq`/`compz` letter other than those three (uppercase) or an
+`ilo`/`ihi` outside `1 ≤ ilo`, `ilo-1 ≤ ihi ≤ n`, and `DimensionMismatch` unless `A`, `B` (and `Q`, `Z`
+when accumulated) are n×n.
 """
 function gghrd!(
         compq::AbstractChar, compz::AbstractChar, A::AbstractMatrix{T}, B::AbstractMatrix{T},
@@ -230,8 +259,12 @@ function gghrd!(
     ) where {T <: Real}
     Base.require_one_based_indexing(A, B, Q, Z)
     n = size(A, 1)
-    ilq = compq !== 'N'; ilz = compz !== 'N'
+    ilq = _qz_comp(:gghrd!, "compq", compq); ilz = _qz_comp(:gghrd!, "compz", compz)
     ilo = Int(ilo); ihi = Int(ihi)
+    _qz_square(:gghrd!, "A", A, n); _qz_square(:gghrd!, "B", B, n)
+    ilq && _qz_square(:gghrd!, "Q", Q, n)
+    ilz && _qz_square(:gghrd!, "Z", Z, n)
+    _qz_range(:gghrd!, ilo, ihi, n)
     _qz_init_qz!(compq, Q, n); _qz_init_qz!(compz, Z, n)
     n <= 1 && return A, B
     @inbounds for jc in 1:(n - 1), jr in (jc + 1):n
@@ -262,8 +295,12 @@ function gghrd!(
     ) where {T <: Complex}
     Base.require_one_based_indexing(A, B, Q, Z)
     n = size(A, 1)
-    ilq = compq !== 'N'; ilz = compz !== 'N'
+    ilq = _qz_comp(:gghrd!, "compq", compq); ilz = _qz_comp(:gghrd!, "compz", compz)
     ilo = Int(ilo); ihi = Int(ihi)
+    _qz_square(:gghrd!, "A", A, n); _qz_square(:gghrd!, "B", B, n)
+    ilq && _qz_square(:gghrd!, "Q", Q, n)
+    ilz && _qz_square(:gghrd!, "Z", Z, n)
+    _qz_range(:gghrd!, ilo, ihi, n)
     _qz_init_qz!(compq, Q, n); _qz_init_qz!(compz, Z, n)
     n <= 1 && return A, B
     @inbounds for jc in 1:(n - 1), jr in (jc + 1):n
@@ -487,12 +524,18 @@ end
 end
 
 # Frobenius norm of the ilo:ihi diagonal block (DLANHS 'F' role — subdiagonal included for H).
+# Scaled by the largest entry, so the squares neither overflow nor underflow.
 @inline function _qz_fnorm(A::AbstractMatrix{T}, ilo::Int, ihi::Int) where {T}
-    R = real(T); s = zero(R)
+    R = real(T); amax = zero(R)
     @inbounds for j in ilo:ihi, i in ilo:ihi
-        s += abs2(A[i, j])
+        amax = max(amax, abs(A[i, j]))
     end
-    return sqrt(s)
+    (_valzero(amax) || !isfinite(amax)) && return amax
+    s = zero(R)
+    @inbounds for j in ilo:ihi, i in ilo:ihi
+        s += abs2(A[i, j] / amax)
+    end
+    return amax * sqrt(s)
 end
 
 # ═══════════════════════════════════════════════════════════════════════════════════════════════════════
@@ -938,16 +981,11 @@ function _hgeqz!(
                     continue    # GO TO 350
                 end
             end
-            if !converged && info == 0
-                info = ilast
-                # NON-CONVERGENCE: alphar/alphai[ilo:ilast] were never written this call, yet the loop
-                # below forms alpha[i] for ALL i. With the old fresh `Vector{R}(undef,n)` that was
-                # documented garbage (reference LAPACK marks 1:info invalid); with the owned hgzar/hgzai
-                # it was the PREVIOUS call's eigenvalues — plausible-looking and worse — and with the
-                # arena borrow (hgeqz!, below) it is whatever the last borrower of those bytes left
-                # there, which is worse still. `_ggev_core!`/`gges!` discard hgeqz's info, so nothing
-                # downstream would notice; this zeroing is what makes an unwritten range harmless.
-                # Same fix, same reasoning as hseqr.jl's `_dlahqr!` non-convergence range.
+            if !converged
+                iszero(info) && (info = ilast)
+                # NON-CONVERGENCE: alphar/alphai[ilo:ilast] are not eigenvalues (reference LAPACK marks
+                # 1:info invalid), and they are arena scratch that `hgeqz!` reads back at every index.
+                # Zeroing the range keeps another borrower's bytes out of the caller's `alpha`.
                 @inbounds for i in ilo:min(ilast, n)
                     alphar[i] = zero(R); alphai[i] = zero(R)
                 end
@@ -981,7 +1019,13 @@ end
 QZ iteration on a generalized Hessenberg-triangular pair `(H,T)` (`H` upper Hessenberg, `T` upper
 triangular) → generalized Schur form (LAPACK dhgeqz/zhgeqz). `job='E'` eigenvalues only, `'S'` full
 Schur (`H→S`, `T→P`). `compq`/`compz` ∈ `'N'`/`'I'`/`'V'` accumulate `Q`/`Z`. Eigenvalues are
-`α[i]/β[i]`. Returns `info` (0 = success; `1≤info≤n` = non-convergence).
+`α[i]/β[i]`. Returns `info` (0 = success; `1≤info≤n` = the QZ iteration did not converge, and only
+`α[i]/β[i]` for `i > info` are eigenvalues). The caller must test it: `H`, `T` are not in Schur form
+when it is nonzero.
+
+Throws `ArgumentError` for a `job`/`compq`/`compz` letter other than the uppercase ones above or an
+`ilo`/`ihi` outside `1 ≤ ilo`, `ilo-1 ≤ ihi ≤ n`, and `DimensionMismatch` unless `H`, `T` (and `Q`, `Z`
+when accumulated) are n×n and `alpha`, `beta` hold at least n elements.
 
 REAL `T<:Real`: `alpha::Vector{<:Complex}` (real+imag parts, conjugate pairs), `beta::Vector{<:Real}`.
 COMPLEX `T<:Complex`: `alpha,beta::Vector{T}`.
@@ -993,15 +1037,20 @@ function hgeqz!(
     ) where {R <: Real}
     Base.require_one_based_indexing(H, T, alpha, beta, Q, Z)
     n = size(H, 1)
-    wantt = job === 'S'; wantq = compq !== 'N'; wantz = compz !== 'N'
+    (job == 'E' || job == 'S') || _qz_throw_opt(:hgeqz!, "job", "'E' or 'S'", Char(job))
+    wantt = job == 'S'
+    wantq = _qz_comp(:hgeqz!, "compq", compq); wantz = _qz_comp(:hgeqz!, "compz", compz)
+    _qz_square(:hgeqz!, "H", H, n); _qz_square(:hgeqz!, "T", T, n)
+    wantq && _qz_square(:hgeqz!, "Q", Q, n)
+    wantz && _qz_square(:hgeqz!, "Z", Z, n)
+    length(alpha) >= n || _qz_throw_len(:hgeqz!, "alpha", n, length(alpha))
+    length(beta) >= n || _qz_throw_len(:hgeqz!, "beta", n, length(beta))
+    _qz_range(:hgeqz!, Int(ilo), Int(ihi), n)
     _qz_init_qz!(compq, Q, n); _qz_init_qz!(compz, Z, n)
     # The real/imag halves of the eigenvalues, split because `_hgeqz!` is the DHGEQZ transcription and
-    # writes them separately; they are recombined into `alpha` below. Arena borrows (arena.jl), not the
-    # owned `hgzar`/`hgzai` fields. REAL-typed — `R` already IS the real element type here (the complex
-    # entry is `_zhgeqz!`, which claims nothing), so this is the `_l3ws(real(T))` owner the fields named.
-    # Exact length-n borrows, default ld: the fields carried no anti-aliasing stride, and no fill! (every
-    # exit path of `_hgeqz!` assigns both halves at every index — see its non-convergence arm, which
-    # zeroes ilo:ilast precisely so unwritten scratch is never read).
+    # writes them separately; they are recombined into `alpha` below. Arena borrows (arena.jl) of exact
+    # length n. No fill!: every exit path of `_hgeqz!` assigns both halves at every index — its
+    # non-convergence arm, which every failing exit goes through, zeroes ilo:ilast.
     # The scope SPANS BOTH STATEMENTS: `alphar`/`alphai` are written by `_hgeqz!` and read back by the
     # recombination loop, so it cannot close between them.
     # ESCAPE AUDIT: both handles go DOWN into `_hgeqz!` (this file, above) and nowhere else. `_hgeqz!`
@@ -1311,7 +1360,15 @@ function hgeqz!(
     ) where {C <: Complex}
     Base.require_one_based_indexing(H, T, alpha, beta, Q, Z)
     n = size(H, 1)
-    wantt = job === 'S'; wantq = compq !== 'N'; wantz = compz !== 'N'
+    (job == 'E' || job == 'S') || _qz_throw_opt(:hgeqz!, "job", "'E' or 'S'", Char(job))
+    wantt = job == 'S'
+    wantq = _qz_comp(:hgeqz!, "compq", compq); wantz = _qz_comp(:hgeqz!, "compz", compz)
+    _qz_square(:hgeqz!, "H", H, n); _qz_square(:hgeqz!, "T", T, n)
+    wantq && _qz_square(:hgeqz!, "Q", Q, n)
+    wantz && _qz_square(:hgeqz!, "Z", Z, n)
+    length(alpha) >= n || _qz_throw_len(:hgeqz!, "alpha", n, length(alpha))
+    length(beta) >= n || _qz_throw_len(:hgeqz!, "beta", n, length(beta))
+    _qz_range(:hgeqz!, Int(ilo), Int(ihi), n)
     _qz_init_qz!(compq, Q, n); _qz_init_qz!(compz, Z, n)
     return _zhgeqz!(wantt, wantq, wantz, H, T, Int(ilo), Int(ihi), alpha, beta, Q, Z)
 end

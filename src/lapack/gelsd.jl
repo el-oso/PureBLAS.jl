@@ -107,8 +107,12 @@ end
 
 # Solve min‖A·X − B‖₂ (A m×n). B is size ≥ max(m,n) × nrhs (LAPACK ldb): input rows 1:m hold b,
 # output rows 1:n hold X. rcond thresholds the singular values (∉(0,1) ⇒ machine precision, per
-# dlalsd). Overwrites A and B. Returns (B, rank, s) with s the descending singular values (length
-# min(m,n)).
+# dlalsd). Overwrites B; A is read and left unchanged. Returns (B, rank, s) with s the descending
+# singular values (length min(m,n)).
+#
+# RESIDUAL ROWS. For m > n and rank == n, the sum of squares of B[n+1:m, j] is the residual sum of
+# squares ‖A·x_j − b_j‖₂², as dgelsd documents. The bidiagonal path leaves Qᵀb there; the SVD path
+# writes the residual norm into B[n+1, j] and zeros below it.
 #
 # IN-PLACE FORM (caller-owned `s` last, mirroring getrf!(A, ipiv)): `s` needs length ≥ min(m,n) and
 # holds the descending singular values on exit — EXCEPT when min(m,n)==0, where the routine returns
@@ -140,8 +144,14 @@ function gelsd!(
         Vt = borrow!(arn, T, mn, n)
         C = borrow!(arn, T, mn, nrhs)
         Ac = borrow!(arn, T, m, n)
+        Rm = borrow!(arn, T, m > n ? m : 1, nrhs)   # b, kept for the residual rows (used when m > n)
         @inbounds for j in 1:n, i in 1:m       # gesvd! destroys its A; A itself stays the caller's
             Ac[i, j] = A[i, j]
+        end
+        if m > n
+            @inbounds for j in 1:nrhs, i in 1:m
+                Rm[i, j] = B[i, j]
+            end
         end
         gesvd!(Ac, U, sv, Vt)
         # effective rank: σ_i ≤ tol treated as zero (dlalsd: rcond∉(0,1) ⇒ rounding unit)
@@ -159,6 +169,15 @@ function gelsd!(
         end
         # X := V·c = (Vᴴ)ᴴ·c  (n × nrhs) → B(1:n)   (C already holds Uᴴb, so overwriting B(1:m) is safe)
         gemm!(view(B, 1:n, :), Vt, C; transA = 'C', alpha = one(T), beta = zero(T))
+        if m > n && rank == n
+            gemm!(Rm, A, view(B, 1:n, :); alpha = -one(T), beta = one(T))     # r = b − A·X
+            @inbounds for jc in 1:nrhs
+                B[n + 1, jc] = _nrm2(m, view(Rm, :, jc), 1)
+                for i in (n + 2):m
+                    B[i, jc] = zero(T)
+                end
+            end
+        end
         return B, rank, s
     end
 end
@@ -198,7 +217,10 @@ function gelsd!(A::AbstractMatrix{Float32}, B::AbstractMatrix{Float32}, rcond::R
         @inbounds for j in 1:nrhs, i in 1:mb
             Bd[i, j] = Float64(B[i, j])
         end
-        _, rank, _ = gelsd!(Ad, Bd, rcond, sd)
+        # The default rank cut is resolved here, in the precision of the data: the rounding noise of a
+        # Float32 matrix sits near eps(Float32)·σ₁, far above the Float64 default.
+        rc = (rcond <= 0 || rcond >= 1) ? Float64(_gelsd_eps(Float32, mn)) : Float64(rcond)
+        _, rank, _ = gelsd!(Ad, Bd, rc, sd)
         @inbounds for j in 1:nrhs, i in 1:mb
             B[i, j] = Float32(Bd[i, j])
         end

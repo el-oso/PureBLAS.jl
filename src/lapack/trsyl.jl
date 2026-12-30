@@ -4,9 +4,9 @@
 # block back-substitution with the dlaln2 (1×1 / 2×1 / 1×2) and dlasy2 (2×2) small-block solves verbatim;
 # the complex path is purely 1×1 (A, B are fully triangular) with a guarded scalar divide.
 #
-# Self-contained (local dlaln2 / dlasy2 / safmin ports, unique `_syl_*` names so it can be `include`d
-# alongside hseqr.jl/trevc.jl which carry their own dlanv2/dlaln2 copies).  STANDALONE: not wired into
-# the PureBLAS module include list or the C-ABI — driven directly (or from trsen.jl).
+# Self-contained (local dlaln2 / dlasy2 / safmin ports under `_syl_*` names; hseqr.jl and trevc.jl carry
+# their own dlanv2/dlaln2 copies). Included by PureBLAS.jl ahead of trsen.jl, which calls `_dtrsyl!` /
+# `_ztrsyl!`; the C-ABI `?trsyl_` shims call `_trsyl_info!`.
 
 # (The 2x2 `_syl_vb2` RHS builder that used to live here is gone: `_syl_dlasy2` only ever read B[1,1],
 # B[2,1], B[1,2], B[2,2], so it now takes those four as SCALARS. That deletes the helper, its 112 B per
@@ -26,7 +26,8 @@ const _SYL_RSWAP = (false, true, false, true)
 
 # ── DLALN2 specialized for dtrsyl: NA=2, NW=1 (real eigenvalue), CA=1, D1=D2=1, general LTRANS ─────────
 # Solves (op(A) − wr·I)·x = b for the 2×2 block A=[a11 a12; a21 a22] (op = transpose iff ltrans), 2-vector
-# RHS b=(b1,b2). Complete-pivoting + SMINI guard, Reference-LAPACK dlaln2 verbatim. Returns (x1,x2,scale).
+# RHS b=(b1,b2). Complete-pivoting + SMINI guard, Reference-LAPACK dlaln2 verbatim. Returns
+# (x1, x2, scale, info); info = 1 when the block was perturbed to keep it nonsingular (dlaln2's INFO).
 @inline function _syl_dlaln2(
         ltrans::Bool, smin::R, a11::R, a12::R, a21::R, a22::R,
         b1::R, b2::R, wr::R
@@ -55,14 +56,17 @@ const _SYL_RSWAP = (false, true, false, true)
             bnorm > bignum * smini && (scale = ONE / bnorm)
         end
         temp = scale / smini
-        return temp * b1, temp * b2, scale
+        return temp * b1, temp * b2, scale, 1
     end
+    info = 0
     piv = _SYL_IPIVOT[icmax]
     ur11 = crv[icmax]; cr21p = crv[piv[2]]; ur12 = crv[piv[3]]; cr22p = crv[piv[4]]
     ur11r = ONE / ur11
     lr21 = ur11r * cr21p
     ur22 = cr22p - ur12 * lr21
-    abs(ur22) < smini && (ur22 = smini)
+    if abs(ur22) < smini
+        ur22 = smini; info = 1
+    end
     if _SYL_RSWAP[icmax]
         br1 = b2; br2 = b1
     else
@@ -85,7 +89,7 @@ const _SYL_RSWAP = (false, true, false, true)
         temp = cmax / bignum
         x1 *= temp; x2 *= temp; scale *= temp
     end
-    return x1, x2, scale
+    return x1, x2, scale, info
 end
 
 # ── DLASY2 (Reference-LAPACK verbatim) — solve the small Sylvester op(TL)·X ± X·op(TR) = scale·B ───────
@@ -386,15 +390,15 @@ function _dtrsyl!(
                     v1 = C[k1, l1] - (suml + sgn * sumr)
                     suml = sarow(k2, k2 + 1, m, l1); sumr = sbcol(k2, 1, l1 - 1, l1)
                     v2 = C[k2, l1] - (suml + sgn * sumr)
-                    x1, x2, scaloc = _syl_dlaln2(false, smin, A[k1, k1], A[k1, k2], A[k2, k1], A[k2, k2], v1, v2, -sgn * B[l1, l1])
-                    scaleC!(scaloc); C[k1, l1] = x1; C[k2, l1] = x2
+                    x1, x2, scaloc, ie = _syl_dlaln2(false, smin, A[k1, k1], A[k1, k2], A[k2, k1], A[k2, k2], v1, v2, -sgn * B[l1, l1])
+                    ie != 0 && (info = 1); scaleC!(scaloc); C[k1, l1] = x1; C[k2, l1] = x2
                 elseif l1 != l2 && k1 == k2
                     suml = sarow(k1, k1 + 1, m, l1); sumr = sbcol(k1, 1, l1 - 1, l1)
                     v1 = sgn * (C[k1, l1] - (suml + sgn * sumr))
                     suml = sarow(k1, k1 + 1, m, l2); sumr = sbcol(k1, 1, l1 - 1, l2)
                     v2 = sgn * (C[k1, l2] - (suml + sgn * sumr))
-                    x1, x2, scaloc = _syl_dlaln2(true, smin, B[l1, l1], B[l1, l2], B[l2, l1], B[l2, l2], v1, v2, -sgn * A[k1, k1])
-                    scaleC!(scaloc); C[k1, l1] = x1; C[k1, l2] = x2
+                    x1, x2, scaloc, ie = _syl_dlaln2(true, smin, B[l1, l1], B[l1, l2], B[l2, l1], B[l2, l2], v1, v2, -sgn * A[k1, k1])
+                    ie != 0 && (info = 1); scaleC!(scaloc); C[k1, l1] = x1; C[k1, l2] = x2
                 else
                     v11 = C[k1, l1] - (sarow(k1, k2 + 1, m, l1) + sgn * sbcol(k1, 1, l1 - 1, l1))
                     v12 = C[k1, l2] - (sarow(k1, k2 + 1, m, l2) + sgn * sbcol(k1, 1, l1 - 1, l2))
@@ -449,15 +453,15 @@ function _dtrsyl!(
                     v1 = C[k1, l1] - (suml + sgn * sumr)
                     suml = sacol(k2, 1, k1 - 1, l1); sumr = sbcol(k2, 1, l1 - 1, l1)
                     v2 = C[k2, l1] - (suml + sgn * sumr)
-                    x1, x2, scaloc = _syl_dlaln2(true, smin, A[k1, k1], A[k1, k2], A[k2, k1], A[k2, k2], v1, v2, -sgn * B[l1, l1])
-                    scaleC!(scaloc); C[k1, l1] = x1; C[k2, l1] = x2
+                    x1, x2, scaloc, ie = _syl_dlaln2(true, smin, A[k1, k1], A[k1, k2], A[k2, k1], A[k2, k2], v1, v2, -sgn * B[l1, l1])
+                    ie != 0 && (info = 1); scaleC!(scaloc); C[k1, l1] = x1; C[k2, l1] = x2
                 elseif l1 != l2 && k1 == k2
                     suml = sacol(k1, 1, k1 - 1, l1); sumr = sbcol(k1, 1, l1 - 1, l1)
                     v1 = sgn * (C[k1, l1] - (suml + sgn * sumr))
                     suml = sacol(k1, 1, k1 - 1, l2); sumr = sbcol(k1, 1, l1 - 1, l2)
                     v2 = sgn * (C[k1, l2] - (suml + sgn * sumr))
-                    x1, x2, scaloc = _syl_dlaln2(true, smin, B[l1, l1], B[l1, l2], B[l2, l1], B[l2, l2], v1, v2, -sgn * A[k1, k1])
-                    scaleC!(scaloc); C[k1, l1] = x1; C[k1, l2] = x2
+                    x1, x2, scaloc, ie = _syl_dlaln2(true, smin, B[l1, l1], B[l1, l2], B[l2, l1], B[l2, l2], v1, v2, -sgn * A[k1, k1])
+                    ie != 0 && (info = 1); scaleC!(scaloc); C[k1, l1] = x1; C[k1, l2] = x2
                 else
                     v11 = C[k1, l1] - (sacol(k1, 1, k1 - 1, l1) + sgn * sbcol(k1, 1, l1 - 1, l1))
                     v12 = C[k1, l2] - (sacol(k1, 1, k1 - 1, l2) + sgn * sbcol(k1, 1, l1 - 1, l2))
@@ -512,15 +516,15 @@ function _dtrsyl!(
                     v1 = C[k1, l1] - (suml + sgn * sumr)
                     suml = sacol(k2, 1, k1 - 1, l1); sumr = sbrow(k2, l1, l2 + 1, n)
                     v2 = C[k2, l1] - (suml + sgn * sumr)
-                    x1, x2, scaloc = _syl_dlaln2(true, smin, A[k1, k1], A[k1, k2], A[k2, k1], A[k2, k2], v1, v2, -sgn * B[l1, l1])
-                    scaleC!(scaloc); C[k1, l1] = x1; C[k2, l1] = x2
+                    x1, x2, scaloc, ie = _syl_dlaln2(true, smin, A[k1, k1], A[k1, k2], A[k2, k1], A[k2, k2], v1, v2, -sgn * B[l1, l1])
+                    ie != 0 && (info = 1); scaleC!(scaloc); C[k1, l1] = x1; C[k2, l1] = x2
                 elseif l1 != l2 && k1 == k2
                     suml = sacol(k1, 1, k1 - 1, l1); sumr = sbrow(k1, l1, l2 + 1, n)
                     v1 = sgn * (C[k1, l1] - (suml + sgn * sumr))
                     suml = sacol(k1, 1, k1 - 1, l2); sumr = sbrow(k1, l2, l2 + 1, n)
                     v2 = sgn * (C[k1, l2] - (suml + sgn * sumr))
-                    x1, x2, scaloc = _syl_dlaln2(false, smin, B[l1, l1], B[l1, l2], B[l2, l1], B[l2, l2], v1, v2, -sgn * A[k1, k1])
-                    scaleC!(scaloc); C[k1, l1] = x1; C[k1, l2] = x2
+                    x1, x2, scaloc, ie = _syl_dlaln2(false, smin, B[l1, l1], B[l1, l2], B[l2, l1], B[l2, l2], v1, v2, -sgn * A[k1, k1])
+                    ie != 0 && (info = 1); scaleC!(scaloc); C[k1, l1] = x1; C[k1, l2] = x2
                 else
                     v11 = C[k1, l1] - (sacol(k1, 1, k1 - 1, l1) + sgn * sbrow(k1, l1, l2 + 1, n))
                     v12 = C[k1, l2] - (sacol(k1, 1, k1 - 1, l2) + sgn * sbrow(k1, l2, l2 + 1, n))
@@ -575,15 +579,15 @@ function _dtrsyl!(
                     v1 = C[k1, l1] - (suml + sgn * sumr)
                     suml = sarow(k2, k2 + 1, m, l1); sumr = sbrow(k2, l1, l2 + 1, n)
                     v2 = C[k2, l1] - (suml + sgn * sumr)
-                    x1, x2, scaloc = _syl_dlaln2(false, smin, A[k1, k1], A[k1, k2], A[k2, k1], A[k2, k2], v1, v2, -sgn * B[l1, l1])
-                    scaleC!(scaloc); C[k1, l1] = x1; C[k2, l1] = x2
+                    x1, x2, scaloc, ie = _syl_dlaln2(false, smin, A[k1, k1], A[k1, k2], A[k2, k1], A[k2, k2], v1, v2, -sgn * B[l1, l1])
+                    ie != 0 && (info = 1); scaleC!(scaloc); C[k1, l1] = x1; C[k2, l1] = x2
                 elseif l1 != l2 && k1 == k2
                     suml = sarow(k1, k1 + 1, m, l1); sumr = sbrow(k1, l1, l2 + 1, n)
                     v1 = sgn * (C[k1, l1] - (suml + sgn * sumr))
                     suml = sarow(k1, k1 + 1, m, l2); sumr = sbrow(k1, l2, l2 + 1, n)
                     v2 = sgn * (C[k1, l2] - (suml + sgn * sumr))
-                    x1, x2, scaloc = _syl_dlaln2(false, smin, B[l1, l1], B[l1, l2], B[l2, l1], B[l2, l2], v1, v2, -sgn * A[k1, k1])
-                    scaleC!(scaloc); C[k1, l1] = x1; C[k1, l2] = x2
+                    x1, x2, scaloc, ie = _syl_dlaln2(false, smin, B[l1, l1], B[l1, l2], B[l2, l1], B[l2, l2], v1, v2, -sgn * A[k1, k1])
+                    ie != 0 && (info = 1); scaleC!(scaloc); C[k1, l1] = x1; C[k1, l2] = x2
                 else
                     v11 = C[k1, l1] - (sarow(k1, k2 + 1, m, l1) + sgn * sbrow(k1, l1, l2 + 1, n))
                     v12 = C[k1, l2] - (sarow(k1, k2 + 1, m, l2) + sgn * sbrow(k1, l2, l2 + 1, n))
@@ -715,7 +719,8 @@ end
 Solve the triangular Sylvester equation `op(A)·X + isgn·X·op(B) = scale·C` in place (LAPACK
 `dtrsyl`/`ztrsyl`). `A` (m×m) and `B` (n×n) are the (quasi-)upper-triangular Schur factors, `C` (m×n)
 holds the right-hand side on entry and the solution `X` on exit. `op(M) = M`, `Mᵀ`, or `Mᴴ` for
-`trans = 'N'`, `'T'`, `'C'`. `isgn = ±1`. `scale ∈ (0,1]` is chosen to avoid overflow. Backs
+`trans = 'N'`, `'T'`, `'C'`; for real matrices `'T'` and `'C'` are the same, and for complex matrices
+only `'N'` and `'C'` are accepted (`'T'` throws `ArgumentError`, as in `ztrsyl`). `isgn = ±1`. `scale ∈ (0,1]` is chosen to avoid overflow. Backs
 `sylvester`/`lyap`. Generic over `T<:Real` (dlaln2/dlasy2 1×1/2×2 block solves, real Schur form with
 conjugate-pair 2×2 blocks) and `T<:Complex` (scalar back-substitution, fully triangular factors).
 """
@@ -741,6 +746,9 @@ function _trsyl_info!(
     (transb === 'N' || transb === 'T' || transb === 'C') ||
         throw(ArgumentError("trsyl!: transb must be 'N', 'T' or 'C'"))
     (isgn == 1 || isgn == -1) || throw(ArgumentError("trsyl!: isgn must be ±1"))
+    # ztrsyl has no plain transpose: op is 'N' or 'C' for complex factors.
+    (T <: Complex && (transa === 'T' || transb === 'T')) &&
+        throw(ArgumentError("trsyl!: transa and transb must be 'N' or 'C' for complex matrices"))
     m = size(A, 1); n = size(B, 1)
     (size(A, 2) == m && size(B, 2) == n) || throw(DimensionMismatch("trsyl!: A, B must be square"))
     (size(C, 1) == m && size(C, 2) == n) || throw(DimensionMismatch("trsyl!: C must be m×n"))

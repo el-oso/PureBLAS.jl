@@ -19,8 +19,9 @@
 # izamax). ipiv[j] = global 1-based pivot row. `ju` tracks the last column any pivot has reached
 # (bounds the trailing rank-1 update to the live band). Pivoting is a correctness boundary.
 
-@inline _gb_cabs1(x::Real) = abs(x)
-@inline _gb_cabs1(z::Complex) = abs(real(z)) + abs(imag(z))
+# The pivot search and the zero-pivot test look at the VALUE of a ForwardDiff Dual only (`_cabs1v`,
+# `_valzero`), so `ipiv` and `info` do not depend on the partials.
+@inline _gb_cabs1(x) = _cabs1v(x)
 
 # PDM tier: DERIVE, as a formula over the BAND WIDTH kl — a problem parameter, not a machine one, so
 # it const-folds, is trim-safe, and needs nothing pinned in juliac/build.jl.
@@ -202,7 +203,7 @@ function _gbtf2!(
             a = _gb_cabs1(AB[kv + i, j]); a > pmax && (pmax = a; jp = i)
         end
         ipiv[j] = jp + j - 1
-        if AB[kv + jp, j] != z
+        if !_valzero(AB[kv + jp, j])
             ju = max(ju, min(j + ku + jp - 1, n))         # last column the pivot reaches
             if jp != 1                                    # swap A-row j ↔ A-row (jp+j-1) over cols j..ju
                 for jj in j:ju
@@ -218,7 +219,7 @@ function _gbtf2!(
                 end
                 for jj in (j + 1):ju                       # rank-1 trailing update within the band
                     ujj = AB[kv + 1 + j - jj, jj]          # U(j,jj)
-                    if ujj != z
+                    if !_exactzero(ujj)
                         # `ivdep`: the loop STORES into column jj and LOADS from column j, and
                         # jj > j always (jj runs j+1:ju), so they are distinct columns of AB and
                         # cannot alias — but alias analysis cannot see that and otherwise has to
@@ -535,12 +536,24 @@ function gbtrs!(
     ) where {T}
     Base.require_one_based_indexing(AB, ipiv, B)
     ldab, n = size(AB)
+    kl >= 0 || throw(ArgumentError("gbtrs!: kl < 0"))
+    ku >= 0 || throw(ArgumentError("gbtrs!: ku < 0"))
+    notran = trans == 'N' || trans == 'n'
+    cj = trans == 'C' || trans == 'c'
+    (notran || cj || trans == 'T' || trans == 't') ||
+        throw(ArgumentError(lazy"gbtrs!: trans must be 'N', 'T' or 'C', got '$trans'"))
+    ldab >= 2 * kl + ku + 1 ||
+        throw(DimensionMismatch(lazy"gbtrs!: size(AB,1) = $ldab must be ≥ 2kl+ku+1 = $(2 * kl + ku + 1)"))
+    length(ipiv) >= n ||
+        throw(DimensionMismatch(lazy"gbtrs!: length(ipiv) = $(length(ipiv)) must be at least n = $n"))
+    size(B, 1) == n ||
+        throw(DimensionMismatch(lazy"gbtrs!: size(B,1) = $(size(B, 1)) must equal n = $n"))
     kv = ku + kl
     kd = kv + 1                                           # diagonal row; multipliers at rows kd+1..
-    Bm = B isa AbstractVector ? reshape(B, :, 1) : B
+    Bm = B                                                # a vector is indexed as Bm[i, 1], not reshaped
     nrhs = size(Bm, 2)
     lnoti = kl > 0
-    if trans == 'N' || trans == 'n'
+    if notran
         if lnoti                                          # forward: L·y = P·b
             @inbounds for j in 1:(n - 1)
                 lm = min(kl, n - j)
@@ -568,7 +581,6 @@ function gbtrs!(
             end
         end
     else
-        cj = (trans == 'C' || trans == 'c')
         @inbounds for c in 1:nrhs                          # forward: Uᵀ/Uᴴ·z = b
             for j in 1:n
                 s = Bm[j, c]

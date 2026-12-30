@@ -1,18 +1,18 @@
 # LAPACK nonsymmetric-eigen SCHUR kernel (second half of the general eigensolver `eigen(A)`):
-#   hseqr — Schur decomposition of an upper-Hessenberg matrix via the Francis double-shift QR.
-# This is the CORRECTNESS-FIRST *unblocked* path == Reference-LAPACK dlahqr (real) / zlahqr (complex).
-# It reduces upper-Hessenberg H to (quasi-)upper-triangular Schur form T and accumulates the Schur
-# vectors into Z (H = Z·T·Zᴴ). The blocked multishift + aggressive-early-deflation `dlaqr0` driver is
-# a PERF follow-up, explicitly out of scope here.
+#   hseqr — Schur decomposition of an upper-Hessenberg matrix via the Francis QR iteration.
+# This file holds the public `hseqr!` and the unblocked kernels, Reference-LAPACK dlahqr (real, double
+# shift) and zlahqr (complex, single shift). They reduce upper-Hessenberg H to (quasi-)upper-triangular
+# Schur form T and accumulate the Schur vectors into Z (H = Z·T·Zᴴ). For a real matrix on unit-stride
+# storage `hseqr!` enters through `_dlaqr0!` (laqr.jl), the multishift driver with aggressive early
+# deflation, which hands an active block of `_LAQR_NMIN` or fewer rows to `_dlahqr!`.
 #
 # REAL path (T<:Real): real Schur form — 1×1 diagonal blocks for real eigenvalues, standardized 2×2
 # blocks for complex-conjugate pairs (dlanv2). COMPLEX path (T<:Complex): fully upper-triangular T,
-# diagonal = eigenvalues. Both copy Reference-LAPACK verbatim: the Ahues–Tisseur small-subdiagonal
+# diagonal = eigenvalues. Both follow Reference-LAPACK: the Ahues–Tisseur small-subdiagonal
 # deflation test, the Wilkinson double/single shift from the trailing 2×2, the exceptional shift after
 # every KEXSH=10 non-converged iterations (magic 0.75 / −0.4375), and the 30·max(10,nh) iteration cap.
 #
-# Generic over T (s/d/c/z); scalar loops (dlahqr is BLAS-1.5/column — the SIMD lever lives in the
-# blocked follow-up). Self-contained: local dlarfg/dlanv2 ports so the file has no cross-module coupling.
+# Generic over T (s/d/c/z and dual numbers); scalar loops.
 
 # DLAMCH('S') — safe minimum, adjusted so 1/safmin does not overflow (mirrors eigen.jl `_dlamch_safmin`).
 @inline function _hqr_safmin(::Type{R}) where {R <: Real}
@@ -20,6 +20,30 @@
     small = one(R) / floatmax(R)
     small >= sfmin && (sfmin = small * (one(R) + eps(R)))
     return sfmin
+end
+
+# ── Deflation with dual numbers ──────────────────────────────────────────────────────────────────────
+# Setting a subdiagonal entry to zero also discards its partials, so for a dual element type an entry
+# may be dropped only when its partials are negligible as well as its value. `_dpart(x)` is Σ|partials|
+# as a plain real: zero for every other number, and the ForwardDiff extension adds the `Dual` method.
+# `_pnegl(x, tol)` asks whether the partials of `x` are within `|tol| + Σ|∂tol|`, the same relative bound
+# the value test `|x| ≤ tol` applies. An entry that passes the value test only stays in the active block;
+# the next sweep then runs with converged shifts, and it reduces the partials of that entry as the
+# earlier sweeps reduced its value, so the Schur form is correct to first order when the entry is finally
+# dropped. A partial that never becomes negligible (NaN, or an eigenvalue with no derivative) ends in the
+# iteration limit and `info > 0`. For `BlasFloat`, `_pnegl` is the constant `true`.
+@inline _dpart(x::Real) = zero(x)
+@inline function _pnegl(x::Real, tol::Real)
+    p = _dpart(x)
+    return iszero(p) || p <= _l1v(tol) + _dpart(tol)
+end
+
+# Zero everything below the first subdiagonal of the n×n `H` (dhseqr's closing DLASET).
+function _hqr_clear_lower!(H::AbstractMatrix{T}, n::Int) where {T}
+    for j in 1:(n - 2), i in (j + 2):n
+        H[i, j] = zero(T)
+    end
+    return H
 end
 
 # ── 3-element scratch vector for the bulge-chase reflectors ──────────────────────────────────────────
@@ -54,9 +78,11 @@ end
         ss = muladd(v[i], v[i], ss)
     end
     floatmin(R) / eps(R) <= ss <= floatmax(R) && return sqrt(ss)
+    # A zero-valued entry adds nothing, and `hypot` of two zero-valued dual numbers has NaN partials, so
+    # such entries are skipped: entries that are all zero in value give `zero(R)` exactly.
     xnorm = zero(R)
     @inbounds for i in idx
-        xnorm = hypot(xnorm, v[i])
+        _valzero(v[i]) || (xnorm = hypot(xnorm, v[i]))
     end
     return xnorm
 end
@@ -69,8 +95,16 @@ end
     @inbounds begin
         α = v[1]
         xnorm = _hqr_xnorm(v, 2:nr)
-        if xnorm == zero(R)
-            return zero(R)                       # β = α, τ = 0, v unchanged
+        if _valzero(xnorm)
+            # The tail is zero in value. If it is exactly zero: β = α, τ = 0, v unchanged. A dual tail
+            # with nonzero partials still moves v to first order; the general formula below handles it
+            # with ‖tail‖ = 0 (β = −α, τ = 2) as long as α is nonzero in value.
+            tailzero = true
+            for i in 2:nr
+                tailzero &= _exactzero(v[i])
+            end
+            tailzero && return zero(R)
+            _valzero(α) && throw(ArgumentError("hseqr!: a reflector column is zero in value but not in its partials; the QR sweep has no derivative at this matrix"))
         end
         β = -copysign(hypot(α, xnorm), α)
         safmn = _hqr_safmin(R) / (eps(R) / 2)     # DLAMCH('S')/DLAMCH('E')
@@ -142,7 +176,9 @@ end
 # ── DLANV2 (Reference-LAPACK verbatim) — standardize a real 2×2 block [a b; c d] to Schur form ────────
 # Returns (a,b,c,d, rt1r,rt1i,rt2r,rt2i, cs,sn): the standardized block, its eigenvalue pair, and the
 # rotation. If eigenvalues are complex the block is left in the standard [a b; c d] with a=d and b,c of
-# opposite sign (b·c < 0). This is the top bug locus — transcribed line-for-line from dlanv2.f.
+# opposite sign (b·c < 0). Follows dlanv2.f branch for branch. The structural zero tests are
+# `_exactzero`, so a dual entry with value zero and a nonzero partial takes the general branch and its
+# partial reaches the eigenvalues.
 function _dlanv2(a::R, b::R, c::R, d::R) where {R <: Real}
     Z0 = zero(R); ONE = one(R); HALF = R(0.5); TWO = R(2); MULTPL = R(4)
     eps_p = eps(R)
@@ -150,12 +186,12 @@ function _dlanv2(a::R, b::R, c::R, d::R) where {R <: Real}
     safmn2 = TWO^trunc(Int, log(safmin / eps_p) / log(TWO) / 2)
     safmx2 = ONE / safmn2
     cs = ONE; sn = Z0
-    if c == Z0
+    if _exactzero(c)
         cs = ONE; sn = Z0
-    elseif b == Z0
+    elseif _exactzero(b)
         cs = Z0; sn = ONE
         temp = d; d = a; a = temp; b = -c; c = Z0
-    elseif (a - d) == Z0 && copysign(ONE, b) != copysign(ONE, c)
+    elseif _exactzero(a - d) && copysign(ONE, b) != copysign(ONE, c)
         cs = ONE; sn = Z0
     else
         temp = a - d
@@ -178,63 +214,69 @@ function _dlanv2(a::R, b::R, c::R, d::R) where {R <: Real}
             # Complex eigenvalues, or real (almost) equal eigenvalues.
             count = 0
             sigma = b + c
+            # `rot` is false when 20 rescalings did not bring `scale` into range (it is zero, or not
+            # finite); dlanv2 then leaves the block as it is.
+            rot = true
             while true
                 count += 1
                 scale = max(abs(temp), abs(sigma))
                 if scale >= safmx2
                     sigma *= safmn2; temp *= safmn2
                     count <= 20 && continue
-                end
-                if scale <= safmn2
+                    rot = false
+                elseif scale <= safmn2
                     sigma *= safmx2; temp *= safmx2
                     count <= 20 && continue
+                    rot = false
                 end
                 break
             end
-            p = HALF * temp
-            tau = hypot(sigma, temp)
-            cs = sqrt(HALF * (ONE + abs(sigma) / tau))
-            sn = -(p / (tau * cs)) * copysign(ONE, sigma)
-            aa = a * cs + b * sn
-            bb = -a * sn + b * cs
-            cc = c * cs + d * sn
-            dd = -c * sn + d * cs
-            a = aa * cs + cc * sn
-            b = (bb * cs) + (dd * sn)
-            c = -(aa * sn) + (cc * cs)
-            d = -bb * sn + dd * cs
-            temp = HALF * (a + d)
-            a = temp; d = temp
-            if c != Z0
-                if b != Z0
-                    if copysign(ONE, b) == copysign(ONE, c)
-                        # Real eigenvalues: reduce to upper triangular form.
-                        sab = sqrt(abs(b))
-                        sac = sqrt(abs(c))
-                        p = copysign(sab * sac, c)
-                        tau = ONE / sqrt(abs(b + c))
-                        a = temp + p
-                        d = temp - p
-                        b = b - c
+            if rot
+                p = HALF * temp
+                tau = hypot(sigma, temp)
+                cs = sqrt(HALF * (ONE + abs(sigma) / tau))
+                sn = -(p / (tau * cs)) * copysign(ONE, sigma)
+                aa = a * cs + b * sn
+                bb = -a * sn + b * cs
+                cc = c * cs + d * sn
+                dd = -c * sn + d * cs
+                a = aa * cs + cc * sn
+                b = (bb * cs) + (dd * sn)
+                c = -(aa * sn) + (cc * cs)
+                d = -bb * sn + dd * cs
+                temp = HALF * (a + d)
+                a = temp; d = temp
+                if !_exactzero(c)
+                    if !_exactzero(b)
+                        if copysign(ONE, b) == copysign(ONE, c)
+                            # Real eigenvalues: reduce to upper triangular form.
+                            sab = sqrt(abs(b))
+                            sac = sqrt(abs(c))
+                            p = copysign(sab * sac, c)
+                            tau = ONE / sqrt(abs(b + c))
+                            a = temp + p
+                            d = temp - p
+                            b = b - c
+                            c = Z0
+                            cs1 = sab * tau
+                            sn1 = sac * tau
+                            temp2 = cs * cs1 - sn * sn1
+                            sn = cs * sn1 + sn * cs1
+                            cs = temp2
+                        end
+                    else
+                        b = -c
                         c = Z0
-                        cs1 = sab * tau
-                        sn1 = sac * tau
-                        temp2 = cs * cs1 - sn * sn1
-                        sn = cs * sn1 + sn * cs1
-                        cs = temp2
+                        temp2 = cs
+                        cs = -sn
+                        sn = temp2
                     end
-                else
-                    b = -c
-                    c = Z0
-                    temp2 = cs
-                    cs = -sn
-                    sn = temp2
                 end
             end
         end
     end
     rt1r = a; rt2r = d
-    if c == Z0
+    if _exactzero(c)
         rt1i = Z0; rt2i = Z0
     else
         rt1i = sqrt(abs(b)) * sqrt(abs(c))
@@ -301,26 +343,27 @@ function _dlahqr!(
         its = 0
         while its <= itmax
             # ---- look for a single small subdiagonal element ----
+            # `defl` is dlahqr's value test; `_pnegl` adds the test on the partials of a dual entry.
             k = i
             while k >= l + 1
-                if abs(H[k, k - 1]) <= smlnum
-                    break
-                end
-                tst = abs(H[k - 1, k - 1]) + abs(H[k, k])
-                if tst == Z0
-                    k - 2 >= ilo && (tst += abs(H[k - 1, k - 2]))
-                    k + 1 <= ihi && (tst += abs(H[k + 1, k]))
-                end
-                if abs(H[k, k - 1]) <= ulp * tst
-                    ab = max(abs(H[k, k - 1]), abs(H[k - 1, k]))
-                    ba = min(abs(H[k, k - 1]), abs(H[k - 1, k]))
-                    aa = max(abs(H[k, k]), abs(H[k - 1, k - 1] - H[k, k]))
-                    bb = min(abs(H[k, k]), abs(H[k - 1, k - 1] - H[k, k]))
-                    s = aa + ab
-                    if ba * (ab / s) <= max(smlnum, ulp * (bb * (aa / s)))
-                        break
+                sub = abs(H[k, k - 1])
+                defl = sub <= smlnum && _pnegl(sub, smlnum)
+                if !defl
+                    tst = abs(H[k - 1, k - 1]) + abs(H[k, k])
+                    if _valzero(tst)
+                        k - 2 >= ilo && (tst += abs(H[k - 1, k - 2]))
+                        k + 1 <= ihi && (tst += abs(H[k + 1, k]))
+                    end
+                    if sub <= ulp * tst && _pnegl(sub, ulp * tst)
+                        ab = max(sub, abs(H[k - 1, k]))
+                        ba = min(sub, abs(H[k - 1, k]))
+                        aa = max(abs(H[k, k]), abs(H[k - 1, k - 1] - H[k, k]))
+                        bb = min(abs(H[k, k]), abs(H[k - 1, k - 1] - H[k, k]))
+                        s = aa + ab
+                        defl = ba * (ab / s) <= max(smlnum, ulp * (bb * (aa / s)))
                     end
                 end
+                defl && break
                 k -= 1
             end
             l = k
@@ -349,7 +392,7 @@ function _dlahqr!(
             end
             s = abs(h11) + abs(h12) + abs(h21) + abs(h22)
             local rt1r, rt1i, rt2r, rt2i
-            if s == Z0
+            if _valzero(s)
                 rt1r = Z0; rt1i = Z0; rt2r = Z0; rt2i = Z0
             else
                 h11 /= s; h21 /= s; h12 /= s; h22 /= s
@@ -384,8 +427,9 @@ function _dlahqr!(
                 if mm == l
                     mfound = mm; break
                 end
-                if abs(H[mm, mm - 1]) * (abs(v[2]) + abs(v[3])) <=
-                        ulp * abs(v[1]) * (abs(H[mm - 1, mm - 1]) + abs(H[mm, mm]) + abs(H[mm + 1, mm + 1]))
+                lhs = abs(H[mm, mm - 1]) * (abs(v[2]) + abs(v[3]))
+                rhs = ulp * abs(v[1]) * (abs(H[mm - 1, mm - 1]) + abs(H[mm, mm]) + abs(H[mm + 1, mm + 1]))
+                if lhs <= rhs && _pnegl(lhs, rhs)
                     mfound = mm; break
                 end
                 mfound = mm
@@ -727,15 +771,20 @@ end
 """
     hseqr!(job, compz, H, ilo, ihi, w, Z) -> info
 
-Schur decomposition of an upper-Hessenberg matrix by the unblocked Francis double-shift QR
-(LAPACK `dlahqr`/`zlahqr`). `H` (n×n, upper Hessenberg on `ilo:ihi`) is overwritten with the
-(quasi-)upper-triangular Schur form `T`; `w` (length n, complex) receives the eigenvalues; `Z`
-accumulates the Schur vectors so that (for `job='S'`, `compz∈{'I','V'}`) `H₀ = Z·T·Zᴴ`.
+Schur decomposition of an upper-Hessenberg matrix by the Francis QR iteration (LAPACK `dhseqr`/`zhseqr`).
+A real `H` on unit-stride storage whose active block has more than `_LAQR_NMIN` rows takes the multishift
+iteration with aggressive early deflation (`dlaqr0`); every other case takes the double-shift `dlahqr`
+(real) or single-shift `zlahqr` (complex). `H` (n×n, upper Hessenberg on `ilo:ihi`, upper triangular
+outside) is overwritten; `w` (length ≥ n, complex) receives the eigenvalues; `Z` (n×n unless
+`compz='N'`) accumulates the Schur vectors so that (for `job='S'`, `compz∈{'I','V'}`) `H₀ = Z·T·Zᴴ`.
 
-- `job`  : `'E'` eigenvalues only, `'S'` full Schur form.
+- `job`  : `'E'` eigenvalues only, `'S'` full Schur form `T`. With `'S'` (and after a failure) every entry
+  below the first subdiagonal is zero on return.
 - `compz`: `'N'` no vectors, `'I'` `Z := I` then accumulate, `'V'` accumulate into the given `Z`.
 
-Returns `info` (0 = success; `i>0` = failed to converge; `w[i+1:ihi]` are the converged eigenvalues).
+Returns `info`, which the caller must check: 0 = success; `i>0` = the iteration limit was reached,
+`w[i+1:ihi]` are the converged eigenvalues and `w[ilo:i]` are set to zero. `geev!` and `gees!` throw
+`LAPACKException(info)` in that case. Throws `ArgumentError` unless `1 ≤ ilo ≤ ihi ≤ n`.
 Generic over `T<:Real` (real Schur form, 2×2 blocks for complex-conjugate pairs) and `T<:Complex`
 (triangular T). For real `T`, `w::AbstractVector{<:Complex}`.
 """
@@ -746,20 +795,22 @@ function hseqr!(
     Base.require_one_based_indexing(H, w, Z)
     n = size(H, 1)
     size(H, 2) == n || throw(DimensionMismatch("hseqr!: H must be square"))
+    job = _upper_ascii(Char(job)); compz = _upper_ascii(Char(compz))
     (job === 'E' || job === 'S') || throw(ArgumentError("hseqr!: job must be 'E' or 'S'"))
     (compz === 'N' || compz === 'I' || compz === 'V') ||
         throw(ArgumentError("hseqr!: compz must be 'N', 'I' or 'V'"))
     wantt = job === 'S'
     wantz = compz !== 'N'
+    _hseqr_check(n, ilo, ihi, w, Z, wantz)
+    iszero(n) && return 0
     if compz === 'I'
         fill!(Z, zero(T))
         @inbounds for i in 1:n
             Z[i, i] = one(T)
         end
     end
-    # Arena borrows (arena.jl), replacing the `hqrwr`/`hqrwi` fields: the real/imaginary halves of the
-    # eigenvalue staging, live SIMULTANEOUSLY across the whole `_dlahqr!` call, so two borrows. Exact `ld`
-    # — neither field carried an anti-aliasing one. No fill! on entry (see the info>0 branch below); hseqr!
+    # Arena borrows (arena.jl): the real/imaginary halves of the eigenvalue staging, live SIMULTANEOUSLY
+    # across the whole QR call, so two borrows. No fill! on entry (see the info>0 branch below); hseqr!
     # is on the geev hot path, so the borrow is taken at entry and the scope spans the rest of the body.
     # ESCAPE AUDIT: `wr`/`wi` reach exactly one callee, `_dlahqr!`, which writes them through its arguments
     # (`wr[i] = …` at the deflation and 2×2-block sites) and returns an `Int`; it stores neither in a field,
@@ -777,19 +828,18 @@ function hseqr!(
         end
         # `_dlaqr0!` (laqr.jl) is the multishift + aggressive-early-deflation driver; it falls back to
         # `_dlahqr!` itself for an active block of `_LAQR_NMIN` or smaller, so this is the single entry
-        # point for both. It was 91% of the `geev` cell at n=1024 before the switch.
+        # point for both.
         info = _strided1(H) ? _dlaqr0!(wantt, wantz, H, ilo, ihi, wr, wi, 1, n, Z) :
             _dlahqr!(wantt, wantz, H, ilo, ihi, wr, wi, 1, n, Z)
-        # NON-CONVERGENCE: `_dlahqr!` leaves ilo:info unwritten, yet the loop below forms w[i] for ALL i.
-        # With a fresh `undef` vector that was documented garbage (reference LAPACK calls w[1:info]
-        # invalid); with a BORROW it is whatever the previous occupant of those arena bytes wrote —
-        # plausible-looking and worse. Zero that range instead, so a failed call cannot masquerade as a
-        # converged one.
+        # NON-CONVERGENCE: the QR kernels leave ilo:info unwritten, yet the loop below forms w[i] for ALL
+        # i, and the borrowed staging holds whatever the previous occupant of those arena bytes wrote.
+        # That range is zeroed so the caller never reads stale values; `info` is what reports the failure.
         if info > 0
             @inbounds for i in ilo:min(info, n)
                 wr[i] = zero(T); wi[i] = zero(T)
             end
         end
+        (wantt || info != 0) && _hqr_clear_lower!(H, n)
         @inbounds for i in 1:n
             w[i] = Complex(wr[i], wi[i])
         end
@@ -804,11 +854,14 @@ function hseqr!(
     Base.require_one_based_indexing(H, w, Z)
     n = size(H, 1)
     size(H, 2) == n || throw(DimensionMismatch("hseqr!: H must be square"))
+    job = _upper_ascii(Char(job)); compz = _upper_ascii(Char(compz))
     (job === 'E' || job === 'S') || throw(ArgumentError("hseqr!: job must be 'E' or 'S'"))
     (compz === 'N' || compz === 'I' || compz === 'V') ||
         throw(ArgumentError("hseqr!: compz must be 'N', 'I' or 'V'"))
     wantt = job === 'S'
     wantz = compz !== 'N'
+    _hseqr_check(n, ilo, ihi, w, Z, wantz)
+    iszero(n) && return 0
     if compz === 'I'
         fill!(Z, zero(T))
         @inbounds for i in 1:n
@@ -822,5 +875,22 @@ function hseqr!(
     @inbounds for i in (ihi + 1):n
         w[i] = H[i, i]
     end
-    return _zlahqr!(wantt, wantz, H, ilo, ihi, w, 1, n, Z)
+    info = _zlahqr!(wantt, wantz, H, ilo, ihi, w, 1, n, Z)
+    # As in the real method: an unconverged eigenvalue slot never keeps the caller's old contents.
+    if info > 0
+        for i in ilo:min(info, n)
+            w[i] = zero(T)
+        end
+    end
+    (wantt || !iszero(info)) && _hqr_clear_lower!(H, n)
+    return info
+end
+
+# Argument checks shared by both `hseqr!` methods; every index the kernels use follows from these.
+function _hseqr_check(n::Int, ilo::Integer, ihi::Integer, w::AbstractVector, Z::AbstractMatrix, wantz::Bool)
+    _chk_ilohi("hseqr!", n, ilo, ihi)
+    length(w) >= n || throw(DimensionMismatch(lazy"hseqr!: length(w) = $(length(w)) < n = $n"))
+    (!wantz || (size(Z, 1) == n && size(Z, 2) == n)) ||
+        throw(DimensionMismatch(lazy"hseqr!: Z must be $n×$n, got $(size(Z, 1))×$(size(Z, 2))"))
+    return nothing
 end

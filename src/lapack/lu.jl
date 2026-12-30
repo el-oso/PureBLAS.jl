@@ -129,8 +129,8 @@ function _getf2!(A, mp::Int, pb::Int, roff::Int, ipiv, ioff::Int)
             a = abs(A[il, jl]); a > pmax && (pmax = a; piv = il)
         end
         ipiv[ioff + jl] = roff + piv
-        if !iszero(A[piv, jl])
-            if piv != jl                                  # swap rows jl ↔ piv across the panel
+        if !_valzero(A[piv, jl])                          # judged on the value: see `_valzero` (core.jl)
+            if piv != jl                                # swap rows jl ↔ piv across the panel
                 for jc in 1:pb
                     A[jl, jc], A[piv, jc] = A[piv, jc], A[jl, jc]
                 end
@@ -382,6 +382,18 @@ function _laswp!(A, ipiv, k1::Int, k2::Int, j1::Int, j2::Int)
     end
 end
 
+# Throw unless every pivot in ipiv[1:n] names a row in 1:m. The caller has checked `length(ipiv) >= n`.
+# The scan has no early exit, so valid pivots cost one pass of compares and no per-swap bounds check.
+function _check_ipiv(routine::Symbol, ipiv::AbstractVector{<:Integer}, n::Int, m::Int)
+    bad = false
+    for i in 1:n
+        p = ipiv[i]
+        bad |= (p < 1) | (p > m)
+    end
+    bad && throw(ArgumentError(lazy"$routine: ipiv holds a row index outside 1:$m"))
+    return nothing
+end
+
 # Reusable padded scratch (like Cholesky): a po2 / stride%512==0 leading dim aliases cache sets, slowing
 # the panel + laswp at large n; factor in an ld=m+8 buffer and copy back.
 #
@@ -428,7 +440,9 @@ function getrf!(A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}; nb::Int =
         R = m + 8
         pad = _opt(_LU_PAD)
         b = pad[]
-        (size(b, 1) < R || size(b, 2) < n) && (b = _lu_pad_grow!(pad, R, n))
+        # Grow each dimension to the largest seen, so alternating tall and wide shapes settle on one
+        # buffer instead of replacing it on every call.
+        (size(b, 1) < R || size(b, 2) < n) && (b = _lu_pad_grow!(pad, max(R, size(b, 1)), max(n, size(b, 2))))
         # The buffer is REUSED whenever it is already big enough, so after a larger call it is WIDER
         # than m+8 — and `Mw` below strides by `size(b, 1)`, not by `R`. Copying at stride `R` then
         # writes the columns to different addresses than `_getrf_core!` reads them from: a SILENT wrong
@@ -901,7 +915,7 @@ function getrf!(A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}; nb::Int =
     if _clu_needs_pad(A, m, T)                            # factor in a non-conflicting scratch
         R = m + 8                                          # +8 breaks the set-aliasing (measured: offset ≥8 saturates)
         pref = _clu_pad(T); b = pref[]
-        (size(b, 1) < R || size(b, 2) < n) && (b = _clu_pad_grow!(pref, R, n))
+        (size(b, 1) < R || size(b, 2) < n) && (b = _clu_pad_grow!(pref, max(R, size(b, 1)), max(n, size(b, 2))))
         R = size(b, 1)                                     # true width of the REUSED buffer — see the real twin
         Mw = view(b, 1:m, 1:n)
         ld = stride(A, 2); sz = sizeof(T)

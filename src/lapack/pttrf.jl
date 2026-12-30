@@ -1,6 +1,6 @@
 # LAPACK SPD tridiagonal LDLᵀ / LDLᴴ factorization and solve — faithful port of Reference-LAPACK
 # dpttrf/dpttrs (real) and zpttrf/zpttrs (Hermitian), plus the ptsv driver. Generic over s/d/c/z
-# (and any T<:Number). STANDALONE: depends only on Base — not yet wired into the module includes.
+# (and any T<:Number).
 #
 # The tridiagonal matrix is symmetric-positive-definite (real) or Hermitian-positive-definite
 # (complex), stored by two vectors: D (n real diagonal entries) and E (n-1 subdiagonal entries,
@@ -50,7 +50,7 @@ function pttrf!(D::AbstractVector{Tr}, E::AbstractVector{T}) where {Tr <: Real, 
     i = 1
     @inbounds while i <= n - 1
         hi = min(i + blk - 1, n - 1)
-        (D[i] > 0) || return D, E, i
+        _pospiv(D[i]) || return D, E, i
         bad = false
         for j in i:hi
             ej = E[j]
@@ -58,16 +58,16 @@ function pttrf!(D::AbstractVector{Tr}, E::AbstractVector{T}) where {Tr <: Real, 
             E[j] = t
             dn = D[j + 1] - _pt_absq(ej, t)              # stays real
             D[j + 1] = dn
-            bad |= !(dn > 0)                             # `!(x > 0)` also catches NaN
+            bad |= !_pospiv(dn)                          # a NaN pivot is not positive either
         end
         if bad
             for j in i:hi
-                (D[j] > 0) || return D, E, j
+                _pospiv(D[j]) || return D, E, j
             end
         end
         i = hi + 1
     end
-    return D, E, (n >= 1 && !(D[n] > 0)) ? n : 0
+    return D, E, (n >= 1 && !_pospiv(D[n])) ? n : 0
 end
 
 # PERF NOTE — do not re-chase. This measures 0.99–1.00 vs AOCL dpttrs on Zen4 AND Zen3 (flat in n), which
@@ -81,11 +81,13 @@ end
 # Shared LDLᴴ solve. upper=false ⇒ E is the SUBdiagonal (uplo='L'): forward with L (no conj),
 # backward with Lᴴ (conj). upper=true ⇒ E is the SUPERdiagonal (uplo='U'): conj placement flips.
 # For real T, conj is the identity so both branches coincide (matches dpttrs).
+# A vector right-hand side is indexed as `Bm[i, 1]`; it is not reshaped.
 function _pttrs_core!(
         D::AbstractVector{<:Real}, E::AbstractVector{T},
-        Bm::AbstractMatrix{T}, upper::Bool
+        Bm::AbstractVecOrMat{T}, upper::Bool
     ) where {T <: Number}
     n = length(D)
+    iszero(n) && return Bm                               # dpttrs quick return; `D[n]` below needs n ≥ 1
     nrhs = size(Bm, 2)
     @inbounds for c in 1:nrhs
         for i in 2:n                                     # forward: solve (unit-bidiagonal) L·z = b
@@ -109,10 +111,12 @@ function pttrs!(
         B::AbstractVecOrMat{T}; uplo::AbstractChar = 'L'
     ) where {T <: Number}
     Base.require_one_based_indexing(D, E, B)
-    length(D) == size(B isa AbstractVector ? reshape(B, :, 1) : B, 1) ||
-        throw(DimensionMismatch("pttrs!: size(B,1) ≠ length(D)"))
-    Bm = B isa AbstractVector ? reshape(B, :, 1) : B
-    _pttrs_core!(D, E, Bm, uplo == 'U' || uplo == 'u')
+    n = length(D)
+    size(B, 1) == n ||
+        throw(DimensionMismatch(lazy"pttrs!: size(B,1) = $(size(B, 1)) must equal length(D) = $n"))
+    length(E) >= n - 1 ||
+        throw(DimensionMismatch(lazy"pttrs!: length(E) = $(length(E)) must be at least n-1 = $(n - 1)"))
+    _pttrs_core!(D, E, B, uplo == 'U' || uplo == 'u')
     return B
 end
 

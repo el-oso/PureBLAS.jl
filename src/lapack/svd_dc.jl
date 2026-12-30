@@ -2,7 +2,7 @@
 # `faer/src/linalg/svd/bidiag_svd.rs` (Gu-Eisenstat D&C) onto plain Julia + PureBLAS gemm! for the
 # vector-combine matmuls. Operates on a LOWER bidiagonal L (diag + subdiag) with an augmented
 # (n+1)×(n+1) U; returns L = U[1:n,1:n]·diag(s)·Vᵀ. Drives the singular-VECTORS path of gesvd!
-# (the values-only path keeps the cheaper bdsqr!). faer's 0-based index arithmetic is kept verbatim;
+# (the values-only path uses dqds, svd_dqds.jl). faer's 0-based index arithmetic is kept verbatim;
 # arrays are accessed with a +1 shift. ponytail: Full-U mode only (we always want both U and V).
 
 # Preallocated D&C workspace — allocated ONCE in bdsdc! and threaded through every recursion node.
@@ -104,6 +104,8 @@ end
 # --- Base case: lower-bidiagonal QR-iteration SVD (faer qr_algorithm) ----------------------------
 # diag,subdiag length n (subdiag[n-1] ignored). U,V are matrices (cols rotated) or nothing.
 # On return diag holds the singular values (descending, ≥0); L = U[:,1:n]·diag·Vᵀ.
+# Returns whether the iteration converged within its 32·n² sweeps. The block is scaled to unit
+# largest entry with the stepped `_dlascl!`: the reciprocal of a subnormal largest entry overflows.
 function _dc_qr!(diag::AbstractVector{Float64}, subdiag::AbstractVector{Float64}, U, V)
     n = length(diag)
     n == 0 && return true
@@ -115,10 +117,7 @@ function _dc_qr!(diag::AbstractVector{Float64}, subdiag::AbstractVector{Float64}
         mx = max(mx, abs(diag[i]), abs(subdiag[i]))
     end
     mx == 0.0 && return true
-    maxinv = 1.0 / mx
-    @inbounds for i in 1:n
-        diag[i] *= maxinv; subdiag[i] *= maxinv
-    end
+    _dlascl!(diag, mx, 1.0, 1, n); _dlascl!(subdiag, mx, 1.0, 1, n)
     eps2 = epsd * epsd
     converged = false
     @inbounds for iter in 0:(maxiters - 1)
@@ -221,10 +220,8 @@ function _dc_qr!(diag::AbstractVector{Float64}, subdiag::AbstractVector{Float64}
             !isnothing(V) && _swap_cols!(V, k + 1, idx + 1)
         end
     end
-    @inbounds for i in 1:n
-        diag[i] *= mx; subdiag[i] *= mx
-    end
-    return converged || true
+    _dlascl!(diag, 1.0, mx, 1, n); _dlascl!(subdiag, 1.0, mx, 1, n)
+    return converged
 end
 
 # --- secular equation (faer secular_eq / batch_secular_eq) --------------------------------------
@@ -784,11 +781,11 @@ function _dc!(
             end
             _jac_right!(ualloc, i, j, c, -s)                        # rot.adjoint().apply_on_the_right((i,j))
         end
-        _dc_qr!(diag, subdiag, ualloc, V)
+        ok = _dc_qr!(diag, subdiag, ualloc, V)
         @inbounds for jj in 1:(n + 1), ii in 1:(n + 1)
             U[ii, jj] = ualloc[ii, jj]
         end
-        return
+        return ok
     end
     mx = 0.0
     @inbounds for i in 1:n
@@ -803,12 +800,9 @@ function _dc!(
                 V[i, i] = 1.0
             end
         end
-        return
+        return true
     end
-    maxinv = 1.0 / mx
-    @inbounds for i in 1:n
-        diag[i] *= maxinv; subdiag[i] *= maxinv
-    end
+    _dlascl!(diag, mx, 1.0, 1, n); _dlascl!(subdiag, mx, 1.0, 1, n)   # stepped: 1/mx overflows for a subnormal mx
     k = div(n, 2); rem = n - k - 1
     alpha = diag[k + 1]; beta = subdiag[k + 1]
     d1 = view(diag, 1:k); subd1 = view(subdiag, 1:k)
@@ -816,8 +810,8 @@ function _dc!(
     U1 = view(U, 1:(k + 1), 2:(k + 2)); U2 = view(U, (k + 2):(n + 1), (k + 2):(n + 1))
     V1 = isnothing(V) ? nothing : view(V, 1:k, 2:(k + 1))
     V2 = isnothing(V) ? nothing : view(V, (k + 2):n, (k + 2):n)
-    _dc!(d1, subd1, U1, V1, threshold, ws)
-    _dc!(d2, subd2, U2, V2, threshold, ws)
+    ok1 = _dc!(d1, subd1, U1, V1, threshold, ws)
+    ok2 = _dc!(d2, subd2, U2, V2, threshold, ws)
     !isnothing(V) && (V[k + 1, 1] = 1.0)
     @inbounds for i in (k - 1):-1:0
         diag[i + 2] = diag[i + 1]
@@ -869,17 +863,18 @@ function _dc!(
     end
     !isnothing(V) && _combine_v!(V, vm, view(bufD, 1:n, 1:n), k, rem, n)
     _combine_u!(U, um, view(bufB, 1:(n + 1), 1:(n + 1)), k, rem, n)
-    @inbounds for i in 1:n
-        diag[i] *= mx
-    end
-    return
+    _dlascl!(diag, 1.0, mx, 1, n)
+    return ok1 & ok2
 end
 
 # Bidiagonal SVD via D&C, writing into caller buffers (0-alloc: all scratch is the cached SVD workspace).
 # Input: upper-bidiagonal B (d=diagonal, e=superdiagonal). The LOWER bidiagonal L=Bᵀ = Ul·diag(s)·Vlᵀ with
-# Ul=U[1:n,1:n], Vl=V, so B's left vectors = Vl, right vectors = Ul. Writes svals into d (in place),
-# Lvec ← Vl (left), Rvec ← Ul (right). dc_diag/dc_subdiag/dc_U staging + _dc!'s own _get_dcwork recursion
-# scratch make this allocation-free.
+# Ul=U[1:n,1:n], Vl=V, so B's left vectors = Vl, right vectors = Ul. Writes svals into d (in place,
+# descending), Lvec ← Vl (left), Rvec ← Ul (right), both exactly n×n. dc_diag/dc_subdiag/dc_U staging +
+# _dc!'s own _get_dcwork recursion scratch make this allocation-free.
+#
+# `bdsdc!` throws `LAPACKException(1)` when a base-case QR iteration does not converge; `_bdsdc_info!`
+# returns that 1 as LAPACK's `info` instead. Size errors throw `DimensionMismatch` from both.
 function bdsdc!(
         d::AbstractVector{Float64}, e::AbstractVector{Float64},
         Lvec::AbstractMatrix{Float64}, Rvec::AbstractMatrix{Float64}
@@ -888,7 +883,7 @@ function bdsdc!(
     ws = _svdws()
     _svd_grow_dc!(ws, length(d))
     bdsdc!(d, e, Lvec, Rvec, ws)
-    return d                                     # singular values, written in place (ascending → see _dc!)
+    return d
 end
 
 function bdsdc!(
@@ -896,7 +891,30 @@ function bdsdc!(
         Lvec::AbstractMatrix{Float64}, Rvec::AbstractMatrix{Float64}, ws::SVDWorkspace{Float64}
     )
     Base.require_one_based_indexing(d, e, Lvec, Rvec)
+    info = _bdsdc_info!(d, e, Lvec, Rvec, ws)
+    iszero(info) || throw(LAPACKException(info))
+    return
+end
+
+@noinline _throw_bdsdc_dim(name::Symbol, n::Int, r::Int, c::Int) =
+    throw(DimensionMismatch(lazy"bdsdc!: $name must be $n×$n, got $r×$c"))
+@noinline _throw_bdsdc_len(n::Int, got::Int) =
+    throw(DimensionMismatch(lazy"bdsdc!: e must have length at least $(n - 1), got $got"))
+@noinline _throw_bdsdc_ws(n::Int) =
+    throw(ArgumentError(lazy"bdsdc!: the workspace staging does not hold n = $n; grow it with _svd_grow_dc!"))
+
+function _bdsdc_info!(
+        d::AbstractVector{Float64}, e::AbstractVector{Float64},
+        Lvec::AbstractMatrix{Float64}, Rvec::AbstractMatrix{Float64}, ws::SVDWorkspace{Float64}
+    )
+    Base.require_one_based_indexing(d, e, Lvec, Rvec)
     n = length(d)
+    length(e) >= n - 1 || _throw_bdsdc_len(n, length(e))
+    size(Lvec) == (n, n) || _throw_bdsdc_dim(:Lvec, n, size(Lvec, 1), size(Lvec, 2))
+    size(Rvec) == (n, n) || _throw_bdsdc_dim(:Rvec, n, size(Rvec, 1), size(Rvec, 2))
+    (length(ws.dc_diag) >= n && length(ws.dc_subdiag) >= n && size(ws.dc_U, 1) > n && size(ws.dc_U, 2) > n) ||
+        _throw_bdsdc_ws(n)
+    iszero(n) && return 0
     diag = view(ws.dc_diag, 1:n); subdiag = view(ws.dc_subdiag, 1:n)
     @inbounds for i in 1:n
         diag[i] = d[i]; subdiag[i] = 0.0
@@ -906,12 +924,12 @@ function bdsdc!(
     end
     U = view(ws.dc_U, 1:(n + 1), 1:(n + 1)); fill!(U, 0.0)
     fill!(Lvec, 0.0)
-    _dc!(diag, subdiag, U, Lvec, _DC_THRESHOLD, _get_dcwork(n))
+    ok = _dc!(diag, subdiag, U, Lvec, _DC_THRESHOLD, _get_dcwork(n))
     @inbounds for i in 1:n
         d[i] = diag[i]
     end
     @inbounds for j in 1:n, i in 1:n
         Rvec[i, j] = U[i, j]
     end
-    return
+    return ok ? 0 : 1
 end

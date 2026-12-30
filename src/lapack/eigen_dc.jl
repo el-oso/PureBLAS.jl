@@ -5,8 +5,8 @@
 # recurses to the module's own T-generic _steqr! (src/eigen.jl). Powers M-E2/M-E3 eigenvector paths
 # (_syev!/_heev! jobz='V'); the crossover is algorithm-intrinsic (LAPACK SMLSIZ), not a perf tuning knob.
 #
-# Formulas (deflation tolerance, zhat Löwner product, merge z/rho setup) verified against current
-# Reference-LAPACK dlaed1.f/dlaed2.f/dlaed3.f/dlaed4.f/dlamch.f.
+# The zhat Löwner product and the merge z/rho setup follow Reference-LAPACK dlaed1.f/dlaed2.f/dlaed3.f/
+# dlaed4.f. The deflation tolerance is 8× dlaed2's (see the merge).
 
 # --- generic column rotation (BLAS DROT convention: x←c·x+s·y, y←−s·x+c·y). Kept LOCAL to
 # this D&C (deflation rotations), distinct from svd.jl's _rot_cols! (different sign convention).
@@ -282,12 +282,10 @@ function _dc_eigen!(
         nb::Int, ws::_EDCWork{T}
     ) where {T <: Real}
     n = length(d)
-    if n == 0
-        return
-    end
+    iszero(n) && return 0
     if n == 1
         Z[1, 1] = one(T)
-        return
+        return 0
     end
     if n <= nb
         # in-house T-generic steqr base (compz='I' fills Z=I then accumulates eigenvectors; d ← ascending
@@ -300,8 +298,7 @@ function _dc_eigen!(
         @inbounds for i in 1:(n - 1)
             ec[i] = e[i]
         end
-        _steqr!('I', view(d, 1:n), view(ec, 1:max(n - 1, 0)), view(Z, 1:n, 1:n))
-        return
+        return _steqr!('I', view(d, 1:n), view(ec, 1:max(n - 1, 0)), view(Z, 1:n, 1:n))
     end
 
     k = n ÷ 2
@@ -316,8 +313,9 @@ function _dc_eigen!(
     absr = abs(rho_raw)
     d[k] -= absr
     d[k + 1] -= absr
-    _dc_eigen!(d1, e1, Z1, nb, ws)
-    _dc_eigen!(d2, e2, Z2, nb, ws)
+    info = _dc_eigen!(d1, e1, Z1, nb, ws)
+    info += _dc_eigen!(d2, e2, Z2, nb, ws)
+    info > 0 && return info                     # a base case did not converge: nothing valid to merge
     n2 = n - k
     # EVERYTHING below is merge scratch, and is only reached once BOTH children have returned — that is
     # what makes one shared workspace safe across recursion levels. Do not hoist any of it above.
@@ -373,7 +371,8 @@ function _dc_eigen!(
         coltyp[i] = ord[i] <= k ? 1 : 3
     end
 
-    # deflation tolerance: LAPACK dlaed2 TOL = 64·DLAMCH('E')·max(...), DLAMCH('E')=eps(T)/2 → 32·eps·max.
+    # Deflation tolerance 32·eps·max = 64·DLAMCH('E')·max, with DLAMCH('E') = eps(T)/2. That is dlasd2's
+    # constant; dlaed2's is 8·DLAMCH('E')·max, so this merge deflates 8× more readily than dlaed2.
     dmax = maximum(abs, dsort); zmax = maximum(abs, zsort)
     tol = T(32) * eps(T) * max(dmax, zmax)
 
@@ -542,11 +541,13 @@ function _dc_eigen!(
             end
         end
     end
-    return
+    return 0
 end
 
 # Public entry point. d (diag, length n) → eigenvalues ascending; e (subdiag, length n-1) destroyed;
 # Z (n×n) → eigenvectors (columns). Generic over T<:Real (Float64 and Float32).
+# Returns `info`: 0 on success; > 0 when a `_steqr!` base case did not converge (the sum of its counts
+# over the blocks), in which case `d` and `Z` are not eigenpairs.
 #
 # Mirrors LAPACK dstedc: split at negligible off-diagonals into INDEPENDENT submatrices, and DLASCL each
 # unreduced block to UNIT max-norm before the divide-and-conquer, unscaling its eigenvalues after. Without
@@ -561,10 +562,11 @@ function _stedc!(
     n = length(d)
     size(Z) == (n, n) || throw(DimensionMismatch("_stedc!: Z must be n×n"))
     (n == 0 || length(e) >= n - 1) || throw(DimensionMismatch("_stedc!: e too short"))
-    n == 0 && return d, Z
+    iszero(n) && return 0
     ws = _edcws(T); _edc_grow!(ws, n)        # one owned workspace for the whole recursion
     fill!(Z, zero(T))
     epsT = eps(T)
+    info = 0
     lo = 1
     @inbounds while lo <= n
         # find the end of this unreduced submatrix (split at |e[m]| ≤ eps·√(|d[m]·d[m+1]|), dsteqr's test)
@@ -595,7 +597,7 @@ function _stedc!(
                     e[i] /= orgnrm
                 end
             end
-            _dc_eigen!(db, eb, Zb, nb, ws)                       # solve the unit-scaled block (fills Zb)
+            info += _dc_eigen!(db, eb, Zb, nb, ws)               # solve the unit-scaled block (fills Zb)
             if orgnrm != zero(T)
                 for i in lo:hi
                     d[i] *= orgnrm
@@ -632,5 +634,5 @@ function _stedc!(
             Z[r, p] = Ztmp[r, p]
         end
     end
-    return d, Z
+    return info
 end

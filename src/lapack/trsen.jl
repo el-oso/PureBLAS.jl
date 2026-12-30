@@ -7,7 +7,9 @@
 # dlaexc reflector-based swap (dlanv2 restandardization — the conj-pair 2×2 swap is the top bug locus);
 # the complex path is a Givens sweep. SEP uses the Hager 1-norm estimator (dlacn2) over the Sylvester
 # operator, which is why this file DEPENDS ON trsyl.jl (`_dtrsyl!`/`_ztrsyl!`, `_syl_dlasy2`,
-# `_syl_safmin`) — `include("trsyl.jl")` first.  STANDALONE: not wired into the module includes / C-ABI.
+# `_syl_safmin`), which PureBLAS.jl includes first. The C-ABI `?trexc_`/`?trsen_` shims call
+# `_trexc_dispatch!` and the 5-argument `_trsen_dispatch!`, which return LAPACK's `info`; the public
+# `trexc!`/`trsen!` throw `LAPACKException(info)` instead.
 
 using LinearAlgebra: givensAlgorithm
 
@@ -394,6 +396,10 @@ Move the diagonal block of the (quasi-)upper-triangular Schur form `T` at positi
 `ilst` by orthogonal (real) / unitary (complex) similarity swaps, accumulating them into `Q` when
 `compq='V'` (`compq='N'` leaves `Q` untouched). LAPACK `dtrexc`/`ztrexc`. For real `T`, 1×1 and 2×2
 (conjugate-pair) blocks are swapped by `dlaexc`; `ifst`/`ilst` snap to block boundaries as in LAPACK.
+
+`Q` must be n×n for `compq='V'` (`DimensionMismatch` otherwise). Throws `LAPACKException(1)` when two
+adjacent blocks are too close to swap (`dtrexc` `INFO = 1`); `T` is then a Schur form with the block
+moved only part of the way, and `Q` is consistent with it.
 """
 function trexc!(compq::AbstractChar, T::AbstractMatrix, Q::AbstractMatrix, ifst::Integer, ilst::Integer)
     Base.require_one_based_indexing(T, Q)
@@ -401,8 +407,12 @@ function trexc!(compq::AbstractChar, T::AbstractMatrix, Q::AbstractMatrix, ifst:
     n = size(T, 1)
     size(T, 2) == n || throw(DimensionMismatch("trexc!: T must be square"))
     wantq = compq === 'V'
+    (!wantq || (size(Q, 1) == n && size(Q, 2) == n)) ||
+        throw(DimensionMismatch(lazy"trexc!: Q must be $n×$n for compq = 'V', got $(size(Q, 1))×$(size(Q, 2))"))
+    iszero(n) && return T, Q
     (1 <= ifst <= n && 1 <= ilst <= n) || throw(ArgumentError("trexc!: ifst, ilst must be in 1:n"))
-    _trexc_dispatch!(wantq, T, Q, Int(ifst), Int(ilst))
+    info, _ = _trexc_dispatch!(wantq, T, Q, Int(ifst), Int(ilst))
+    iszero(info) || throw(LAPACKException(info))
     return T, Q
 end
 _trexc_dispatch!(wantq, T::AbstractMatrix{<:Real}, Q, ifst, ilst) = _dtrexc!(wantq, T, Q, ifst, ilst)
@@ -547,7 +557,14 @@ function _dtrsen!(
                 ks += 1
                 if k != ks
                     ierr, _ = _dtrexc!(wantq, T, Q, k, ks)
-                    (ierr == 1 || ierr == 2) && (info = 1)
+                    if ierr == 1 || ierr == 2
+                        # Blocks too close to swap (dtrsen INFO = 1): stop reordering; T is still a
+                        # Schur form, and the condition numbers are reported as zero.
+                        info = 1
+                        wants && (s = ZERO)
+                        wantsp && (sep = ZERO)
+                        break
+                    end
                 end
                 pair && (ks += 1)
             end
@@ -763,6 +780,10 @@ conjugate pair selects the whole 2×2 block.
 
 `w` is the only allocated output; the 6-argument form takes the caller's (complex, length ≥ n) buffer
 and allocates nothing. It must not overlap `T` — `w` is filled from `T`'s diagonal at the very end.
+
+`Q` must be n×n for `compq='V'` (`DimensionMismatch` otherwise). Throws `LAPACKException(1)` when two
+blocks are too close to swap (`dtrsen` `INFO = 1`): the reordering stops there, `T` is still a Schur
+form with `Q` consistent with it, and `w` holds its eigenvalues in their current order.
 """
 function trsen!(
         job::AbstractChar, compq::AbstractChar, select::AbstractVector,
@@ -779,11 +800,14 @@ function trsen!(
     # `_diag_eigs!` reads T[k,k]/T[k+1,k] while writing w[k]/w[k+1] — an overlapping w corrupts both.
     Base.mightalias(w, T) && throw(ArgumentError("trsen!: `w` must not alias `T`"))
     wantq = compq === 'V'
-    Tr, Qr, s, sep, _ = _trsen_dispatch!(job, wantq, select, T, Q, w)
+    (!wantq || (size(Q, 1) == n && size(Q, 2) == n)) ||
+        throw(DimensionMismatch(lazy"trsen!: Q must be $n×$n for compq = 'V', got $(size(Q, 1))×$(size(Q, 2))"))
+    Tr, Qr, s, sep, info = _trsen_dispatch!(job, wantq, select, T, Q, w)
+    iszero(info) || throw(LAPACKException(info))
     return Tr, Qr, w, s, sep
 end
 
-# Allocating convenience form — unchanged behaviour and return value.
+# Allocating convenience form.
 function trsen!(
         job::AbstractChar, compq::AbstractChar, select::AbstractVector,
         T::AbstractMatrix, Q::AbstractMatrix

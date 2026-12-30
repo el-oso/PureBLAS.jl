@@ -97,6 +97,7 @@ end
 # trsm needs for its own reasons, is the wrong kernel to reach for here.
 function trtri!(A::AbstractMatrix{T}; uplo::AbstractChar = 'L', diag::AbstractChar = 'N') where {T}
     Base.require_one_based_indexing(A)
+    uplo = _upper_ascii(Char(uplo)); diag = _upper_ascii(Char(diag))
     n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("trtri!: A must be square"))
     (uplo == 'L' || uplo == 'U') || throw(ArgumentError("trtri!: uplo must be 'L' or 'U'"))
@@ -226,6 +227,7 @@ end
 # total to trtri + lauum = 2n³/3 — LAPACK's own count.
 function potri!(A::AbstractMatrix{T}; uplo::AbstractChar = 'L') where {T}
     Base.require_one_based_indexing(A)
+    uplo = _upper_ascii(Char(uplo))
     n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("potri!: A must be square"))
     (uplo == 'L' || uplo == 'U') || throw(ArgumentError("potri!: uplo must be 'L' or 'U'"))

@@ -4,7 +4,7 @@
 # For the panel column at offset j, dlabrd runs TWO gemvs over the whole remaining trailing block (one
 # for the Y column, one for the X column), and summing over all n columns that is ~(2/3)·n³ ELEMENTS
 # touched — a term that does not depend on the panel width nb, which is why no nb retunes it away.
-# MEASURED on Zen4 (bench/probes/gebrd_roofline.jl), n=1000: gebrd moves ≈6.7 GB in 148.7 ms
+# MEASURED on an AVX-512 part (bench/probes/gebrd_roofline.jl), n=1000: gebrd moves ≈6.7 GB in 148.7 ms
 # = 44.7 GB/s, against a bare gemv of the same shape at 66-72 GB/s and gemm at 42.6 GF/s. LAPACK's own
 # dgebrd lands in the same place (152.1 ms), so this is NOT a cell where the reference demonstrates the
 # silicon can do better — one-stage is near its own floor.
@@ -14,10 +14,10 @@
 # result is upper banded with bandwidth b, and stage 2 (bulge chasing) takes band → bidiagonal in
 # O(n²·b) flops. Projection from the rates above: ≈63 ms of stage-1 compute at n=1000 against 148.7 now.
 #
-# VALUES PATH ONLY, for now. Q and P are NOT accumulated — `gelsd!`'s full-rank fast path and
-# `gesvd`'s values path need only the bidiagonal, and the singular-vector back-transform through two
-# stages (stage 2's bulge reflectors are many and tiny) is a separate problem. Callers that need
-# vectors keep the one-stage `gebrd!`.
+# VALUES PATH ONLY. Q and P are NOT accumulated, so the result serves a caller that needs only the
+# bidiagonal. NO DRIVER CALLS THIS FILE: `gesvd_vals!` and `gelsd!` both reduce with the one-stage
+# `gebrd!`. `gebrd_vals!` is exercised by test/edge_svd_tests.jl alone, and wiring it into a driver
+# needs a measured ratio first.
 
 # Compact-WY apply, LEFT, transposed:  C := Qᵀ·C  for Q = H(1)·H(2)⋯H(k) = I − V·T·Vᵀ, so Qᵀ = I − V·Tᵀ·Vᵀ
 # and C := C − V·(Tᵀ·(Vᵀ·C)). `V` is the (rows)×k panel with the reflectors as its columns, explicit unit
@@ -246,8 +246,8 @@ function _band_to_bidiag!(
 end
 
 # Two-stage bidiagonalization, VALUES path: A (m×n, m ≥ n) → bidiagonal (d, e). A is destroyed and no
-# transformation is retained, so this is only for callers that want singular values — `gelsd!`'s
-# full-rank fast path and `gesvd`'s values path. Callers needing vectors keep one-stage `gebrd!`.
+# transformation is retained, so this is only for a caller that wants singular values. It has no
+# caller in the package (see the note at the top of the file). d needs n entries and e needs n−1.
 function gebrd_vals!(
         A::AbstractMatrix{Float64}, d::AbstractVector{Float64}, e::AbstractVector{Float64};
         b::Int = _band_b(size(A, 1), size(A, 2))
@@ -255,6 +255,9 @@ function gebrd_vals!(
     Base.require_one_based_indexing(A, d, e)
     m, n = size(A)
     m >= n || _throw_mge_n(:gebrd_vals!, m, n)
+    length(d) >= n || _throw_brd_len(:gebrd_vals!, :d, n, length(d))
+    length(e) >= n - 1 || _throw_brd_len(:gebrd_vals!, :e, n - 1, length(e))
+    b >= 1 || throw(ArgumentError(lazy"gebrd_vals!: the band width b must be at least 1, got $b"))
     n == 0 && return d, e
     bb = min(b, max(n - 1, 1))
     _gebrd_band!(A, bb)

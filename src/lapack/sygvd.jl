@@ -83,6 +83,11 @@ function _gvd_backtransform!(itype::Integer, uplo::Char, Z::AbstractMatrix{T}, B
     return Z
 end
 
+# The standard eigensolver's `info > 0` (the tridiagonal iteration did not converge) is raised as
+# `LAPACKException(info)`, as `LinearAlgebra.LAPACK.sygvd!` does: the eigenvalues are not valid.
+@noinline _gvd_throw_info(info::Int) = throw(LAPACKException(info))
+@inline _gvd_chkinfo(info::Int) = info > 0 ? _gvd_throw_info(info) : nothing
+
 # Shared worker for both real (sygvd!) and complex (hegvd!). Returns (w, A) for jobz='V'
 # (A overwritten with the generalized eigenvectors, columns in ascending-λ order) or (w,) for 'N'.
 function _gvd_impl!(
@@ -112,7 +117,8 @@ function _gvd_impl!(
     _gvd_reduce!(itype, uplo, A, B, ct)
 
     # 4. Standard symmetric/Hermitian eigensolve of C. λ are the generalized eigenvalues.
-    w, Z, _ = T <: Complex ? _heev!(jobz, uplo, A) : _syev!(jobz, uplo, A)
+    w, Z, info = T <: Complex ? _heev!(jobz, uplo, A) : _syev!(jobz, uplo, A)
+    _gvd_chkinfo(info)
 
     if !wantz
         return (w,)
@@ -210,7 +216,7 @@ function sygvd!(
     wv = view(w, 1:n)
     e = view(ws.e, 1:max(n - 1, 1)); tau = view(ws.tau, 1:max(n - 1, 1))
     Z = view(ws.Z, 1:n, 1:n)
-    _syev_core!(jobz, uplo, A, wv, e, tau, Z)
+    _gvd_chkinfo(_syev_core!(jobz, uplo, A, wv, e, tau, Z))
     jobz == 'V' || return A
     _gvd_backtransform!(itype, uplo, Z, B, 'T')
     copyto!(A, Z)
@@ -232,7 +238,7 @@ function hegvd!(
     wv = view(w, 1:n)
     e = view(ws.e, 1:max(n - 1, 1)); tau = view(ws.tau, 1:max(n - 1, 1))
     Zr = view(ws.Zr, 1:n, 1:n); Z = view(ws.Z, 1:n, 1:n)
-    _heev_core!(jobz, uplo, A, wv, e, tau, Zr, Z)
+    _gvd_chkinfo(_heev_core!(jobz, uplo, A, wv, e, tau, Zr, Z))
     jobz == 'V' || return A
     _gvd_backtransform!(itype, uplo, Z, B, 'C')
     copyto!(A, Z)

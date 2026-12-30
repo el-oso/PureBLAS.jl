@@ -7,10 +7,13 @@
 #   gees pipeline: gebal(job='P', permute-only so Z stays orthogonal) → gehrd → orghr → hseqr → gebak('P').
 #
 # `gebak!` (LAPACK dgebak/zgebak) is the inverse of gebal's row/col transforms applied to the eigen/Schur
-# vectors — implemented here (it had no home yet). The final eigenvector normalization copies dgeev/zgeev
-# exactly (unit 2-norm, largest-magnitude component made real; the real-packed conjugate-pair (re,im)
-# two-column layout for real A). Generic over T<:Number, scalar loops, trim-safe. Left eigenvectors
-# (jobvl='V') route to trevc side='L' which is a documented follow-up — jobvl='V' is rejected here.
+# vectors. The final eigenvector normalization copies dgeev/zgeev exactly (unit 2-norm,
+# largest-magnitude component made real; the real-packed conjugate-pair (re,im) two-column layout for
+# real A). Generic over T<:Number, scalar loops, trim-safe. Left eigenvectors are not implemented:
+# the native `geev!` throws `ArgumentError` for jobvl='V', and the C-ABI shims return info = -1.
+#
+# Convergence: `_geev_info!`/`_gees_info!` return hseqr!'s `info` (LAPACK meaning) for the C-ABI;
+# `_geev_run!`/`_gees_run!` and the public `geev!`/`gees!` throw `LAPACKException(info)` when it is > 0.
 
 # ── DGEBAK / ZGEBAK — undo gebal's permutation + diagonal scaling on the eigen/Schur vectors ──────────
 # `job` matches the gebal! job used ('N'/'P'/'S'/'B'); `side='R'` (right vectors). `scale` is gebal!'s
@@ -25,9 +28,19 @@ function gebak!(
         throw(ArgumentError("gebak!: job must be one of N/P/S/B"))
     (side === 'R' || side === 'L') || throw(ArgumentError("gebak!: side must be 'R' or 'L'"))
     n, m = size(V)
-    m == 0 && return V
-    job === 'N' && return V
+    _chk_ilohi("gebak!", n, ilo, ihi)
+    length(scale) >= n || throw(DimensionMismatch(lazy"gebak!: length(scale) = $(length(scale)) < n = $n"))
     lo = Int(ilo); hi = Int(ihi)
+    # The permutation entries are used as row indices, so they are checked before V is written.
+    if job === 'P' || job === 'B'
+        for i in 1:n
+            (lo <= i <= hi) && continue
+            (1 <= round(Int, scale[i]) <= n) ||
+                throw(ArgumentError(lazy"gebak!: scale[$i] = $(scale[i]) is not a row index in 1:$n"))
+        end
+    end
+    iszero(m) && return V
+    job === 'N' && return V
     rightv = side === 'R'
     # backward balance (scaling) — skipped when ilo == ihi (no scaled block)
     if (job === 'S' || job === 'B') && lo != hi
@@ -54,10 +67,9 @@ function gebak!(
     return V
 end
 
-# Zero gehrd's reflector storage (A[i+2:ihi, i]) so the matrix is a CLEAN upper-Hessenberg for hseqr.
-# hseqr/dlahqr only clears a 2-wide sub-band of trash; reflectors of length > 2 (columns whose reduction
-# spans ≥ 4 rows) leave garbage below that band which corrupts the Schur form/vectors. Q must already be
-# formed (orghr reads these reflectors) — here A's own copy is scrubbed after that.
+# Zero gehrd's reflector storage (A[i+2:ihi, i]) so the matrix handed to hseqr! is upper Hessenberg in
+# every entry. The QR kernels clear only two sub-subdiagonals themselves, and `hseqr!` clears the rest
+# only for job='S'. Q must already be formed (orghr reads these reflectors).
 @inline function _geev_clear_hess!(A::AbstractMatrix{T}, ilo::Int, ihi::Int) where {T <: Number}
     @inbounds for i in ilo:(ihi - 1)
         for r in (i + 2):ihi
@@ -81,11 +93,13 @@ end
 end
 
 # lassq-style Euclidean norm of column j (rows 1:n) — DNRM2/DZNRM2, overflow/underflow safe (req#6).
+# An entry whose value is zero is skipped: it changes neither the norm nor, for a dual number, the
+# partials of the norm, and dividing by it would be 0/0.
 @inline function _geev_colnrm2(V::AbstractMatrix{T}, j::Int, n::Int) where {T <: Number}
     R = real(T); scl = zero(R); ssq = one(R); nz = false
     @inbounds for k in 1:n
         x = V[k, j]
-        if !iszero(x)
+        if !_valzero(x)
             nz = true; ax = abs(x)
             if scl < ax
                 ssq = one(R) + ssq * (scl / ax)^2; scl = ax
@@ -106,7 +120,7 @@ function _geev_normalize_real!(VR::AbstractMatrix{R}, wi::AbstractVector{R}, n::
     @inbounds while i <= n
         if iszero(wi[i])
             s = _geev_colnrm2(VR, i, n)
-            if !iszero(s)
+            if !_valzero(s)
                 g = ONE / s
                 for k in 1:n
                     VR[k, i] *= g
@@ -177,8 +191,9 @@ end
 # matrix whose largest |entry| lies outside [√safmin/ε, ε/√safmin] is scaled into that band first, and the
 # caller multiplies the eigenvalues — and any Schur form it returns — by the factor this returns. The
 # factor is a power of two, so neither the scaling nor the unscaling rounds; it lands the largest entry
-# within a factor of 2 of the band edge, which is all the band is for. Element types without
-# `floatmin` (e.g. ForwardDiff.Dual) are left as they are.
+# within a factor of 2 of the band edge, which is all the band is for. Only IEEE float element types
+# (real or complex) are scaled; every other element type, ForwardDiff.Dual included, takes the fallback
+# method below and is left as it is.
 function _eig_scale!(A::AbstractMatrix{T}) where {T <: Union{AbstractFloat, Complex{<:AbstractFloat}}}
     R = real(T)
     anrm = maximum(abs, A; init = zero(R))
@@ -203,12 +218,25 @@ function _eig_unscale!(x::AbstractArray, f)
     return x
 end
 
-# ── geev core (REAL), IN-PLACE — every output is the caller's buffer. Returns (ilo, ihi, abnrm). ────────
+# Size checks shared by every geev/gees entry, made before A is written: `nw` eigenvalue slots, an n×n
+# vector matrix when vectors are wanted, and `scale` for gebal!.
+function _geev_check(name::String, n::Int, nw::Int, V::AbstractMatrix, wantv::Bool, scale::AbstractVector)
+    nw >= n || throw(DimensionMismatch(lazy"$name: the eigenvalue vectors need length ≥ n = $n, got $nw"))
+    (!wantv || (size(V, 1) == n && size(V, 2) == n)) ||
+        throw(DimensionMismatch(lazy"$name: the vector matrix must be $n×$n, got $(size(V, 1))×$(size(V, 2))"))
+    length(scale) >= n || throw(DimensionMismatch(lazy"$name: length(scale) = $(length(scale)) < n = $n"))
+    return nothing
+end
+
+# ── geev core (REAL), IN-PLACE — every output is the caller's buffer. Returns (ilo, ihi, abnrm, info). ──
+# `info` is hseqr!'s: 0, or i > 0 when the QR iteration did not converge; then wr/wi[i+1:n] hold the
+# converged eigenvalues and no eigenvectors are computed (dgeev's contract). The C-ABI shims report this
+# `info`; `_geev_run!` below throws on it.
 # A is overwritten (Schur form). `VR` MUST NOT alias `A`: the reflectors are read out of A into VR and A is
 # then destructively reduced (the orgtr!('L',A,tau,A) failure class). Nothing here allocates: `tau`, the
 # complex eigenvalue staging `w` and the empty `Z` placeholder are ARENA BORROWS (arena.jl), taken once at
 # entry and live for the whole pipeline.
-function _geev_run!(
+function _geev_info!(
         balanc::Char, jobvl::Char, jobvr::Char, A::AbstractMatrix{T},
         wr::AbstractVector{T}, wi::AbstractVector{T}, VL::AbstractMatrix{T},
         VR::AbstractMatrix{T}, scale::AbstractVector{<:Real}
@@ -219,20 +247,20 @@ function _geev_run!(
     (jobvr === 'N' || jobvr === 'V') || throw(ArgumentError("geev!: jobvr must be 'N' or 'V'"))
     Base.mightalias(VR, A) && throw(ArgumentError("geev!: VR must not alias A (A is reduced destructively after Q is formed into VR)"))
     wantvr = jobvr === 'V'
-    n == 0 && return 1, 0, zero(T)
+    _geev_check("geev!", n, min(length(wr), length(wi)), VR, wantvr, scale)
+    iszero(n) && return 1, 0, zero(T), 0
     back = _eig_scale!(A)
     ilo, ihi = gebal!(A, scale; job = balanc)
     abnrm = _geev_lange1(A) * back
-    # Arena borrows (arena.jl), replacing the `geevtau`/`geevw`/`geevz0` fields. All three are taken at
-    # ENTRY and live to the end of the pipeline: `tau` is live ACROSS the gehrd!→_orghr_into! pair, and `w`
-    # across hseqr!→the wr/wi split. Exact `ld` on all three — none of these fields carried an anti-aliasing
-    # ld. `Z0` is the n×0 stand-in for the old shared 0×0 placeholder; hseqr! with compz='N' sets
-    # wantz=false and never touches it (hseqr.jl:714).
+    info = 0
+    # Arena borrows (arena.jl). All three are taken at ENTRY and live to the end of the pipeline: `tau` is
+    # live ACROSS the gehrd!→_orghr_into! pair, and `w` across hseqr!→the wr/wi split. `Z0` is the n×0
+    # stand-in for Z; hseqr! with compz='N' never touches it.
     # ESCAPE AUDIT: `tau` reaches gehrd! and _orghr_into!, `w` reaches hseqr!, `Z0` reaches hseqr! (and
     # through it _dlahqr!). Every one of those writes through its argument and returns; none stores a
     # reference in a field, a global or a closure, and nothing borrowed here is returned — the return value
-    # is the `(ilo, ihi, abnrm)` tuple of scalars, and every matrix/vector OUTPUT (wr/wi/VL/VR/scale) is the
-    # caller's own buffer.
+    # is the `(ilo, ihi, abnrm, info)` tuple of scalars, and every matrix/vector OUTPUT (wr/wi/VL/VR/scale)
+    # is the caller's own buffer.
     @scope arn begin
         tau = borrow!(arn, T, max(n - 1, 0))                        # fully written by gehrd! on every path
         w = borrow!(arn, Complex{T}, n)                             # complex eigenvalue staging for a REAL T
@@ -241,38 +269,66 @@ function _geev_run!(
         if wantvr
             _orghr_into!(VR, A, ilo, ihi, tau)                     # reflectors → Q, straight into VR
             _geev_clear_hess!(A, ilo, ihi)                         # scrub reflectors → clean Hessenberg
-            hseqr!('S', 'V', A, ilo, ihi, w, VR)                   # Schur T in A; VR := Schur vectors
-            trevc!('R', 'B', A, VL, VR)                            # VR := right eigenvectors (balanced)
-            gebak!(balanc, 'R', ilo, ihi, scale, VR)               # undo balancing
+            info = hseqr!('S', 'V', A, ilo, ihi, w, VR)            # Schur T in A; VR := Schur vectors
             @inbounds for i in 1:n
                 wr[i] = real(w[i]); wi[i] = imag(w[i])
             end
-            _geev_normalize_real!(VR, wi, n)
+            if iszero(info)                                        # A is a Schur form only on success
+                trevc!('R', 'B', A, VL, VR)                        # VR := right eigenvectors (balanced)
+                gebak!(balanc, 'R', ilo, ihi, scale, VR)           # undo balancing
+                _geev_normalize_real!(VR, wi, n)
+            end
         else
             _geev_clear_hess!(A, ilo, ihi)
-            hseqr!('E', 'N', A, ilo, ihi, w, Z0)
+            info = hseqr!('E', 'N', A, ilo, ihi, w, Z0)
             @inbounds for i in 1:n
                 wr[i] = real(w[i]); wi[i] = imag(w[i])
             end
         end
     end
     _eig_unscale!(wr, back); _eig_unscale!(wi, back)
-    return ilo, ihi, abnrm
+    return ilo, ihi, abnrm, info
 end
 
-# Allocating form — returns (WR, WI, VL, VR, ilo, ihi, scale, abnrm), exactly as the C-ABI shims expect.
-function _geev_run!(balanc::Char, jobvl::Char, jobvr::Char, A::AbstractMatrix{T}) where {T <: Real}
+# Allocating form — returns (WR, WI, VL, VR, ilo, ihi, scale, abnrm, info).
+function _geev_info!(balanc::Char, jobvl::Char, jobvr::Char, A::AbstractMatrix{T}) where {T <: Real}
     n = size(A, 1)
     wr = zeros(T, n); wi = zeros(T, n)
     VL = Matrix{T}(undef, n, 0)
     VR = Matrix{T}(undef, n, jobvr === 'V' ? n : 0)
     scale = Vector{T}(undef, n)
-    ilo, ihi, abnrm = _geev_run!(balanc, jobvl, jobvr, A, wr, wi, VL, VR, scale)
-    return wr, wi, VL, VR, ilo, ihi, scale, abnrm
+    ilo, ihi, abnrm, info = _geev_info!(balanc, jobvl, jobvr, A, wr, wi, VL, VR, scale)
+    return wr, wi, VL, VR, ilo, ihi, scale, abnrm, info
 end
 
-# ── geev core (COMPLEX), IN-PLACE — returns (ilo, ihi, abnrm). Same aliasing contract on VR. ────────────
+# `_geev_run!` is `_geev_info!` for callers with no `info` to report: it throws `LAPACKException(info)`
+# when the QR iteration did not converge and returns the same values without the trailing `info`.
 function _geev_run!(
+        balanc::Char, jobvl::Char, jobvr::Char, A::AbstractMatrix{T},
+        wr::AbstractVector{T}, wi::AbstractVector{T}, VL::AbstractMatrix{T},
+        VR::AbstractMatrix{T}, scale::AbstractVector{<:Real}
+    ) where {T <: Real}
+    ilo, ihi, abnrm, info = _geev_info!(balanc, jobvl, jobvr, A, wr, wi, VL, VR, scale)
+    info > 0 && throw(LAPACKException(info))
+    return ilo, ihi, abnrm
+end
+function _geev_run!(
+        balanc::Char, jobvl::Char, jobvr::Char, A::AbstractMatrix{T},
+        w::AbstractVector{T}, VL::AbstractMatrix{T}, VR::AbstractMatrix{T},
+        scale::AbstractVector{<:Real}
+    ) where {T <: Complex}
+    ilo, ihi, abnrm, info = _geev_info!(balanc, jobvl, jobvr, A, w, VL, VR, scale)
+    info > 0 && throw(LAPACKException(info))
+    return ilo, ihi, abnrm
+end
+function _geev_run!(balanc::Char, jobvl::Char, jobvr::Char, A::AbstractMatrix)
+    r = _geev_info!(balanc, jobvl, jobvr, A)
+    last(r) > 0 && throw(LAPACKException(last(r)))
+    return Base.front(r)
+end
+
+# ── geev core (COMPLEX), IN-PLACE — returns (ilo, ihi, abnrm, info). Same contract as the real method. ──
+function _geev_info!(
         balanc::Char, jobvl::Char, jobvr::Char, A::AbstractMatrix{T},
         w::AbstractVector{T}, VL::AbstractMatrix{T}, VR::AbstractMatrix{T},
         scale::AbstractVector{<:Real}
@@ -284,10 +340,12 @@ function _geev_run!(
     Base.mightalias(VR, A) && throw(ArgumentError("geev!: VR must not alias A (A is reduced destructively after Q is formed into VR)"))
     R = real(T)
     wantvr = jobvr === 'V'
-    n == 0 && return 1, 0, zero(R)
+    _geev_check("geev!", n, length(w), VR, wantvr, scale)
+    iszero(n) && return 1, 0, zero(R), 0
     back = _eig_scale!(A)
     ilo, ihi = gebal!(A, scale; job = balanc)
     abnrm = _geev_lange1(A) * back
+    info = 0
     # Arena borrows, same contract as the real method above — no `w` here, the caller owns it (T is already
     # complex). `tau` is live across gehrd!→_orghr_into!; `Z0` is the n×0 placeholder hseqr! ignores under
     # compz='N'. ESCAPE AUDIT: `tau` reaches gehrd! and _orghr_into!, `Z0` reaches hseqr!/_zlahqr!; each
@@ -300,35 +358,74 @@ function _geev_run!(
         if wantvr
             _orghr_into!(VR, A, ilo, ihi, tau)
             _geev_clear_hess!(A, ilo, ihi)
-            hseqr!('S', 'V', A, ilo, ihi, w, VR)
-            trevc!('R', 'B', A, VL, VR)
-            gebak!(balanc, 'R', ilo, ihi, scale, VR)
-            _geev_normalize_cmplx!(VR, n)
+            info = hseqr!('S', 'V', A, ilo, ihi, w, VR)
+            if iszero(info)                                        # A is a Schur form only on success
+                trevc!('R', 'B', A, VL, VR)
+                gebak!(balanc, 'R', ilo, ihi, scale, VR)
+                _geev_normalize_cmplx!(VR, n)
+            end
         else
             _geev_clear_hess!(A, ilo, ihi)
-            hseqr!('E', 'N', A, ilo, ihi, w, Z0)
+            info = hseqr!('E', 'N', A, ilo, ihi, w, Z0)
         end
     end
     _eig_unscale!(w, back)
-    return ilo, ihi, abnrm
+    return ilo, ihi, abnrm, info
 end
 
-function _geev_run!(balanc::Char, jobvl::Char, jobvr::Char, A::AbstractMatrix{T}) where {T <: Complex}
+# Allocating form — returns (W, VL, VR, ilo, ihi, scale, abnrm, info).
+function _geev_info!(balanc::Char, jobvl::Char, jobvr::Char, A::AbstractMatrix{T}) where {T <: Complex}
     R = real(T)
     n = size(A, 1)
     w = zeros(T, n)
     VL = Matrix{T}(undef, n, 0)
     VR = Matrix{T}(undef, n, jobvr === 'V' ? n : 0)
     scale = Vector{R}(undef, n)
-    ilo, ihi, abnrm = _geev_run!(balanc, jobvl, jobvr, A, w, VL, VR, scale)
-    return w, VL, VR, ilo, ihi, scale, abnrm
+    ilo, ihi, abnrm, info = _geev_info!(balanc, jobvl, jobvr, A, w, VL, VR, scale)
+    return w, VL, VR, ilo, ihi, scale, abnrm, info
 end
 
-# ── gees core, IN-PLACE — Schur form (A overwritten) + Schur vectors. Permute-only balance keeps Z ──────
-# orthogonal. `w` is COMPLEX for both real and complex `T`: the real engine's hseqr! already produces one
-# complex vector, so taking it directly deletes BOTH the old wr/wi pair and `gees!`'s `complex.(wr, wi)`
-# broadcast. `VS` must not alias `A` (same reason as geev!'s VR).
-function _gees_run!(
+# dgees, after a scale-up is undone: a 2×2 block of the Schur form whose subdiagonal entry underflowed
+# to zero no longer holds a complex pair, so the imaginary parts of its eigenvalues are cleared; and if
+# it is the superdiagonal entry that became zero, the two rows and columns are swapped so the block is
+# upper triangular again.
+function _gees_fix_underflow!(A::AbstractMatrix{T}, w::AbstractVector{<:Complex}, VS::AbstractMatrix{T}, wantvs::Bool) where {T <: Real}
+    n = size(A, 1)
+    i = 1
+    while i < n
+        if iszero(imag(w[i]))
+            i += 1
+            continue
+        end
+        if iszero(A[i + 1, i]) || iszero(A[i, i + 1])
+            w[i] = Complex(real(w[i]), zero(T)); w[i + 1] = Complex(real(w[i + 1]), zero(T))
+            if !iszero(A[i + 1, i])
+                for r in 1:(i - 1)
+                    A[r, i], A[r, i + 1] = A[r, i + 1], A[r, i]
+                end
+                for c in (i + 2):n
+                    A[i, c], A[i + 1, c] = A[i + 1, c], A[i, c]
+                end
+                if wantvs
+                    for r in 1:n
+                        VS[r, i], VS[r, i + 1] = VS[r, i + 1], VS[r, i]
+                    end
+                end
+                A[i, i + 1] = A[i + 1, i]
+                A[i + 1, i] = zero(T)
+            end
+        end
+        i += 2
+    end
+    return A
+end
+
+# ── gees core, IN-PLACE — Schur form (A overwritten) + Schur vectors. Returns hseqr!'s `info`. ─────────
+# Permute-only balance keeps Z orthogonal. `w` is COMPLEX for both real and complex `T`: the real engine's
+# hseqr! produces one complex vector. `VS` must not alias `A` (same reason as geev!'s VR). When `info > 0`
+# the QR iteration did not converge: A is not a Schur form and w[1:info] are not eigenvalues. The C-ABI
+# shims report this `info`; `_gees_run!` below throws on it.
+function _gees_info!(
         jobvs::Char, A::AbstractMatrix{T}, w::AbstractVector{<:Complex},
         VS::AbstractMatrix{T}, scale::AbstractVector{<:Real}
     ) where {T <: Real}
@@ -337,13 +434,15 @@ function _gees_run!(
     (jobvs === 'N' || jobvs === 'V') || throw(ArgumentError("gees!: jobvs must be 'N' or 'V'"))
     Base.mightalias(VS, A) && throw(ArgumentError("gees!: VS must not alias A (A is reduced destructively after Q is formed into VS)"))
     wantvs = jobvs === 'V'
-    n == 0 && return w, VS
+    _geev_check("gees!", n, length(w), VS, wantvs, scale)
+    iszero(n) && return 0
     back = _eig_scale!(A)
     ilo, ihi = gebal!(A, scale; job = 'P')
-    # Arena borrows, as in `_geev_run!`. `w` is the CALLER's (complex for a real T), so only the gehrd τ and
-    # the n×0 Z placeholder are borrowed. ESCAPE AUDIT: `tau` reaches gehrd! and _orghr_into!, `Z0` reaches
-    # hseqr! (compz='N' ⇒ wantz=false, so it is never even read); both callees write through the argument
-    # and return without retaining it, and the return value here is `(w, VS)` — both caller buffers.
+    info = 0
+    # Arena borrows, as in `_geev_info!`. `w` is the CALLER's (complex for a real T), so only the gehrd τ
+    # and the n×0 Z placeholder are borrowed. ESCAPE AUDIT: `tau` reaches gehrd! and _orghr_into!, `Z0`
+    # reaches hseqr! (compz='N' ⇒ wantz=false, so it is never even read); both callees write through the
+    # argument and return without retaining it, and the return value here is the scalar `info`.
     @scope arn begin
         tau = borrow!(arn, T, max(n - 1, 0))
         Z0 = borrow!(arn, T, n, 0)
@@ -351,31 +450,32 @@ function _gees_run!(
         if wantvs
             _orghr_into!(VS, A, ilo, ihi, tau)
             _geev_clear_hess!(A, ilo, ihi)
-            hseqr!('S', 'V', A, ilo, ihi, w, VS)
+            info = hseqr!('S', 'V', A, ilo, ihi, w, VS)
             gebak!('P', 'R', ilo, ihi, scale, VS)
         else
             _geev_clear_hess!(A, ilo, ihi)
-            hseqr!('S', 'N', A, ilo, ihi, w, Z0)
+            info = hseqr!('S', 'N', A, ilo, ihi, w, Z0)
         end
     end
     _eig_unscale!(A, back); _eig_unscale!(w, back)           # the Schur form and its eigenvalues
-    return w, VS
+    back < one(back) && iszero(info) && _gees_fix_underflow!(A, w, VS, wantvs)
+    return info
 end
 
-# Allocating form — returns (wr, wi, VS), exactly as the C-ABI shims expect.
-function _gees_run!(jobvs::Char, A::AbstractMatrix{T}) where {T <: Real}
+# Allocating form — returns (wr, wi, VS, info).
+function _gees_info!(jobvs::Char, A::AbstractMatrix{T}) where {T <: Real}
     n = size(A, 1)
     w = Vector{Complex{T}}(undef, n)
     VS = Matrix{T}(undef, n, jobvs === 'V' ? n : 0)
-    _gees_run!(jobvs, A, w, VS, Vector{T}(undef, n))
+    info = _gees_info!(jobvs, A, w, VS, Vector{T}(undef, n))
     wr = zeros(T, n); wi = zeros(T, n)
     @inbounds for i in 1:n
         wr[i] = real(w[i]); wi[i] = imag(w[i])
     end
-    return wr, wi, VS
+    return wr, wi, VS, info
 end
 
-function _gees_run!(
+function _gees_info!(
         jobvs::Char, A::AbstractMatrix{T}, w::AbstractVector{T},
         VS::AbstractMatrix{T}, scale::AbstractVector{<:Real}
     ) where {T <: Complex}
@@ -384,12 +484,14 @@ function _gees_run!(
     (jobvs === 'N' || jobvs === 'V') || throw(ArgumentError("gees!: jobvs must be 'N' or 'V'"))
     Base.mightalias(VS, A) && throw(ArgumentError("gees!: VS must not alias A (A is reduced destructively after Q is formed into VS)"))
     wantvs = jobvs === 'V'
-    n == 0 && return w, VS
+    _geev_check("gees!", n, length(w), VS, wantvs, scale)
+    iszero(n) && return 0
     back = _eig_scale!(A)
     ilo, ihi = gebal!(A, scale; job = 'P')
-    # Same borrows and the same escape audit as the real `_gees_run!` above: `tau` is live across
+    info = 0
+    # Same borrows and the same escape audit as the real `_gees_info!` above: `tau` is live across
     # gehrd!→_orghr_into!, `Z0` is the n×0 Z that hseqr!('S','N', …) never touches, and neither handle is
-    # returned or stored by any callee — `(w, VS)` are the caller's buffers.
+    # returned or stored by any callee.
     @scope arn begin
         tau = borrow!(arn, T, max(n - 1, 0))
         Z0 = borrow!(arn, T, n, 0)
@@ -397,23 +499,38 @@ function _gees_run!(
         if wantvs
             _orghr_into!(VS, A, ilo, ihi, tau)
             _geev_clear_hess!(A, ilo, ihi)
-            hseqr!('S', 'V', A, ilo, ihi, w, VS)
+            info = hseqr!('S', 'V', A, ilo, ihi, w, VS)
             gebak!('P', 'R', ilo, ihi, scale, VS)
         else
             _geev_clear_hess!(A, ilo, ihi)
-            hseqr!('S', 'N', A, ilo, ihi, w, Z0)
+            info = hseqr!('S', 'N', A, ilo, ihi, w, Z0)
         end
     end
     _eig_unscale!(A, back); _eig_unscale!(w, back)           # the Schur form and its eigenvalues
-    return w, VS
+    return info
 end
 
-function _gees_run!(jobvs::Char, A::AbstractMatrix{T}) where {T <: Complex}
+# Allocating form — returns (w, VS, info).
+function _gees_info!(jobvs::Char, A::AbstractMatrix{T}) where {T <: Complex}
     n = size(A, 1)
     w = zeros(T, n)
     VS = Matrix{T}(undef, n, jobvs === 'V' ? n : 0)
-    _gees_run!(jobvs, A, w, VS, Vector{real(T)}(undef, n))
+    info = _gees_info!(jobvs, A, w, VS, Vector{real(T)}(undef, n))
+    return w, VS, info
+end
+
+# `_gees_run!` is `_gees_info!` for callers with no `info` to report: it throws `LAPACKException(info)`
+# when the QR iteration did not converge. The in-place form returns `(w, VS)`, the allocating form the
+# values of `_gees_info!` without the trailing `info`.
+function _gees_run!(jobvs::Char, A::AbstractMatrix, w::AbstractVector, VS::AbstractMatrix, scale::AbstractVector)
+    info = _gees_info!(jobvs, A, w, VS, scale)
+    info > 0 && throw(LAPACKException(info))
     return w, VS
+end
+function _gees_run!(jobvs::Char, A::AbstractMatrix)
+    r = _gees_info!(jobvs, A)
+    last(r) > 0 && throw(LAPACKException(last(r)))
+    return Base.front(r)
 end
 
 """
@@ -426,8 +543,13 @@ with job='B'). `jobvr='V'` computes right eigenvectors into `VR`, `'N'` skips th
 eigenvectors) is not implemented (throws). For real `A`, a complex-conjugate eigenvalue pair occupies two
 consecutive `VR` columns as (real, imag) parts (LAPACK real convention). `A` is overwritten.
 
-The long forms take every output as a caller buffer (`VR` n×n for `jobvr='V'`, else n×0; `VL` n×0;
-`scale` real, length n) and allocate nothing. `VR` MUST NOT be `A`.
+The long forms take every output as a caller buffer (`wr`/`wi`/`w` length ≥ n; `VR` n×n for
+`jobvr='V'`, else unreferenced; `VL` unreferenced; `scale` real, length ≥ n) and allocate nothing. `VR`
+MUST NOT be `A`. A buffer that is too small throws `DimensionMismatch` before `A` is written.
+
+Throws `LAPACKException(i)` if the QR iteration does not converge (dgeev's `info = i > 0`); the
+eigenvalue buffers then hold the converged eigenvalues in `i+1:n` and no eigenvectors. Throws
+`ArgumentError` if balancing meets a NaN.
 """
 function geev!(jobvl::AbstractChar, jobvr::AbstractChar, A::AbstractMatrix{T}) where {T <: Real}
     Base.require_one_based_indexing(A)
@@ -466,8 +588,12 @@ Schur decomposition of a general square `A` (LAPACK dgees/zgees): `A` is overwri
 (quasi-)upper-triangular Schur form `T`, `Z` (returned) holds the Schur vectors when `jobvs='V'`
 (`A₀ = Z·T·Zᴴ`), and `w` the eigenvalues (complex). `jobvs='N'` computes `T`/`w` only.
 
-The 5-argument form takes the caller's `w` (complex, length n), `VS` (n×n for `jobvs='V'`, else n×0) and
-`scale` (real, length n) and allocates nothing. `VS` MUST NOT be `A`.
+The 5-argument form takes the caller's `w` (complex, length ≥ n), `VS` (n×n for `jobvs='V'`, else
+unreferenced) and `scale` (real, length ≥ n) and allocates nothing. `VS` MUST NOT be `A`. A buffer that
+is too small throws `DimensionMismatch` before `A` is written.
+
+Throws `LAPACKException(i)` if the QR iteration does not converge (dgees's `info = i > 0`); `A` is then
+not a Schur form.
 """
 function gees!(jobvs::AbstractChar, A::AbstractMatrix{T}) where {T <: Real}
     Base.require_one_based_indexing(A)

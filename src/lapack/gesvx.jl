@@ -3,25 +3,31 @@
 # a reciprocal condition number. Composed from PureBLAS's own getrf!/trsm!/_laswp!/gecon! (correctness-
 # first — self-consistent on standard-convention factors). Generic over s/d/c/z via T<:BlasFloat.
 #
-# ferr is a VALID (LAPACK-faithful in form, slightly conservative) forward-error bound:
-#   ferr_j ≤ ‖A⁻¹‖_∞ · ‖ |r| + (n+1)·eps·(|A||x|+|b|) ‖_∞ / ‖x‖_∞
-# with ‖A⁻¹‖_∞ from the Higham–Hager estimator (gecon! norm='I'). berr is LAPACK's exact componentwise
-# backward error. This bounds the true error (correctness-first); it is not bit-identical to OpenBLAS.
+# ferr is a forward-error bound in LAPACK's form, for the system matrix op(A) (A, Aᵀ or Aᴴ):
+#   ferr_j ≤ ‖op(A)⁻¹‖_∞ · ‖ |r| + (n+1)·ε·(|op(A)||x|+|b|) ‖_∞ / ‖x‖_∞ ,  ε = eps/2
+# with ‖op(A)⁻¹‖_∞ from the Higham–Hager estimator: gecon! norm='I' for trans='N', norm='1' otherwise
+# (‖A⁻ᵀ‖_∞ = ‖A⁻¹‖₁). On an equilibrated system the bound is divided by colcnd (trans='N') or rowcnd
+# (trans≠'N') so that it holds for the unscaled solution, as in dgesvx. berr is LAPACK's componentwise
+# backward error. Results are not bit-identical to OpenBLAS.
 
-# ── geequ: row/col equilibration scale factors (LAPACK dgeequ). R_i = 1/max_j|A_ij|; then
-# C_j = 1/max_i|R_i·A_ij|. Returns (rowcnd, colcnd, amax); R, C filled in place. ────────────────────────
+# ── geequ: row/col equilibration scale factors (LAPACK dgeequ/zgeequ). R_i = 1/max_j|A_ij|; then
+# C_j = 1/max_i|R_i·A_ij|, with |·| = |re|+|im| for complex. Returns (rowcnd, colcnd, amax, info); R, C
+# filled in place. info = i for the first exactly zero row i, else m+j for the first exactly zero
+# column j, else 0; when info > 0 the factors must not be applied. ─────────────────────────────────────
 function _geequ!(A::AbstractMatrix{T}, R::AbstractVector{Tr}, C::AbstractVector{Tr}) where {T, Tr <: Real}
     m, n = size(A)
     sfmin = floatmin(Tr)
+    info = 0
     @inbounds for i in 1:m
         R[i] = zero(Tr)
     end
     @inbounds for j in 1:n, i in 1:m
-        a = abs(A[i, j]); a > R[i] && (R[i] = a)
+        a = _bk_cabs1(A[i, j]); a > R[i] && (R[i] = a)
     end
     rcmin = Tr(Inf); rcmax = zero(Tr); amax = zero(Tr)
     @inbounds for i in 1:m
         amax = max(amax, R[i])
+        (iszero(R[i]) && iszero(info)) && (info = i)
         R[i] = R[i] > sfmin ? one(Tr) / R[i] : one(Tr)
         rcmin = min(rcmin, R[i]); rcmax = max(rcmax, R[i])
     end
@@ -30,15 +36,28 @@ function _geequ!(A::AbstractMatrix{T}, R::AbstractVector{Tr}, C::AbstractVector{
         C[j] = zero(Tr)
     end
     @inbounds for j in 1:n, i in 1:m
-        a = abs(A[i, j]) * R[i]; a > C[j] && (C[j] = a)
+        a = _bk_cabs1(A[i, j]) * R[i]; a > C[j] && (C[j] = a)
     end
     ccmin = Tr(Inf); ccmax = zero(Tr)
     @inbounds for j in 1:n
+        (iszero(C[j]) && iszero(info)) && (info = m + j)
         C[j] = C[j] > sfmin ? one(Tr) / C[j] : one(Tr)
         ccmin = min(ccmin, C[j]); ccmax = max(ccmax, C[j])
     end
     colcnd = ccmax > 0 ? max(ccmin, sfmin) / min(ccmax, one(Tr) / sfmin) : one(Tr)
-    return rowcnd, colcnd, amax
+    return rowcnd, colcnd, amax, info
+end
+
+# Ratio of the smallest to the largest of the scale factors s[1:n], clamped as dgesvx clamps
+# ROWCND/COLCND. Throws unless every factor is positive (dgesvx's info = -11 / -12).
+function _equ_cnd(s::AbstractVector{Tr}, n::Int, name::Symbol) where {Tr <: Real}
+    lo = Tr(Inf); hi = zero(Tr)
+    for i in 1:n
+        lo = min(lo, s[i]); hi = max(hi, s[i])
+    end
+    lo > 0 || throw(ArgumentError(lazy"gesvx!: the scale factors in $name must be positive"))
+    sfmin = floatmin(Tr)
+    return max(lo, sfmin) / min(hi, one(Tr) / sfmin)
 end
 
 # dlaqge: decide the equilibration type from (rowcnd, colcnd, amax) and scale A in place. Returns equed.
@@ -71,14 +90,14 @@ function _laqge!(
 end
 
 # ── gerfs: iterative refinement of the solution X (columns), returning ferr, berr per RHS. `A` is the
-# ORIGINAL (possibly-equilibrated) matrix; `AF`/`ipiv` its LU factors. `ainv_inf` = ‖A⁻¹‖_∞ estimate. ──
+# ORIGINAL (possibly-equilibrated) matrix; `AF`/`ipiv` its LU factors. `ainv_inf` = ‖op(A)⁻¹‖_∞ estimate. ──
 function _gerfs!(
         trans::Char, A::AbstractMatrix{T}, AF::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer},
         B::AbstractMatrix{T}, X::AbstractMatrix{T}, ferr::AbstractVector{Tr},
         berr::AbstractVector{Tr}, ainv_inf::Tr
     ) where {T, Tr <: Real}
     n = size(A, 1); nrhs = size(B, 2)
-    epsm = eps(Tr); sfmin = floatmin(Tr)
+    epsm = eps(Tr) / 2; sfmin = floatmin(Tr)        # dlamch('Epsilon'): half the spacing of 1
     safe1 = (n + 1) * sfmin; safe2 = safe1 / epsm
     notran = trans == 'N'
     opel(i, k) = notran ? A[i, k] : (trans == 'T' ? A[k, i] : conj(A[k, i]))  # op(A)[i,k]
@@ -96,8 +115,11 @@ function _gerfs!(
         @inbounds for j in 1:nrhs
             x = view(X, :, j); b = view(B, :, j)
             lstres = Tr(3)
-            for _iter in 1:5
-                for i in 1:n                                    # r = b - op(A)·x  ; wrk = |b| + |op(A)|·|x|
+            # At most 5 corrections, as dgerfs (ITMAX); the residual is recomputed after the last one,
+            # so berr[j], r and wrk always describe the x that is returned.
+            ncorr = 0
+            while true
+                for i in 1:n                                  # r = b - op(A)·x  ; wrk = |b| + |op(A)|·|x|
                     acc = b[i]; w = abs(b[i])
                     for k in 1:n
                         aik = opel(i, k); acc -= aik * x[k]; w += abs(aik) * abs(x[k])
@@ -110,8 +132,8 @@ function _gerfs!(
                         max(s, (abs(r[i]) + safe1) / (wrk[i] + safe1))
                 end
                 berr[j] = s
-                (s <= epsm || s > lstres / 2) && break
-                lstres = s
+                (s <= epsm || s > lstres / 2 || ncorr >= 5) && break
+                lstres = s; ncorr += 1
                 for i in 1:n
                     dx[i] = r[i]
                 end                  # solve op(A)·δx = r on the LU factors
@@ -120,8 +142,8 @@ function _gerfs!(
                     x[i] += dx[i]
                 end
             end
-            # ferr: w_i = |r_i| + (n+1)·eps·(|A||x|+|b|)_i ; ferr ≤ ‖A⁻¹‖_∞·‖w‖_∞ / ‖x‖_∞. r/wrk hold the
-            # last refinement step's residual and |b|+|A||x| — reuse wrk directly (it IS |b|+|op(A)||x|).
+            # ferr: w_i = |r_i| + (n+1)·ε·(|op(A)||x|+|b|)_i ; ferr ≤ ‖op(A)⁻¹‖_∞·‖w‖_∞ / ‖x‖_∞. r/wrk hold
+            # the residual and |b|+|op(A)||x| of the returned x.
             wmax = zero(Tr)
             for i in 1:n
                 wv = abs(r[i]) + (n + 1) * epsm * wrk[i]
@@ -191,6 +213,11 @@ pivot growth `rpgf`. `A`, `AF`, `ipiv`, `R`, `C`, `B` may be modified in place. 
 Throws `SingularException(i)` if the factor U has U(i,i) exactly zero. A tiny `rcond` (below
 `eps/2`, LAPACK's info = n+1) is not an error: X is computed and `rcond` reports it.
 
+`equed`, `R` and `C` are read only for `fact = 'F'`; for `'N'` and `'E'` they are outputs and the
+returned `equed` is `'N'` unless `'E'` scaled the matrix. `rcond` is for the matrix after
+equilibration, in the 1-norm for `trans = 'N'` and the ∞-norm otherwise, as in `dgesvx`. Option
+letters must be uppercase; any other letter throws `ArgumentError`.
+
 The first form is the IN-PLACE one, mirroring `getrf!(A, ipiv)` / `gbtrf!(kl, ku, m, AB, ipiv)`: the
 caller supplies X (n×nrhs), ferr and berr — Netlib's `DGESVX` OUT arguments — so the driver honours
 its `!` and never allocates them. The second allocates the three and delegates.
@@ -219,18 +246,42 @@ function _gesvx_info!(
     ) where {T <: BlasFloat, Tr <: Real}
     Base.require_one_based_indexing(A, AF, ipiv, R, C, B, X, ferr, berr)
     n = size(A, 1); nrhs = size(B, 2)
+    size(A, 2) == n || throw(DimensionMismatch("gesvx!: A must be square"))
+    size(AF) == (n, n) || throw(DimensionMismatch("gesvx!: size(AF) ≠ size(A)"))
+    size(B, 1) == n || throw(DimensionMismatch("gesvx!: size(B,1) must equal n"))
     size(X) == (n, nrhs) || throw(DimensionMismatch("gesvx!: size(X) ≠ (size(A,1), size(B,2))"))
+    length(ipiv) >= n || throw(DimensionMismatch("gesvx!: length(ipiv) < n"))
+    length(R) >= n || throw(DimensionMismatch("gesvx!: length(R) < n"))
+    length(C) >= n || throw(DimensionMismatch("gesvx!: length(C) < n"))
     length(ferr) >= nrhs || throw(DimensionMismatch("gesvx!: length(ferr) < size(B,2)"))
     length(berr) >= nrhs || throw(DimensionMismatch("gesvx!: length(berr) < size(B,2)"))
-    n == 0 && return X, equed, one(Tr), ferr, berr, one(Tr), 0
+    (fact == 'F' || fact == 'N' || fact == 'E') ||
+        throw(ArgumentError("gesvx!: fact must be 'F', 'N' or 'E'"))
+    (trans == 'N' || trans == 'T' || trans == 'C') ||
+        throw(ArgumentError("gesvx!: trans must be 'N', 'T' or 'C'"))
+    # `equed`, `R` and `C` are inputs only for fact='F'; otherwise they are outputs, as in dgesvx.
+    if fact == 'F'
+        (equed == 'N' || equed == 'R' || equed == 'C' || equed == 'B') ||
+            throw(ArgumentError("gesvx!: equed must be 'N', 'R', 'C' or 'B' when fact = 'F'"))
+        _check_ipiv(:gesvx!, ipiv, n, n)
+    else
+        equed = 'N'
+    end
+    iszero(n) && return X, equed, one(Tr), ferr, berr, one(Tr), 0
 
-    # 1) equilibrate (fact='E'): compute R,C, scale A, choose equed.
+    # 1) equilibrate (fact='E'): compute R,C, scale A, choose equed. An exactly zero row or column
+    # leaves A unscaled (the factorization below then reports the singularity).
+    rowcnd = one(Tr); colcnd = one(Tr)
     if fact == 'E'
-        rowcnd, colcnd, amax = _geequ!(A, R, C)
-        equed = _laqge!(A, R, C, rowcnd, colcnd, amax)
+        rowcnd, colcnd, amax, infequ = _geequ!(A, R, C)
+        iszero(infequ) && (equed = _laqge!(A, R, C, rowcnd, colcnd, amax))
     end
     rowequ = equed == 'R' || equed == 'B'
     colequ = equed == 'C' || equed == 'B'
+    if fact == 'F'                                    # caller's factors: recompute their condition
+        rowequ && (rowcnd = _equ_cnd(R, n, :R))
+        colequ && (colcnd = _equ_cnd(C, n, :C))
+    end
 
     # 2) reciprocal pivot growth = maxabs(A) / maxabs(U) (LAPACK dgesvx work[1]).
     # 3) factor (fact='N' or 'E'): AF ← A, getrf!.
@@ -285,20 +336,30 @@ function _gesvx_info!(
         end
     end
 
-    # 6) rcond (‖A‖₁ of the equilibrated matrix) + ‖A⁻¹‖_∞ estimate for ferr.
+    # 6) rcond of the equilibrated matrix and ‖op(A)⁻¹‖_∞ for ferr. The system matrix is op(A):
+    # trans='N' ⇒ rcond in the 1-norm and ‖A⁻¹‖_∞ for ferr; trans≠'N' ⇒ rcond in the ∞-norm and
+    # ‖op(A)⁻¹‖_∞ = ‖A⁻¹‖₁ for ferr.
     a1 = _anorm1(A); ainf = _anorm_inf(A)
-    rcond = gecon!(a1, AF, ipiv; norm = '1')
+    rcond1 = gecon!(a1, AF, ipiv; norm = '1')
     rcondI = gecon!(ainf, AF, ipiv; norm = 'I')
-    ainv_inf = (rcondI > 0 && ainf > 0) ? one(Tr) / (rcondI * ainf) : zero(Tr)
+    rcond = notran ? rcond1 : rcondI
+    rcf = notran ? rcondI : rcond1
+    nrmf = notran ? ainf : a1
+    ainv_inf = (rcf > 0 && nrmf > 0) ? one(Tr) / (rcf * nrmf) : zero(Tr)
 
     # 7) iterative refinement → ferr, berr (on the equilibrated system).
     _gerfs!(trans, A, AF, ipiv, B, X, ferr, berr, ainv_inf)
 
-    # 8) unscale X (col-equilibration for trans='N', row for trans≠'N'); rescale ferr accordingly.
+    # 8) unscale X (col-equilibration for trans='N', row for trans≠'N'). ferr bounds the relative error
+    # of the scaled solution; dividing by the condition of the scaling makes it hold for X.
     if (notran && colequ) || (!notran && rowequ)
         f = notran ? C : R
+        cnd = notran ? colcnd : rowcnd
         @inbounds for j in 1:nrhs, i in 1:n
             X[i, j] *= f[i]
+        end
+        @inbounds for j in 1:nrhs
+            ferr[j] /= cnd
         end
     end
     return X, equed, rcond, ferr, berr, rpgf, 0

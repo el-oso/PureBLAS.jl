@@ -1,17 +1,16 @@
 # LAPACK nonsymmetric-eigen REDUCTION kernels (first half of the general eigensolver `eigen(A)`):
 #   gebal  — balance (permute to isolate eigenvalues + diagonal-similarity norm reduction)  [dgebal/zgebal]
-#   gehrd  — reduce to upper Hessenberg H = Qᴴ·A·Q via Householder reflectors                [dgehd2/zgehd2]
+#   gehrd  — reduce to upper Hessenberg H = Qᴴ·A·Q via Householder reflectors         [dgehrd / dgehd2/zgehd2]
 #   orghr  — form the orthogonal/unitary Q from gehrd's reflectors (eigenvector back-transform) [dorghr/zunghr]
-# Correctness-first UNBLOCKED gehrd (dgehd2); the blocked dlahr2+WY path is a perf follow-up (see note on
-# gehrd!). Reuses the module's proven Householder machinery: `_larfg!` (dlarfg reflector generator, real &
-# complex, svd.jl) and `_house_left!` (dlarf 'Left', generic over Real & Complex, svd.jl). Only the generic
-# right-apply is new here (`_larf_right!`) — the existing `_house_right!` is Float64-only. Generic over
-# T<:Number (s/d/c/z + AD), SIMD-free scalar loops (dgehd2 is BLAS-2 per column; the SIMD lever is the
-# blocked follow-up), trim-safe. The Francis QR (hseqr) consumes these — reduction is numerically faithful.
+# gehrd runs the blocked dlahr2 + compact-WY reduction for real BLAS element types on unit-stride storage
+# above `_GEHRD_UNBLK_MAX`, and the unblocked dgehd2 reduction for every other case (complex, dual numbers,
+# small active blocks, the blocked driver's tail). Householder machinery: `_larfg!` (dlarfg reflector
+# generator, real & complex, svd.jl), `_house_left!` (dlarf 'Left', svd.jl) and `_larf_right!` below.
+# Generic over T<:Number (s/d/c/z + AD), trim-safe.
 
 # Apply H = I − τ·v·vᴴ (v[1]≡1 implicit, essential v[2:] supplied) to C (nr×len) from the RIGHT: C := C·H.
-# Generic mirror of svd.jl's Float64-only `_house_right!`; conj is a no-op for T<:Real (reduces to the real
-# formula) and the zlarf 'Right' conjugation for T<:Complex.
+# conj is a no-op for T<:Real (reduces to the real formula) and the zlarf 'Right' conjugation for
+# T<:Complex.
 @inline function _larf_right!(C::AbstractMatrix{T}, v::AbstractVector{T}, τ::T) where {T <: Number}
     iszero(τ) && return C
     nr, len = size(C)
@@ -29,6 +28,13 @@
     return C
 end
 
+# LAPACK's range test for the (ilo, ihi) pair of an order-n matrix: 1 ≤ ilo ≤ ihi ≤ n, or (1, 0) for n = 0.
+@inline function _chk_ilohi(name::String, n::Int, ilo::Integer, ihi::Integer)
+    (1 <= ilo <= max(1, n) && min(ilo, n) <= ihi <= n) ||
+        throw(ArgumentError(lazy"$name: need 1 ≤ ilo ≤ ihi ≤ n (ilo = 1, ihi = 0 for n = 0), got ilo = $ilo, ihi = $ihi, n = $n"))
+    return nothing
+end
+
 # ── gebal (LAPACK dgebal/zgebal) ──────────────────────────────────────────────────────────────────────
 # DLAMCH('S') = safmin, adjusted so 1/safmin does not overflow (matches reference dlamch).
 @inline function _dlamch_safmin(::Type{R}) where {R <: Real}
@@ -39,11 +45,13 @@ end
 end
 
 # lassq-style Euclidean norm (req#6 overflow/underflow-safe) of A[lo:hi, i] (column) — DNRM2/DZNRM2 role.
+# An entry whose VALUE is zero is skipped: it adds nothing to the norm, and for a dual number dividing by
+# it (or by a zero-valued `scl`) would be 0/0 in the partials.
 @inline function _bal_colnrm2(A::AbstractMatrix{T}, i::Int, lo::Int, hi::Int) where {T <: Number}
     R = real(T); scl = zero(R); ssq = one(R); nz = false
     @inbounds for r in lo:hi
         x = A[r, i]
-        if !iszero(x)
+        if !_valzero(x)
             nz = true; ax = abs(x)
             if scl < ax
                 ssq = one(R) + ssq * (scl / ax)^2; scl = ax
@@ -59,7 +67,7 @@ end
     R = real(T); scl = zero(R); ssq = one(R); nz = false
     @inbounds for c in lo:hi
         x = A[i, c]
-        if !iszero(x)
+        if !_valzero(x)
             nz = true; ax = abs(x)
             if scl < ax
                 ssq = one(R) + ssq * (scl / ax)^2; scl = ax
@@ -149,7 +157,7 @@ function gebal!(
             for j in l:-1:1
                 iso = true
                 @inbounds for i in 1:l
-                    (i != j && !iszero(A[j, i])) && (iso = false; break)
+                    (i != j && !_exactzero(A[j, i])) && (iso = false; break)
                 end
                 if iso
                     _bal_exch!(A, scale, j, l, k, l, n)
@@ -164,7 +172,7 @@ function gebal!(
             for j in k:l
                 iso = true
                 @inbounds for i in k:l
-                    (i != j && !iszero(A[i, j])) && (iso = false; break)
+                    (i != j && !_exactzero(A[i, j])) && (iso = false; break)
                 end
                 if iso
                     _bal_exch!(A, scale, j, k, k, l, n)
@@ -195,7 +203,7 @@ function gebal!(
             r = _bal_rownrm2(A, i, k, l)
             ca = _bal_colamax(A, i, 1, l)
             ra = _bal_rowamax(A, i, k, n)
-            (iszero(c) || iszero(r)) && continue    # guard against underflow-zero C or R
+            (_valzero(c) || _valzero(r)) && continue    # guard against underflow-zero C or R
             # A NaN norm makes every exit test of the loops below false. dgebal returns info = -3 here.
             isnan(c + ca + r + ra) && throw(ArgumentError("gebal!: A contains NaN"))
             g = r / sclfac
@@ -241,17 +249,19 @@ function gebal!(A::AbstractMatrix{T}; job::Char = 'B') where {T <: Number}
     return k, l, scale
 end
 
-# ── gehrd (LAPACK dgehd2/zgehd2, UNBLOCKED) ─────────────────────────────────────────────────────────────
+# ── gehrd (LAPACK dgehrd / dgehd2/zgehd2) ───────────────────────────────────────────────────────────────
 """
     gehrd!(A, ilo, ihi, tau) -> A
 
-Reduce `A[ilo:ihi, ilo:ihi]` to upper Hessenberg `H = Qᴴ·A·Q` in place (LAPACK dgehd2/zgehd2, unblocked).
+Reduce `A[ilo:ihi, ilo:ihi]` to upper Hessenberg `H = Qᴴ·A·Q` in place (LAPACK dgehrd/zgehrd).
 Reflector `i` (i = ilo…ihi-1) zeros `A[i+2:ihi, i]`; its essential part is stored below the subdiagonal in
 column `i`, `tau[i]` the standard-LAPACK coefficient (`H_i = I − τ_i·v_i·v_iᴴ`). On output the subdiagonal +
 upper triangle hold `H`; `tau` outside `[ilo, ihi-1]` is zeroed. Assumes `A` already permuted by `gebal!`.
 
-ponytail: unblocked (BLAS-2/column) for correctness-first; the blocked dlahr2 + compact-WY trailing-gemm
-path (`wy.jl` kernels + `gemm!`, mirroring `geqrf!`) is the perf follow-up — flagged, not built.
+Real BLAS element types on unit-stride storage with an active block larger than `_GEHRD_UNBLK_MAX` take the
+blocked reduction (dlahr2 panels, compact-WY trailing update); everything else takes the unblocked
+dgehd2/zgehd2 reduction. Throws `ArgumentError` unless `1 ≤ ilo ≤ ihi ≤ n` (`ilo = 1`, `ihi = 0` for
+`n = 0`).
 """
 function gehrd!(
         A::AbstractMatrix{T}, ilo::Integer, ihi::Integer,
@@ -261,6 +271,7 @@ function gehrd!(
     n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("gehrd!: A must be square"))
     length(tau) >= max(n - 1, 0) || throw(DimensionMismatch("gehrd!: length(tau) < n-1"))
+    _chk_ilohi("gehrd!", n, ilo, ihi)
     @inbounds for i in 1:(Int(ilo) - 1)
         tau[i] = zero(T)
     end
@@ -337,6 +348,11 @@ function _gehd2!(
         @inbounds for i in Int(ilo):(Int(ihi) - 1)
             m = ihi - i                                  # reflector length (rows i+1:ihi)
             β, τ = _larfg!(view(A, (i + 1):ihi, i))          # essential v now in A[i+2:ihi,i]; A[i+1,i] left as α
+            # `_larfg!` returns the identity reflector for a dual column that is zero in value but not in
+            # its partials. Those partials would stay below the subdiagonal and be read as reflector
+            # storage, so the reduction stops instead. For BlasFloat τ = 0 means the tail is exactly zero.
+            _exactzero(τ) && !_larfg_tail_exactzero(view(A, (i + 1):ihi, i)) &&
+                throw(ArgumentError("gehrd!: a column is zero below the diagonal in value but not in its partials; the Hessenberg reduction has no derivative at this matrix"))
             tau[i] = τ
             v[1] = one(T)
             for r in 2:m
@@ -359,8 +375,7 @@ end
 # 512 / 1024 the ref/PB ratio for `gehrd` alone was 0.033 / 0.017 / 0.012, i.e. 30x -> 82x, which is the
 # signature of a level-2-versus-level-3 gap rather than a kernel gap (kb: geev-gap-is-an-unblocked-gehrd).
 # `gehrd!` is 69% of the eigenvalues-only `geev!` the gate benchmarks, and `geev` is the worst cell on the
-# fleet — 0.076 Zen4 / 0.039 Zen3 / 0.065 Zen5 at n=1024. The docstring above has called this out as
-# "the perf follow-up — flagged, not built" since the routine landed.
+# fleet — 0.076 Zen4 / 0.039 Zen3 / 0.065 Zen5 at n=1024.
 #
 # WHAT: `_lahr2!` is a faithful dlahr2 port. It reduces `nb` panel columns while ACCUMULATING
 # `Y = A·V·T`, which is what lets the trailing matrix be updated with a single rank-nb GEMM per panel
@@ -667,6 +682,9 @@ function _orghr_into!(
     n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("orghr!: A must be square"))
     (size(Q, 1) == n && size(Q, 2) == n) || throw(DimensionMismatch("orghr!: Q must be n×n"))
+    _chk_ilohi("orghr!", n, ilo, ihi)
+    # Only tau[ilo:ihi-1] is read.
+    length(tau) >= Int(ihi) - 1 || throw(DimensionMismatch(lazy"orghr!: length(tau) = $(length(tau)) < ihi-1 = $(Int(ihi) - 1)"))
     Base.mightalias(Q, A) && throw(ArgumentError("orghr!: Q must not alias A (the reflectors are read from A while Q is written)"))
     fill!(Q, zero(T))
     @inbounds for i in 1:n
@@ -710,6 +728,8 @@ unghr!(A::AbstractMatrix{T}, ilo::Integer, ihi::Integer, tau::AbstractVector{T})
 
 Apply `Q` (LAPACK dormhr/zunmhr — the `gehrd!`/`orghr!` reflectors) to `C`: side='L' → `C := op(Q)·C`,
 side='R' → `C := C·op(Q)`. `A`/`tau` are left unchanged (read-only, as in reference LAPACK).
+`side` must be `'L'` or `'R'`; `trans` must be `'N'`, `'T'` or `'C'` for real `A` (`'T'` and `'C'` are the
+same operation there) and `'N'` or `'C'` for complex `A`. Anything else throws `ArgumentError`.
 """
 function ormhr!(
         side::Char, trans::Char, ilo::Integer, ihi::Integer, A::AbstractMatrix{T},
@@ -717,6 +737,12 @@ function ormhr!(
     ) where {T <: Number}
     Base.require_one_based_indexing(A, tau, C)
     n = size(A, 1)
+    side = _upper_ascii(side); trans = _upper_ascii(trans)
+    (side === 'L' || side === 'R') || throw(ArgumentError(lazy"ormhr!: side must be 'L' or 'R', got '$side'"))
+    (trans === 'N' || trans === 'C' || (trans === 'T' && !(T <: Complex))) ||
+        throw(ArgumentError(lazy"ormhr!: trans must be 'N', 'T' or 'C' (real) / 'N' or 'C' (complex), got '$trans'"))
+    size(C, side === 'L' ? 1 : 2) == n ||
+        throw(DimensionMismatch(lazy"ormhr!: Q is $n×$n, C is $(size(C, 1))×$(size(C, 2)), side = '$side'"))
     # Arena borrows (arena.jl), replacing the owned `mhrq`/`mhrc` pair: ormhr!'s OWN Q — distinct from
     # orghr!'s because ormhr! NESTS `_orghr_into!`, which under the arena is automatic — and the gemm!
     # staging tile. Both side='L'/'R' arms stage into a buffer of exactly size(C), mutually exclusive
@@ -731,10 +757,10 @@ function ormhr!(
     @scope arn begin
         Q = borrow!(arn, T, n, n)
         tmp = borrow!(arn, T, size(C, 1), size(C, 2))
-        _orghr_into!(Q, A, ilo, ihi, tau)          # non-destructive ⇒ the old `copy(A)` is gone
+        _orghr_into!(Q, A, ilo, ihi, tau)          # leaves A unchanged
         ct = T <: Complex ? 'C' : 'T'
-        top = trans == 'N' ? 'N' : ct
-        if side == 'L'
+        top = trans === 'N' ? 'N' : ct
+        if side === 'L'
             gemm!(tmp, Q, C; transA = top, alpha = one(T), beta = zero(T))
         else
             gemm!(tmp, C, Q; transB = top, alpha = one(T), beta = zero(T))

@@ -140,6 +140,12 @@ end
 # GFlops), bit-identical to rank-1. Odd tail column / trivial reflectors fall back to rank-1.
 function qr_unblocked!(A::AbstractMatrix{Float64}, tau::AbstractVector{Float64})
     Base.require_one_based_indexing(A, tau)
+    # The pointer panel addresses each column as contiguous memory. Any other layout (a view with a row
+    # step, a non-strided wrapper) takes the indexed panel.
+    if !_strided1(A)
+        _qr_unblocked_generic!(A, tau)
+        return true
+    end
     m, n = size(A); ld = stride(A, 2); k = min(m, n)
     GC.@preserve A begin
         p = pointer(A); col = 1
@@ -255,6 +261,12 @@ end
 # trivial reflectors fall back to rank-1. Matches LinearAlgebra.qr reconstruction.
 function qr_unblocked!(A::AbstractMatrix{T}, tau::AbstractVector{T}) where {T <: BlasComplex}
     Base.require_one_based_indexing(A, tau)
+    # The pointer panel addresses each column as contiguous memory. Any other layout takes the indexed
+    # zgeqr2 (`_geqr2!`, gels.jl), which stores the same LAPACK τ.
+    if !_strided1(A)
+        _geqr2!(A, tau)
+        return true
+    end
     m, n = size(A); R = real(T); ld = stride(A, 2); csz = sizeof(T); k = min(m, n)
     GC.@preserve A begin
         p = pointer(A); col = 1                                   # Ptr{Complex{R}}; SIMD helpers take complex Ptr
@@ -374,23 +386,24 @@ const _NARROW_SIMD = _W64 == 4      # AVX2-class complex path — NOT "3M is ena
 # the whole range (nb=32 dips at n≥896, nb=64 dips at n≈320). Overridable base "qr_nb_c".
 @inline _zqr_nb(::Type{T}, m::Int, n::Int) where {T} =
     clamp(_fh_qr_nb_c() * cld(m * n * sizeof(T), _L3_BYTES ÷ 4), _fh_qr_nb_c(), 4 * _fh_qr_nb_c())
-# Complex blocked-QR workspace (GKH: a second owned Ref for ComplexF64, mirroring _QR_WS).
-const _QR_WS_C = Base.OncePerTask{Base.RefValue{NTuple{5, Matrix{ComplexF64}}}}(
-    () -> Ref{NTuple{5, Matrix{ComplexF64}}}(ntuple(_ -> Matrix{ComplexF64}(undef, 0, 0), 5))
+# Complex blocked-QR workspace: an owned per-task pool (V m×nb, Tm/G nb×nb, Wb nb×n) for ComplexF64 ONLY.
+# The pool's element type is fixed, so every other complex type borrows from the arena in `geqrf!`.
+const _QR_WS_C = Base.OncePerTask{Base.RefValue{NTuple{4, Matrix{ComplexF64}}}}(
+    () -> Ref{NTuple{4, Matrix{ComplexF64}}}(ntuple(_ -> Matrix{ComplexF64}(undef, 0, 0), 4))
 )
-@noinline function _qr_ws_c_grow!(r::Base.RefValue{NTuple{5, Matrix{ComplexF64}}}, ::Type{T}, m::Int, n::Int, nb::Int) where {T}
-    V = Matrix{T}(undef, m, nb); Tm = Matrix{T}(undef, nb, nb)
-    G = Matrix{T}(undef, nb, nb); Wb = Matrix{T}(undef, nb, n); Yb = Matrix{T}(undef, nb, n)
-    r[] = (V, Tm, G, Wb, Yb)
-    return V, Tm, G, Wb, Yb
+@noinline function _qr_ws_c_grow!(r::Base.RefValue{NTuple{4, Matrix{ComplexF64}}}, m::Int, n::Int, nb::Int)
+    V = Matrix{ComplexF64}(undef, m, nb); Tm = Matrix{ComplexF64}(undef, nb, nb)
+    G = Matrix{ComplexF64}(undef, nb, nb); Wb = Matrix{ComplexF64}(undef, nb, n)
+    r[] = (V, Tm, G, Wb)
+    return V, Tm, G, Wb
 end
-@inline function _qr_ws_c(::Type{T}, m::Int, n::Int, nb::Int) where {T}
+@inline function _qr_ws_c(m::Int, n::Int, nb::Int)
     r = _opt(_QR_WS_C)
-    V, Tm, G, Wb, Yb = r[]
+    V, Tm, G, Wb = r[]
     if size(V, 1) < m || size(V, 2) < nb || size(Tm, 1) < nb || size(Wb, 2) < n
-        return _qr_ws_c_grow!(r, T, m, n, nb)
+        return _qr_ws_c_grow!(r, m, n, nb)
     end
-    return V, Tm, G, Wb, Yb
+    return V, Tm, G, Wb
 end
 # Complex blocked QR (zgeqrf): per nb-panel qr_unblocked! (complex zlarfg), build V + the LAPACK compact-WY
 # T (zlarft: T[c,c]=τ, T[1:c-1,c] = T[1:c-1,1:c-1]·(−τ·G[1:c-1,c]), G=VᴴV), then apply the block Qᴴ to the
@@ -402,11 +415,30 @@ function geqrf!(A::AbstractMatrix{T}, tau::AbstractVector{T}; nb::Int = 0) where
     length(tau) >= k || throw(DimensionMismatch("geqrf!: length(tau) < min(size(A))"))
     # Single unblocked panel while the matrix is cache-resident (BLAS-2 rank-2 panel beats the blocked WY path
     # there); blocked only once re-streaming would spill to DRAM. Subsumes the tiny k≤nb case (no workspace).
-    if m * n * sizeof(T) <= _zqr_unblk_max(T)
+    # A layout the pointer panel cannot address is factored unblocked as a whole.
+    # ponytail: unblocked for such views; stage through the arena if a row-stepped view is ever perf-gated.
+    if m * n * sizeof(T) <= _zqr_unblk_max(T) || !_strided1(A)
         qr_unblocked!(view(A, 1:m, 1:n), view(tau, 1:k)); return A
     end
     nb = clamp(nb > 0 ? nb : _zqr_nb(T, m, n), 1, k)
-    V, Tm, G, Wb, Yb = _qr_ws_c(T, m, n, nb)
+    if T === ComplexF64
+        V, Tm, G, Wb = _qr_ws_c(m, n, nb)
+        _zgeqrf_wy!(A, tau, m, n, k, nb, V, Tm, G, Wb)
+    else
+        @scope arn begin
+            V = borrow!(arn, T, m, nb); Tm = borrow!(arn, T, nb, nb); G = borrow!(arn, T, nb, nb)
+            Wb = borrow!(arn, T, nb, n)
+            _zgeqrf_wy!(A, tau, m, n, k, nb, V, Tm, G, Wb)
+        end
+    end
+    return A
+end
+
+# The complex blocked compact-WY loop over a supplied workspace: `V` m×nb, `Tm`/`G` nb×nb, `Wb` nb×n,
+# all with element type `T`.
+@inline function _zgeqrf_wy!(
+        A::AbstractMatrix{T}, tau::AbstractVector{T}, m::Int, n::Int, k::Int, nb::Int, V, Tm, G, Wb
+    ) where {T <: BlasComplex}
     pc = 1
     @inbounds while pc <= k
         pb = min(nb, k - pc + 1)
@@ -458,7 +490,7 @@ function geqrf!(A::AbstractMatrix{T}, tau::AbstractVector{T}; nb::Int = 0) where
         end
         pc += pb
     end
-    return A
+    return nothing
 end
 function geqrf!(A::StridedMatrix{T}) where {T <: BlasComplex}
     Base.require_one_based_indexing(A)
@@ -500,7 +532,7 @@ end
 # kernel with no generic path, so this is a separate implementation rather than a widened signature —
 # but it is assembly, not invention: both primitives it needs are ALREADY generic over `T<:Real`.
 #   * `_larfg!` (svd.jl) returns `(β, τ)`, leaves `x[1]` at α and writes the essential `v` into `x[2:]`.
-#   * `_house_left!` (qlrq.jl) applies `H = I − τ·v·vᵀ` from the left and treats `v[1] ≡ 1` IMPLICITLY,
+#   * `_house_left!` (svd.jl) applies `H = I − τ·v·vᵀ` from the left and treats `v[1] ≡ 1` IMPLICITLY,
 #     so the column view is passed whole and `x[1]`'s actual value is ignored. Its own comment records
 #     that its scalar arm exists for "non-BlasReal T (Dual/AD, req: the scalar path stays
 #     differentiable)" — this is the caller that makes that arm reachable for QR.
@@ -520,11 +552,15 @@ end
 # in this repo reads).
 function qr_unblocked!(A::AbstractMatrix{T}, tau::AbstractVector{T}) where {T <: Real}
     Base.require_one_based_indexing(A, tau)
+    return _qr_unblocked_generic!(A, tau)
+end
+# The indexed panel. Also the Float64 panel for a layout the pointer kernel cannot address.
+function _qr_unblocked_generic!(A::AbstractMatrix{T}, tau::AbstractVector{T}) where {T <: Real}
     m, n = size(A); k = min(m, n)
     @inbounds for i in 1:k
         β, τL = _larfg!(view(A, i:m, i))
         i < n && _house_left!(view(A, i:m, (i + 1):n), view(A, i:m, i), τL)
-        tau[i] = iszero(τL) ? convert(T, Inf) : one(T) / τL     # faer τ; Inf ⇒ identity reflector
+        tau[i] = _valzero(τL) ? convert(T, Inf) : one(T) / τL   # faer τ; Inf ⇒ identity reflector
         A[i, i] = β
     end
     return A
@@ -540,7 +576,9 @@ function geqrf!(A::AbstractMatrix{T}, tau::AbstractVector{T}; nb::Int = 0) where
     k == 0 && return A
     length(tau) >= k || throw(DimensionMismatch("geqrf!: length(tau) < min(size(A))"))
     # Tiny matrix → single unblocked panel (BLAS-2 rank-2 beats the blocked WY path there; no workspace).
-    if k <= _QR_UNBLK_MAX && n <= _QR_UNBLK_MAX
+    # A layout without contiguous columns is also factored unblocked, by the indexed panel.
+    # ponytail: unblocked for such views; stage through the arena if a row-stepped view is ever perf-gated.
+    if (k <= _QR_UNBLK_MAX && n <= _QR_UNBLK_MAX) || !_strided1(A)
         qr_unblocked!(view(A, 1:m, 1:n), view(tau, 1:k))
         return A
     end
@@ -650,6 +688,23 @@ function geqrf_tau_lapack!(tau::AbstractVector{<:Complex})
     return tau
 end
 
+# ── Argument checks shared by the apply-Q routines (ormqr/ormlq/ormql/ormrq/ormrz and the unm* names) ──
+# Their loops index under `@inbounds`, so every size they rely on is checked here, before the first write.
+@noinline _throw_orm_dim(op::Symbol, what::String, got::Int, bound::String, lim::Int) =
+    throw(DimensionMismatch(lazy"$op: $what = $got exceeds $bound = $lim"))
+@noinline _throw_orm_eq(op::Symbol, what::String, got::Int, nq::Int) =
+    throw(DimensionMismatch(lazy"$op: $what = $got must equal the order of Q, $nq (rows of C for side='L', columns for 'R')"))
+@noinline _throw_orm_ctrans(op::Symbol) =
+    throw(ArgumentError(lazy"$op: trans='T' is not valid for a complex element type; use 'C'"))
+# `side` is 'L' or 'R'. `trans` is 'N', 'T' or 'C'; on a real type 'T' and 'C' are the same operation, on a
+# complex type only 'N' and 'C' exist. The public entries uppercase the letters before this check.
+@inline function _orm_chars(op::Symbol, side::Char, trans::Char, ::Type{T}) where {T}
+    (side == 'L' || side == 'R') || _throw_side_lr(op, side)
+    (trans == 'N' || trans == 'T' || trans == 'C') || _throw_trans_ntc(op, trans)
+    (T <: Complex && trans == 'T') && _throw_orm_ctrans(op)
+    return nothing
+end
+
 # ── orgqr / ungqr — form Q from geqrf reflectors (LAPACK dorg2r/zung2r, unblocked) ─────────────────────
 # A (m×n, m≥n on entry) holds the geqrf reflectors (standard LAPACK τ — the C-ABI dgeqrf_64_ shim already
 # converts faer's stored 1/τ back to this convention). `k` reflectors H(1)…H(k) are used (k≤n≤m); on exit
@@ -669,6 +724,7 @@ function orgqr!(A::AbstractMatrix{T}, tau::AbstractVector{T}, k::Int = length(ta
     Base.require_one_based_indexing(A, tau)
     m, n = size(A)
     (0 <= k <= n <= m) || throw(DimensionMismatch("orgqr!: requires k ≤ n ≤ m"))
+    k <= length(tau) || _throw_orm_dim(:orgqr!, "k", k, "length(tau)", length(tau))
     # Fail fast on faer's τ rather than returning a NaN Q: LAPACK τ is always finite (0 ⇒ identity),
     # while faer marks an identity reflector with Inf.
     all(isfinite, tau) || throw(
@@ -718,7 +774,13 @@ function ormqr!(
     ) where {T}
     Base.require_one_based_indexing(A, tau, C)
     mA = size(A, 1); k = length(tau)
+    side = _upper_ascii(side); trans = _upper_ascii(trans)
+    _orm_chars(:ormqr!, side, trans, T)
     left = side == 'L'; notran = trans == 'N'
+    nq = left ? size(C, 1) : size(C, 2)
+    nq == mA || _throw_orm_eq(:ormqr!, "size(A, 1)", mA, nq)
+    k <= size(A, 2) || _throw_orm_dim(:ormqr!, "length(tau)", k, "size(A, 2)", size(A, 2))
+    k <= nq || _throw_orm_dim(:ormqr!, "length(tau)", k, "the order of Q", nq)
     if (left && !notran) || (!left && notran)
         i1, i2, i3 = 1, k, 1
     else
