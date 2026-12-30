@@ -90,8 +90,7 @@ end
             @test_throws DimensionMismatch f('L', 'N', copy(A), randn(T, 5), copy(C0))   # more τ than reflectors
             @test_throws ArgumentError f('X', 'N', copy(A), tau, copy(C0))
             @test_throws ArgumentError f('L', 'X', copy(A), tau, copy(C0))
-            @test_throws ArgumentError f('l', 'N', copy(A), tau, copy(C0))
-            @test_throws ArgumentError f('L', 'n', copy(A), tau, copy(C0))
+            @test f('l', 'n', copy(A), tau, copy(C0)) == f('L', 'N', copy(A), tau, copy(C0))
             if T <: Complex
                 @test_throws ArgumentError f('L', 'T', copy(A), tau, copy(C0))
             end

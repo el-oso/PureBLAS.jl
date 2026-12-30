@@ -165,6 +165,7 @@ function ormrz!(
         C::AbstractMatrix{T}
     ) where {T <: BlasFloat}
     Base.require_one_based_indexing(A, tau, C)
+    side = _upper_ascii(side); trans = _upper_ascii(trans)
     k = length(tau); L = size(A, 2) - k
     L >= 0 || _throw_orm_dim(:ormrz!, "length(tau)", k, "size(A, 2)", size(A, 2))
     # The tzrzf! factor has as many columns as the order of Z. An invalid `side` is reported below.
