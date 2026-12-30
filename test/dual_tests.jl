@@ -322,6 +322,9 @@ end
         h = Dict{String, Int}()
         for l in lines
             op = first(split(l)); occursin(SHUF, op) && (op = "SHUF")
+            # The same full-width load or store has a float and an integer spelling, and which one LLVM
+            # prints depends on the instruction beside it.
+            occursin(r"^vmov(up[sd]|dqu(8|16|32|64)?)$", op) && (op = "vmovu")
             h[op] = get(h, op, 0) + 1
         end
         return h
