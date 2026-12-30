@@ -18,7 +18,7 @@ const _PtrBacked = Union{PtrMatrix, PtrVector}
 # Operands whose element addresses `pointer`, `strides` and `Base.elsize` give without a method that
 # can throw: `Array`, `PtrMatrix`/`PtrVector`, and strided views and reshapes rooted at one of them.
 @inline _addressable(::Union{Array, PtrMatrix, PtrVector}) = true
-@inline _addressable(A::Union{SubArray, Base.ReshapedArray}) = A isa StridedArray && _addressable(parent(A))
+@inline _addressable(A::Union{Base.StridedSubArray, Base.StridedReshapedArray}) = _addressable(parent(A))
 @inline _addressable(_) = false
 
 @inline _mns(A::AbstractVector) = (length(A), 1, Int(stride(A, 1)), 0)

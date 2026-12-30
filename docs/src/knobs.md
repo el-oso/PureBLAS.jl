@@ -310,10 +310,10 @@ Each row is identified by its knob key.
 
 ## Tuning constants that are NOT knobs
 
-36 `const _X = <literal>` values in `src/` with no `@load_preference`.
+35 `const _X = <literal>` values in `src/` with no `@load_preference`.
 They are tuning constants that cannot be pinned or set by `tune!()`.
 
-**Tier:** 1 Measured · 32 Literal · 3 Unaudited.
+**Tier:** 1 Measured · 31 Literal · 3 Unaudited.
 
 
 ### BLAS-1 SIMD kernels
@@ -404,8 +404,7 @@ They are tuning constants that cannot be pinned or set by `tune!()`.
 
 | Const | Value | Tier | Why |
 |---|---|---|---|
-| `_DC_THRESHOLD` | 64 | Literal | divide-and-conquer cut. TUNABLE, algorithm-intrinsic so no formula. |
-| `_SEC_BISECT_CAP` | 0 | Literal | secular-equation bisection cap; 0 disables. TUNABLE. |
+| `_BDSDC_SMLSIZ` | 25 | Literal | LAPACK's SMLSIZ (ILAENV ispec 9 = 25): a subproblem of at most this many rows is |
 
 ### gemm (BLAS-3)
 

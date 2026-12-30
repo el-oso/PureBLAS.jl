@@ -169,7 +169,7 @@ To learn how much scratch one call needs, release first: `release!(); reserve!(f
 
 The reservation belongs to the calling task and to the thread it ran on, plus the pool workers. A
 different task has its own per-task workspaces and must reserve for itself. A task that the scheduler
-moves to another thread (one started with `Threads.@spawn`) finds that thread's scratch as it was.
+moves to another thread (any task that Julia may migrate) finds that thread's scratch as it was.
 
 # Example
 ```julia
