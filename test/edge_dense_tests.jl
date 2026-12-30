@@ -29,11 +29,14 @@ end
 @testitem "edge dense: option letters are validated" begin
     using PureBLAS, LinearAlgebra
     A = [4.0 1.0; 1.0 3.0]
-    for u in ('X', 'l', 'u')
-        @test_throws ArgumentError PureBLAS.potrf!(copy(A); uplo = u)
-        @test_throws ArgumentError PureBLAS.trcon!(copy(A); uplo = u)
-        @test_throws ArgumentError PureBLAS.pocon!(1.0, copy(A); uplo = u)
-        @test_throws ArgumentError PureBLAS.trtrs!(copy(A), [1.0, 2.0]; uplo = u)
+    routines = (
+        u -> PureBLAS.potrf!(copy(A); uplo = u), u -> PureBLAS.trcon!(copy(A); uplo = u),
+        u -> PureBLAS.pocon!(1.0, copy(A); uplo = u), u -> PureBLAS.trtrs!(copy(A), [1.0, 2.0]; uplo = u),
+    )
+    for f in routines
+        @test_throws ArgumentError f('X')
+        @test f('l') == f('L')
+        @test f('u') == f('U')
     end
     @test_throws ArgumentError PureBLAS.trcon!(copy(A); diag = 'X')
     @test_throws ArgumentError PureBLAS.trcon!(copy(A); norm = 'X')
