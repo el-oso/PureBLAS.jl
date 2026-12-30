@@ -14,6 +14,7 @@ public pair_eltype, pair_nplanes, pair_parts, pair_make
 
 include("core.jl")          # type aliases, _ld/_st! accessors, lassq, |·|
 include("ptrmat.jl")        # PtrMatrix/PtrVector: isbits Ptr-backed operands for the C-ABI boundary
+include("overlap.jl")       # output/input overlap checks for the native entry points
 include("cpuinfo.jl")       # SIMD width detection (const-folded, trim-safe)
 include("arena.jl")         # scratch arena: borrow shape+stride in a @scope, no field per role
 include("simd_kernels.jl")  # SIMD.jl fast paths (real, unit-stride, dense)

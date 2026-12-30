@@ -1069,8 +1069,8 @@ reached its high-water mark. `A` and `B` are overwritten, as in the convenience 
 `U`, `V`, `Q` and `R` must not alias `A`, `B` or one another, and `alpha` must not alias `beta`:
 netlib's driver overwrites its inputs where this one does not, so an aliased output silently
 returns garbage (`_ggs_formQ!` `fill!`s `U` and then reads `A`; the `Q = P` branch `fill!`s `Q`
-while `B` is still live; the `R` extraction reads `A`/`B` while writing). An overlap `Base.mightalias`
-can see is rejected up front. The `R` size is checked only once `k+l` is known — a late throw costs
+while `B` is still live; the `R` extraction reads `A`/`B` while writing). An overlap `_aliased`
+(overlap.jl) reports is rejected up front. The `R` size is checked only once `k+l` is known — a late throw costs
 the caller nothing, since `A` and `B` are destroyed by this routine either way.
 
 Throws `LAPACKException(1)`, as `LinearAlgebra.LAPACK.ggsvd!` does, when the Jacobi sweeps do not
@@ -1091,13 +1091,13 @@ function ggsvd!(
     size(Q) == (n, n) || throw(DimensionMismatch("ggsvd!: Q must be n×n"))
     length(alpha) >= n || throw(DimensionMismatch("ggsvd!: alpha must have length ≥ n"))
     length(beta) >= n || throw(DimensionMismatch("ggsvd!: beta must have length ≥ n"))
-    aliased = Base.mightalias(U, A) || Base.mightalias(U, B) ||
-        Base.mightalias(V, A) || Base.mightalias(V, B) ||
-        Base.mightalias(Q, A) || Base.mightalias(Q, B) ||
-        Base.mightalias(R, A) || Base.mightalias(R, B) ||
-        Base.mightalias(U, V) || Base.mightalias(U, Q) || Base.mightalias(U, R) ||
-        Base.mightalias(V, Q) || Base.mightalias(V, R) || Base.mightalias(Q, R) ||
-        Base.mightalias(alpha, beta)
+    aliased = _aliased(U, A) || _aliased(U, B) ||
+        _aliased(V, A) || _aliased(V, B) ||
+        _aliased(Q, A) || _aliased(Q, B) ||
+        _aliased(R, A) || _aliased(R, B) ||
+        _aliased(U, V) || _aliased(U, Q) || _aliased(U, R) ||
+        _aliased(V, Q) || _aliased(V, R) || _aliased(Q, R) ||
+        _aliased(alpha, beta)
     aliased && throw(
         ArgumentError(
             "ggsvd!: U, V, Q, R must not alias A, B or one another, and alpha must not alias beta"

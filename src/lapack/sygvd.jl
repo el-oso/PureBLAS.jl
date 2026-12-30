@@ -207,7 +207,7 @@ function sygvd!(
     Base.require_one_based_indexing(A, B, w)
     n = _gvd_check(itype, jobz, uplo, A, B)
     length(w) >= n || throw(DimensionMismatch("sygvd!: length(w) < n"))
-    Base.mightalias(w, A) && throw(ArgumentError("sygvd!: `w` must not alias `A`"))
+    _aliased(w, A) && throw(ArgumentError("sygvd!: `w` must not alias `A`"))
     potrf!(B; uplo = uplo)
     n == 0 && return A
     _gvd_symmetrize!(A, uplo)

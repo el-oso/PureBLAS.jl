@@ -1660,6 +1660,7 @@ function trmm!(
         fill!(B, zero(eltype(B)))
         return B
     end
+    _chk_overlap(:trmm!, B, _tri_part(A, uplo == 'L'), :B, :A)
     if _l3p_ok(B, A)                                                   # dual planes (docs/src/dual_l3.md §2.3); 'C' == 'T'
         rA = _root(A); rB = _root(B)
         GC.@preserve rA rB _trmm_dual!(sl, uplo == 'U', transA != 'N', diag == 'U', convert(eltype(B), alpha), _pm(A), _pm(B))
@@ -2449,7 +2450,7 @@ function _trsm_cmplx_dLN!(up::Bool, unit::Bool, k::Int, A, B)
         if !unit && !_crecip_fill!(rcp, k, j -> unsafe_load(Ap, (j - 1) * lda + j))
             # A reciprocal over- or underflowed: solve per column with `trsv!`, which divides instead.
             for c in 1:nrhs
-                trsv!(A, view(B, :, c); uplo = up ? 'U' : 'L', trans = 'N', diag = 'N')
+                _trsv!(up, false, false, false, k, A, view(B, :, c), 1)
             end
             return B
         end
@@ -5681,6 +5682,7 @@ function trsm!(
         fill!(B, zero(eltype(B)))
         return B
     end
+    _chk_overlap(:trsm!, B, _tri_part(A, uplo == 'L'), :B, :A)
     if _l3p_ok(B, A)                                                   # dual planes (docs/src/dual_l3.md §2.4); 'C' == 'T'
         rA = _root(A); rB = _root(B)
         GC.@preserve rA rB _trsm_dual!(sl, uplo == 'U', transA != 'N', diag == 'U', convert(eltype(B), alpha), _pm(A), _pm(B))
@@ -5717,7 +5719,7 @@ function trsm!(
         # nrhs=1 ONLY: at nrhs=2 and 4 in this range the dense base wins (k=32: 711 vs 802, 751 vs
         # 1573), because it amortises across columns while the sweep re-walks A each time.
         if sl && size(B, 2) == 1 && _strided1(B)
-            trsv!(A, view(B, :, 1); uplo = uplo, trans = transA, diag = diag)
+            _trsv!(up, tr, false, unit, k, A, view(B, :, 1), 1)   # the kernel: B and A are already checked
             return B
         end
         # k in [_TRSM_FUSED_MIN, _TRSM_DBASE]: the fused gemmtrsm leaf beats the scalar dense base even here
@@ -5793,7 +5795,7 @@ function trsm!(
             end
         end
         @inbounds for j in 1:size(B, 2)
-            trsv!(A, view(B, :, j); uplo = uplo, trans = transA, diag = diag)
+            _trsv!(uplo == 'U', transA != 'N', transA == 'C', diag == 'U', k, A, view(B, :, j), 1)
         end
         return B
     end
@@ -7646,6 +7648,7 @@ function syrk!(
         return C
     end
     T = eltype(C)
+    _chk_overlap(:syrk!, _tri_part(C, !up), A, :C, :A)
     # The BLAS-float kernels write C and read A through raw pointers at eltype(C); see `_rk_staged!`.
     if T <: BlasFloat && !(_strided1(C) && eltype(A) === T)
         promote_type(eltype(A), T) === T || _throw_l3_eltype(:syrk!, eltype(A), T)
@@ -7729,6 +7732,7 @@ function herk!(
         end
         return C
     end
+    _chk_overlap(:herk!, _tri_part(C, !up), A, :C, :A)
     # The BLAS-float kernels write C and read A through raw pointers at eltype(C); see `_rk_staged!`.
     if T <: BlasFloat && !(_strided1(C) && eltype(A) === T)
         promote_type(eltype(A), T) === T || _throw_l3_eltype(:herk!, eltype(A), T)
@@ -8308,6 +8312,7 @@ function symm!(
     isempty(C) && return C
     # α==0 ⇒ C := β·C, A and B not referenced (reference ?symm).
     _exactzero(alpha) && return _l3_scale_full!(C, beta)
+    _chk_overlap(:symm!, C, _tri_part(A, uplo == 'L'), :C, :A); _chk_overlap(:symm!, C, B, :C, :B)
     _symm!(side == 'L', uplo == 'U', false, alpha, beta, A, B, C)
     return C
 end
@@ -8321,6 +8326,7 @@ function hemm!(
     isempty(C) && return C
     # α==0 ⇒ C := β·C, A and B not referenced (reference ?hemm).
     _exactzero(alpha) && return _l3_scale_full!(C, beta)
+    _chk_overlap(:hemm!, C, _tri_part(A, uplo == 'L'), :C, :A); _chk_overlap(:hemm!, C, B, :C, :B)
     _symm!(side == 'L', uplo == 'U', true, alpha, beta, A, B, C)
     return C
 end
@@ -8474,6 +8480,7 @@ function syr2k!(
         return C
     end
     # The BLAS-float kernels write C and read A, B through raw pointers at eltype(C); see `_r2k_staged!`.
+    _chk_overlap(:syr2k!, _tri_part(C, !up), A, :C, :A); _chk_overlap(:syr2k!, _tri_part(C, !up), Bm, :C, :B)
     if eltype(C) <: BlasFloat && !(_strided1(C) && _all_eltype(eltype(C), A, Bm))
         promote_type(eltype(A), eltype(Bm), eltype(C)) === eltype(C) ||
             _throw_l3_eltype(:syr2k!, promote_type(eltype(A), eltype(Bm)), eltype(C))
@@ -8565,6 +8572,7 @@ function her2k!(
         return C
     end
     # The BLAS-float kernels write C and read A, B through raw pointers at eltype(C); see `_r2k_staged!`.
+    _chk_overlap(:her2k!, _tri_part(C, !up), A, :C, :A); _chk_overlap(:her2k!, _tri_part(C, !up), Bm, :C, :B)
     if eltype(C) <: BlasFloat && !(_strided1(C) && _all_eltype(eltype(C), A, Bm))
         promote_type(eltype(A), eltype(Bm), eltype(C)) === eltype(C) ||
             _throw_l3_eltype(:her2k!, promote_type(eltype(A), eltype(Bm)), eltype(C))

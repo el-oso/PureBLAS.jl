@@ -245,7 +245,7 @@ function _geev_info!(
     size(A, 2) == n || throw(DimensionMismatch("geev!: A must be square"))
     jobvl === 'N' || throw(ArgumentError("geev!: left eigenvectors (jobvl='V') not implemented"))
     (jobvr === 'N' || jobvr === 'V') || throw(ArgumentError("geev!: jobvr must be 'N' or 'V'"))
-    Base.mightalias(VR, A) && throw(ArgumentError("geev!: VR must not alias A (A is reduced destructively after Q is formed into VR)"))
+    _aliased(VR, A) && throw(ArgumentError("geev!: VR must not alias A (A is reduced destructively after Q is formed into VR)"))
     wantvr = jobvr === 'V'
     _geev_check("geev!", n, min(length(wr), length(wi)), VR, wantvr, scale)
     iszero(n) && return 1, 0, zero(T), 0
@@ -337,7 +337,7 @@ function _geev_info!(
     size(A, 2) == n || throw(DimensionMismatch("geev!: A must be square"))
     jobvl === 'N' || throw(ArgumentError("geev!: left eigenvectors (jobvl='V') not implemented"))
     (jobvr === 'N' || jobvr === 'V') || throw(ArgumentError("geev!: jobvr must be 'N' or 'V'"))
-    Base.mightalias(VR, A) && throw(ArgumentError("geev!: VR must not alias A (A is reduced destructively after Q is formed into VR)"))
+    _aliased(VR, A) && throw(ArgumentError("geev!: VR must not alias A (A is reduced destructively after Q is formed into VR)"))
     R = real(T)
     wantvr = jobvr === 'V'
     _geev_check("geev!", n, length(w), VR, wantvr, scale)
@@ -432,7 +432,7 @@ function _gees_info!(
     n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("gees!: A must be square"))
     (jobvs === 'N' || jobvs === 'V') || throw(ArgumentError("gees!: jobvs must be 'N' or 'V'"))
-    Base.mightalias(VS, A) && throw(ArgumentError("gees!: VS must not alias A (A is reduced destructively after Q is formed into VS)"))
+    _aliased(VS, A) && throw(ArgumentError("gees!: VS must not alias A (A is reduced destructively after Q is formed into VS)"))
     wantvs = jobvs === 'V'
     _geev_check("gees!", n, length(w), VS, wantvs, scale)
     iszero(n) && return 0
@@ -482,7 +482,7 @@ function _gees_info!(
     n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("gees!: A must be square"))
     (jobvs === 'N' || jobvs === 'V') || throw(ArgumentError("gees!: jobvs must be 'N' or 'V'"))
-    Base.mightalias(VS, A) && throw(ArgumentError("gees!: VS must not alias A (A is reduced destructively after Q is formed into VS)"))
+    _aliased(VS, A) && throw(ArgumentError("gees!: VS must not alias A (A is reduced destructively after Q is formed into VS)"))
     wantvs = jobvs === 'V'
     _geev_check("gees!", n, length(w), VS, wantvs, scale)
     iszero(n) && return 0

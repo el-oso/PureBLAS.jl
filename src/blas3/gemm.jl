@@ -8374,6 +8374,8 @@ function gemm!(
     (tB ? size(B, 1) : size(B, 2)) == n || _throw_gemm_n(n)
     (tB ? size(B, 2) : size(B, 1)) == k || _throw_gemm_k(k)
     (iszero(m) || iszero(n)) && return C   # reference ?gemm quick return: C has no element
+    # α==0 ⇒ A and B are not referenced (reference ?gemm), so they may overlap C.
+    _exactzero(alpha) || (_chk_overlap(:gemm!, C, A, :C, :A); _chk_overlap(:gemm!, C, B, :C, :B))
     # `_strided1(C)`, NOT `C isa StridedMatrix && stride(C,1)==1`. The two agree for every argument the
     # closed StridedMatrix Union covers (`_strided1` adds only `isbitstype(eltype)`, which `T<:BlasFloat`
     # already implies here), and they differ on exactly one thing: `PtrMatrix`, which is not in that Union

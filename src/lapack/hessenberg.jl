@@ -139,8 +139,8 @@ function gebal!(
         throw(ArgumentError("gebal!: job must be one of N/P/S/B"))
     length(scale) >= n || throw(DimensionMismatch("gebal!: length(scale) < n"))
     # `scale` is written while A is both read and written for the whole routine — an overlapping buffer
-    # corrupts both silently (see syconv!'s `work`). PtrVector/PtrMatrix are invisible to mightalias.
-    Base.mightalias(scale, A) && throw(ArgumentError("gebal!: `scale` must not alias `A`"))
+    # corrupts both silently (see syconv!'s `work`). `_aliased` reports none for a PtrVector/PtrMatrix.
+    _aliased(scale, A) && throw(ArgumentError("gebal!: `scale` must not alias `A`"))
     @inbounds for i in 1:n                          # sane default for the degenerate l==1 / 'N' exits
         scale[i] = one(R)
     end
@@ -685,7 +685,7 @@ function _orghr_into!(
     _chk_ilohi("orghr!", n, ilo, ihi)
     # Only tau[ilo:ihi-1] is read.
     length(tau) >= Int(ihi) - 1 || throw(DimensionMismatch(lazy"orghr!: length(tau) = $(length(tau)) < ihi-1 = $(Int(ihi) - 1)"))
-    Base.mightalias(Q, A) && throw(ArgumentError("orghr!: Q must not alias A (the reflectors are read from A while Q is written)"))
+    _aliased(Q, A) && throw(ArgumentError("orghr!: Q must not alias A (the reflectors are read from A while Q is written)"))
     fill!(Q, zero(T))
     @inbounds for i in 1:n
         Q[i, i] = one(T)

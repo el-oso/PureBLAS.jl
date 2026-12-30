@@ -142,7 +142,7 @@ function gglse!(
     length(d) == p || throw(DimensionMismatch("gglse!: length(d) ≠ rows(B)"))
     (p <= n && n <= m + p) || _throw_gglse_dims(m, n, p)
     length(x) >= n || throw(DimensionMismatch("gglse!: length(x) must be ≥ cols(A)"))
-    (Base.mightalias(x, A) || Base.mightalias(x, c)) &&
+    (_aliased(x, A) || _aliased(x, c)) &&
         throw(ArgumentError("gglse!: `x` must not alias `A` or `c`"))
     np = n - p                                           # y₁ length
     # Five borrows live across the whole driver. `ĉ` stays an m×1 MATRIX, not a vector: `_ggl_apply_Zh!`

@@ -127,7 +127,7 @@ function gelsd!(
     m, n = size(A); mn = min(m, n); R = real(T); nrhs = size(B, 2)
     size(B, 1) >= max(m, n) || _throw_brows_mn(:gelsd!, size(B, 1), max(m, n))
     length(s) >= mn || throw(ArgumentError("gelsd!: length(s) must be ≥ min(m,n)"))
-    (Base.mightalias(s, A) || Base.mightalias(s, B)) &&
+    (_aliased(s, A) || _aliased(s, B)) &&
         throw(ArgumentError("gelsd!: `s` must not alias `A` or `B`"))
     mn == 0 && return B, 0, s
     # Full-rank, well-conditioned, real, m ≥ n ⇒ solve the bidiagonal directly and skip both singular
@@ -203,7 +203,7 @@ function gelsd!(A::AbstractMatrix{Float32}, B::AbstractMatrix{Float32}, rcond::R
     m, n = size(A); mn = min(m, n); nrhs = size(B, 2); mb = max(m, n)
     size(B, 1) >= mb || _throw_brows_mn(:gelsd!, size(B, 1), mb)
     length(s) >= mn || throw(ArgumentError("gelsd!: length(s) must be ≥ min(m,n)"))
-    (Base.mightalias(s, A) || Base.mightalias(s, B)) &&
+    (_aliased(s, A) || _aliased(s, B)) &&
         throw(ArgumentError("gelsd!: `s` must not alias `A` or `B`"))
     mn == 0 && return B, 0, s
     @scope arn begin

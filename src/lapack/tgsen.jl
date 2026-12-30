@@ -1298,7 +1298,7 @@ function tgsen!(
     n = _tgsen_dims(select, S, T, Q, Z)
     (length(alpha) == n && length(beta) == n) ||
         throw(DimensionMismatch("tgsen!: alpha and beta must have length n"))
-    Base.mightalias(alpha, beta) && throw(ArgumentError("tgsen!: alpha and beta must be distinct"))
+    _aliased(alpha, beta) && throw(ArgumentError("tgsen!: alpha and beta must be distinct"))
     info, _ = _ztgsen!(select, S, T, Q, Z, alpha, beta)
     iszero(info) || throw(LAPACKException(info))
     return S, T, alpha, beta, Q, Z

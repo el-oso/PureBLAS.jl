@@ -18,6 +18,7 @@ end
 
 @inline function axpy!(::SIMDBackend, y::AbstractVector, a::Number, x::AbstractVector)::AbstractVector
     Base.require_one_based_indexing(y, x)
+    _chk_overlap_vec(:axpy!, y, x, :y, :x)
     _axpy!(_eqlen(x, y), a, x, 1, y, 1)
     return y
 end
@@ -31,12 +32,14 @@ end
 # Copy src `x` into dest `y` (`y .= x`).
 @inline function blascopy!(::SIMDBackend, y::AbstractVector, x::AbstractVector)::AbstractVector
     Base.require_one_based_indexing(y, x)
+    _chk_overlap_vec(:blascopy!, y, x, :y, :x)
     _copy!(_eqlen(x, y), x, 1, y, 1)
     return y
 end
 
 @inline function swap!(::SIMDBackend, x::AbstractVector, y::AbstractVector)::Nothing
     Base.require_one_based_indexing(x, y)
+    _chk_overlap_vec(:swap!, x, y, :x, :y)
     _swap!(_eqlen(x, y), x, 1, y, 1)
     return nothing
 end
@@ -85,6 +88,7 @@ end
         length(y) == m || throw(DimensionMismatch(lazy"gemv!: length(y)=$(length(y)) ≠ size(A,1)=$m"))
     end
     _advise_huge!(A)                      # DRAM-resident A: 2 MiB pages, +17-19% (see core.jl)
+    _chk_overlap(:gemv!, y, A, :y, :A); _chk_overlap(:gemv!, y, x, :y, :x)
     _gemv!(tA, cj, m, n, alpha, A, x, 1, beta, y, 1)
     return y
 end
@@ -99,6 +103,7 @@ end
     length(x) == m || throw(DimensionMismatch(lazy"ger!: length(x)=$(length(x)) ≠ size(A,1)=$m"))
     length(y) == n || throw(DimensionMismatch(lazy"ger!: length(y)=$(length(y)) ≠ size(A,2)=$n"))
     _advise_huge!(A)                      # DRAM-resident A: 2 MiB pages, +9.7% (see core.jl)
+    _chk_overlap(:ger!, A, x, :A, :x); _chk_overlap(:ger!, A, y, :A, :y)
     _ger!(conj, m, n, alpha, x, 1, y, 1, A)
     return A
 end
@@ -119,6 +124,7 @@ end
     Base.require_one_based_indexing(y, A, x)
     n = _symhemv_dims(A, x, y, "symv!")
     _advise_huge!(A)                      # DRAM-resident A: 2 MiB pages, +38.6% (see core.jl)
+    _chk_overlap(:symv!, y, _tri_part(A, uplo != 'U'), :y, :A); _chk_overlap(:symv!, y, x, :y, :x)
     _symv!(uplo == Char(85), n, alpha, A, x, 1, beta, y, 1)
     return y
 end
@@ -130,6 +136,7 @@ end
     )::AbstractVector
     Base.require_one_based_indexing(y, A, x)
     n = _symhemv_dims(A, x, y, "hemv!")
+    _chk_overlap(:hemv!, y, _tri_part(A, uplo != 'U'), :y, :A); _chk_overlap(:hemv!, y, x, :y, :x)
     _hemv!(uplo == 'U', n, alpha, A, x, 1, beta, y, 1)
     return y
 end
@@ -161,6 +168,7 @@ end
     )::AbstractVector
     Base.require_one_based_indexing(A, x)
     n = _tri_dims(A, x, "trmv!")
+    _chk_overlap(:trmv!, x, _tri_part(A, uplo != 'U'), :x, :A)
     _trmv!(uplo == 'U', trans != 'N', trans == 'C', diag == 'U', n, A, x, 1)
     return x
 end
@@ -172,6 +180,7 @@ end
     )::AbstractVector
     Base.require_one_based_indexing(A, x)
     n = _tri_dims(A, x, "trsv!")
+    _chk_overlap(:trsv!, x, _tri_part(A, uplo != 'U'), :x, :A)
     _trsv!(uplo == 'U', trans != 'N', trans == 'C', diag == 'U', n, A, x, 1)
     return x
 end
@@ -189,6 +198,7 @@ end
     )::AbstractVector
     Base.require_one_based_indexing(y, AP, x)
     n = length(y); _pkvec_dims(AP, x, n, "spmv!")
+    _chk_overlap(:spmv!, y, _packed_part(AP, n), :y, :AP); _chk_overlap(:spmv!, y, x, :y, :x)
     _spmv!(uplo == 'U', n, alpha, AP, x, 1, beta, y, 1)
     return y
 end
@@ -198,6 +208,7 @@ end
     )::AbstractVector
     Base.require_one_based_indexing(y, AP, x)
     n = length(y); _pkvec_dims(AP, x, n, "hpmv!")
+    _chk_overlap(:hpmv!, y, _packed_part(AP, n), :y, :AP); _chk_overlap(:hpmv!, y, x, :y, :x)
     _hpmv!(uplo == 'U', n, alpha, AP, x, 1, beta, y, 1)
     return y
 end
@@ -207,6 +218,7 @@ end
     )::AbstractVector
     Base.require_one_based_indexing(AP, x)
     n = length(x); _pkvec_dims(AP, x, n, "tpmv!")
+    _chk_overlap(:tpmv!, x, _packed_part(AP, n), :x, :AP)
     _tpmv!(uplo == 'U', trans != 'N', trans == 'C', diag == 'U', n, AP, x, 1)
     return x
 end
@@ -216,6 +228,7 @@ end
     )::AbstractVector
     Base.require_one_based_indexing(AP, x)
     n = length(x); _pkvec_dims(AP, x, n, "tpsv!")
+    _chk_overlap(:tpsv!, x, _packed_part(AP, n), :x, :AP)
     _tpsv!(uplo == 'U', trans != 'N', trans == 'C', diag == 'U', n, AP, x, 1)
     return x
 end
@@ -225,7 +238,9 @@ end
         uplo::Char = 'U'
     )::AbstractVector
     Base.require_one_based_indexing(x, AP)
-    n = length(x); _pkvec_dims(AP, x, n, "spr!"); _spr!(uplo == 'U', n, alpha, x, 1, AP); return AP
+    n = length(x); _pkvec_dims(AP, x, n, "spr!")
+    _chk_overlap(:spr!, _packed_part(AP, n), x, :AP, :x)
+    _spr!(uplo == 'U', n, alpha, x, 1, AP); return AP
 end
 @inline function spr2!(
         ::SIMDBackend, alpha::Number, x::AbstractVector, y::AbstractVector,
@@ -234,6 +249,7 @@ end
     Base.require_one_based_indexing(x, y, AP)
     n = length(x); _pkvec_dims(AP, x, n, "spr2!")
     length(y) == n || throw(DimensionMismatch(lazy"spr2!: length(y)=$(length(y)) ≠ n=$n"))
+    _chk_overlap(:spr2!, _packed_part(AP, n), x, :AP, :x); _chk_overlap(:spr2!, _packed_part(AP, n), y, :AP, :y)
     _spr2!(uplo == 'U', n, alpha, x, 1, y, 1, AP); return AP
 end
 @inline function hpr!(
@@ -241,7 +257,9 @@ end
         uplo::Char = 'U'
     )::AbstractVector
     Base.require_one_based_indexing(x, AP)
-    n = length(x); _pkvec_dims(AP, x, n, "hpr!"); _hpr!(uplo == 'U', n, alpha, x, 1, AP); return AP
+    n = length(x); _pkvec_dims(AP, x, n, "hpr!")
+    _chk_overlap(:hpr!, _packed_part(AP, n), x, :AP, :x)
+    _hpr!(uplo == 'U', n, alpha, x, 1, AP); return AP
 end
 @inline function hpr2!(
         ::SIMDBackend, alpha::Number, x::AbstractVector, y::AbstractVector,
@@ -250,6 +268,7 @@ end
     Base.require_one_based_indexing(x, y, AP)
     n = length(x); _pkvec_dims(AP, x, n, "hpr2!")
     length(y) == n || throw(DimensionMismatch(lazy"hpr2!: length(y)=$(length(y)) ≠ n=$n"))
+    _chk_overlap(:hpr2!, _packed_part(AP, n), x, :AP, :x); _chk_overlap(:hpr2!, _packed_part(AP, n), y, :AP, :y)
     _hpr2!(uplo == 'U', n, alpha, x, 1, y, 1, AP); return AP
 end
 
@@ -264,6 +283,7 @@ end
     size(AB, 1) >= kl + ku + 1 || throw(DimensionMismatch(lazy"gbmv!: size(AB,1)=$(size(AB, 1)) < kl+ku+1=$(kl + ku + 1)"))
     length(x) == (tA ? m : n) || throw(DimensionMismatch(lazy"gbmv!('$trans'): length(x)=$(length(x)) ≠ $(tA ? m : n)"))
     length(y) == (tA ? n : m) || throw(DimensionMismatch(lazy"gbmv!('$trans'): length(y)=$(length(y)) ≠ $(tA ? n : m)"))
+    _chk_overlap(:gbmv!, y, _band_row(AB, ku + 1, 1:min(Int(m), n)), :y, :AB); _chk_overlap(:gbmv!, y, x, :y, :x)
     _gbmv!(tA, trans == 'C', m, n, kl, ku, alpha, AB, x, 1, beta, y, 1)
     return y
 end
@@ -279,6 +299,7 @@ end
     )::AbstractVector
     Base.require_one_based_indexing(y, AB, x)
     n, k = _sbvec_dims(AB, x, y, "sbmv!")
+    _chk_overlap(:sbmv!, y, _band_row(AB, uplo == 'U' ? k + 1 : 1, 1:n), :y, :AB); _chk_overlap(:sbmv!, y, x, :y, :x)
     _sbmv!(uplo == 'U', n, k, alpha, AB, x, 1, beta, y, 1)
     return y
 end
@@ -288,6 +309,7 @@ end
     )::AbstractVector
     Base.require_one_based_indexing(y, AB, x)
     n, k = _sbvec_dims(AB, x, y, "hbmv!")
+    _chk_overlap(:hbmv!, y, _band_row(AB, uplo == 'U' ? k + 1 : 1, 1:n), :y, :AB); _chk_overlap(:hbmv!, y, x, :y, :x)
     _hbmv!(uplo == 'U', n, k, alpha, AB, x, 1, beta, y, 1)
     return y
 end
@@ -297,6 +319,7 @@ end
     )::AbstractVector
     Base.require_one_based_indexing(AB, x)
     n = size(AB, 2); length(x) == n || throw(DimensionMismatch(lazy"tbmv!: length(x)=$(length(x)) ≠ n=$n"))
+    _chk_overlap(:tbmv!, x, uplo == 'U' ? _band_row(AB, size(AB, 1) - 1, 2:n) : _band_row(AB, 2, 1:(n - 1)), :x, :AB)
     _tbmv!(uplo == 'U', trans != 'N', trans == 'C', diag == 'U', n, size(AB, 1) - 1, AB, x, 1)
     return x
 end
@@ -306,6 +329,7 @@ end
     )::AbstractVector
     Base.require_one_based_indexing(AB, x)
     n = size(AB, 2); length(x) == n || throw(DimensionMismatch(lazy"tbsv!: length(x)=$(length(x)) ≠ n=$n"))
+    _chk_overlap(:tbsv!, x, uplo == 'U' ? _band_row(AB, size(AB, 1) - 1, 2:n) : _band_row(AB, 2, 1:(n - 1)), :x, :AB)
     _tbsv!(uplo == 'U', trans != 'N', trans == 'C', diag == 'U', n, size(AB, 1) - 1, AB, x, 1)
     return x
 end

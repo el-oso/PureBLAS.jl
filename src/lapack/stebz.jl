@@ -99,11 +99,11 @@ function stebz!(
     (length(w) >= n && length(iblock) >= n && length(isplit) >= n) ||
         throw(DimensionMismatch("stebz!: w, iblock and isplit must each have length ≥ n"))
     (
-        Base.mightalias(w, d) || Base.mightalias(w, e) ||
-            Base.mightalias(iblock, d) || Base.mightalias(iblock, e) ||
-            Base.mightalias(isplit, d) || Base.mightalias(isplit, e) ||
-            Base.mightalias(w, iblock) || Base.mightalias(w, isplit) ||
-            Base.mightalias(iblock, isplit)
+        _aliased(w, d) || _aliased(w, e) ||
+            _aliased(iblock, d) || _aliased(iblock, e) ||
+            _aliased(isplit, d) || _aliased(isplit, e) ||
+            _aliased(w, iblock) || _aliased(w, isplit) ||
+            _aliased(iblock, isplit)
     ) &&
         throw(ArgumentError("stebz!: `w`, `iblock` and `isplit` must not alias `d`, `e` or each other"))
     if n == 0
@@ -441,8 +441,8 @@ function _stein_info!(
     (isnothing(ifail) || length(ifail) >= m) ||
         throw(DimensionMismatch("stein!: ifail must have length ≥ length(w)"))
     (
-        Base.mightalias(Z, d) || Base.mightalias(Z, e) || Base.mightalias(Z, w) ||
-            Base.mightalias(Z, iblock) || Base.mightalias(Z, isplit)
+        _aliased(Z, d) || _aliased(Z, e) || _aliased(Z, w) ||
+            _aliased(Z, iblock) || _aliased(Z, isplit)
     ) &&
         throw(ArgumentError("stein!: `Z` must not alias `d`, `e`, `w`, `iblock` or `isplit`"))
     # The block loop below reads d, e and Z under `@inbounds` at positions taken from `iblock` and

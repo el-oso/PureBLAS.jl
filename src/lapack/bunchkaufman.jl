@@ -1558,6 +1558,7 @@ function sytrs!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer}, B::AbstractV
     # with a trailing index of 1. The reshape cost 48 B (the Array header) on every vector-RHS call, and
     # on a `view(B,:,1)` RHS it produced a `Base.ReshapedArray`, i.e. the `Base._throw_dmrs` path that
     # fails `juliac --trim=safe` (same hazard as trsen.jl:552).
+    _chk_overlap(:sytrs!, B, _tri_part(A, uplo == 'L'), :B, :A); _chk_overlap(:sytrs!, B, ipiv, :B, :ipiv)
     uplo == 'L' ? _sytrs_lower!(A, ipiv, B, false) : _sytrs_upper!(A, ipiv, B, false)
     return B
 end
@@ -1575,6 +1576,7 @@ function hetrs!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer}, B::AbstractV
     length(ipiv) == n || throw(DimensionMismatch("hetrs!: length(ipiv) must equal size(A,1)"))
     (uplo == 'L' || uplo == 'U') || throw(ArgumentError("hetrs!: uplo must be 'L' or 'U'"))
     herm = eltype(A) <: Complex
+    _chk_overlap(:hetrs!, B, _tri_part(A, uplo == 'L'), :B, :A); _chk_overlap(:hetrs!, B, ipiv, :B, :ipiv)
     uplo == 'L' ? _sytrs_lower!(A, ipiv, B, herm) : _sytrs_upper!(A, ipiv, B, herm)   # see sytrs!
     return B
 end

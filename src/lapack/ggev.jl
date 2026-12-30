@@ -325,13 +325,13 @@ end
 # rotations into VSL and the RIGHT ones into VSR simultaneously). ggev!'s `vl` is never referenced, so
 # it is not checked.
 @inline function _ggev_check_vr(A, B, VR)
-    (Base.mightalias(VR, A) || Base.mightalias(VR, B)) && throw(ArgumentError("ggev!: vr must not alias A or B"))
+    (_aliased(VR, A) || _aliased(VR, B)) && throw(ArgumentError("ggev!: vr must not alias A or B"))
     return nothing
 end
 @inline function _gges_check_alias(A, B, VL, VR)
-    (Base.mightalias(VR, A) || Base.mightalias(VR, B)) && throw(ArgumentError("gges!: vsr must not alias A or B"))
-    (Base.mightalias(VL, A) || Base.mightalias(VL, B)) && throw(ArgumentError("gges!: vsl must not alias A or B"))
-    Base.mightalias(VL, VR) && throw(ArgumentError("gges!: vsl and vsr must be distinct"))
+    (_aliased(VR, A) || _aliased(VR, B)) && throw(ArgumentError("gges!: vsr must not alias A or B"))
+    (_aliased(VL, A) || _aliased(VL, B)) && throw(ArgumentError("gges!: vsl must not alias A or B"))
+    _aliased(VL, VR) && throw(ArgumentError("gges!: vsl and vsr must be distinct"))
     return nothing
 end
 @inline function _gges_check_job(jobvsl::AbstractChar, jobvsr::AbstractChar)
@@ -384,7 +384,7 @@ function ggev!(
     n = size(A, 1)
     (length(alphar) == n && length(alphai) == n && length(beta) == n) ||
         _ggev_throw_vec(:ggev!, "alphar, alphai and beta", n)
-    (Base.mightalias(alphar, alphai) || Base.mightalias(alphar, beta) || Base.mightalias(alphai, beta)) &&
+    (_aliased(alphar, alphai) || _aliased(alphar, beta) || _aliased(alphai, beta)) &&
         throw(ArgumentError("ggev!: alphar, alphai and beta must be distinct"))
     info = _ggev_core!(Char(jobvl), Char(jobvr), A, B, alphar, alphai, beta, vl, vr)
     iszero(info) || throw(LAPACKException(info))
@@ -399,7 +399,7 @@ function ggev!(
     _ggev_check_vr(A, B, vr)
     n = size(A, 1)
     (length(alpha) == n && length(beta) == n) || _ggev_throw_vec(:ggev!, "alpha and beta", n)
-    Base.mightalias(alpha, beta) && throw(ArgumentError("ggev!: alpha and beta must be distinct"))
+    _aliased(alpha, beta) && throw(ArgumentError("ggev!: alpha and beta must be distinct"))
     info = _ggev_core!(Char(jobvl), Char(jobvr), A, B, alpha, beta, vl, vr)
     iszero(info) || throw(LAPACKException(info))
     return alpha, beta, vl, vr
@@ -461,7 +461,7 @@ function gges!(
     _gges_check_alias(A, B, vsl, vsr)
     n = size(A, 1)
     (length(alpha) == n && length(beta) == n) || _ggev_throw_vec(:gges!, "alpha and beta", n)
-    Base.mightalias(alpha, beta) && throw(ArgumentError("gges!: alpha and beta must be distinct"))
+    _aliased(alpha, beta) && throw(ArgumentError("gges!: alpha and beta must be distinct"))
     info = _gges_core!(A, B, alpha, beta, vsl, vsr)
     iszero(info) || throw(LAPACKException(info))
     return A, B, alpha, beta, vsl, vsr

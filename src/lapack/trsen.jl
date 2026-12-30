@@ -798,7 +798,7 @@ function trsen!(
     length(select) == n || throw(DimensionMismatch("trsen!: select must have length n"))
     length(w) >= n || throw(DimensionMismatch("trsen!: length(w) < n"))
     # `_diag_eigs!` reads T[k,k]/T[k+1,k] while writing w[k]/w[k+1] — an overlapping w corrupts both.
-    Base.mightalias(w, T) && throw(ArgumentError("trsen!: `w` must not alias `T`"))
+    _aliased(w, T) && throw(ArgumentError("trsen!: `w` must not alias `T`"))
     wantq = compq === 'V'
     (!wantq || (size(Q, 1) == n && size(Q, 2) == n)) ||
         throw(DimensionMismatch(lazy"trsen!: Q must be $n×$n for compq = 'V', got $(size(Q, 1))×$(size(Q, 2))"))

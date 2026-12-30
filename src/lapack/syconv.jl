@@ -24,10 +24,9 @@ buffer is safe and a reused one can never hand back stale data.
 
 `work` must not alias `A`: the extraction reads `A[i-1,i]` into `work[i]` and then zeroes it, and the
 row interchanges afterwards permute A wholesale — an aliased buffer would corrupt both silently. The
-4-argument form throws an `ArgumentError` when `Base.mightalias` can see the overlap. (It cannot see
-through a raw pointer wrapper such as `PtrVector`, which `Base.mightalias` reports as non-aliasing
-because the wrapper is `isbits`; a C caller passing an overlapping `work` pointer is outside Julia's
-reach either way.)
+4-argument form throws an `ArgumentError` when `_aliased` (overlap.jl) reports the overlap. (It
+reports none for a raw pointer wrapper such as `PtrVector`: the C interface does not throw, and a C
+caller passing an overlapping `work` pointer gets the reference routine's undefined result.)
 """
 function syconv!(uplo::AbstractChar, A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}) where {T}
     return syconv!(uplo, A, ipiv, Vector{T}(undef, size(A, 1)))
@@ -43,7 +42,7 @@ function syconv!(
     length(ipiv) == n || throw(DimensionMismatch("syconv!: length(ipiv) must equal size(A,1)"))
     length(work) >= n || throw(DimensionMismatch("syconv!: length(work) must be at least size(A,1)"))
     (uplo == 'U' || uplo == 'L') || throw(ArgumentError("syconv!: uplo must be 'U' or 'L'"))
-    Base.mightalias(work, A) && throw(ArgumentError("syconv!: `work` must not alias `A`"))
+    _aliased(work, A) && throw(ArgumentError("syconv!: `work` must not alias `A`"))
     ZERO = zero(T)
     n == 0 && return A, work
     @inbounds if uplo == 'U'
