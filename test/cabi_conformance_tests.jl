@@ -125,6 +125,29 @@
             ccall(fp, $(real(T)), (Ref{BI}, Ptr{$T}, Ref{BI}), n, x, ix)
     end
     l1_iamax(fp, n, x::Vector{T}, ix) where {T} = ccall(fp, BI, (Ref{BI}, Ptr{T}, Ref{BI}), n, x, ix)
+    l1_axpby(fp, n, a::T, x::Vector{T}, ix, b::T, y::Vector{T}, iy) where {T} =
+        ccall(fp, Cvoid, (Ref{BI}, Ref{T}, Ptr{T}, Ref{BI}, Ref{T}, Ptr{T}, Ref{BI}), n, a, x, ix, b, y, iy)
+    # CBLAS dot: integers by value. The real forms return the value; the complex forms store it
+    # through a trailing pointer.
+    for T in (Float32, Float64)
+        @eval cblas_dot(fp, n, x::Vector{$T}, ix, y::Vector{$T}, iy) =
+            ccall(fp, $T, (BI, Ptr{$T}, BI, Ptr{$T}, BI), n, x, ix, y, iy)
+    end
+    function cblas_dot_sub(fp, n, x::Vector{T}, ix, y::Vector{T}, iy) where {T}
+        r = Ref{T}(T(NaN, NaN))
+        ccall(fp, Cvoid, (BI, Ptr{T}, BI, Ptr{T}, BI, Ref{T}), n, x, ix, y, iy, r)
+        return r[]
+    end
+    # laic1(job, j, x, sest, w, gamma, sestpr, s, c): no character arguments; returns the three outputs.
+    function la_laic1(fp, job, j, x::Vector{T}, sest, w::Vector{T}, gamma::T) where {T}
+        R = real(T)
+        sestpr = Ref{R}(R(NaN)); s = Ref{T}(T(NaN)); cc = Ref{T}(T(NaN))
+        ccall(
+            fp, Cvoid, (Ref{BI}, Ref{BI}, Ptr{T}, Ref{R}, Ptr{T}, Ref{T}, Ref{R}, Ref{T}, Ref{T}),
+            job, j, x, R(sest), w, gamma, sestpr, s, cc
+        )
+        return (sestpr[], s[], cc[])
+    end
 
     l2_gemv(fp, t, m, n, a::T, A::Matrix{T}, lda, x, ix, b, y, iy) where {T} = ccall(
         fp, Cvoid, (Ref{UInt8}, Ref{BI}, Ref{BI}, Ref{T}, Ptr{T}, Ref{BI}, Ptr{T}, Ref{BI}, Ref{T}, Ptr{T}, Ref{BI}, Clong),
@@ -349,6 +372,53 @@
                 end
             )
         end
+        # axpby: y := α·x + β·y. Besides the general scalars it takes α = 0, β = 0 and β = 1.
+        reg!(
+            1, p * "axpby_", rng -> begin
+                fp = fptr(p * "axpby_"); cs = sink()
+                for (n, ix, iy) in l1_layouts2(T), a in l1_alphas(T)
+                    x = vbuf(rng, T, n, ix); y0 = vbuf(rng, T, n, iy)
+                    push!(
+                        cs, Case(
+                            "$T n=$n incx=$ix incy=$iy α=$a",
+                            () -> (y = copy(y0); l1_axpby(fp, n, a, x, ix, beta(T), y, iy); (y,)),
+                            (y0,), rtol_for(T, 1)
+                        )
+                    )
+                end
+                for (a, b) in ((zero(T), beta(T)), (alpha(T), zero(T)), (alpha(T), one(T)), (zero(T), zero(T))),
+                        (ix, iy) in ((1, 1), (2, -2))
+                    n = 37; x = vbuf(rng, T, n, ix); y0 = vbuf(rng, T, n, iy)
+                    push!(
+                        cs, Case(
+                            "$T n=$n incx=$ix incy=$iy α=$a β=$b",
+                            () -> (y = copy(y0); l1_axpby(fp, n, a, x, ix, b, y, iy); (y,)),
+                            (y0,), rtol_for(T, 1)
+                        )
+                    )
+                end
+                cs
+            end
+        )
+        # The CBLAS dot names, which are the ones LinearAlgebra's `dot` calls.
+        for nm in (T <: Complex ? ("cblas_$(p)dotu_sub", "cblas_$(p)dotc_sub") : ("cblas_$(p)dot",))
+            reg!(
+                1, nm, rng -> begin
+                    fp = fptr(nm); cs = sink()
+                    f = T <: Complex ? cblas_dot_sub : cblas_dot
+                    for (n, ix, iy) in l1_layouts2(T)
+                        x = vbuf(rng, T, n, ix); y = vbuf(rng, T, n, iy)
+                        push!(
+                            cs, Case(
+                                "$T n=$n incx=$ix incy=$iy",
+                                () -> (f(fp, n, x, ix, y, iy),), (nothing,), rtol_for(T, n)
+                            )
+                        )
+                    end
+                    cs
+                end
+            )
+        end
         rp = T === ComplexF32 ? "sc" : T === ComplexF64 ? "dz" : p
         ip = T === ComplexF32 ? "ic" : T === ComplexF64 ? "iz" : "i" * p
         # nrm2 falls back to scaled accumulation when the plain sum of squares overflows or
@@ -511,6 +581,34 @@
                 cs, Case(
                     "$T β=0 NaN y", () -> (y = copy(yn); l2_symv(fp, 'L', n, alpha(T), A, n, x, 1, zero(T), y, 1); (y,)),
                     (yn,), rtol_for(T, n)
+                )
+            )
+        end
+        return cs
+    end
+
+    # laic1 (LAPACK's incremental condition estimation step, which LinearAlgebra calls for pivoted QR
+    # rank estimates). Both jobs, several lengths, an estimate above and below the new column's
+    # scale, and the two degenerate inputs: sest = 0 and a column orthogonal to x.
+    function laic1_cases(rng, T, fp)
+        cs = sink()
+        for job in (1, 2), j in (1, 2, 7, 40), sest in (0.01, 1.0, 100.0), zx in (false, true)
+            x = randn(rng, T, j); x ./= sqrt(sum(abs2, x))
+            zx && fill!(x, zero(T))
+            w = randn(rng, T, j); g = alpha(T)
+            push!(
+                cs, Case(
+                    "$T job=$job j=$j sest=$sest" * (zx ? " x=0" : ""),
+                    () -> la_laic1(fp, job, j, x, sest, w, g), (nothing, nothing, nothing), rtol_for(T, j)
+                )
+            )
+        end
+        for job in (1, 2)
+            x = randn(rng, T, 5); w = randn(rng, T, 5)
+            push!(
+                cs, Case(
+                    "$T job=$job sest=0", () -> la_laic1(fp, job, 5, x, 0.0, w, alpha(T)),
+                    (nothing, nothing, nothing), rtol_for(T, 5)
                 )
             )
         end
@@ -791,9 +889,12 @@
         for nm in (cx ? ("geru_", "gerc_") : ("ger_",))
             reg!(2, p * nm, rng -> ger_cases(rng, T, fptr(p * nm), ger_shapes(T)))
         end
-        let nm = p * (cx ? "hemv_" : "symv_")
+        # Complex types have both hemv and the (non-conjugating) symv.
+        for nm in (cx ? (p * "hemv_", p * "symv_") : (p * "symv_",))
             reg!(2, nm, rng -> symv_cases(rng, T, fptr(nm), symv_ns(T)))
         end
+        # A LAPACK symbol, run with the level-2 item because it has the same call-and-compare shape.
+        reg!(2, p * "laic1_", rng -> laic1_cases(rng, T, fptr(p * "laic1_")))
         for nm in ("trmv_", "trsv_")
             reg!(2, p * nm, rng -> tr_cases(rng, T, fptr(p * nm), tr_ns(T)))
         end
