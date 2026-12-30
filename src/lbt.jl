@@ -29,15 +29,22 @@ _live_forward(name::AbstractString) =
 """Path to the locally-built PureBLAS shared library (juliac/build.jl output; for NON-Julia hosts)."""
 libpureblas_path() = joinpath(@__DIR__, "..", "juliac", "build", "libpureblas." * _DLEXT)
 
-# OpenBLAS (or whatever was loaded at startup), captured so deactivate() can restore it.
-const _ORIG_LIBS = Ref{Vector{String}}()
+# The BLAS/LAPACK symbols LinearAlgebra's wrappers call that PureBLAS does not register: it has no
+# kernel for them. `test/edge_cabi_tests.jl` compares this list with the installed LinearAlgebra, so a
+# symbol that is in neither the registry nor this list fails the suite.
+const _LBT_NOT_ROUTED = (
+    "sgemmt_", "dgemmt_", "cgemmt_", "zgemmt_",
+    "ssyr_", "dsyr_", "csyr_", "zsyr_", "cher_", "zher_",
+    "srot_", "drot_", "crot_", "zrot_", "csrot_", "zdrot_",
+    "sgeqrt3_", "dgeqrt3_", "cgeqrt3_", "zgeqrt3_",
+    "ilaver_",
+)
+
+# The libraries libblastrampoline had loaded when `activate()` took over, as `(path, suffix)` in load
+# order, so that `deactivate()` restores that state and not the one at package load.
+const _PREV_LIBS = Tuple{String, String}[]
 
 function __init__()
-    _ORIG_LIBS[] = try
-        String[l.libname for l in BLAS.get_config().loaded_libs]
-    catch
-        String[]
-    end
     # `PUREBLAS_FORCE_<knob>` instrumentation overrides (level2.jl). Read ONCE here rather than from a
     # `OncePerProcess` on first touch: these cache an env read and benchmark nothing, so the once-object
     # was a lock-guarded call where a load suffices, and it kept a resolver inside the BLAS-2 all-paths
@@ -57,7 +64,10 @@ end
 What [`activate`](@ref) and [`deactivate`](@ref) return. It displays PureBLAS's routing state as it
 is when shown, so the REPL's echo of `PureBLAS.activate()` reports what is live:
 
-    PureBLAS: ACTIVE — 312/312 BLAS/LAPACK symbols routed to PureBLAS
+    PureBLAS: ACTIVE — N/N BLAS/LAPACK symbols routed to PureBLAS
+
+where `N` is the number of symbols PureBLAS registers. [`status`](@ref) lists what stays with the
+loaded library.
 
 `config` is `BLAS.get_config()` at the time of the call. It lists the LOADED libraries, which stay
 OpenBLAS: `activate()` forwards individual symbols on top of them rather than loading a library, so
@@ -85,17 +95,26 @@ Base.show(io::IO, ::RoutingStatus) = print(io, "PureBLAS.RoutingStatus(", is_act
 """
     activate() -> RoutingStatus
 
-Reroute LinearAlgebra's BLAS/LAPACK to PureBLAS in the current Julia process by registering
-`@cfunction` forwards for every symbol PureBLAS implements (BLAS 1–3 + potrf/getrf/geqrf/gesvd).
-After this, `A*B`, `mul!`, `cholesky`, `qr`, `svd`, and `LinearAlgebra.BLAS.*` dispatch to PureBLAS.
-Reverse with [`deactivate`](@ref). This is the in-process path — no `libpureblas.so` needed (that is
-the drop-in for non-Julia hosts). AD users should call the native `PureBLAS.*` API directly; this
-C-ABI forward is not differentiable (no compiled BLAS is).
+Reroute LinearAlgebra's BLAS/LAPACK to PureBLAS in the current Julia process by registering a
+`@cfunction` forward for every symbol in PureBLAS's registry: BLAS levels 1 to 3 and the LAPACK
+routines behind `lu`, `cholesky`, `qr`, `svd`, `eigen`, `schur`, `\\` and their generalized forms.
+After this, those functions, `A*B`, `mul!`, `dot` and `LinearAlgebra.BLAS.*` run PureBLAS.
+[`status`](@ref) lists the symbols and options that stay with the loaded library.
+
+Reverse with [`deactivate`](@ref). No `libpureblas.so` is involved; that library is for hosts other
+than Julia. To differentiate through BLAS, call the native `PureBLAS.*` functions directly: a call
+through this C interface cannot be traced.
 
 The returned [`RoutingStatus`](@ref) displays as a one-line confirmation in the REPL; a script that
 discards it prints nothing.
 """
 function activate()
+    if !is_active()                                    # keep the first record when called twice
+        empty!(_PREV_LIBS)
+        for l in BLAS.get_config().loaded_libs
+            push!(_PREV_LIBS, (l.libname, l.suffix))
+        end
+    end
     failed = String[]
     empty!(_OUR_PTRS)
     for (name, thunk) in _LBT_REGISTRARS
@@ -104,30 +123,39 @@ function activate()
             name, p, LBT_INTERFACE_ILP64,
             LBT_COMPLEX_RETSTYLE_NORMAL, LBT_F2C_PLAIN
         )
-        r == 0 ? (_OUR_PTRS[name] = Base.unsafe_convert(Ptr{Cvoid}, p)) : push!(failed, name)
+        iszero(r) ? (_OUR_PTRS[name] = Base.unsafe_convert(Ptr{Cvoid}, p)) : push!(failed, name)
     end
-    isempty(failed) ||
+    if !isempty(failed)
+        _restore_prev_libs!()                          # do not leave a partly rerouted process
         error("PureBLAS.activate: lbt_set_forward rejected $(length(failed)) symbol(s): $failed")
+    end
     _ACTIVE[] = true
     return RoutingStatus(BLAS.get_config())
+end
+
+# Reload the libraries recorded by `activate()`, in their load order. `clear = true` on the first one
+# removes every forward, PureBLAS's included.
+function _restore_prev_libs!()
+    for (i, (path, suffix)) in enumerate(_PREV_LIBS)
+        BLAS.lbt_forward(path; clear = i == 1, suffix_hint = suffix)
+    end
+    _ACTIVE[] = false
+    empty!(_OUR_PTRS)
+    return
 end
 
 """
     deactivate() -> RoutingStatus
 
-Restore the BLAS backend that was loaded at startup (typically OpenBLAS), clearing PureBLAS's
-per-symbol forwards.
+Undo [`activate`](@ref): reload the libraries that were loaded when `activate()` was called, which
+removes PureBLAS's forwards. A library loaded after `activate()` is not kept. Without a preceding
+`activate()` this does nothing.
 """
 function deactivate()
-    (isassigned(_ORIG_LIBS) && !isempty(_ORIG_LIBS[])) ||
-        error("PureBLAS.deactivate: no original BLAS recorded at load time")
-    libs = _ORIG_LIBS[]
-    BLAS.lbt_forward(first(libs); clear = true)     # clear=true wipes our @cfunction forwards too
-    for l in Iterators.drop(libs, 1)
-        BLAS.lbt_forward(l; clear = false)
-    end
-    _ACTIVE[] = false
-    empty!(_OUR_PTRS)
+    _ACTIVE[] || return RoutingStatus(BLAS.get_config())
+    isempty(_PREV_LIBS) &&
+        error("PureBLAS.deactivate: no BLAS library was loaded when activate() was called, so there is nothing to restore")
+    _restore_prev_libs!()
     return RoutingStatus(BLAS.get_config())
 end
 
@@ -166,10 +194,12 @@ function status(io::IO = stdout)
     live = _live_count()
     printstyled(io, "PureBLAS: ACTIVE"; bold = true, color = :green)
     println(io, " — $live/$reg forwarded symbols currently routed to PureBLAS kernels.")
-    println(io, "  Every high-level LinearAlgebra op (*, \\, mul!, lu, cholesky, qr, svd, eigen, schur,")
-    println(io, "  eigen(A,B), svd(A,B), least-squares, …) dispatches to PureBLAS. Low-level auxiliary")
-    println(io, "  symbols no high-level op reaches (larf, gebrd, hseqr, tgsen, …) remain OpenBLAS-backed;")
-    println(io, "  see the LAPACK/BLAS coverage docs for the exact list.")
+    println(io, "  *, \\, mul!, dot, lu, cholesky, qr, svd, eigen, schur, eigen(A,B), svd(A,B) and")
+    println(io, "  least squares run PureBLAS. These symbols that LinearAlgebra can call are not")
+    println(io, "  registered and stay with the loaded library:")
+    println(io, "    ", join(_LBT_NOT_ROUTED, ", "))
+    println(io, "  Some registered routines do not implement every LAPACK option (for example left")
+    println(io, "  eigenvectors in geev); they report info < 0 for those. The README lists them.")
     println(io, "  Note: BLAS.get_config() still lists libopenblas — that is the LOADED library. activate()")
     println(io, "  overlays per-symbol @cfunction forwards (lbt_set_forward); it does not swap the loaded")
     println(io, "  library, so get_config cannot report PureBLAS. This status / is_active() is the check.")

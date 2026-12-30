@@ -1,7 +1,7 @@
 # Mode 1 C-ABI, batch 3: build-required LAPACK routines PureBLAS implements natively — syconv (syconv.jl)
 # + trrfs (trrfs.jl). Shims forward the @ccallable _64_ symbols to those kernels; registered in
-# cabi_forward.jl. Sigs cross-checked vs LinearAlgebra/src/lapack.jl. (tgsen + complex/F32 ggsvd follow in
-# a later batch once their ABIs are wired — the kernels exist but are not yet forwarded.)
+# cabi_forward.jl. Sigs cross-checked vs LinearAlgebra/src/lapack.jl. Also here: tgsen, gesvx and the
+# complex bdsqr.
 
 # ── syconv: convert a Bunch-Kaufman factorization's 2×2 D off-diagonals into `work` (LAPACK d/z/csyconv,
 # WAY='C' — the only mode Julia's wrapper drives). `syconv!(uplo, A, ipiv) -> (A, work)`. All 4 types
@@ -65,11 +65,11 @@ for (p, T, Tr) in (("c", ComplexF32, Float32), ("z", ComplexF64, Float64))
     end
 end
 
-# ── tgsen (COMPLEX ONLY): reorder a generalized Schur pair so selected eigenvalues lead. ijob/wantq/wantz
-# are INTEGER args (no chars → no Clong). Julia calls twice (lwork=-1 query then real); our kernel self-
-# allocates so the query reports minimal sizes. Complex ztgsen/ctgsen is COMPLETE (no 2×2 blocks) — the
-# real dtgsen/stgsen path is NOT forwarded (2×2 conjugate-pair swap unbuilt; would throw). pl/pr/dif are
-# ijob=0-unused (Ptr{Cvoid}). `_ztgsen!` mutates A/B/Q/Z in place → PtrMatrix writes reach the caller.
+# ── tgsen: reorder a generalized Schur pair so selected eigenvalues lead. ijob/wantq/wantz are INTEGER
+# args (no chars → no Clong). Julia calls twice (lwork=-1 query then real); the kernel allocates its own
+# scratch, so the query reports minimal sizes. Only ijob = 0 is implemented, so pl/pr/dif are not
+# referenced (Ptr{Cvoid}). `info` is 0, or 1 when a swap was rejected, and `m` is the dimension of the
+# selected cluster; both come from `_tgsen_info!`, which updates A/B/Q/Z in place.
 # `ztgsen_64_(ijob,wantq,wantz,select,n,A,lda,B,ldb,alpha,beta,Q,ldq,Z,ldz,m,pl,pr,dif,work,lwork,iwork,liwork,info)`.
 #
 # tgsen! always updates Q and Z. When wantq/wantz is 0, LAPACK does not reference Q/Z (ldq/ldz may be
@@ -84,9 +84,16 @@ function _tgsen_cabi!(
     GC.@preserve qs zs begin
         Qm = wq ? PtrMatrix(Q, N, N, Int(unsafe_load(ldq))) : PtrMatrix(pointer(qs), N, N, max(N, 1))
         Zm = wz ? PtrMatrix(Z, N, N, Int(unsafe_load(ldz))) : PtrMatrix(pointer(zs), N, N, max(N, 1))
-        return tgsen!(sel, S, Tm, Qm, Zm)
+        # Real pairs have complex alpha and real beta; complex pairs have both complex.
+        al = Vector{complex(T)}(undef, N); be = Vector{T}(undef, N)
+        inf, mm = _tgsen_info!(sel, S, Tm, Qm, Zm, al, be)
+        return al, be, inf, mm
     end
 end
+# dtgsen's checks on ijob, n, lda, ldb, in its numbering. Only ijob = 0 (no condition estimates) is
+# implemented, so any other value is reported as an invalid first argument.
+@inline _tgsen_cabi_argcheck(ijob::Int64, N::Int, lda::Int64, ldb::Int64) =
+    !iszero(ijob) ? -1 : N < 0 ? -5 : lda < max(1, N) ? -7 : ldb < max(1, N) ? -9 : 0
 for (p, T) in (("c", ComplexF32), ("z", ComplexF64))
     @eval Base.@ccallable function $(Symbol(p, "tgsen_64_"))(
             ijob::Ptr{Int64}, wantq::Ptr{Int64},
@@ -97,25 +104,24 @@ for (p, T) in (("c", ComplexF32), ("z", ComplexF64))
             info::Ptr{Int64}
         )::Cvoid
         N = Int(unsafe_load(n))
-        if Int(unsafe_load(lwork)) < 0                       # workspace query — kernel self-allocates
+        if _cabi_query(lwork, liwork)                        # workspace query — kernel self-allocates
             unsafe_store!(work, $T(1)); unsafe_store!(iwork, Int64(1))
             unsafe_store!(info, Int64(0)); return
         end
+        bad = _tgsen_cabi_argcheck(unsafe_load(ijob), N, unsafe_load(lda), unsafe_load(ldb))
+        iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         S = PtrMatrix(A, N, N, Int(unsafe_load(lda)))
         Tm = PtrMatrix(B, N, N, Int(unsafe_load(ldb)))
         sel = PtrVector(select, N)
-        _, _, al, be, _, _ = _tgsen_cabi!(sel, S, Tm, Q, ldq, wantq, Z, ldz, wantz, N)
+        al, be, inf, mm = _tgsen_cabi!(sel, S, Tm, Q, ldq, wantq, Z, ldz, wantz, N)
         av = PtrVector(alpha, N); bv = PtrVector(beta, N)
-        cnt = 0
         @inbounds for i in 1:N
             av[i] = al[i]; bv[i] = be[i]
-            (sel[i] != 0) && (cnt += 1)
         end
-        unsafe_store!(m, Int64(cnt)); unsafe_store!(info, Int64(0)); return
+        unsafe_store!(m, Int64(mm)); unsafe_store!(info, Int64(inf)); return
     end
 end
-# REAL tgsen (dtgsen/stgsen) — now complete via _dtgex2_big! (2×2 conjugate-pair swaps). Separate
-# alphar/alphai/beta (real) vs complex's alpha/beta. `tgsen!` real returns alpha::Complex, beta::real.
+# Real tgsen (dtgsen/stgsen): separate alphar/alphai/beta where the complex routines have alpha/beta.
 # `{d,s}tgsen_64_(ijob,wantq,wantz,select,n,A,lda,B,ldb,alphar,alphai,beta,Q,ldq,Z,ldz,m,pl,pr,dif,work,lwork,iwork,liwork,info)`.
 for (p, T) in (("s", Float32), ("d", Float64))
     @eval Base.@ccallable function $(Symbol(p, "tgsen_64_"))(
@@ -127,21 +133,21 @@ for (p, T) in (("s", Float32), ("d", Float64))
             liwork::Ptr{Int64}, info::Ptr{Int64}
         )::Cvoid
         N = Int(unsafe_load(n))
-        if Int(unsafe_load(lwork)) < 0
+        if _cabi_query(lwork, liwork)
             unsafe_store!(work, $T(1)); unsafe_store!(iwork, Int64(1))
             unsafe_store!(info, Int64(0)); return
         end
+        bad = _tgsen_cabi_argcheck(unsafe_load(ijob), N, unsafe_load(lda), unsafe_load(ldb))
+        iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         S = PtrMatrix(A, N, N, Int(unsafe_load(lda)))
         Tm = PtrMatrix(B, N, N, Int(unsafe_load(ldb)))
         sel = PtrVector(select, N)
-        _, _, al, be, _, _ = _tgsen_cabi!(sel, S, Tm, Q, ldq, wantq, Z, ldz, wantz, N)   # al::Complex, be::real
+        al, be, inf, mm = _tgsen_cabi!(sel, S, Tm, Q, ldq, wantq, Z, ldz, wantz, N)
         ar = PtrVector(alphar, N); ai = PtrVector(alphai, N); bv = PtrVector(beta, N)
-        cnt = 0
         @inbounds for i in 1:N
-            ar[i] = real(al[i]); ai[i] = imag(al[i]); bv[i] = real(be[i])
-            (sel[i] != 0) && (cnt += 1)
+            ar[i] = real(al[i]); ai[i] = imag(al[i]); bv[i] = be[i]
         end
-        unsafe_store!(m, Int64(cnt)); unsafe_store!(info, Int64(0)); return
+        unsafe_store!(m, Int64(mm)); unsafe_store!(info, Int64(inf)); return
     end
 end
 
@@ -261,8 +267,10 @@ for (p, T, Tr) in (("c", ComplexF32, Float32), ("z", ComplexF64, Float64))
         Vtm = PtrMatrix(Vt, N, NCVT, Int(unsafe_load(ldvt)))
         Um = PtrMatrix(U, NRU, N, Int(unsafe_load(ldu)))
         Cm = PtrMatrix(C, N, NCC, Int(unsafe_load(ldc)))
-        bdsqr!(_cabi_char(uplo), dv, ev, Vtm, Um, Cm)
-        unsafe_store!(info, Int64(0)); return
+        ul = _cabi_char(uplo)
+        bad = !_cabi_uplo_ok(ul) ? -1 : N < 0 ? -2 : NCVT < 0 ? -3 : NRU < 0 ? -4 : NCC < 0 ? -5 : 0
+        iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
+        unsafe_store!(info, Int64(_bdsqr_info!(ul, dv, ev, Vtm, Um, Cm))); return
     end
 end
 

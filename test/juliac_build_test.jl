@@ -59,6 +59,17 @@
             @test !isnothing(m)
             @test parse(Float64, m.captures[1]) < 1.0e-9
             @test parse(Float64, m.captures[2]) < 1.0e-9
+
+            # The processor check (juliac/cpucheck.c). With a missing feature simulated, loading the
+            # library prints the message and aborts before any kernel runs.
+            outbuf = IOBuffer(); errbuf = IOBuffer()
+            fake = addenv(ignorestatus(`$exe`), "PUREBLAS_CPUCHECK_SIMULATE_MISSING" => "AVX2")
+            p = cd(() -> run(pipeline(fake; stdout = outbuf, stderr = errbuf)), root)
+            @test !success(p)
+            msg = String(take!(errbuf))
+            @test occursin("does not support AVX2", msg)
+            @test occursin("julia juliac/build.jl", msg)
+            @test !occursin("daxpy:", String(take!(outbuf)))
         end
     end
 end

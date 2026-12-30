@@ -8,6 +8,11 @@
  *
  * `-ldl` is Linux-only: macOS puts dlopen in libc and has no libdl to link.
  *
+ * Loading the library runs its processor check (cpucheck.c). On a processor without an
+ * instruction-set extension the library was built for, dlopen does not return: the library prints
+ * one line to stderr and calls abort(). PUREBLAS_CPUCHECK_SIMULATE_MISSING=AVX2 in the environment
+ * makes this program show that behavior on any machine.
+ *
  * NOTE: forwarding this .so via BLAS.lbt_forward from INSIDE a running Julia process aborts
  * (double-init of the shared libjulia) — a current juliac limitation. Use the native API
  * (Mode 2) inside Julia; this .so is for non-Julia hosts and trim-compatibility verification.

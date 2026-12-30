@@ -1,8 +1,8 @@
 module PureBLAS
 
-# Pure-Julia BLAS for the Pure ecosystem. Milestone 1: BLAS Level-1, all four element types via
-# generic `T<:Number` kernels, plugged into Julia two ways — directly (AD-friendly native API)
-# and as a libblastrampoline drop-in (juliac --trim → libpureblas.so). See ROADMAP.md for L2/L3.
+# Pure-Julia BLAS (levels 1 to 3) and LAPACK for the Pure ecosystem, generic over the element type.
+# It is used two ways: directly (the native API, which automatic differentiation can trace) and as a
+# libblastrampoline backend (`activate()` inside Julia; juliac --trim → libpureblas.so for other hosts).
 
 # Only the two lazy transpose wrappers, so `_lazyop` (ptrmat.jl) can fold `A'`/`transpose(A)` into a
 # BLAS trans char instead of packing them through generic indexing. Types only -- no LinearAlgebra
@@ -78,17 +78,17 @@ include("lapack/gglse.jl")         # LAPACK: equality-constrained LS (gglse)
 include("lapack/ggsvd.jl")         # LAPACK: generalized SVD (ggsvd) — rank-deficient-capable, all s/d/c/z (dggsvp + dtgsja)
 include("lapack/syconv.jl")        # LAPACK: Bunch-Kaufman factorization convert (syconv)
 include("lapack/trrfs.jl")         # LAPACK: triangular-solve forward/backward error bounds (trrfs)
-include("lapack/tgsen.jl")         # LAPACK: generalized Schur reorder (tgsen) — complex complete; real all-real-λ only
+include("lapack/tgsen.jl")         # LAPACK: generalized Schur reorder (tgsen) — real (with 2×2 blocks) and complex
 include("lapack/gesvx.jl")         # LAPACK: expert general solve (gesvx) — equilibrate + LU + refine + error bounds
 include("cabi/cabi.jl")          # @ccallable Fortran-ABI symbols (Mode 1): BLAS-1 + gemm
 include("cabi/cabi_cdot.jl")     # Mode 1: complex BLAS-1 dot (c/zdotu, c/zdotc) — needs _dotu/_dotc in scope from cabi.jl
 include("cabi/cabi_l2.jl")       # Mode 1: BLAS-2 (gemv/ger/symv/…, packed, banded)
 include("cabi/cabi_l3.jl")       # Mode 1: BLAS-3 rest (symm/syrk/trmm/trsm/…)
-include("cabi/cabi_lapack.jl")   # Mode 1: LAPACK (potrf/getrf/geqrf/gesvd)
+include("cabi/cabi_lapack.jl")   # Mode 1: LAPACK factorizations, solves, eigen and SVD drivers
 include("cabi/cabi_lapack2.jl")  # Mode 1: LAPACK batch 2 (gesv/posv/lacpy/larfg/larf/gebak/hseqr/trevc/
 # sytrd·hetrd/orgtr·ungtr/ormtr·unmtr/orgqr·ungqr/ormqr·unmqr/ormhr·unmhr/
 # gebrd/bdsqr/bdsdc) — OpenBLAS-removal ratchet follow-up
-include("cabi/cabi_lapack3.jl")  # Mode 1: LAPACK batch 3 (syconv/trrfs; tgsen/ggsvd-complex to follow)
+include("cabi/cabi_lapack3.jl")  # Mode 1: LAPACK batch 3 (syconv/trrfs, tgsen, complex bdsqr)
 include("cabi/cabi_forward.jl")  # in-process LBT forward registry (@cfunction pointers to the above)
 include("lbt.jl")           # activate/deactivate via BLAS.lbt_set_forward
 include("tune.jl")          # per-machine tuning status + tune!() (spawns bench/calibrate.jl; NO benchmark here)

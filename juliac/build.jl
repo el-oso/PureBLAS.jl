@@ -48,8 +48,14 @@ if Sys.isapple() && Sys.ARCH === :aarch64 && !haskey(ENV, "JULIA_CPU_TARGET")
     @info "PureBLAS: AOT target carries +sme so the coprocessor kernels reach the artifact" target =
         ENV["JULIA_CPU_TARGET"]
 end
+# THE LIBRARY CHECKS THE PROCESSOR WHEN IT IS LOADED. `driver.jl` runs JuliaC and links `cpucheck.c`
+# into the library with one `-DPB_REQ_<FEATURE>` for each instruction-set feature of the AOT target;
+# see the header of `cpucheck.c` for what happens on a processor that lacks one. JuliaC writes the
+# object file beside the C source, so the source is copied into the build directory first.
+const CPUCHECK = joinpath(OUTDIR, "cpucheck.c")
+cp(joinpath(@__DIR__, "cpucheck.c"), CPUCHECK; force = true)
 cmd = `$(Base.julia_cmd()) --startup-file=no --project=$TOOLENV
-       -e "using JuliaC; JuliaC.main(ARGS)" -- --project=$ROOT $JCFLAGS $ENTRY`
+       $(joinpath(@__DIR__, "driver.jl")) $CPUCHECK --project=$ROOT $JCFLAGS $ENTRY`
 
 # Pin `ger_panel_np` for the trim build ONLY. ger!'s OncePerProcess auto-calibration branch (a runtime
 # benchmark) is not trim-safe; setting the preference makes the `@static if` compile that branch out. The

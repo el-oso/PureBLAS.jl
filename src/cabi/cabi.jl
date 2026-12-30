@@ -6,9 +6,8 @@
 # These wrappers only unpack scalars and call the shared kernels (level1.jl) — zero allocation,
 # trim-safe, and the juliac --trim entry points for libpureblas.so.
 #
-# ponytail: the 4 complex-dot symbols (c/zdotu, c/zdotc) are intentionally NOT exported here —
-# their complex-return ABI (LBT NORMAL vs ARGUMENT retstyle) is unresolved and lands with the
-# GEMM character/string ABI work in M2. The native API (backend.jl) covers complex dot meanwhile.
+# The complex dot symbols are in cabi_cdot.jl. LinearAlgebra itself calls the `cblas_*dot*` names
+# defined at the end of the BLAS-1 block below, which take their integers by value.
 
 # void-returning, all 4 element types: axpy, scal, copy, swap.
 for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF64))
@@ -24,7 +23,9 @@ for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF
                 n::Ptr{Int64}, a::Ptr{$T},
                 x::Ptr{$T}, incx::Ptr{Int64}
             )::Cvoid
-            _scal!(unsafe_load(n), unsafe_load(a), x, unsafe_load(incx))
+            ix = unsafe_load(incx)
+            ix <= 0 && return                      # reference ?scal: no-op for incx <= 0
+            _scal!(unsafe_load(n), unsafe_load(a), x, ix)
             return
         end
         Base.@ccallable function $(Symbol(p, "copy_64_"))(
@@ -84,6 +85,40 @@ for (sym, T) in (
     end
 end
 
+# CBLAS dot: the symbols LinearAlgebra's `dot`/`BLAS.dot`/`dotc`/`dotu` call. Integers are passed by
+# value, and the complex forms store the result through a trailing pointer instead of returning it.
+# The ILP64 names carry the `64_` suffix with no underscore before it (`cblas_ddot64_`).
+for (p, T) in (("s", Float32), ("d", Float64))
+    @eval Base.@ccallable function $(Symbol("cblas_", p, "dot64_"))(
+            n::Int64, x::Ptr{$T}, incx::Int64, y::Ptr{$T}, incy::Int64
+        )::$T
+        return _dotu(n, x, incx, y, incy)
+    end
+end
+for (p, T) in (("c", ComplexF32), ("z", ComplexF64)), (nm, kern) in (("dotu", :_dotu), ("dotc", :_dotc))
+    @eval Base.@ccallable function $(Symbol("cblas_", p, nm, "_sub64_"))(
+            n::Int64, x::Ptr{$T}, incx::Int64, y::Ptr{$T}, incy::Int64, res::Ptr{$T}
+        )::Cvoid
+        unsafe_store!(res, $kern(n, x, incx, y, incy))
+        return
+    end
+end
+
+# axpby: y := α·x + β·y, as scal followed by axpy. `_scal!` walks |incy|, which covers the same n
+# elements of y as a negative increment does. incy = 0 is not a defined call and does nothing.
+for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF64))
+    @eval Base.@ccallable function $(Symbol(p, "axpby_64_"))(
+            n::Ptr{Int64}, a::Ptr{$T}, x::Ptr{$T}, incx::Ptr{Int64},
+            b::Ptr{$T}, y::Ptr{$T}, incy::Ptr{Int64}
+        )::Cvoid
+        N = unsafe_load(n); iy = unsafe_load(incy)
+        (N <= 0 || iszero(iy)) && return
+        _scal!(N, unsafe_load(b), y, abs(iy))
+        _axpy!(N, unsafe_load(a), x, unsafe_load(incx), y, iy)
+        return
+    end
+end
+
 # ── Level-3 GEMM: the character-argument ABI ─────────────────────────────────────────────────
 # First BLAS op with char args (transA/transB). Julia's LinearAlgebra ccalls dgemm_64_ as
 #   (Ref{UInt8}, Ref{UInt8}, Ref{Int64}×3, Ref{T}, Ptr{T}, Ref{Int64}, …, Clong, Clong)
@@ -94,8 +129,21 @@ end
 # byte uppercase, not `uppercase(::Char)` (Unicode tables aren't trim-safe / 0-alloc).
 @inline function _cabi_char(p::Ptr{UInt8})
     b = unsafe_load(p)
-    return b >= 0x61 ? Char(b - 0x20) : Char(b)
+    return (0x61 <= b <= 0x7a) ? Char(b - 0x20) : Char(b)
 end
+
+# Option-letter checks on the uppercased character. Reference BLAS calls XERBLA for any other letter
+# and returns without computing; the BLAS entries return likewise (no message is printed). LAPACK
+# entries store the negative argument position in `info`.
+@inline _cabi_trans_ok(c::Char) = c == 'N' || c == 'T' || c == 'C'
+@inline _cabi_uplo_ok(c::Char) = c == 'U' || c == 'L'
+@inline _cabi_diag_ok(c::Char) = c == 'U' || c == 'N'
+@inline _cabi_side_ok(c::Char) = c == 'L' || c == 'R'
+
+# LAPACK workspace query: any of lwork / lrwork / liwork equal to -1.
+@inline _cabi_query(a::Ptr{Int64}) = unsafe_load(a) == Int64(-1)
+@inline _cabi_query(a::Ptr{Int64}, b::Ptr{Int64}) = _cabi_query(a) || _cabi_query(b)
+@inline _cabi_query(a::Ptr{Int64}, b::Ptr{Int64}, c::Ptr{Int64}) = _cabi_query(a) || _cabi_query(b) || _cabi_query(c)
 
 # Pointer→matrix bridge: wrap each operand as an isbits `PtrMatrix` (ptr, rows, cols, ld) — a
 # stride(1)==1, stride(2)==ld dense-column operand, exactly what gemm!'s `_strided1` fast path wants.

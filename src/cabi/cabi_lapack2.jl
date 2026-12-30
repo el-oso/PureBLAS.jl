@@ -8,8 +8,7 @@
 # the parameter subset their underlying PureBLAS kernel supports (mirrors the existing codebase's own
 # precedent — e.g. cabi_lapack.jl's geev jobvl='V' rejection, trevc side='R'-only) — an unsupported
 # combination returns a LAPACK-style negative `info` (illegal argument) rather than a silently-wrong
-# result. `uplo='U'` for sytrd/hetrd/orgtr/ungtr/ormtr/unmtr is a genuinely different reflector layout
-# (not a transpose of 'L') and is NOT implemented — only 'L' (matches `_sytd2_lower!`/`_hetrd!`).
+# result.
 
 # ── gesv: A·X=B via getrf!+getrs (composes exactly as getrf_64_/getrs_64_ do in cabi_lapack.jl) ────────
 # `{d,c,z}gesv_64_(n, nrhs, A, lda, ipiv, B, ldb, info)` — 0 chars. `s` is mixed-precision (promote→F64
@@ -132,7 +131,9 @@ for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF
             incx::Ptr{Int64}, tau::Ptr{$T}
         )::Cvoid
         N = Int(unsafe_load(n))
-        if N <= 1
+        # dlarfg returns tau = 0 for n ≤ 1. zlarfg does so only for n ≤ 0: at n = 1 a complex alpha
+        # with a nonzero imaginary part still gets a reflector that makes it real.
+        if N <= ($T <: Real ? 1 : 0)
             unsafe_store!(tau, zero($T)); return
         end
         ix = Int(unsafe_load(incx))
@@ -194,10 +195,21 @@ for (p, T, Tr) in (
             ldv::Ptr{Int64}, info::Ptr{Int64}, lj::Clong, ls::Clong
         )::Cvoid
         N = Int(unsafe_load(n)); M = Int(unsafe_load(m))
+        jb = _cabi_char(job); sd = _cabi_char(side)
+        bad = (jb != 'N' && jb != 'P' && jb != 'S' && jb != 'B') ? -1 : !_cabi_side_ok(sd) ? -2 : N < 0 ? -3 :
+            !(1 <= Int(unsafe_load(ilo)) <= max(1, N)) ? -4 :
+            !_cabi_ilohi_ok(N, Int(unsafe_load(ilo)), Int(unsafe_load(ihi))) ? -5 : M < 0 ? -7 : 0
+        iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         Vm = PtrMatrix(V, N, M, Int(unsafe_load(ldv)))
         sc = PtrVector(scale, N)
-        gebak!(_cabi_char(job), _cabi_char(side), Int(unsafe_load(ilo)), Int(unsafe_load(ihi)), sc, Vm)
-        unsafe_store!(info, Int64(0)); return
+        try
+            gebak!(jb, sd, Int(unsafe_load(ilo)), Int(unsafe_load(ihi)), sc, Vm)
+            unsafe_store!(info, Int64(0))
+        catch e
+            e isa ArgumentError || rethrow()
+            unsafe_store!(info, Int64(-6))                 # scale holds an index outside 1:n
+        end
+        return
     end
 end
 
@@ -216,6 +228,11 @@ for (p, T) in (("s", Float32), ("d", Float64))
             unsafe_store!(work, one($T)); unsafe_store!(info, Int64(0)); return
         end
         N = Int(unsafe_load(n))
+        jb = _cabi_char(job); cz = _cabi_char(compz)
+        bad = (jb != 'E' && jb != 'S') ? -1 : (cz != 'N' && cz != 'I' && cz != 'V') ? -2 : N < 0 ? -3 :
+            !(1 <= Int(unsafe_load(ilo)) <= max(1, N)) ? -4 :
+            !_cabi_ilohi_ok(N, Int(unsafe_load(ilo)), Int(unsafe_load(ihi))) ? -5 : 0
+        iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         Hm = PtrMatrix(H, N, N, Int(unsafe_load(ldh)))
         Zm = PtrMatrix(Z, N, N, Int(unsafe_load(ldz)))
         wtmp = Vector{Complex{$T}}(undef, N)
@@ -241,6 +258,11 @@ for (p, T) in (("c", ComplexF32), ("z", ComplexF64))
             unsafe_store!(work, one($T)); unsafe_store!(info, Int64(0)); return
         end
         N = Int(unsafe_load(n))
+        jb = _cabi_char(job); cz = _cabi_char(compz)
+        bad = (jb != 'E' && jb != 'S') ? -1 : (cz != 'N' && cz != 'I' && cz != 'V') ? -2 : N < 0 ? -3 :
+            !(1 <= Int(unsafe_load(ilo)) <= max(1, N)) ? -4 :
+            !_cabi_ilohi_ok(N, Int(unsafe_load(ilo)), Int(unsafe_load(ihi))) ? -5 : 0
+        iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         Hm = PtrMatrix(H, N, N, Int(unsafe_load(ldh)))
         Zm = PtrMatrix(Z, N, N, Int(unsafe_load(ldz)))
         wm = PtrVector(w, N)
@@ -297,9 +319,124 @@ for (p, T, R) in (("c", ComplexF32, Float32), ("z", ComplexF64, Float64))
     end
 end
 
-# ── sytrd / hetrd: reduce symmetric/Hermitian A to real tridiagonal form (LAPACK dsytrd/zhetrd) — direct
-# wrap of `_sytd2_lower!`/`_hetrd!` (eigen.jl), the SAME kernels the dsyevr_/zheevr_ shims already route
-# through internally. Only uplo='L' is implemented (see module header); uplo='U' → info=-1.
+# ── sytrd / hetrd, orgtr / ungtr, ormtr / unmtr: the tridiagonal reduction and its Q ───────────────────
+# The kernels in eigen.jl implement uplo = 'L' and side = 'L'. The other cases reduce to those:
+#
+# uplo = 'U'. With J the reversal permutation, J·A·J carries A's upper triangle in its lower one, so
+# the lower kernel runs on a reversed copy W, W[i,j] = A[n+1-i, n+1-j]. LAPACK's 'U' storage is the
+# reversal of the 'L' storage: d_U[i] = d_L[n+1-i], e_U[i] = e_L[n-i], tau_U[i] = tau_L[n-i], the
+# reflector kept in A[1:i-1, i+1] is W[n:-1:n-i+2, n-i], and Q_U = J·Q_L·J.
+#
+# side = 'R'. C·op(Q) = (op(Q)ᴴ·Cᴴ)ᴴ, a side-'L' application to Cᴴ with `trans` toggled.
+#
+# The 'U' and 'R' paths copy into scratch matrices. SPEED UNMEASURED.
+@inline _trd_lower!(A::AbstractMatrix{<:Real}, d, e, tau) = _sytrd_lower!(A, d, e, tau)
+@inline _trd_lower!(A::AbstractMatrix{<:Complex}, d, e, tau) = _hetrd!(A, d, e, tau)
+@inline _gtr_lower(A::AbstractMatrix{<:Real}, tau) = orgtr!('L', A, tau)
+@inline _gtr_lower(A::AbstractMatrix{<:Complex}, tau) = ungtr!('L', A, tau)
+@inline _mtr_lower!(A::AbstractMatrix{<:Real}, tau, C, tr::Char) = _ormtr!(A, tau, C; side = 'L', trans = tr)
+@inline _mtr_lower!(A::AbstractMatrix{<:Complex}, tau, C, tr::Char) = _unmtr!(A, tau, C; side = 'L', trans = tr)
+
+function _trd_cabi!(
+        ::Type{T}, ::Type{R}, ul::Char, N::Int, A::Ptr{T}, ld::Int, d::Ptr{R}, e::Ptr{R}, tau::Ptr{T},
+        info::Ptr{Int64}
+    ) where {T, R}
+    bad = !_cabi_uplo_ok(ul) ? -1 : N < 0 ? -2 : ld < max(1, N) ? -4 : 0
+    iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
+    Am = PtrMatrix(A, N, N, ld)
+    dm = PtrVector(d, N); em = PtrVector(e, max(N - 1, 0)); tm = PtrVector(tau, max(N - 1, 0))
+    if ul == 'L'
+        _trd_lower!(Am, dm, em, tm)
+    else
+        W = Matrix{T}(undef, N, N)
+        @inbounds for j in 1:N, i in j:N
+            v = Am[N + 1 - i, N + 1 - j]
+            W[j, i] = conj(v); W[i, j] = v
+        end
+        dW = Vector{R}(undef, N); eW = Vector{R}(undef, max(N - 1, 0)); tW = zeros(T, max(N - 1, 0))
+        _trd_lower!(W, dW, eW, tW)
+        @inbounds for c in 2:N, r in 1:(c - 2)
+            Am[r, c] = W[N + 1 - r, N + 1 - c]
+        end
+        @inbounds for i in 1:N
+            dm[i] = dW[N + 1 - i]; Am[i, i] = dm[i]
+        end
+        @inbounds for i in 1:(N - 1)
+            em[i] = eW[N - i]; tm[i] = tW[N - i]; Am[i, i + 1] = em[i]
+        end
+    end
+    unsafe_store!(info, Int64(0)); return
+end
+
+function _gtr_cabi!(::Type{T}, ul::Char, N::Int, A::Ptr{T}, ld::Int, tau::Ptr{T}, info::Ptr{Int64}) where {T}
+    bad = !_cabi_uplo_ok(ul) ? -1 : N < 0 ? -2 : ld < max(1, N) ? -4 : 0
+    iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
+    Am = PtrMatrix(A, N, N, ld); tm = PtrVector(tau, max(N - 1, 0))
+    if ul == 'L'
+        Q = _gtr_lower(Am, tm)
+        @inbounds for j in 1:N, i in 1:N
+            Am[i, j] = Q[i, j]
+        end
+    else
+        W = zeros(T, N, N); tW = Vector{T}(undef, max(N - 1, 0))
+        @inbounds for j in 1:N, i in (j + 1):N
+            W[i, j] = Am[N + 1 - i, N + 1 - j]
+        end
+        @inbounds for k in 1:(N - 1)
+            tW[k] = tm[N - k]
+        end
+        Q = _gtr_lower(W, tW)
+        @inbounds for j in 1:N, i in 1:N
+            Am[i, j] = Q[N + 1 - i, N + 1 - j]
+        end
+    end
+    unsafe_store!(info, Int64(0)); return
+end
+
+function _mtr_cabi!(
+        ::Type{T}, sd::Char, ul::Char, tr::Char, M::Int, Nc::Int, A::Ptr{T}, ld::Int, tau::Ptr{T},
+        C::Ptr{T}, ldc::Int, info::Ptr{Int64}
+    ) where {T}
+    ct = T <: Real ? 'T' : 'C'                             # the one non-'N' trans LAPACK takes here
+    nq = sd == 'L' ? M : Nc
+    bad = !_cabi_side_ok(sd) ? -1 : !_cabi_uplo_ok(ul) ? -2 : (tr != 'N' && tr != ct) ? -3 : M < 0 ? -4 :
+        Nc < 0 ? -5 : ld < max(1, nq) ? -7 : ldc < max(1, M) ? -10 : 0
+    iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
+    Am = PtrMatrix(A, nq, nq, ld); tm = PtrVector(tau, max(nq - 1, 0)); Cm = PtrMatrix(C, M, Nc, ldc)
+    if sd == 'L' && ul == 'L'
+        _mtr_lower!(Am, tm, Cm, tr)
+        unsafe_store!(info, Int64(0)); return
+    end
+    flip = ul == 'U'
+    W = zeros(T, nq, nq); tW = Vector{T}(undef, max(nq - 1, 0))
+    @inbounds for j in 1:nq, i in (j + 1):nq
+        W[i, j] = flip ? Am[nq + 1 - i, nq + 1 - j] : Am[i, j]
+    end
+    @inbounds for k in 1:(nq - 1)
+        tW[k] = flip ? tm[nq - k] : tm[k]
+    end
+    if sd == 'L'
+        D = Matrix{T}(undef, M, Nc)
+        @inbounds for j in 1:Nc, i in 1:M
+            D[i, j] = Cm[flip ? M + 1 - i : i, j]
+        end
+        _mtr_lower!(W, tW, D, tr)
+        @inbounds for j in 1:Nc, i in 1:M
+            Cm[flip ? M + 1 - i : i, j] = D[i, j]
+        end
+    else
+        D = Matrix{T}(undef, Nc, M)
+        @inbounds for j in 1:M, i in 1:Nc
+            D[i, j] = conj(Cm[j, flip ? Nc + 1 - i : i])
+        end
+        _mtr_lower!(W, tW, D, tr == 'N' ? ct : 'N')
+        @inbounds for j in 1:M, i in 1:Nc
+            Cm[j, flip ? Nc + 1 - i : i] = conj(D[i, j])
+        end
+    end
+    unsafe_store!(info, Int64(0)); return
+end
+
 # `{s,d}sytrd_64_(uplo, n, A, lda, d, e, tau, work, lwork, info, len_uplo)` — 1 char.
 for (p, T) in (("s", Float32), ("d", Float64))
     @eval Base.@ccallable function $(Symbol(p, "sytrd_64_"))(
@@ -310,14 +447,8 @@ for (p, T) in (("s", Float32), ("d", Float64))
         if unsafe_load(lwork) == Int64(-1)
             unsafe_store!(work, one($T)); unsafe_store!(info, Int64(0)); return
         end
-        if _cabi_char(uplo) != 'L'
-            unsafe_store!(info, Int64(-1)); return
-        end
-        N = Int(unsafe_load(n))
-        Am = PtrMatrix(A, N, N, Int(unsafe_load(lda)))
-        dm = PtrVector(d, N); em = PtrVector(e, max(N - 1, 0)); tm = PtrVector(tau, max(N - 1, 0))
-        _sytrd_lower!(Am, dm, em, tm)   # blocked (dlatrd + syr2k)
-        unsafe_store!(info, Int64(0)); return
+        _trd_cabi!($T, $T, _cabi_char(uplo), Int(unsafe_load(n)), A, Int(unsafe_load(lda)), d, e, tau, info)
+        return
     end
 end
 # `{c,z}hetrd_64_(uplo, n, A, lda, d, e, tau, work, lwork, info, len_uplo)` — d/e are REAL ($R).
@@ -330,21 +461,13 @@ for (p, T, R) in (("c", ComplexF32, Float32), ("z", ComplexF64, Float64))
         if unsafe_load(lwork) == Int64(-1)
             unsafe_store!(work, one($T)); unsafe_store!(info, Int64(0)); return
         end
-        if _cabi_char(uplo) != 'L'
-            unsafe_store!(info, Int64(-1)); return
-        end
-        N = Int(unsafe_load(n))
-        Am = PtrMatrix(A, N, N, Int(unsafe_load(lda)))
-        dm = PtrVector(d, N); em = PtrVector(e, max(N - 1, 0)); tm = PtrVector(tau, max(N - 1, 0))
-        _hetrd!(Am, dm, em, tm)
-        unsafe_store!(info, Int64(0)); return
+        _trd_cabi!($T, $R, _cabi_char(uplo), Int(unsafe_load(n)), A, Int(unsafe_load(lda)), d, e, tau, info)
+        return
     end
 end
 
-# ── orgtr / ungtr: form Q from sytrd/hetrd reflectors (LAPACK dorgtr/zungtr) — direct wrap of `orgtr!`/
-# `ungtr!` (eigen.jl). Only uplo='L'; uplo='U' → info=-1. Overwrites A with Q (LAPACK contract; the
-# kernel returns a fresh Q, copied back here). `{s,d}orgtr_64_(uplo, n, A, lda, tau, work, lwork, info,
-# len_uplo)` — 1 char.
+# ── orgtr / ungtr: form Q from sytrd/hetrd reflectors (LAPACK dorgtr/zungtr). Overwrites A with Q.
+# `{s,d}orgtr_64_(uplo, n, A, lda, tau, work, lwork, info, len_uplo)` — 1 char.
 for (p, T) in (("s", Float32), ("d", Float64))
     @eval Base.@ccallable function $(Symbol(p, "orgtr_64_"))(
             uplo::Ptr{UInt8}, n::Ptr{Int64}, A::Ptr{$T},
@@ -354,17 +477,8 @@ for (p, T) in (("s", Float32), ("d", Float64))
         if unsafe_load(lwork) == Int64(-1)
             unsafe_store!(work, one($T)); unsafe_store!(info, Int64(0)); return
         end
-        if _cabi_char(uplo) != 'L'
-            unsafe_store!(info, Int64(-1)); return
-        end
-        N = Int(unsafe_load(n))
-        Am = PtrMatrix(A, N, N, Int(unsafe_load(lda)))
-        tm = PtrVector(tau, max(N - 1, 0))
-        Q = orgtr!('L', Am, tm)
-        @inbounds for j in 1:N, i in 1:N
-            Am[i, j] = Q[i, j]
-        end
-        unsafe_store!(info, Int64(0)); return
+        _gtr_cabi!($T, _cabi_char(uplo), Int(unsafe_load(n)), A, Int(unsafe_load(lda)), tau, info)
+        return
     end
 end
 for (p, T) in (("c", ComplexF32), ("z", ComplexF64))
@@ -376,23 +490,13 @@ for (p, T) in (("c", ComplexF32), ("z", ComplexF64))
         if unsafe_load(lwork) == Int64(-1)
             unsafe_store!(work, one($T)); unsafe_store!(info, Int64(0)); return
         end
-        if _cabi_char(uplo) != 'L'
-            unsafe_store!(info, Int64(-1)); return
-        end
-        N = Int(unsafe_load(n))
-        Am = PtrMatrix(A, N, N, Int(unsafe_load(lda)))
-        tm = PtrVector(tau, max(N - 1, 0))
-        Q = ungtr!('L', Am, tm)
-        @inbounds for j in 1:N, i in 1:N
-            Am[i, j] = Q[i, j]
-        end
-        unsafe_store!(info, Int64(0)); return
+        _gtr_cabi!($T, _cabi_char(uplo), Int(unsafe_load(n)), A, Int(unsafe_load(lda)), tau, info)
+        return
     end
 end
 
-# ── ormtr / unmtr: apply Q from sytrd/hetrd reflectors (LAPACK dormtr/zunmtr) — direct wrap of `_ormtr!`/
-# `_unmtr!` (eigen.jl). Only side='L' (matches those kernels' own restriction) and uplo='L'; anything else
-# → info=-1. `{s,d}ormtr_64_(side, uplo, trans, mC, nC, A, lda, tau, C, ldc, work, lwork, info, +3 lens)`.
+# ── ormtr / unmtr: apply Q from sytrd/hetrd reflectors (LAPACK dormtr/zunmtr).
+# `{s,d}ormtr_64_(side, uplo, trans, mC, nC, A, lda, tau, C, ldc, work, lwork, info, +3 lens)`.
 for (p, T) in (("s", Float32), ("d", Float64))
     @eval Base.@ccallable function $(Symbol(p, "ormtr_64_"))(
             side::Ptr{UInt8}, uplo::Ptr{UInt8},
@@ -403,16 +507,11 @@ for (p, T) in (("s", Float32), ("d", Float64))
         if unsafe_load(lwork) == Int64(-1)
             unsafe_store!(work, one($T)); unsafe_store!(info, Int64(0)); return
         end
-        sd = _cabi_char(side); ul = _cabi_char(uplo); tr = _cabi_char(trans)
-        if sd != 'L' || ul != 'L'
-            unsafe_store!(info, Int64(-1)); return
-        end
-        M = Int(unsafe_load(mC)); Ncol = Int(unsafe_load(nC))
-        Am = PtrMatrix(A, M, M, Int(unsafe_load(lda)))
-        tm = PtrVector(tau, max(M - 1, 0))
-        Cm = PtrMatrix(C, M, Ncol, Int(unsafe_load(ldc)))
-        _ormtr!(Am, tm, Cm; side = 'L', trans = tr)
-        unsafe_store!(info, Int64(0)); return
+        _mtr_cabi!(
+            $T, _cabi_char(side), _cabi_char(uplo), _cabi_char(trans), Int(unsafe_load(mC)),
+            Int(unsafe_load(nC)), A, Int(unsafe_load(lda)), tau, C, Int(unsafe_load(ldc)), info
+        )
+        return
     end
 end
 for (p, T) in (("c", ComplexF32), ("z", ComplexF64))
@@ -425,16 +524,11 @@ for (p, T) in (("c", ComplexF32), ("z", ComplexF64))
         if unsafe_load(lwork) == Int64(-1)
             unsafe_store!(work, one($T)); unsafe_store!(info, Int64(0)); return
         end
-        sd = _cabi_char(side); ul = _cabi_char(uplo); tr = _cabi_char(trans)
-        if sd != 'L' || ul != 'L'
-            unsafe_store!(info, Int64(-1)); return
-        end
-        M = Int(unsafe_load(mC)); Ncol = Int(unsafe_load(nC))
-        Am = PtrMatrix(A, M, M, Int(unsafe_load(lda)))
-        tm = PtrVector(tau, max(M - 1, 0))
-        Cm = PtrMatrix(C, M, Ncol, Int(unsafe_load(ldc)))
-        _unmtr!(Am, tm, Cm; side = 'L', trans = tr)
-        unsafe_store!(info, Int64(0)); return
+        _mtr_cabi!(
+            $T, _cabi_char(side), _cabi_char(uplo), _cabi_char(trans), Int(unsafe_load(mC)),
+            Int(unsafe_load(nC)), A, Int(unsafe_load(lda)), tau, C, Int(unsafe_load(ldc)), info
+        )
+        return
     end
 end
 
@@ -488,6 +582,8 @@ for (p, T) in (("s", Float32), ("d", Float64))
         end
         sd = _cabi_char(side); tr = _cabi_char(trans)
         M = Int(unsafe_load(m)); N = Int(unsafe_load(n)); K = Int(unsafe_load(k))
+        bad = _cabi_ormchk($T, sd, tr, M, N, K)
+        iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         mA = sd == 'L' ? M : N
         Am = PtrMatrix(A, mA, K, Int(unsafe_load(lda)))
         tm = PtrVector(tau, K)
@@ -508,6 +604,8 @@ for (p, T) in (("c", ComplexF32), ("z", ComplexF64))
         end
         sd = _cabi_char(side); tr = _cabi_char(trans)
         M = Int(unsafe_load(m)); N = Int(unsafe_load(n)); K = Int(unsafe_load(k))
+        bad = _cabi_ormchk($T, sd, tr, M, N, K)
+        iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         mA = sd == 'L' ? M : N
         Am = PtrMatrix(A, mA, K, Int(unsafe_load(lda)))
         tm = PtrVector(tau, K)
@@ -533,6 +631,13 @@ for (p, T) in (("s", Float32), ("d", Float64))
         sd = _cabi_char(side); tr = _cabi_char(trans)
         M = Int(unsafe_load(mC)); Ncol = Int(unsafe_load(nC))
         n = sd == 'L' ? M : Ncol
+        # dormhr/zunmhr numbering: side, trans, m, n, ilo, ihi.
+        bad = _cabi_ormchk($T, sd, tr, M, Ncol, 0)
+        iszero(bad) && (
+            bad = !(1 <= Int(unsafe_load(ilo)) <= max(1, n)) ? -5 :
+                !_cabi_ilohi_ok(n, Int(unsafe_load(ilo)), Int(unsafe_load(ihi))) ? -6 : 0
+        )
+        iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         Am = PtrMatrix(A, n, n, Int(unsafe_load(lda)))
         tm = PtrVector(tau, max(n - 1, 0))
         Cm = PtrMatrix(C, M, Ncol, Int(unsafe_load(ldc)))
@@ -553,6 +658,13 @@ for (p, T) in (("c", ComplexF32), ("z", ComplexF64))
         sd = _cabi_char(side); tr = _cabi_char(trans)
         M = Int(unsafe_load(mC)); Ncol = Int(unsafe_load(nC))
         n = sd == 'L' ? M : Ncol
+        # dormhr/zunmhr numbering: side, trans, m, n, ilo, ihi.
+        bad = _cabi_ormchk($T, sd, tr, M, Ncol, 0)
+        iszero(bad) && (
+            bad = !(1 <= Int(unsafe_load(ilo)) <= max(1, n)) ? -5 :
+                !_cabi_ilohi_ok(n, Int(unsafe_load(ilo)), Int(unsafe_load(ihi))) ? -6 : 0
+        )
+        iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         Am = PtrMatrix(A, n, n, Int(unsafe_load(lda)))
         tm = PtrVector(tau, max(n - 1, 0))
         Cm = PtrMatrix(C, M, Ncol, Int(unsafe_load(ldc)))
@@ -643,10 +755,9 @@ for (p, T, R) in (("c", ComplexF32, Float32), ("z", ComplexF64, Float64))
     end
 end
 
-# ── bdsqr: implicit-shift QR SVD of a bidiagonal matrix (LAPACK dbdsqr/sbdsqr) — REAL ONLY (complex
-# cbdsqr_/zbdsqr_ need a complex-accumulator Givens apply that doesn't exist yet; left as a documented
-# gap, see lbt_forward_tests.jl / task notes). Built on `bdsqr!` (svd.jl, Float64, ALWAYS treats `e` as
-# the SUPERdiagonal). `ncc` (the extra `C` operand, `C:=Qᴴ·C`) is NOT supported — ncc≠0 → info=-1
+# ── bdsqr: implicit-shift QR SVD of a bidiagonal matrix (LAPACK dbdsqr/sbdsqr), real
+# element types; cbdsqr_/zbdsqr_ are in cabi_lapack3.jl. Built on `bdsqr!` (svd.jl, Float64, ALWAYS treats `e` as
+# the SUPERdiagonal). `ncc` (the extra `C` operand, `C:=Qᴴ·C`) is NOT supported — ncc≠0 → info=-5
 # (callers needing it should use the direct bdsqr!(d,e,U,Vt) 3-matrix form with ncc=0, which is what
 # Julia's own SVD path and this shim both exercise).
 #
@@ -664,17 +775,13 @@ end
             Vscr[j, i] = Vtacc[i, j]
         end
     end
-    if uplo == 'U'
-        bdsqr!(d, e, Uacc, Vscr)
-    else
-        bdsqr!(d, e, Vscr, Uacc)
-    end
+    inf = uplo == 'U' ? _bdsqr_info!(d, e, Uacc, Vscr) : _bdsqr_info!(d, e, Vscr, Uacc)
     if !isnothing(Vscr)
         @inbounds for i in 1:n, j in 1:size(Vtacc, 2)
             Vtacc[i, j] = Vscr[j, i]
         end
     end
-    return
+    return inf                                             # dbdsqr's INFO: 0, or > 0 when not converged
 end
 for (p, T) in (("s", Float32), ("d", Float64))
     @eval Base.@ccallable function $(Symbol(p, "bdsqr_64_"))(
@@ -683,11 +790,12 @@ for (p, T) in (("s", Float32), ("d", Float64))
             ldvt::Ptr{Int64}, U::Ptr{$T}, ldu::Ptr{Int64}, C::Ptr{$T}, ldc::Ptr{Int64}, work::Ptr{$T},
             info::Ptr{Int64}, lu::Clong
         )::Cvoid
-        if Int(unsafe_load(ncc)) != 0
-            unsafe_store!(info, Int64(-5)); return
-        end
         ul = _cabi_char(uplo)
         N = Int(unsafe_load(n)); NCVT = Int(unsafe_load(ncvt)); NRU = Int(unsafe_load(nru))
+        # dbdsqr numbering; ncc ≠ 0 (the C operand) is not implemented and is reported as -5.
+        bad = !_cabi_uplo_ok(ul) ? -1 : N < 0 ? -2 : NCVT < 0 ? -3 : NRU < 0 ? -4 :
+            !iszero(unsafe_load(ncc)) ? -5 : 0
+        iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         dm = PtrVector(d, N); em = PtrVector(e, max(N - 1, 0))
         df = Vector{Float64}(undef, N); ef = Vector{Float64}(undef, max(N - 1, 0))
         @inbounds for i in 1:N
@@ -710,7 +818,7 @@ for (p, T) in (("s", Float32), ("d", Float64))
                 Vtf[i, j] = Float64(Vtm0[i, j])
             end
         )
-        _bdsqr_wrap!(ul, df, ef, Uacc, Vtf)
+        inf = _bdsqr_wrap!(ul, df, ef, Uacc, Vtf)
         NRU > 0 && (
             @inbounds for j in 1:N, i in 1:NRU
                 Um0[i, j] = $T(Uacc[i, j])
@@ -724,7 +832,7 @@ for (p, T) in (("s", Float32), ("d", Float64))
         @inbounds for i in 1:N
             dm[i] = $T(df[i])
         end
-        unsafe_store!(info, Int64(0)); return
+        unsafe_store!(info, Int64(inf)); return
     end
 end
 
@@ -742,10 +850,9 @@ for (p, T) in (("s", Float32), ("d", Float64))
             info::Ptr{Int64}, lu::Clong, lc::Clong
         )::Cvoid
         ul = _cabi_char(uplo); cq = _cabi_char(compq)
-        if cq != 'N' && cq != 'I'
-            unsafe_store!(info, Int64(-2)); return
-        end
         N = Int(unsafe_load(n))
+        bad = !_cabi_uplo_ok(ul) ? -1 : (cq != 'N' && cq != 'I') ? -2 : N < 0 ? -3 : 0
+        iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         dm = PtrVector(d, N); em = PtrVector(e, max(N - 1, 0))
         df = Vector{Float64}(undef, N); ef = Vector{Float64}(undef, max(N - 1, 0))
         @inbounds for i in 1:N
@@ -754,14 +861,15 @@ for (p, T) in (("s", Float32), ("d", Float64))
         @inbounds for i in 1:max(N - 1, 0)
             ef[i] = Float64(em[i])
         end
+        inf = 0
         if cq == 'N'
-            _bdsqr_wrap!(ul, df, ef, nothing, nothing)
+            inf = _bdsqr_wrap!(ul, df, ef, nothing, nothing)
         else
             Uacc = zeros(Float64, N, N); Vtacc = zeros(Float64, N, N)
             @inbounds for i in 1:N
                 Uacc[i, i] = 1.0; Vtacc[i, i] = 1.0
             end
-            _bdsqr_wrap!(ul, df, ef, Uacc, Vtacc)
+            inf = _bdsqr_wrap!(ul, df, ef, Uacc, Vtacc)
             um = PtrMatrix(u, N, N, Int(unsafe_load(ldu)))
             vtm = PtrMatrix(vt, N, N, Int(unsafe_load(ldvt)))
             @inbounds for j in 1:N, i in 1:N
@@ -771,6 +879,6 @@ for (p, T) in (("s", Float32), ("d", Float64))
         @inbounds for i in 1:N
             dm[i] = $T(df[i])
         end
-        unsafe_store!(info, Int64(0)); return
+        unsafe_store!(info, Int64(inf)); return
     end
 end
