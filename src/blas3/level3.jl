@@ -1235,7 +1235,7 @@ function _trmm!(side_left::Bool, up::Bool, tr::Bool, cj::Bool, unit::Bool, α::N
     # α==0 ⇒ B := 0 with A not referenced (reference ?trmm). α is applied AFTER the product below, so
     # without this an Inf/NaN anywhere in A or in the unset B becomes NaN·0 = NaN rather than 0.
     # Not applied to AD types — see the matching note in `_gemm_core!` on `iszero(::Dual)`.
-    if eltype(B) <: Union{BlasReal, BlasComplex} && iszero(α)
+    if eltype(B) <: Union{BlasReal, BlasComplex} && _exactzero(α)
         fill!(B, zero(eltype(B)))
         return B
     end
@@ -1244,7 +1244,7 @@ function _trmm!(side_left::Bool, up::Bool, tr::Bool, cj::Bool, unit::Bool, α::N
     else
         _trmm_right!(up, tr, cj, unit, A, B)
     end
-    isone(α) || _scal_all!(B, α)
+    _exactone(α) || _scal_all!(B, α)
     return B
 end
 @inline function _scal_all!(B, α)
@@ -1390,7 +1390,6 @@ function _trmm_packed!(up::Bool, tr::Bool, unit::Bool, α::T, A, B, ::Val{MRV} =
     # the zero FMAs themselves measured free, so only the packing and residency can still be paying.
     ov = @inbounds _EXPINT[5]
     ov > 0 && (kc = min(max(ov, W), m))
-    @inbounds _EXPINT[6] = kc                    # witness: the kc this call actually ran with
     mc = _at_mc_kc(_HW, T, kc, mr, cld(m, mr) * mr)
     nc = _gemm_nc(n, nr)
     nblk = cld(m, kc); bpf_blk = cld(nc, nr) * nr * kc          # one packed pc-block slot (padded to kc)
@@ -1508,19 +1507,156 @@ function _trmm_split_L!(up::Bool, tr::Bool, unit::Bool, A, B, mrv::Val)
     return B
 end
 
+# ── Option characters of the level-3 entries ────────────────────────────────────────────────────
+# Each returns the upper-case BLAS letter, accepting either case as reference BLAS does (`LSAME`),
+# and throws `ArgumentError` for any other character.
+@noinline _throw_l3_uplo(op::Symbol, c::Char) =
+    throw(ArgumentError(lazy"$op: uplo must be 'U' or 'L', got $(repr(c))"))
+@noinline _throw_l3_diag(op::Symbol, c::Char) =
+    throw(ArgumentError(lazy"$op: diag must be 'N' or 'U', got $(repr(c))"))
+@noinline _throw_l3_trans_nc(op::Symbol, c::Char) =
+    throw(ArgumentError(lazy"$op: trans must be 'N' or 'C' for a complex matrix, got $(repr(c))"))
+@noinline _throw_l3_eltype(op::Symbol, TA, TB) = throw(
+    ArgumentError(
+        lazy"$op: an operand of eltype $TA cannot be represented in the output eltype $TB; convert the operands explicitly"
+    )
+)
+@inline _l3_side(op::Symbol, c::Char) =
+    (c == 'L' || c == 'l') ? 'L' : (c == 'R' || c == 'r') ? 'R' : _throw_side_lr(op, c)
+@inline _l3_uplo(op::Symbol, c::Char) =
+    (c == 'U' || c == 'u') ? 'U' : (c == 'L' || c == 'l') ? 'L' : _throw_l3_uplo(op, c)
+@inline _l3_diag(op::Symbol, c::Char) =
+    (c == 'N' || c == 'n') ? 'N' : (c == 'U' || c == 'u') ? 'U' : _throw_l3_diag(op, c)
+@inline _l3_trans(op::Symbol, c::Char) =
+    (c == 'N' || c == 'n') ? 'N' : (c == 'T' || c == 't') ? 'T' :
+    (c == 'C' || c == 'c') ? 'C' : _throw_trans_ntc(op, c)
+
+# ── Staging through arena scratch ───────────────────────────────────────────────────────────────
+# The BLAS-float kernels take raw pointers typed by the output's element type and step rows by one
+# element. An operand that is not unit-row-stride, or has another element type, is copied into a
+# borrowed `PtrMatrix` of the output's element type; a staged output is copied back afterwards,
+# writing only the elements the routine may write.
+function _stage_full!(dst, src)
+    for j in axes(src, 2), i in axes(src, 1)
+        dst[i, j] = src[i, j]
+    end
+    return dst
+end
+# The `up` triangle of the n×n `src`, diagonal included.
+function _stage_tri!(dst, src, up::Bool, n::Int)
+    for j in 1:n, i in (up ? (1:j) : (j:n))
+        dst[i, j] = src[i, j]
+    end
+    return dst
+end
+
+# `f` is `trmm!` or `trsm!`; `B` has a BLAS-float element type. The staged operands are
+# `PtrMatrix{eltype(B)}`, so the inner call takes the ordinary routing.
+function _tr_staged!(f::F, B, A, side::Char, uplo::Char, transA::Char, diag::Char, alpha, k::Int) where {F}
+    T = eltype(B)
+    sA = !(_strided1(A) && eltype(A) === T)
+    sB = !_strided1(B)
+    m, n = size(B)
+    rA = _root(A); rB = _root(B)
+    @scope arn begin
+        As = borrow!(arn, T, sA ? k : 0, sA ? k : 0)
+        Bs = borrow!(arn, T, sB ? m : 0, sB ? n : 0)
+        GC.@preserve rA rB begin
+            Au = sA ? As : _pm(A)
+            Bu = sB ? Bs : _pm(B)
+            if sA                                   # only the `uplo` triangle of A is referenced
+                fill!(As, zero(T))
+                _stage_tri!(As, A, uplo == 'U', k)
+            end
+            sB && _stage_full!(Bs, B)
+            f(Bu, Au; side, uplo, transA, diag, alpha)
+            sB && _stage_full!(B, Bs)
+        end
+    end
+    return B
+end
+
+# `f` is `syrk!` or `herk!`; `C` has a BLAS-float element type. Only the `uplo` triangle of `C` is
+# copied in and out, so nothing outside it is written.
+function _rk_staged!(f::F, C, A, uplo::Char, trans::Char, alpha, beta) where {F}
+    T = eltype(C); n = size(C, 1); up = uplo == 'U'
+    sC = !_strided1(C)
+    sA = !(_strided1(A) && eltype(A) === T)
+    ma, na = size(A)
+    rC = _root(C); rA = _root(A)
+    @scope arn begin
+        Cs = borrow!(arn, T, sC ? n : 0, sC ? n : 0)
+        As = borrow!(arn, T, sA ? ma : 0, sA ? na : 0)
+        GC.@preserve rC rA begin
+            Cu = sC ? Cs : _pm(C)
+            Au = sA ? As : _pm(A)
+            if sC
+                fill!(Cs, zero(T))
+                _stage_tri!(Cs, C, up, n)
+            end
+            sA && _stage_full!(As, A)
+            f(Cu, Au; uplo, trans, alpha, beta)
+            sC && _stage_tri!(C, Cs, up, n)
+        end
+    end
+    return C
+end
+
+# The two-operand form, for `syr2k!` and `her2k!`.
+function _r2k_staged!(f::F, C, A, B, uplo::Char, trans::Char, alpha, beta) where {F}
+    T = eltype(C); n = size(C, 1); up = uplo == 'U'
+    sC = !_strided1(C)
+    sA = !(_strided1(A) && eltype(A) === T)
+    sB = !(_strided1(B) && eltype(B) === T)
+    ma, na = size(A)
+    rC = _root(C); rA = _root(A); rB = _root(B)
+    @scope arn begin
+        Cs = borrow!(arn, T, sC ? n : 0, sC ? n : 0)
+        As = borrow!(arn, T, sA ? ma : 0, sA ? na : 0)
+        Bs = borrow!(arn, T, sB ? ma : 0, sB ? na : 0)
+        GC.@preserve rC rA rB begin
+            Cu = sC ? Cs : _pm(C)
+            Au = sA ? As : _pm(A)
+            Bu = sB ? Bs : _pm(B)
+            if sC
+                fill!(Cs, zero(T))
+                _stage_tri!(Cs, C, up, n)
+            end
+            sA && _stage_full!(As, A)
+            sB && _stage_full!(Bs, B)
+            f(Cu, Au, Bu; uplo, trans, alpha, beta)
+            sC && _stage_tri!(C, Cs, up, n)
+        end
+    end
+    return C
+end
+
+# C := β·C over the whole matrix; β exactly 0 overwrites, so C is not read.
+function _l3_scale_full!(C, β)
+    _exactone(β) && return C
+    T = eltype(C); z = _exactzero(β)
+    for j in axes(C, 2), i in axes(C, 1)
+        C[i, j] = z ? zero(T) : β * C[i, j]
+    end
+    return C
+end
+
 # Public: B := α·op(A)·B (side 'L') or α·B·op(A) (side 'R'); A k×k triangular (uplo/transA/diag).
 function trmm!(
         B::AbstractMatrix, A::AbstractMatrix; side::Char = 'L', uplo::Char = 'U',
         transA::Char = 'N', diag::Char = 'N', alpha::Number = true
     )
     Base.require_one_based_indexing(B, A)
+    side = _l3_side(:trmm!, side); uplo = _l3_uplo(:trmm!, uplo)
+    transA = _l3_trans(:trmm!, transA); diag = _l3_diag(:trmm!, diag)
     sl = side == 'L'
     k = sl ? size(B, 1) : size(B, 2)
     (size(A, 1) == size(A, 2) == k) || _throw_square(:trmm!, k)
+    isempty(B) && return B
     # α==0 ⇒ B := 0, A not referenced (reference ?trmm). Placed HERE, above the dispatch, because all
     # four branches below apply α only after forming the product — the tiny real/complex bypasses and
     # the split-L path each route around `_trmm!` and would need the same guard individually.
-    if eltype(B) <: Union{BlasReal, BlasComplex} && iszero(alpha)
+    if _exactzero(alpha)
         fill!(B, zero(eltype(B)))
         return B
     end
@@ -1529,23 +1665,13 @@ function trmm!(
         GC.@preserve rA rB _trmm_dual!(sl, uplo == 'U', transA != 'N', diag == 'U', convert(eltype(B), alpha), _pm(A), _pm(B))
         return B
     end
-    # NON-UNIT-STRIDE OUTPUT: stage through a contiguous copy.
-    #
-    # Every real path below -- the tiny bases, `_trmm_split_L!` and the `_trmm!` recursion -- reads and
-    # writes B at its ld, i.e. assumes `stride(B,1) == 1`. Handed a B where that is false (a lazy `B'`,
-    # or a strided view such as `view(X, 1:2:2n, 1:n)`) they returned silently WRONG NUMBERS: no error,
-    # no NaN, just a different matrix. Verified against OpenBLAS's `trmm!` on the same problem, and
-    # present since before the adjoint work -- complex was correct only because its branch has a genuine
-    # index-based base (`_trmm_cmplx_base_*!`) it routes to under the same predicate.
-    #
-    # The algorithm itself is fine: the identical values in a plain `Matrix` give the right answer. So
-    # copy in, run the normal routing, copy back. That is O(k·n) against the product's O(k²·n), and it
-    # is only paid by inputs that were previously wrong -- a `_strided1` B never enters here.
-    if eltype(B) <: BlasReal && !_strided1(B)
-        Bc = Matrix(B)
-        trmm!(Bc, A; side, uplo, transA, diag, alpha)
-        copyto!(B, Bc)
-        return B
+    # The BLAS-float paths below read A and B through raw pointers at eltype(B), so both operands must
+    # be unit-row-stride with that element type. Anything else (a lazy `B'`, a row-stepped view such
+    # as `view(X, 1:2:2n, 1:n)`, an A of another element type) is copied into arena scratch first:
+    # O(k² + k·n) against the product's O(k²·n).
+    if eltype(B) <: BlasFloat && !(_strided1(B) && _strided1(A) && eltype(A) === eltype(B))
+        promote_type(eltype(A), eltype(B)) === eltype(B) || _throw_l3_eltype(:trmm!, eltype(A), eltype(B))
+        return _tr_staged!(trmm!, B, A, side, uplo, transA, diag, alpha, k)
     end
     # THREADED SIDE-R: split B's rows. Placed below the staging branches above, because each of those
     # either returns or rewrites the operands, and a split above them would hand workers a B the serial
@@ -2320,7 +2446,13 @@ function _trsm_cmplx_dLN!(up::Bool, unit::Bool, k::Int, A, B)
         # `rcp[j]` unconditionally, so skipping the fill would hand it stale reciprocals rather than
         # fall back, and the BLAS-2 kernels only get away with a `userc` flag because they thread it
         # into every consumer (`userc ? t * rcp[j] : t / …`, level2.jl:2779-2803).
-        unit || _crecip_fill!(rcp, k, j -> unsafe_load(Ap, (j - 1) * lda + j))
+        if !unit && !_crecip_fill!(rcp, k, j -> unsafe_load(Ap, (j - 1) * lda + j))
+            # A reciprocal over- or underflowed: solve per column with `trsv!`, which divides instead.
+            for c in 1:nrhs
+                trsv!(A, view(B, :, c); uplo = up ? 'U' : 'L', trans = 'N', diag = 'N')
+            end
+            return B
+        end
         pc = 0
         while pc < nrhs
             pw = min(nc, nrhs - pc)
@@ -3736,7 +3868,7 @@ end
 # slot table is for. Removing the ztrsmR/ztrsm/trmm witnesses is why the gate was re-measured at the
 # merge commit rather than at the commit that carried them.
 #   _EXPINT[5]  trmm kc override (0 = derived default) — the AOCL/BLIS `bli_trmm_determine_kc` arm
-#   _EXPINT[6]  witness: the kc `_trmm_packed!` actually ran with (proves the knob was live)
+#   _EXPINT[6]  unused
 #   _EXPINT[7]  zgemm 3M MIN override (0 = _CGEMM_3M_MIN) — tests 3M below the shipped window
 #   _EXPINT[8]  1 = restore the old `m >= _CHOLW` gate in `_trsm_dense_R!` (A/B arm; 0 ships: tile for any m)
 #   _EXPINT[9]  1 = restore the PADDED W-lane slab for the fused side-L leaf's ragged column tail (A/B arm; 0 ships
@@ -5187,11 +5319,11 @@ function _trsm!(side_left::Bool, up::Bool, tr::Bool, cj::Bool, unit::Bool, α::N
     # 0·Inf = NaN instead of 0; and a caller is entitled to pass a singular A (say A[1,1]=0), whose
     # reciprocal in the solve below would then contaminate the zeros. Explicit zero-fill, no solve.
     # Not applied to AD types — see the matching note in `_gemm_core!` on `iszero(::Dual)`.
-    if eltype(B) <: Union{BlasReal, BlasComplex} && iszero(α)
+    if eltype(B) <: Union{BlasReal, BlasComplex} && _exactzero(α)
         fill!(B, zero(eltype(B)))
         return B
     end
-    isone(α) || _scal_all!(B, α)
+    _exactone(α) || _scal_all!(B, α)
     side_left ? _trsm_left!(up, tr, cj, unit, A, B) : _trsm_right!(up, tr, cj, unit, A, B)
     return B
 end
@@ -5525,56 +5657,40 @@ const _L1_WAY_D = _way_doubles(_L1_BYTES, _L1D_ASSOC)
 # Found by adversarial review 2026-08-02; the reference BLAS never has to consider it (one type per
 # symbol), and Mode 1/LBT callers always match, which is why nothing caught it.
 #
-# Promote rather than throw where the result is representable — `promote_type(TA,TB) === TB` means B can
-# hold the answer, so a one-off O(k²) copy of A gives the mathematically correct result on a path that
-# is never hot (internal and LBT callers always match, so this is a no-op for them). Where B cannot hold
-# the answer (ComplexF64 A into a Float64 B, or a Dual A under a Float64 B) it is a genuine user error
-# and must be loud, never a silent narrowing.
+# MIXED ELEMENT TYPES with a BLAS-float B. Where `promote_type(TA, TB) === TB`, B can hold the answer
+# and A is converted into arena scratch (`_tr_staged!`). Where it cannot (ComplexF64 A into a Float64
+# B, or a Dual A under a Float64 B) the call throws `ArgumentError` (`_throw_l3_eltype`) rather than
+# narrowing silently.
 #
 # NOT applied when B's eltype is outside BlasFloat: that is the generic/AD path (e.g. Float64 A with
-# ForwardDiff.Dual B), which is type-generic scalar code, handles the mixture correctly today, and would
-# be broken by forcing a convert.
-# `lazy"…"` behind `@noinline`, for TRIM (req#4), not style: an eager interpolation builds the String
-# at the throw site via `Base.print_to_string`, whose heterogeneous loop lowers to
-# `_str_sizehint(φ ()::Any)` / `print(::IOBuffer, φ ()::Any)` — dynamic calls `juliac --trim=safe`
-# rejects. This one sat in `trsm!`'s entry, so every caller inherited it: it is what failed `trsyl!`
-# in the LAPACK trim dogfood (reported against trsyl.jl:723, a `trsm!` call). Same class as
-# `_throw_tri_square`/`_throw_tri_len` in backend.jl.
-@noinline _throw_trsm_eltype(TA, TB) = throw(
-    ArgumentError(
-        lazy"trsm!: eltype(A)=$TA cannot be represented in eltype(B)=$TB; convert the operands explicitly"
-    )
-)
-
-@inline function _trsm_matchel(A::AbstractMatrix, B::AbstractMatrix)
-    TA, TB = eltype(A), eltype(B)
-    (TA === TB || !(TB <: BlasFloat)) && return A
-    promote_type(TA, TB) === TB || _throw_trsm_eltype(TA, TB)
-    return convert(AbstractMatrix{TB}, A)
-end
-
+# ForwardDiff.Dual B), which is type-generic scalar code and handles the mixture itself.
 function trsm!(
         B::AbstractMatrix, A::AbstractMatrix; side::Char = 'L', uplo::Char = 'U',
         transA::Char = 'N', diag::Char = 'N', alpha::Number = true
     )
     Base.require_one_based_indexing(B, A)
+    side = _l3_side(:trsm!, side); uplo = _l3_uplo(:trsm!, uplo)
+    transA = _l3_trans(:trsm!, transA); diag = _l3_diag(:trsm!, diag)
     sl = side == 'L'
     k = sl ? size(B, 1) : size(B, 2)
     (size(A, 1) == size(A, 2) == k) || _throw_square(:trsm!, k)
-    A = _trsm_matchel(A, B)
+    isempty(B) && return B
+    # α==0 ⇒ B := 0, A not referenced and B not read (reference ?trsm). Above the dispatch, because the
+    # narrow-B branch below scales and solves without passing through `_trsm!`.
+    if _exactzero(alpha)
+        fill!(B, zero(eltype(B)))
+        return B
+    end
     if _l3p_ok(B, A)                                                   # dual planes (docs/src/dual_l3.md §2.4); 'C' == 'T'
         rA = _root(A); rB = _root(B)
         GC.@preserve rA rB _trsm_dual!(sl, uplo == 'U', transA != 'N', diag == 'U', convert(eltype(B), alpha), _pm(A), _pm(B))
         return B
     end
-    # NON-UNIT-STRIDE OUTPUT: stage through a contiguous copy. Same defect and same reasoning as
-    # `trmm!` -- the real paths read and write B at its ld and returned silently wrong numbers when
-    # `stride(B,1) != 1`. O(k·n) against the solve's O(k²·n), paid only by inputs that were wrong before.
-    if eltype(B) <: BlasReal && !_strided1(B)
-        Bc = Matrix(B)
-        trsm!(Bc, A; side, uplo, transA, diag, alpha)
-        copyto!(B, Bc)
-        return B
+    # The BLAS-float paths below read A and B through raw pointers at eltype(B); see the same branch
+    # in `trmm!`. O(k² + k·n) of copying against the solve's O(k²·n).
+    if eltype(B) <: BlasFloat && !(_strided1(B) && _strided1(A) && eltype(A) === eltype(B))
+        promote_type(eltype(A), eltype(B)) === eltype(B) || _throw_l3_eltype(:trsm!, eltype(A), eltype(B))
+        return _tr_staged!(trsm!, B, A, side, uplo, transA, diag, alpha, k)
     end
     # tiny-k fast path: skip the _trsm!/_trsm_left!/_trsm_right! dispatch chain (~3 non-inlined calls ≈ 60ns,
     # which dominates when the solve itself is only ~100ns) and go straight to the base kernel.
@@ -5591,7 +5707,7 @@ function trsm!(
     # its panel trsm is exactly k=nb, n=ku, with ldb = 2kl+ku. Wide side-L now falls through to the
     # normal routing, which still reaches the fused leaf via _trsm_left! when it applies. Gated on the
     # same _TRSM_NCUT the narrow/wide split already uses, so no new tuning constant is introduced.
-    if k <= _trsm_dbase() && eltype(B) <: BlasReal && transA != 'C' && isone(alpha) &&
+    if k <= _trsm_dbase() && eltype(B) <: BlasReal && transA != 'C' && _exactone(alpha) &&
             !(side == 'L' && size(B, 2) > _trsm_ncut())
         up = uplo == 'U'; tr = transA != 'N'; unit = diag == 'U'
         # SINGLE column, side-L: one trsv beats the dense base even down here. This path returns
@@ -5671,7 +5787,7 @@ function trsm!(
             _strided1(B) && size(B, 1) == k
         # trsv has no α; A⁻¹(αB) = α·A⁻¹B, so prescaling is exact. A loop, not `B .*= alpha`: the
         # broadcast's alias check carries a `copy(B)` path.
-        if !isone(alpha)
+        if !_exactone(alpha)
             for I in eachindex(B)
                 B[I] *= alpha
             end
@@ -5818,8 +5934,8 @@ const _SYRK_BASE = @load_preference("syrk_base", 48)::Int
 # _symstored branch — measured 22%/13%/8% of syrk! at n=32/128/256, the whole gate gap since the kernel
 # already gates). β=1 is a no-op (skip); β=0 zeroes only the stored half.
 function _syrk_scaleC!(C, up::Bool, β)
-    isone(β) && return C
-    T = eltype(C); n = size(C, 2); z = iszero(β)
+    _exactone(β) && return C
+    T = eltype(C); n = size(C, 2); z = _exactzero(β)
     @inbounds for j in 1:n
         for i in (up ? (1:j) : (j:n))
             C[i, j] = z ? zero(T) : β * C[i, j]
@@ -7512,6 +7628,9 @@ function syrk!(
         alpha::Number = true, beta::Number = false
     )
     Base.require_one_based_indexing(C, A)
+    uplo = _l3_uplo(:syrk!, uplo); trans = _l3_trans(:syrk!, trans)
+    # 'C' means 'T' for a real matrix; for a complex one it is not a symmetric update (reference ?syrk).
+    trans == 'C' && (eltype(C) <: Complex || eltype(A) <: Complex) && _throw_trans_nt(:syrk!, trans)
     # syrk is SYMMETRIC: its vocabulary is 'N'/'T', a plain transpose. So `transpose(A)` folds, and so
     # does a REAL `A'` (adjoint == transpose there) -- but a COMPLEX `A'` means the conjugate transpose,
     # which 'T' does not express, so it must stay wrapped and take the generic path. `_lazyop` returns
@@ -7520,19 +7639,30 @@ function syrk!(
         return syrk!(C, parent(A); uplo, trans = 'T', alpha, beta)
     end
     n, k = _syrk_dims(C, A, trans); up = uplo == 'U'
-    if _l3p_ok(C, A)                                                   # dual planes (docs/src/dual_l3.md §2.2)
-        rA = _root(A); rC = _root(C); T = eltype(C)
-        GC.@preserve rA rC _syrk_dual!(up, trans != 'N', convert(T, alpha), _pm(A), convert(T, beta), _pm(C), n)
+    iszero(n) && return C
+    # α==0 or k==0 ⇒ C := β·C on the stored triangle, A not referenced (reference ?syrk).
+    if iszero(k) || _exactzero(alpha)
+        _syrk_scaleC!(C, up, beta)
         return C
     end
     T = eltype(C)
+    # The BLAS-float kernels write C and read A through raw pointers at eltype(C); see `_rk_staged!`.
+    if T <: BlasFloat && !(_strided1(C) && eltype(A) === T)
+        promote_type(eltype(A), T) === T || _throw_l3_eltype(:syrk!, eltype(A), T)
+        return _rk_staged!(syrk!, C, A, uplo, trans, alpha, beta)
+    end
+    if _l3p_ok(C, A)                                                   # dual planes (docs/src/dual_l3.md §2.2)
+        rA = _root(A); rC = _root(C)
+        GC.@preserve rA rC _syrk_dual!(up, trans != 'N', convert(T, alpha), _pm(A), convert(T, beta), _pm(C), n)
+        return C
+    end
     # β=0 OVERWRITES on the first k-block instead of zeroing C and reading the zeros straight back. The
     # zero pass is serial and scalar, on the driver, inside the call: at n=2048 it is 16 MiB of
     # single-core stores, which the first k-block then re-reads as an accumulate. Restricted to the
     # exact route that honours it — the real packed kernels, which `_syrk_blocked!` below would pick
     # under these same conditions and which both take the decision — and to α≠0, where reference BLAS
     # returns zeros rather than 0·A·Aᵀ (0·NaN is NaN, 0·(−x) is −0).
-    ov = T <: BlasReal && iszero(beta) && !iszero(alpha) && k > 0 && _syrk_prefer_packed(T, size(C, 1))
+    ov = T <: BlasReal && _exactzero(beta) && !_exactzero(alpha) && k > 0 && _syrk_prefer_packed(T, size(C, 1))
     ov || _syrk_scaleC!(C, up, beta)
     # ── M4 PHASE 4: SPLIT THE TRIANGLE ACROSS THE POOL ─────────────────────────────────────────────
     # β is either already applied by `_syrk_scaleC!` above, or is zero and every chunk overwrites on
@@ -7572,6 +7702,9 @@ function herk!(
         alpha::Real = true, beta::Real = false
     )
     Base.require_one_based_indexing(C, A)
+    uplo = _l3_uplo(:herk!, uplo); trans = _l3_trans(:herk!, trans)
+    # 'T' means 'C' for a real matrix; for a complex one it is not a Hermitian update (reference ?herk).
+    trans == 'T' && (eltype(C) <: Complex || eltype(A) <: Complex) && _throw_l3_trans_nc(:herk!, trans)
     # herk is HERMITIAN: its vocabulary is 'N'/'C', the conjugate transpose. The mirror of syrk above --
     # `A'` folds at either eltype, while a COMPLEX `transpose(A)` does not (it means 'T', which herk
     # does not express) and stays wrapped.
@@ -7581,6 +7714,26 @@ function herk!(
     # a Dual is Real: conj is the identity, so herk IS syrk (the dotc == dotu decision, docs/src/dual_l2.md §4.2)
     _pairT(eltype(C)) && return syrk!(C, A; uplo, trans = trans == 'C' ? 'T' : trans, alpha, beta)
     n, k = _syrk_dims(C, A, trans); up = uplo == 'U'
+    iszero(n) && return C
+    T = eltype(C)
+    # α==0 or k==0 ⇒ C := β·C on the stored triangle with a real diagonal, A not referenced; with
+    # β==1 as well C is left untouched (reference ?herk).
+    if iszero(k) || _exactzero(alpha)
+        if !_exactone(beta)
+            _syrk_scaleC!(C, up, beta)
+            if T <: Complex
+                for i in 1:n
+                    C[i, i] = real(C[i, i])
+                end
+            end
+        end
+        return C
+    end
+    # The BLAS-float kernels write C and read A through raw pointers at eltype(C); see `_rk_staged!`.
+    if T <: BlasFloat && !(_strided1(C) && eltype(A) === T)
+        promote_type(eltype(A), T) === T || _throw_l3_eltype(:herk!, eltype(A), T)
+        return _rk_staged!(herk!, C, A, uplo, trans, alpha, beta)
+    end
     _syrk_scaleC!(C, up, beta)
     _syrk_blocked!(up, trans != 'N', true, alpha, A, C, k)
     return C
@@ -7703,7 +7856,9 @@ function _symm_materialize!(Ad, up::Bool, herm::Bool, A, n::Int)
         # per-element stores here, not to SubArrays in general. Raw pointers with the destination's own
         # leading dimension sidestep it and work for any `ld` (the scratch is grown, so ld >= n).
         Td = eltype(Ad)
-        if _strided1(Ad) && _strided1(A) && isbitstype(Td)
+        # `eltype(A) === Td`: both pointers below are stepped by `sizeof(Td)`; an A of another
+        # element type takes the indexing loops after this branch, which convert.
+        if _strided1(Ad) && _strided1(A) && eltype(A) === Td && isbitstype(Td)
             GC.@preserve Ad A begin
                 dp = pointer(Ad); ap = pointer(A)
                 # `Ptr + Int` is a BYTE offset in Julia, so column strides carry `sz`; the 2-arg
@@ -8033,7 +8188,11 @@ function _symm!(side_left::Bool, up::Bool, herm::Bool, α, β, A, B, C)
     # (generic T<:Number / AD path falls through to materialize+_gemm_core!).
     # (n≤40 tried a direct triangle sweep — measured SLOWER than materialize: its many small _uker calls +
     # branchy panel fill cost more than one gemm at tiny n. Reverted; tiny-n stays on materialize.)
-    if side_left && eltype(C) <: BlasComplex && _strided1(A) && _strided1(B) && _strided1(C)
+    # `mixed`: an operand whose element type differs from C's. The pointer routes below (3M, packed,
+    # per-worker expansion) read A and B at eltype(C), so a mixed call declines them and takes
+    # materialize + `_gemm_core!`, which convert.
+    mixed = !_all_eltype(eltype(C), A, B)
+    if side_left && !mixed && eltype(C) <: BlasComplex && _strided1(A) && _strided1(B) && _strided1(C)
         m2 = size(B, 2)
         if _fh_cgemm_3m_min() <= max(n, m2) <= _fh_cgemm_3m_max() && min(n, m2) >= _fh_cgemm_3m_kmin()
             return _hemm_3m_L!(up, herm, α, β, A, B, C)
@@ -8052,10 +8211,10 @@ function _symm!(side_left::Bool, up::Bool, herm::Bool, α, β, A, B, C)
     # product — ~33.5 MB at n=2048, ~0.7 ms at ~50 GB/s, against a 415 ms call, i.e. 0.16%.
     #
     # Complex still has packed paths of its own below; the real ones are gone.
-    if herm && eltype(C) <: BlasComplex && side_left && n > _CHEMM_PACK_CUT &&
+    if herm && !mixed && eltype(C) <: BlasComplex && side_left && n > _CHEMM_PACK_CUT &&
             _strided1(B) && _strided1(C)                     # packed Hermitian (no materialize, triangle once)
         return _hemm_packed_L!(up, α, β, A, B, C, Val(true))
-    elseif !herm && eltype(C) <: BlasComplex && side_left && n > _CSYMM_PACK_CUT &&
+    elseif !herm && !mixed && eltype(C) <: BlasComplex && side_left && n > _CSYMM_PACK_CUT &&
             _strided1(B) && _strided1(C)                 # packed complex-symmetric: no materialize
         return _hemm_packed_L!(up, α, β, A, B, C, Val(false))
     end
@@ -8080,7 +8239,7 @@ function _symm!(side_left::Bool, up::Bool, herm::Bool, α, β, A, B, C)
     #
     # Real only, because the chunk expands with `herm = false`; complex side L already has its own
     # no-materialize 3M route above, and complex side R keeps this path.
-    if side_left && T <: BlasReal && nw > 1 && _strided1(A) &&
+    if side_left && T <: BlasReal && nw > 1 && !mixed && _strided1(A) &&
             n <= _symm_perworker_max(T, nw) &&
             !_strassen_owns(T, size(C, 1), size(C, 2), n, false, false, A, B, _STR_FLOOR)
         rA = _root(A); rB = _root(B); rC = _root(C)
@@ -8144,7 +8303,12 @@ function symm!(
         uplo::Char = 'U', alpha::Number = true, beta::Number = false
     )
     Base.require_one_based_indexing(C, A, B)
-    _symm_check(side == 'L', A, B, C); _symm!(side == 'L', uplo == 'U', false, alpha, beta, A, B, C)
+    side = _l3_side(:symm!, side); uplo = _l3_uplo(:symm!, uplo)
+    _symm_check(side == 'L', A, B, C)
+    isempty(C) && return C
+    # α==0 ⇒ C := β·C, A and B not referenced (reference ?symm).
+    _exactzero(alpha) && return _l3_scale_full!(C, beta)
+    _symm!(side == 'L', uplo == 'U', false, alpha, beta, A, B, C)
     return C
 end
 function hemm!(
@@ -8152,7 +8316,12 @@ function hemm!(
         uplo::Char = 'U', alpha::Number = true, beta::Number = false
     )
     Base.require_one_based_indexing(C, A, B)
-    _symm_check(side == 'L', A, B, C); _symm!(side == 'L', uplo == 'U', true, alpha, beta, A, B, C)
+    side = _l3_side(:hemm!, side); uplo = _l3_uplo(:hemm!, uplo)
+    _symm_check(side == 'L', A, B, C)
+    isempty(C) && return C
+    # α==0 ⇒ C := β·C, A and B not referenced (reference ?hemm).
+    _exactzero(alpha) && return _l3_scale_full!(C, beta)
+    _symm!(side == 'L', uplo == 'U', true, alpha, beta, A, B, C)
     return C
 end
 
@@ -8289,11 +8458,27 @@ function syr2k!(
         trans::Char = 'N', alpha::Number = true, beta::Number = false
     )
     Base.require_one_based_indexing(C, A, Bm)
+    uplo = _l3_uplo(:syr2k!, uplo); trans = _l3_trans(:syr2k!, trans)
+    # 'C' means 'T' for real matrices; for complex ones it is not a symmetric update (reference ?syr2k).
+    trans == 'C' && (eltype(C) <: Complex || eltype(A) <: Complex || eltype(Bm) <: Complex) &&
+        _throw_trans_nt(:syr2k!, trans)
     # Both operands share ONE trans char, so they fold together or not at all. Vocabulary as syrk.
     if trans == 'N' && _lazyop(A) == 'T' && _lazyop(Bm) == 'T'
         return syr2k!(C, parent(A), parent(Bm); uplo, trans = 'T', alpha, beta)
     end
     n, k = _syr2k_dims(C, A, Bm, trans); up = uplo == 'U'
+    iszero(n) && return C
+    # α==0 or k==0 ⇒ C := β·C on the stored triangle, A and B not referenced (reference ?syr2k).
+    if iszero(k) || _exactzero(alpha)
+        _syrk_scaleC!(C, up, beta)
+        return C
+    end
+    # The BLAS-float kernels write C and read A, B through raw pointers at eltype(C); see `_r2k_staged!`.
+    if eltype(C) <: BlasFloat && !(_strided1(C) && _all_eltype(eltype(C), A, Bm))
+        promote_type(eltype(A), eltype(Bm), eltype(C)) === eltype(C) ||
+            _throw_l3_eltype(:syr2k!, promote_type(eltype(A), eltype(Bm)), eltype(C))
+        return _r2k_staged!(syr2k!, C, A, Bm, uplo, trans, alpha, beta)
+    end
     # ── M4 PHASE 4: SPLIT THE TRIANGLE ─────────────────────────────────────────────────────────────
     # `_syrk_run_chunk` asks `_syr2k_route` — the same predicate this entry asks — so threaded and
     # serial run the same route by construction rather than by two copies of a rule agreeing.
@@ -8356,11 +8541,35 @@ function her2k!(
         trans::Char = 'N', alpha::Number = true, beta::Real = false
     )
     Base.require_one_based_indexing(C, A, Bm)
+    uplo = _l3_uplo(:her2k!, uplo); trans = _l3_trans(:her2k!, trans)
+    # 'T' means 'C' for real matrices; for complex ones it is not a Hermitian update (reference ?her2k).
+    trans == 'T' && (eltype(C) <: Complex || eltype(A) <: Complex || eltype(Bm) <: Complex) &&
+        _throw_l3_trans_nc(:her2k!, trans)
     # Both operands share ONE trans char, so they fold together or not at all. Vocabulary as herk.
     if trans == 'N' && _lazyop(A) == 'C' && _lazyop(Bm) == 'C'
         return her2k!(C, parent(A), parent(Bm); uplo, trans = 'C', alpha, beta)
     end
     n, k = _syr2k_dims(C, A, Bm, trans); up = uplo == 'U'
+    iszero(n) && return C
+    # α==0 or k==0 ⇒ C := β·C on the stored triangle with a real diagonal, A and B not referenced;
+    # with β==1 as well C is left untouched (reference ?her2k).
+    if iszero(k) || _exactzero(alpha)
+        if !_exactone(beta)
+            _syrk_scaleC!(C, up, beta)
+            if eltype(C) <: Complex
+                for i in 1:n
+                    C[i, i] = real(C[i, i])
+                end
+            end
+        end
+        return C
+    end
+    # The BLAS-float kernels write C and read A, B through raw pointers at eltype(C); see `_r2k_staged!`.
+    if eltype(C) <: BlasFloat && !(_strided1(C) && _all_eltype(eltype(C), A, Bm))
+        promote_type(eltype(A), eltype(Bm), eltype(C)) === eltype(C) ||
+            _throw_l3_eltype(:her2k!, promote_type(eltype(A), eltype(Bm)), eltype(C))
+        return _r2k_staged!(her2k!, C, A, Bm, uplo, trans, alpha, beta)
+    end
     _syrk_scaleC!(C, up, beta)
     if eltype(C) <: BlasComplex && trans == 'N' && _strided1(A) && _strided1(Bm) &&
             0 < n <= _CSYRK_UNPACK_MAX && k > 0 && !_ctrk_3m_ok(n, k)
