@@ -885,9 +885,11 @@ end
     a_geev(A, A0, wr, wi, VL, VR, sc) = (copyto!(A, A0); @allocated P.geev!('N', 'V', A, wr, wi, VL, VR, sc))
     a_gees(A, A0, w, VS, sc) = (copyto!(A, A0); @allocated P.gees!('V', A, w, VS, sc))
 
-    tri(T, s) = (M = tril(randn(T, s, s)); for i in 1:s
-        M[i, i] += s
-    end; M)
+    tri(T, s) = (
+        M = tril(randn(T, s, s)); for i in 1:s
+            M[i, i] += s
+        end; M
+    )
     spd(T, s) = (M = randn(T, s, s); M * M' + s * I)
     zero_after(a, args...) = minimum(a(args...) for _ in 1:8) == 0
 
@@ -961,7 +963,7 @@ end
         V0 = spd(Float64, nv); Bv0 = spd(Float64, nv); V = similar(V0); Bv = similar(Bv0); wn = zeros(nv)
         a_sygvd(V, V0, Bv, Bv0, wn, 'N')
         @test zero_after(a_sygvd, V, V0, Bv, Bv0, wn, 'N')
-        Gz0 =spd(ComplexF64, n); Bz0 = spd(ComplexF64, n); Gz = similar(Gz0); Bgz = similar(Bz0)
+        Gz0 = spd(ComplexF64, n); Bz0 = spd(ComplexF64, n); Gz = similar(Gz0); Bgz = similar(Bz0)
         a_hegvd(Gz, Gz0, Bgz, Bz0, w)
         @test zero_after(a_hegvd, Gz, Gz0, Bgz, Bz0, w)
         F = copy(G0); P.potrf!(F; uplo = 'L')
@@ -1126,8 +1128,12 @@ end
     # ⚠ RAISING THIS TO SILENCE A FAILURE DEFEATS IT. If a third method appears above 1024, the
     # question is whether its `Val` space is irreducible like `_uker_cmplx!`'s or carries a removable
     # type multiplier like `_trsv_reg!`'s — not what number makes the line green.
-    @test_broken isempty(specialization_report(PureBLAS;
-        max_specializations = 1024, max_type_depth = typemax(Int)))
+    @test_broken isempty(
+        specialization_report(
+            PureBLAS;
+            max_specializations = 1024, max_type_depth = typemax(Int)
+        )
+    )
 end
 
 # RETURN ANNOTATIONS ON CONTRACT MEMBERS. `@verify` proves a member's declared return type from the
@@ -1262,45 +1268,45 @@ end
     # `@strict_policy` (src/verify.jl): `:typestable` and `:no_spill` gate at the module's load,
     # `:trim_compatible` reports. Each toy module holds one concrete method the policy selects.
     @test_throws SV @eval module CtlPolicyStable
-        using StrictMode
-        ctlp_unstable(x::Int) = x > 0 ? 1 : "negative"
-        @strict_policy :typestable only = r"^ctlp_"
+    using StrictMode
+    ctlp_unstable(x::Int) = x > 0 ? 1 : "negative"
+    @strict_policy :typestable only = r"^ctlp_"
     end
     @test_throws SV @eval module CtlPolicySpill
-        using StrictMode
-        ctlp_spill!(p::Ptr{Float64}, n::Int) = $(toy_spill_body(3 * NVREG))
-        @strict_policy :no_spill only = r"^ctlp_"
+    using StrictMode
+    ctlp_spill!(p::Ptr{Float64}, n::Int) = $(toy_spill_body(3 * NVREG))
+    @strict_policy :no_spill only = r"^ctlp_"
     end
     @test_throws SV @eval module CtlPolicyVectorized
-        using StrictMode
-        ctlp_chase(p::Ptr{Float64}, q::Ptr{Int}, n::Int) = $chase_body
-        @strict_policy :vectorized only = r"^ctlp_"
+    using StrictMode
+    ctlp_chase(p::Ptr{Float64}, q::Ptr{Int}, n::Int) = $chase_body
+    @strict_policy :vectorized only = r"^ctlp_"
     end
     # `@strict_function guarantees = … signatures = … name` (src/verify.jl, on the `@generated` gemm
     # microkernels): `:no_spill` and `:vectorized` gate at the module's load, on a `@generated` method.
     @test_throws SV @eval module CtlFnSpill
-        using StrictMode
-        @generated ctlg_spill!(p::Ptr{Float64}, n::Int, ::Val{N}) where {N} = $(toy_spill_body)(N)
-        @strict_function guarantees = (:no_spill,) signatures = [(Ptr{Float64}, Int, Val{$(3 * NVREG)})] ctlg_spill!
+    using StrictMode
+    @generated ctlg_spill!(p::Ptr{Float64}, n::Int, ::Val{N}) where {N} = $(toy_spill_body)(N)
+    @strict_function guarantees = (:no_spill,) signatures = [(Ptr{Float64}, Int, Val{$(3 * NVREG)})] ctlg_spill!
     end
     @test_throws SV @eval module CtlFnVectorized
-        using StrictMode
-        @generated ctlg_chase(p::Ptr{Float64}, q::Ptr{Int}, n::Int, ::Val{U}) where {U} = $(QuoteNode(chase_body))
-        @strict_function guarantees = (:vectorized,) signatures = [(Ptr{Float64}, Ptr{Int}, Int, Val{1})] ctlg_chase
+    using StrictMode
+    @generated ctlg_chase(p::Ptr{Float64}, q::Ptr{Int}, n::Int, ::Val{U}) where {U} = $(QuoteNode(chase_body))
+    @strict_function guarantees = (:vectorized,) signatures = [(Ptr{Float64}, Ptr{Int}, Int, Val{1})] ctlg_chase
     end
     # The same form on a plain concrete method (src/verify.jl, on `_trsm_tile_R_f64!`), in a module that
     # also holds a policy.
     @test_throws SV @eval module CtlFnPlainSpill
-        using StrictMode
-        ctlp_clean(x::Int) = x + 1
-        ctlq_spill!(p::Ptr{Float64}, n::Int) = $(toy_spill_body(3 * NVREG))
-        @strict_policy :typestable only = r"^ctlp_"
-        @strict_function guarantees = (:no_spill,) signatures = [(Ptr{Float64}, Int)] ctlq_spill!
+    using StrictMode
+    ctlp_clean(x::Int) = x + 1
+    ctlq_spill!(p::Ptr{Float64}, n::Int) = $(toy_spill_body(3 * NVREG))
+    @strict_policy :typestable only = r"^ctlp_"
+    @strict_function guarantees = (:no_spill,) signatures = [(Ptr{Float64}, Int)] ctlq_spill!
     end
     @test_logs (:warn, r"trim_compatible") match_mode = :any @eval module CtlPolicyTrim
-        using StrictMode
-        ctlp_dyn(x::Int) = Base.invokelatest(identity, x)
-        @strict_policy :trim_compatible only = r"^ctlp_"
+    using StrictMode
+    ctlp_dyn(x::Int) = Base.invokelatest(identity, x)
+    @strict_policy :trim_compatible only = r"^ctlp_"
     end
 
     # The proving forms this suite uses.

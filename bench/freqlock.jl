@@ -55,8 +55,10 @@ function freq_locked(root::AbstractString = "/sys/devices/system/cpu")
     (lo, hi, boost) = lock_state(root)
     hi == 0 && return (true, "no cpufreq — unchecked")
     boost == 1 && return (false, "boost is ON (boost=1) — run `sudo bench/fleet_freqlock.sh lock`")
-    lo == hi || return (false, "not every core is pinned to one frequency (floor $(lo ÷ 1000) MHz, " *
-                               "ceiling $(hi ÷ 1000) MHz) — run `sudo bench/fleet_freqlock.sh lock`")
+    lo == hi || return (
+        false, "not every core is pinned to one frequency (floor $(lo ÷ 1000) MHz, " *
+            "ceiling $(hi ÷ 1000) MHz) — run `sudo bench/fleet_freqlock.sh lock`",
+    )
     return (true, "pinned at $(hi ÷ 1000) MHz, boost off")
 end
 
@@ -72,12 +74,14 @@ function require_lock(; what::AbstractString = "measure")
     get(ENV, "PUREBLAS_BENCH_NOLOCK", "") == "1" && return nothing
     (ok, why) = freq_locked()
     ok && return nothing
-    error("""
+    error(
+        """
         REFUSING to $what: the frequency lock is not in the only state a gate run may use.
           $why
         A run taken off-lock is INVALID and must be discarded, so this refuses up front rather than
         letting hours of measurement turn into a cache nobody can trust.
-        Override for a non-gate exploration only: PUREBLAS_BENCH_NOLOCK=1.""")
+        Override for a non-gate exploration only: PUREBLAS_BENCH_NOLOCK=1."""
+    )
 end
 
 """
@@ -104,12 +108,14 @@ function check_achieved(khz::Integer; tol::Real = 0.05, what::AbstractString = "
     (hi == 0 || khz <= 0) && return nothing            # no cpufreq, or nothing sampled
     khz <= hi * (1 + tol) && return nothing
     over = round(100 * (khz / hi - 1); digits = 1)
-    error("""
+    error(
+        """
         REFUSING to $what: the core is running ABOVE the frequency it is pinned to.
           achieved $(khz ÷ 1000) MHz under load vs a $(hi ÷ 1000) MHz ceiling ($over% over)
         The pin reads correct but the hardware is ignoring it — the pstate driver has drifted.
         Re-run `sudo bench/fleet_freqlock.sh lock` and confirm its verify step passes UNDER LOAD
-        before measuring anything. Ratios taken in this state divide two different machines.""")
+        before measuring anything. Ratios taken in this state divide two different machines."""
+    )
 end
 
 end # module

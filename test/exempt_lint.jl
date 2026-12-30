@@ -54,8 +54,10 @@ end
 if abspath(PROGRAM_FILE) == @__FILE__
     hits = exempt_scan()
     if isempty(hits)
-        println("exempt lint: PASS (no `PDM: Exempt` marker in src/",
-            isempty(_EX_PENDING) ? ")" : "; pending: $(join(_EX_PENDING, ", ")))")
+        println(
+            "exempt lint: PASS (no `PDM: Exempt` marker in src/",
+            isempty(_EX_PENDING) ? ")" : "; pending: $(join(_EX_PENDING, ", ")))"
+        )
     else
         println("exempt lint: FAIL — the PDM ladder has no Exempt tier (see the header of this file):")
         foreach(h -> println("  ", h), hits)

@@ -39,8 +39,10 @@ end
 # spread and src-staleness). Refuse rather than under-report; if the reader is ever ported to v3,
 # delete this block.
 if all(isempty(data[box].ob) && isempty(data[box].aocl) for (box, _) in BOXES)
-    error("gate_misses.jl parsed 0 cells — it reads the RETIRED v1 cache format and would report a " *
-          "false all-clear. Use: julia --project=bench bench/gate_gaps.jl bench/plots_data_*.txt")
+    error(
+        "gate_misses.jl parsed 0 cells — it reads the RETIRED v1 cache format and would report a " *
+            "false all-clear. Use: julia --project=bench bench/gate_gaps.jl bench/plots_data_*.txt"
+    )
 end
 
 # all (op,lvl,size) keys

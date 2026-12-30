@@ -37,9 +37,11 @@ catch
     "not a git checkout"
 end
 println(io, "PureBLAS version: ", pkgversion(P), "   commit: ", commit)
-println(io, "CPU: ", strip(Sys.cpu_info()[1].model), "   logical CPUs: ", Sys.CPU_THREADS,
-        "   Julia threads: ", Threads.nthreads(), "   BLAS threads: ", B.get_num_threads(),
-        "   PureBLAS threads: ", P.get_num_threads())
+println(
+    io, "CPU: ", strip(Sys.cpu_info()[1].model), "   logical CPUs: ", Sys.CPU_THREADS,
+    "   Julia threads: ", Threads.nthreads(), "   BLAS threads: ", B.get_num_threads(),
+    "   PureBLAS threads: ", P.get_num_threads()
+)
 println(io, "BLAS config: ", B.get_config())
 println(io)
 # `versioninfo()` ends with an "Environment:" section listing HOME, PATH and JULIA_* variables, which
@@ -49,10 +51,14 @@ println(io, rstrip(first(split(vi, "Environment:"))))
 println(io)
 
 # ── what PureBLAS detected and derived ───────────────────────────────────────────────────────────
-const DETECT = [:_CPU_VENDOR, :_CPU_FAMILY, :_SIMD_BYTES, :_NVREG, :_L1_BYTES, :_L2_BYTES, :_L3_BYTES,
-                :_CACHELINE, :_INTEL_AVX2]
-const DERIVED = [:_MR, :_NR, :_NC, :_KC, :_GEMM_UNPACK_MAX, :_POTRF_BASE, :_TRSM_BASE,
-                 :_CHOL_BASE_SPLIT, :_SYRK_PACK_CUT, :_CSYRK_UNPACK_MAX]
+const DETECT = [
+    :_CPU_VENDOR, :_CPU_FAMILY, :_SIMD_BYTES, :_NVREG, :_L1_BYTES, :_L2_BYTES, :_L3_BYTES,
+    :_CACHELINE, :_INTEL_AVX2,
+]
+const DERIVED = [
+    :_MR, :_NR, :_NC, :_KC, :_GEMM_UNPACK_MAX, :_POTRF_BASE, :_TRSM_BASE,
+    :_CHOL_BASE_SPLIT, :_SYRK_PACK_CUT, :_CSYRK_UNPACK_MAX,
+]
 _c(s) = isdefined(P, s) ? string(getfield(P, s)) : "?"
 for (lbl, names) in (("detected", DETECT), ("derived", DERIVED))
     println(io, lbl, ":")
@@ -84,22 +90,30 @@ function ops(n)
     return [
         ("gemm", () -> C, w -> P.gemm!(w, A, Bm), w -> B.gemm!('N', 'N', 1.0, A, Bm, 0.0, w), identity),
         ("gemv", () -> y, w -> P.gemv!(w, A, x), w -> B.gemv!('N', 1.0, A, x, 0.0, w), identity),
-        ("syrk", () -> C, w -> P.syrk!(w, A; uplo = 'L', trans = 'N', alpha = 1.0, beta = 0.0),
-         w -> B.syrk!('L', 'N', 1.0, A, 0.0, w), tril),
-        ("trsm", () -> copyto!(W, Bm),
-         w -> P.trsm!(w, T; side = 'L', uplo = 'L', transA = 'N', diag = 'N', alpha = 1.0),
-         w -> B.trsm!('L', 'L', 'N', 'N', 1.0, T, w), identity),
-        ("trmm", () -> copyto!(W, Bm),
-         w -> P.trmm!(w, T; side = 'L', uplo = 'L', transA = 'N', diag = 'N', alpha = 1.0),
-         w -> B.trmm!('L', 'L', 'N', 'N', 1.0, T, w), identity),
+        (
+            "syrk", () -> C, w -> P.syrk!(w, A; uplo = 'L', trans = 'N', alpha = 1.0, beta = 0.0),
+            w -> B.syrk!('L', 'N', 1.0, A, 0.0, w), tril,
+        ),
+        (
+            "trsm", () -> copyto!(W, Bm),
+            w -> P.trsm!(w, T; side = 'L', uplo = 'L', transA = 'N', diag = 'N', alpha = 1.0),
+            w -> B.trsm!('L', 'L', 'N', 'N', 1.0, T, w), identity,
+        ),
+        (
+            "trmm", () -> copyto!(W, Bm),
+            w -> P.trmm!(w, T; side = 'L', uplo = 'L', transA = 'N', diag = 'N', alpha = 1.0),
+            w -> B.trmm!('L', 'L', 'N', 'N', 1.0, T, w), identity,
+        ),
         ("potrf", () -> copyto!(W, S), w -> P.potrf!(w; uplo = 'L'), w -> LP.potrf!('L', w), tril),
         ("getrf", () -> copyto!(W, A), w -> P.getrf!(w), w -> LP.getrf!(w), identity),
     ]
 end
 
 println(io, "timing: Float64, single-threaded, PureBLAS native API vs LinearAlgebra.BLAS/LAPACK")
-println(io, "ratio = OpenBLAS time / PureBLAS time (>1 means PureBLAS is faster); $(Measure.ESTIMATOR) of ",
-        ROUNDS, " rounds, PB and OB back to back in each round, first arm alternating; q1/q3 are quartiles of the per-round ratio")
+println(
+    io, "ratio = OpenBLAS time / PureBLAS time (>1 means PureBLAS is faster); $(Measure.ESTIMATOR) of ",
+    ROUNDS, " rounds, PB and OB back to back in each round, first arm alternating; q1/q3 are quartiles of the per-round ratio"
+)
 @printf(io, "%-6s %6s %7s %7s %7s %11s  %s\n", "op", "n", "ratio", "q1", "q3", "PB ms", "check")
 head = String(take!(io)); print(head); print(io, head)
 _ms(b) = Measure.tstat(Float64[s.time for s in b.samples])
@@ -121,8 +135,10 @@ for n in SIZES, (name, prep, pb, ob, res) in ops(n)
         push!(ratios, to / tp); push!(tpb, tp)
     end
     q1, q3 = quantile(ratios, [0.25, 0.75])
-    line = @sprintf("%-6s %6d %7.2f %7.2f %7.2f %11.4f  %s\n", name, n, Measure.tstat(ratios), q1, q3,
-                    1.0e3 * Measure.tstat(tpb), ok ? "ok" : "FAIL: PureBLAS result differs from OpenBLAS")
+    line = @sprintf(
+        "%-6s %6d %7.2f %7.2f %7.2f %11.4f  %s\n", name, n, Measure.tstat(ratios), q1, q3,
+        1.0e3 * Measure.tstat(tpb), ok ? "ok" : "FAIL: PureBLAS result differs from OpenBLAS"
+    )
     print(io, line); print(line)
 end
 

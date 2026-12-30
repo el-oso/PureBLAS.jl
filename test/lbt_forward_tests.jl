@@ -25,9 +25,11 @@
         setf("cpotrf_", @cfunction(_c, Cvoid, (Ptr{UInt8}, Ptr{Int64}, Ptr{ComplexF32}, Ptr{Int64}, Ptr{Int64}, Clong)))
         mkspd(T, n) = (M = randn(T, n, n); M'M + n * I)
         for T in (Float64, Float32, ComplexF64, ComplexF32)
-            atol = real(T) == Float32 ? 1.0f-3 : 1e-9
-            for call in (A -> cholesky!(copy(A)), A -> cholesky(A),
-                         A -> cholesky!(Hermitian(copy(A), :L)), A -> cholesky!(Hermitian(copy(A), :U)))
+            atol = real(T) == Float32 ? 1.0f-3 : 1.0e-9
+            for call in (
+                    A -> cholesky!(copy(A)), A -> cholesky(A),
+                    A -> cholesky!(Hermitian(copy(A), :L)), A -> cholesky!(Hermitian(copy(A), :U)),
+                )
                 A = mkspd(T, 96); c0 = hits[]
                 F = call(A)
                 @test hits[] > c0                                      # the call reached PureBLAS potrf

@@ -1,8 +1,8 @@
 @testmodule GemmOracle begin
-using LinearAlgebra
-export gerr, gtol
-gerr(a, b) = norm(a .- b) / max(norm(b), eps(Float64))
-gtol(::Type{T}) where {T} = T <: Union{Float32, ComplexF32} ? 1.0e-3 : 1.0e-11
+    using LinearAlgebra
+    export gerr, gtol
+    gerr(a, b) = norm(a .- b) / max(norm(b), eps(Float64))
+    gtol(::Type{T}) where {T} = T <: Union{Float32, ComplexF32} ? 1.0e-3 : 1.0e-11
 end
 
 @testitem "GEMM real (blocked) vs OpenBLAS" setup = [GemmOracle] begin
@@ -1156,8 +1156,10 @@ end
         P.set_num_threads(nthreads())
         saved = P._MT_G0[]
         try
-            for (m, n, lda) in ((1024, 1024, 1024), (1024, 1024, 1032), (1000, 1000, 1000),
-                    (2048, 2048, 2048), (1500, 1100, 1500), (1100, 1500, 1100))
+            for (m, n, lda) in (
+                    (1024, 1024, 1024), (1024, 1024, 1032), (1000, 1000, 1000),
+                    (2048, 2048, 2048), (1500, 1100, 1500), (1100, 1500, 1100),
+                )
                 Random.seed!(777 + m + n + lda)
                 B0 = randn(lda, n); k = min(m, n)
                 P.set_num_threads(1)
@@ -1320,7 +1322,13 @@ end
             P.set_num_threads(nthreads())
             lost0 = P._MT_LOST[]
             # Each task owns its operand (`let`), so no variable is shared across the spawned closures.
-            tasks = [@spawn (let w = copy(S); P.potrf!(w; uplo = 'L'); w end) for _ in 1:(nthreads() + 1)]
+            tasks = [
+                @spawn (
+                    let w = copy(S)
+                        P.potrf!(w; uplo = 'L'); w
+                    end
+                ) for _ in 1:(nthreads() + 1)
+            ]
             got = fetch.(tasks)
             @test allunique(objectid.(got))
             for g in got
@@ -1449,29 +1457,51 @@ end
     else
         P.set_num_threads(nt)
         p = P._gemm_pool(Float64)
-        ran(f) = (g0 = @atomic p.gen; s0 = P._SME_CALLS[]; f();
-            (@atomic p.gen) != g0 || P._SME_CALLS[] != s0)
+        ran(f) = (
+            g0 = @atomic p.gen; s0 = P._SME_CALLS[]; f();
+            (@atomic p.gen) != g0 || P._SME_CALLS[] != s0
+        )
         bitsame(X, Y) = all(i -> reinterpret(UInt64, X[i]) === reinterpret(UInt64, Y[i]), eachindex(X))
         LADDER = (16, 24, 32, 40, 48, 56, 64, 72, 80, 96, 112, 128, 160, 192)
         tri(s) = tril(randn(s, s)) + s * I
         # Each entry: name, build the operands at size n, run the op on them in place.
         OPS = (
-            ("gemm", n -> (randn(n, n), randn(n, n), zeros(n, n)),
-                c -> P.gemm!(c[3], c[1], c[2]; alpha = 1.0, beta = 0.0), 3),
-            ("symm", n -> (let S = randn(n, n); (S + S', randn(n, n), zeros(n, n)) end),
-                c -> P.symm!(c[3], c[1], c[2]; side = 'L', uplo = 'L', alpha = 1.0, beta = 0.0), 3),
-            ("syrk", n -> (randn(n, n), zeros(n, n)),
-                c -> P.syrk!(c[2], c[1]; uplo = 'L', trans = 'N', alpha = 1.0, beta = 0.0), 2),
-            ("syr2k", n -> (randn(n, n), randn(n, n), zeros(n, n)),
-                c -> P.syr2k!(c[3], c[1], c[2]; uplo = 'L', trans = 'N', alpha = 1.0, beta = 0.0), 3),
-            ("trsmL", n -> (tri(n), randn(n, n)),
-                c -> P.trsm!(c[2], c[1]; side = 'L', uplo = 'L', transA = 'N', diag = 'N'), 2),
-            ("trsmR", n -> (tri(n), randn(n, n)),
-                c -> P.trsm!(c[2], c[1]; side = 'R', uplo = 'L', transA = 'N', diag = 'N'), 2),
-            ("trmmL", n -> (tri(n), randn(n, n)),
-                c -> P.trmm!(c[2], c[1]; side = 'L', uplo = 'L', transA = 'N', diag = 'N'), 2),
-            ("trmmR", n -> (tri(n), randn(n, n)),
-                c -> P.trmm!(c[2], c[1]; side = 'R', uplo = 'L', transA = 'N', diag = 'N'), 2),
+            (
+                "gemm", n -> (randn(n, n), randn(n, n), zeros(n, n)),
+                c -> P.gemm!(c[3], c[1], c[2]; alpha = 1.0, beta = 0.0), 3,
+            ),
+            (
+                "symm", n -> (
+                    let S = randn(n, n)
+                        (S + S', randn(n, n), zeros(n, n))
+                    end
+                ),
+                c -> P.symm!(c[3], c[1], c[2]; side = 'L', uplo = 'L', alpha = 1.0, beta = 0.0), 3,
+            ),
+            (
+                "syrk", n -> (randn(n, n), zeros(n, n)),
+                c -> P.syrk!(c[2], c[1]; uplo = 'L', trans = 'N', alpha = 1.0, beta = 0.0), 2,
+            ),
+            (
+                "syr2k", n -> (randn(n, n), randn(n, n), zeros(n, n)),
+                c -> P.syr2k!(c[3], c[1], c[2]; uplo = 'L', trans = 'N', alpha = 1.0, beta = 0.0), 3,
+            ),
+            (
+                "trsmL", n -> (tri(n), randn(n, n)),
+                c -> P.trsm!(c[2], c[1]; side = 'L', uplo = 'L', transA = 'N', diag = 'N'), 2,
+            ),
+            (
+                "trsmR", n -> (tri(n), randn(n, n)),
+                c -> P.trsm!(c[2], c[1]; side = 'R', uplo = 'L', transA = 'N', diag = 'N'), 2,
+            ),
+            (
+                "trmmL", n -> (tri(n), randn(n, n)),
+                c -> P.trmm!(c[2], c[1]; side = 'L', uplo = 'L', transA = 'N', diag = 'N'), 2,
+            ),
+            (
+                "trmmR", n -> (tri(n), randn(n, n)),
+                c -> P.trmm!(c[2], c[1]; side = 'R', uplo = 'L', transA = 'N', diag = 'N'), 2,
+            ),
         )
         # A `Ref`, not a plain binding: a testitem body is top-level scope, so `found += 1` inside the
         # loop below would create a new local and the vacuity guard would always read 0.

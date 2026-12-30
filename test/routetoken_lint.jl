@@ -132,9 +132,13 @@ if abspath(PROGRAM_FILE) == @__FILE__
             println("route-token lint: PASS ($(length(r.hits)) size-keyed predicates reviewed)")
         else
             println("route-token lint: FAIL")
-            foreach(x -> println("  NEW   ", x,
-                "\n          → read the token (`_rt_m`/`_rt_n`/`_rt_k`), or baseline it with the reason, ",
-                "or mark `# route-ok:` if it is a FLOOR on the tile actually handed to a kernel"), r.new)
+            foreach(
+                x -> println(
+                    "  NEW   ", x,
+                    "\n          → read the token (`_rt_m`/`_rt_n`/`_rt_k`), or baseline it with the reason, ",
+                    "or mark `# route-ok:` if it is a FLOOR on the tile actually handed to a kernel"
+                ), r.new
+            )
             foreach(x -> println("  STALE ", x, "  — the site moved or was fixed; update the baseline"), r.stale)
             exit(1)
         end

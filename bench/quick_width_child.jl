@@ -36,9 +36,11 @@ function main()
     println("\n=== arm $ARM: PureBLAS detected ", PureBLAS._HW, ", double-pumped = ", PureBLAS._double_pumped(PureBLAS._HW))
     A = randn(MersenneTwister(1), 300, 300); B = randn(MersenneTwister(2), 300, 300)
     use_mkl(1); ref = A * B; PureBLAS.activate(); pb = A * B; use_mkl(1)
-    isapprox(pb, ref; rtol = 1e-12) || error("arm $ARM: PureBLAS product differs from MKL's")
+    isapprox(pb, ref; rtol = 1.0e-12) || error("arm $ARM: PureBLAS product differs from MKL's")
     @printf("%-8s %6s", "op", "n")
-    for nt in threads; @printf("   %16s", "$nt thread$(nt == 1 ? "" : "s")"); end
+    for nt in threads
+        @printf("   %16s", "$nt thread$(nt == 1 ? "" : "s")")
+    end
     println()
     rng = MersenneTwister(1)
     for n in (1024, 2048)
@@ -55,10 +57,11 @@ function main()
             @printf("%-8s %6d", name, n)
             for nt in threads
                 tm, tp = compare(f, setup, nt)
-                @printf("   %5.2fx %6.1f GF/s", tm / tp, fl / tp / 1e9)
+                @printf("   %5.2fx %6.1f GF/s", tm / tp, fl / tp / 1.0e9)
             end
             println(); flush(stdout)
         end
     end
+    return
 end
 main()

@@ -88,8 +88,10 @@ The `#pbbench` provenance line as key/value pairs: host, uarch, commit, time, fr
 """
 function mt_header(path)
     hdr = first(Iterators.filter(l -> startswith(l, "#pbbench"), eachline(path)))
-    return Dict(split(f, "=", limit = 2)[1] => split(f, "=", limit = 2)[end]
-                for f in split(hdr, "\t") if occursin("=", f))
+    return Dict(
+        split(f, "=", limit = 2)[1] => split(f, "=", limit = 2)[end]
+            for f in split(hdr, "\t") if occursin("=", f)
+    )
 end
 
 """
@@ -115,36 +117,40 @@ function mt_rows(path; flat_band = FLAT)
     end
     sort!(movers; by = first, rev = true)
     return movers, (
-        cells = length(rows), offlock = offlock, no_mt = no_mt, flat = flat,
-        throttled_arms = _THROTTLED_ARMS[],
-    )
+            cells = length(rows), offlock = offlock, no_mt = no_mt, flat = flat,
+            throttled_arms = _THROTTLED_ARMS[],
+        )
 end
 
 function main(paths, show_all)
     for path in paths
-    isfile(path) || (println("missing: ", path); continue)
-    kv = mt_header(path)
-    println("\n══ ", basename(path), "   host=", get(kv, "host", "?"), " uarch=", get(kv, "uarch", "?"),
-        " commit=", get(kv, "commit", "?"), " time=", get(kv, "time", "?"))
-    allrows, st = mt_rows(path)
-    iszero(st.cells) && (println("   no adjudicable cells (", st.offlock, " off-lock)"); continue)
-    movers = show_all ? allrows : [r for r in allrows if abs(r[1] - 1) > FLAT]
-    offlock = st.offlock; missing_mt = st.no_mt; flat = st.flat
-    @printf("   %d cells, %d off-lock, %d without a pb_mt arm, %d flat (within %.0f%% of 1.00)\n",
-        st.cells, offlock, missing_mt, flat, 100 * FLAT)
-    @printf("\n   %-5s %-10s %7s %9s %9s\n", "lvl", "op", "n", "speedup", "spread")
-    for (s, sp, lvl, op, sz) in movers
-        @printf("   %-5s %-10s %7d %9.2f %8.1f%%\n", lvl, op, sz, s, 100 * sp)
-    end
-    # The headline is the BEST speedup per op, because a ladder that climbs is the diagnosis: a ratio
-    # that falls with n means the routine is not amortising the join.
-    println()
-    best = Dict{String, Tuple{Float64, Int}}()
-    for (s, _, lvl, op, sz) in movers
-        k = string(lvl, " ", op)
-        (!haskey(best, k) || s > best[k][1]) && (best[k] = (s, sz))
-    end
-    isempty(best) || println("   best per op: ", join((@sprintf("%s %.2f@%d", k, v[1], v[2]) for (k, v) in sort(collect(best); by = x -> -x[2][1])), "  "))
+        isfile(path) || (println("missing: ", path); continue)
+        kv = mt_header(path)
+        println(
+            "\n══ ", basename(path), "   host=", get(kv, "host", "?"), " uarch=", get(kv, "uarch", "?"),
+            " commit=", get(kv, "commit", "?"), " time=", get(kv, "time", "?")
+        )
+        allrows, st = mt_rows(path)
+        iszero(st.cells) && (println("   no adjudicable cells (", st.offlock, " off-lock)"); continue)
+        movers = show_all ? allrows : [r for r in allrows if abs(r[1] - 1) > FLAT]
+        offlock = st.offlock; missing_mt = st.no_mt; flat = st.flat
+        @printf(
+            "   %d cells, %d off-lock, %d without a pb_mt arm, %d flat (within %.0f%% of 1.00)\n",
+            st.cells, offlock, missing_mt, flat, 100 * FLAT
+        )
+        @printf("\n   %-5s %-10s %7s %9s %9s\n", "lvl", "op", "n", "speedup", "spread")
+        for (s, sp, lvl, op, sz) in movers
+            @printf("   %-5s %-10s %7d %9.2f %8.1f%%\n", lvl, op, sz, s, 100 * sp)
+        end
+        # The headline is the BEST speedup per op, because a ladder that climbs is the diagnosis: a ratio
+        # that falls with n means the routine is not amortising the join.
+        println()
+        best = Dict{String, Tuple{Float64, Int}}()
+        for (s, _, lvl, op, sz) in movers
+            k = string(lvl, " ", op)
+            (!haskey(best, k) || s > best[k][1]) && (best[k] = (s, sz))
+        end
+        isempty(best) || println("   best per op: ", join((@sprintf("%s %.2f@%d", k, v[1], v[2]) for (k, v) in sort(collect(best); by = x -> -x[2][1])), "  "))
     end
     return nothing
 end

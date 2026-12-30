@@ -31,24 +31,36 @@ BLAS.set_num_threads(1)
 Random.seed!(20260911)
 
 blk = !PureBLAS._gemvt_perscan(M, N, T)
-@printf("host=%s  m=%d n=%d  reps=%d  A=%.1f MiB  A/L3=%.2f  x=%.1f KiB  x/L1=%.2f  blk=%s  nc=%d u=%d pf=%d\n",
-        gethostname(), M, N, REPS, M*N*sizeof(T)/2^20, M*N*sizeof(T)/PureBLAS._L3_BYTES,
-        M*sizeof(T)/1024, M*sizeof(T)/PureBLAS._L1_BYTES, blk,
-        PureBLAS._gemvt_nc(), PureBLAS._gemvt_u(), PureBLAS._gemvt_pf())
+@printf(
+    "host=%s  m=%d n=%d  reps=%d  A=%.1f MiB  A/L3=%.2f  x=%.1f KiB  x/L1=%.2f  blk=%s  nc=%d u=%d pf=%d\n",
+    gethostname(), M, N, REPS, M * N * sizeof(T) / 2^20, M * N * sizeof(T) / PureBLAS._L3_BYTES,
+    M * sizeof(T) / 1024, M * sizeof(T) / PureBLAS._L1_BYTES, blk,
+    PureBLAS._gemvt_nc(), PureBLAS._gemvt_u(), PureBLAS._gemvt_pf()
+)
 blk || error("m=$M n=$N routes PER-COLUMN (blk=false): NC does not apply, this arm would be INERT.")
 
 # Witness: the kernel must compute gemv-T correctly under the forced shape, or the timing is of nothing.
 let A = randn(T, M, N), x = randn(T, M), y = zeros(T, N)
     PureBLAS.gemv!(y, A, x; trans = 'T')
     ref = A' * x
-    rel = maximum(abs.(y .- ref)) / max(1e-300, maximum(abs.(ref)))
-    rel < 1e-10 || error("gemv-T wrong under this arm: rel=$rel")
+    rel = maximum(abs.(y .- ref)) / max(1.0e-300, maximum(abs.(ref)))
+    rel < 1.0e-10 || error("gemv-T wrong under this arm: rel=$rel")
     println("witness: gemv! trans='T' matches A'x (rel=", round(rel, sigdigits = 3), ")")
 end
 
 setup = () -> (randn(T, M, N), randn(T, M), zeros(T, N))
-r = Measure.ab(["gemvT" => (c -> (for _ in 1:REPS
-    PureBLAS.gemv!(c[3], c[1], c[2]; trans = 'T')
-end; c[3][1]))]; rounds = 8, setup = setup)
-@printf("  m=%d n=%d  %.4g s  %.2f GB/s   (estimator=%s)\n",
-        M, N, r[1].secs, M * N * sizeof(T) * REPS / r[1].secs / 1e9, Measure.ESTIMATOR)
+r = Measure.ab(
+    [
+        "gemvT" => (
+            c -> (
+                for _ in 1:REPS
+                    PureBLAS.gemv!(c[3], c[1], c[2]; trans = 'T')
+                end; c[3][1]
+            )
+        ),
+    ]; rounds = 8, setup = setup
+)
+@printf(
+    "  m=%d n=%d  %.4g s  %.2f GB/s   (estimator=%s)\n",
+    M, N, r[1].secs, M * N * sizeof(T) * REPS / r[1].secs / 1.0e9, Measure.ESTIMATOR
+)

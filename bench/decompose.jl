@@ -108,10 +108,12 @@ function phasefrac(
     # Cross-check of the two instruments: profiler-implied per-call in-root time vs the @be median.
     implied = inroot * delay / done
     out = [
-        (name = phases[i][1], frac = counts[i] / max(inroot, 1),
-         se = sqrt(counts[i] / max(inroot, 1) * (1 - counts[i] / max(inroot, 1)) / max(inroot, 1)),
-         secs = counts[i] / max(inroot, 1) * med, nsamp = counts[i])
-        for i in eachindex(phases)
+        (
+            name = phases[i][1], frac = counts[i] / max(inroot, 1),
+            se = sqrt(counts[i] / max(inroot, 1) * (1 - counts[i] / max(inroot, 1)) / max(inroot, 1)),
+            secs = counts[i] / max(inroot, 1) * med, nsamp = counts[i],
+        )
+            for i in eachindex(phases)
     ]
     return (
         phases = out, med = med, nbe = length(b.samples), inroot = inroot,
@@ -161,17 +163,23 @@ end
 consistency cross-check, so a distorted run announces itself."""
 function phaseshow(res; label = "", selflabel = "(self)")
     isempty(label) || println(label)
-    println("  envelope ", round(res.med * 1e3; digits = 3), " ms ($(ESTIMATOR) of ", res.nbe,
-            " @be samples) — attribution over ", res.inroot, " in-root IP samples, ", res.reps, " reps")
+    println(
+        "  envelope ", round(res.med * 1.0e3; digits = 3), " ms ($(ESTIMATOR) of ", res.nbe,
+        " @be samples) — attribution over ", res.inroot, " in-root IP samples, ", res.reps, " reps"
+    )
     for p in sort(res.phases; by = x -> x.frac, rev = true)
-        println("  ", rpad(p.name, 26), lpad(round(100p.frac; digits = 1), 5), "%  ±",
-                round(100p.se; digits = 1), "pp   ≈", round(p.secs * 1e3; digits = 2), " ms")
+        println(
+            "  ", rpad(p.name, 26), lpad(round(100p.frac; digits = 1), 5), "%  ±",
+            round(100p.se; digits = 1), "pp   ≈", round(p.secs * 1.0e3; digits = 2), " ms"
+        )
     end
     println("  ", rpad(selflabel, 26), lpad(round(100res.selffrac; digits = 1), 5), "%")
-    ok = 0.80 <= res.consistency <= 1.25 && !res.truncated
-    println("  consistency (Profile-implied / @be median) = ", round(res.consistency; digits = 3),
-            ok ? "  [OK]" : res.truncated ? "  [SUSPECT: sample buffer truncated]" :
+    ok = 0.8 <= res.consistency <= 1.25 && !res.truncated
+    println(
+        "  consistency (Profile-implied / @be median) = ", round(res.consistency; digits = 3),
+        ok ? "  [OK]" : res.truncated ? "  [SUSPECT: sample buffer truncated]" :
             "  [SUSPECT: instruments disagree >25% — a LOW ratio usually means the sampler thread is " *
-            "starved (needs its own core: taskset -c 4,5, see decompose.jl header)]")
+            "starved (needs its own core: taskset -c 4,5, see decompose.jl header)]"
+    )
     return nothing
 end

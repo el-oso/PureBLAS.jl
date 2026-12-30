@@ -1,4 +1,4 @@
-    # Non-unit increments: the kernel indexes both vectors contiguously.
+# Non-unit increments: the kernel indexes both vectors contiguously.
 @testitem "SME detection is consistent" begin
     using PureBLAS
     const P = PureBLAS
@@ -48,8 +48,8 @@ end
         # tiles are exercised, not just the straight-through one. beta == 0 takes the overwrite
         # path, which writes C directly instead of zeroing it first.
         @testset "m=$m n=$n k=$k alpha=$al beta=$be" for (m, n, k) in (
-                (64, 64, 64), (65, 67, 69), (100, 37, 53), (129, 130, 131), (300, 200, 150),
-            ),
+                    (64, 64, 64), (65, 67, 69), (100, 37, 53), (129, 130, 131), (300, 200, 150),
+                ),
                 (al, be) in ((1.0, 0.0), (1.0, 1.0), (-2.5, 0.75), (0.0, 2.0), (3.0, -1.0))
             A = randn(m, k); B = randn(k, n); C0 = randn(m, n)
             C = copy(C0)
@@ -100,8 +100,10 @@ end
         # FLOAT32 HAS ITS OWN ROUTE, with its own feature gate, its own tile floor and its own entry
         # pointer, so the predicate admits it on its own terms instead of falling through. `n` here
         # is a multiple of both register tiles and above both floors.
-        f32(cA, cB, nn) = P._sme_eligible(Float32, nn, nn, nn, false, false, cA, cB,
-            zeros(Float32, nn, nn), rand(Float32, nn, nn), rand(Float32, nn, nn))
+        f32(cA, cB, nn) = P._sme_eligible(
+            Float32, nn, nn, nn, false, false, cA, cB,
+            zeros(Float32, nn, nn), rand(Float32, nn, nn), rand(Float32, nn, nn)
+        )
         if P._SME_F32 && P._SME_ENTRY32[] !== C_NULL
             @test f32(false, false, n)
             # Conjugation is declined at BOTH precisions: these kernels are real.
@@ -124,12 +126,16 @@ end
         # longer needs a higher floor. Measured at the sizes that separates — n=40
         # loses 0.81x and stays out, n=50 wins 1.25x and comes in.
         small = P._SME_MIN_EXACT - 1
-        @test !P._sme_eligible(Float64, small, small, small, false, false, false, false,
-                               zeros(small, small), rand(small, small), rand(small, small))
+        @test !P._sme_eligible(
+            Float64, small, small, small, false, false, false, false,
+            zeros(small, small), rand(small, small), rand(small, small)
+        )
         # A shape too NARROW for the tile geometry is still declined however large its other side:
         # `min >= 2*_SME_MR` is a geometry bound, not a crossover, and padding does not lift it.
-        @test !P._sme_eligible(Float64, 8, 4096, 4096, false, false, false, false,
-                               zeros(8, 4096), rand(8, 4096), rand(4096, 4096))
+        @test !P._sme_eligible(
+            Float64, 8, 4096, 4096, false, false, false, false,
+            zeros(8, 4096), rand(8, 4096), rand(4096, 4096)
+        )
     end
 end
 
@@ -148,7 +154,7 @@ end
                 C = zeros(m, n)
                 P.gemm!(C, A, B; transA = ta, transB = tb, alpha = 1.0, beta = 0.0)
                 R = (ta == 'N' ? A : transpose(A)) * (tb == 'N' ? B : transpose(B))
-                @test maximum(abs, C .- R) / maximum(abs, R) < 1e-13
+                @test maximum(abs, C .- R) / maximum(abs, R) < 1.0e-13
             end
         end
     end
@@ -163,8 +169,10 @@ end
     # future eligibility test that forgets to check the element type.
     n = max(96, P._SME_MIN + 16)
     A0 = randn(n, n); B0 = randn(n, n)
-    @test !P._sme_eligible(eltype(ForwardDiff.Dual{Nothing, Float64, 1}[]), n, n, n,
-                           false, false, false, false, A0, A0, B0) skip = false
+    @test !P._sme_eligible(
+        eltype(ForwardDiff.Dual{Nothing, Float64, 1}[]), n, n, n,
+        false, false, false, false, A0, A0, B0
+    ) skip = false
 
     # d/dt tr(A(t) * B) at t = 0 with A(t) = A0 + t*E is tr(E * B), computed independently.
     E = randn(n, n)
@@ -202,8 +210,10 @@ end
         @test !el(m, n, true, false, 0.0)
         @test !el(m, n, false, true, 0.0)
         # Float32 and complex share no kernel with this path.
-        @test !P._sme_gemv_eligible(Float32, m, n, false, false,
-                                    rand(Float32, m, n), rand(Float32, n), zeros(Float32, m), 1, 1, 0.0)
+        @test !P._sme_gemv_eligible(
+            Float32, m, n, false, false,
+            rand(Float32, m, n), rand(Float32, n), zeros(Float32, m), 1, 1, 0.0
+        )
         # Non-unit increments: the kernel indexes both vectors contiguously.
         @test !P._sme_gemv_eligible(Float64, m, n, false, false, A, x, y, 2, 1, 0.0)
         @test !P._sme_gemv_eligible(Float64, m, n, false, false, A, x, y, 1, 2, 0.0)
@@ -232,7 +242,7 @@ end
                 A = randn(m, n); x = randn(n); y0 = randn(m)
                 want = al .* (A * x) .+ be .* y0
                 y = copy(y0); P.gemv!(y, A, x; alpha = al, beta = be)
-                @test maximum(abs, y .- want) / max(1e-300, maximum(abs, want)) < 1e-12
+                @test maximum(abs, y .- want) / max(1.0e-300, maximum(abs, want)) < 1.0e-12
             end
         end
     end
@@ -286,14 +296,14 @@ end
     else
         # `_sme_init!` runs this before publishing the pointers; a kernel that builds is not a
         # kernel that is correct, and a wrong geometry produces numbers rather than an exception.
-        @test P._sme_selftest() < 1e-12
+        @test P._sme_selftest() < 1.0e-12
         # POSITIVE CONTROL: the comparison must be able to see a row permutation, which is what
         # asymmetric `i + 1000j` data is for. Symmetric data hides it entirely.
         m = P._SME_GEMV_BLK * 3; n = 7
         A = [i + 1000.0 * j for i in 1:m, j in 1:n]; x = [1.0 + 0.25j for j in 1:n]
         want = A * x
         swapped = copy(want); swapped[1], swapped[2] = swapped[2], swapped[1]
-        @test maximum(abs, swapped .- want) / maximum(abs, want) > 1e-12
+        @test maximum(abs, swapped .- want) / maximum(abs, want) > 1.0e-12
     end
 end
 
@@ -448,8 +458,10 @@ end
         # otherwise each worker chunk reaches the route separately and contends for one shared unit.
         Cs = zeros(Float32, 4MR, 4MR); Bs = rand(Float32, 4MR, 4MR)
         @test P._symm_sme_owns(Float32, 4MR, 4MR, 4MR, Cs, Bs)
-        @test !P._symm_sme_owns(Float32, MR - 1, MR - 1, MR - 1,
-                                zeros(Float32, MR - 1, MR - 1), rand(Float32, MR - 1, MR - 1))
+        @test !P._symm_sme_owns(
+            Float32, MR - 1, MR - 1, MR - 1,
+            zeros(Float32, MR - 1, MR - 1), rand(Float32, MR - 1, MR - 1)
+        )
     end
 end
 

@@ -40,7 +40,7 @@
         f()                                   # warm: compile + first-touch
         ts = Float64[]
         for _ in 1:reps
-            t0 = time_ns(); f(); push!(ts, (time_ns() - t0) * 1e-9)
+            t0 = time_ns(); f(); push!(ts, (time_ns() - t0) * 1.0e-9)
         end
         sort!(ts)[(length(ts) + 1) ÷ 2]
     end
@@ -50,23 +50,33 @@
     MAXRATIO = 4.0
 
     m, n = 400, 200                            # tall-skinny: the PureOSQP shape that exposed this
-    A  = randn(m, n)
-    S  = (Q = randn(n, n); Q'Q + n * I)        # symmetric positive definite
-    L  = tril(S)
-    x  = randn(n); y = randn(m); v = randn(n)
+    A = randn(m, n)
+    S = (Q = randn(n, n); Q'Q + n * I)        # symmetric positive definite
+    L = tril(S)
+    x = randn(n); y = randn(m); v = randn(n)
 
     # (name, native call, the same operation through LinearAlgebra/BLAS — which activate() reroutes)
     cases = [
-        ("gemv N", () -> PureBLAS.gemv!(y, A, x; alpha = 1.0, beta = 0.0, trans = 'N'),
-                   () -> BLAS.gemv!('N', 1.0, A, x, 0.0, y)),
-        ("gemv T", () -> PureBLAS.gemv!(x, A, y; alpha = 1.0, beta = 0.0, trans = 'T'),
-                   () -> BLAS.gemv!('T', 1.0, A, y, 0.0, x)),
-        ("symv",   () -> PureBLAS.symv!(x, S, v; uplo = 'L', alpha = 1.0, beta = 0.0),
-                   () -> BLAS.symv!('L', 1.0, S, v, 0.0, x)),
-        ("trsv",   () -> PureBLAS.trsv!(L, copy(v); uplo = 'L', trans = 'N', diag = 'N'),
-                   () -> BLAS.trsv!('L', 'N', 'N', L, copy(v))),
-        ("ger",    () -> PureBLAS.ger!(1.0, y, x, A),
-                   () -> BLAS.ger!(1.0, y, x, A)),
+        (
+            "gemv N", () -> PureBLAS.gemv!(y, A, x; alpha = 1.0, beta = 0.0, trans = 'N'),
+            () -> BLAS.gemv!('N', 1.0, A, x, 0.0, y),
+        ),
+        (
+            "gemv T", () -> PureBLAS.gemv!(x, A, y; alpha = 1.0, beta = 0.0, trans = 'T'),
+            () -> BLAS.gemv!('T', 1.0, A, y, 0.0, x),
+        ),
+        (
+            "symv", () -> PureBLAS.symv!(x, S, v; uplo = 'L', alpha = 1.0, beta = 0.0),
+            () -> BLAS.symv!('L', 1.0, S, v, 0.0, x),
+        ),
+        (
+            "trsv", () -> PureBLAS.trsv!(L, copy(v); uplo = 'L', trans = 'N', diag = 'N'),
+            () -> BLAS.trsv!('L', 'N', 'N', L, copy(v)),
+        ),
+        (
+            "ger", () -> PureBLAS.ger!(1.0, y, x, A),
+            () -> BLAS.ger!(1.0, y, x, A),
+        ),
     ]
 
     native = Dict(nm => med_time(f) for (nm, f, _) in cases)
@@ -99,25 +109,27 @@ end
 
     m, n = 200, 100
     A0 = randn(m, n); x = randn(n); y = randn(m)
-    S  = (Q = randn(n, n); Q'Q + n * I); L = tril(S); v = randn(n)
+    S = (Q = randn(n, n); Q'Q + n * I); L = tril(S); v = randn(n)
 
     # reference: native PureBLAS calls
     r_gemvN = (t = zeros(m); PureBLAS.gemv!(t, A0, x; alpha = 1.0, beta = 0.0, trans = 'N'); t)
     r_gemvT = (t = zeros(n); PureBLAS.gemv!(t, A0, y; alpha = 1.0, beta = 0.0, trans = 'T'); t)
-    r_ger   = (t = copy(A0); PureBLAS.ger!(1.0, y, x, t); t)
+    r_ger = (t = copy(A0); PureBLAS.ger!(1.0, y, x, t); t)
 
     PureBLAS.activate()
     g_gemvN, g_gemvT, g_ger = try
-        (BLAS.gemv!('N', 1.0, A0, x, 0.0, zeros(m)),
-         BLAS.gemv!('T', 1.0, A0, y, 0.0, zeros(n)),
-         (t = copy(A0); BLAS.ger!(1.0, y, x, t); t))
+        (
+            BLAS.gemv!('N', 1.0, A0, x, 0.0, zeros(m)),
+            BLAS.gemv!('T', 1.0, A0, y, 0.0, zeros(n)),
+            (t = copy(A0); BLAS.ger!(1.0, y, x, t); t),
+        )
     finally
         PureBLAS.deactivate()
     end
 
     @test g_gemvN ≈ r_gemvN
     @test g_gemvT ≈ r_gemvT
-    @test g_ger   ≈ r_ger
+    @test g_ger ≈ r_ger
 end
 
 # trmv/trsv through activate(), every flag, at sizes on both sides of the blocked kernels' panel
@@ -143,7 +155,7 @@ end
         PureBLAS.deactivate()
     end
     for (c, z) in zip(cases, got)
-        @test z ≈ c[8] rtol = 1e-10
+        @test z ≈ c[8] rtol = 1.0e-10
     end
 end
 

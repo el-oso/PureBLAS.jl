@@ -173,11 +173,15 @@ end
             m = Int64[0]; w = zeros(T, 1); iw = Int64[0]; info = Int64[-99]; sl = copy(sel)
             keep, box = boxer()
             GC.@preserve keep S Tm Q Z al ai be m w iw info sl begin
-                head = (box(Int64(0)), box(Int64(want)), box(Int64(want)), pointer(sl), box(Int64(N)),
-                    pointer(S), box(Int64(N)), pointer(Tm), box(Int64(N)))
-                tail = (pointer(Q), box(Int64(ld)), pointer(Z), box(Int64(ld)), pointer(m),
+                head = (
+                    box(Int64(0)), box(Int64(want)), box(Int64(want)), pointer(sl), box(Int64(N)),
+                    pointer(S), box(Int64(N)), pointer(Tm), box(Int64(N)),
+                )
+                tail = (
+                    pointer(Q), box(Int64(ld)), pointer(Z), box(Int64(ld)), pointer(m),
                     Ptr{Cvoid}(0), Ptr{Cvoid}(0), Ptr{Cvoid}(0), pointer(w), box(Int64(1)), pointer(iw),
-                    box(Int64(1)), pointer(info))
+                    box(Int64(1)), pointer(info),
+                )
                 if T <: Complex
                     pb(head..., pointer(al), pointer(be), tail...)
                 else
@@ -220,11 +224,11 @@ end
     # fact='N' returns the factorization in AF/ipiv; fact='F' must then reuse it.
     AF = zeros(Float32, N, N); ipiv = zeros(Int64, N)
     Xn, in_ = gesvx('N', AF, ipiv)
-    @test in_ == 0 && isapprox(Xn, Xref; rtol = 1e-4)
+    @test in_ == 0 && isapprox(Xn, Xref; rtol = 1.0e-4)
     @test all(i -> 1 <= ipiv[i] <= N, 1:N)
     @test any(!iszero, AF)
     Xf, if_ = gesvx('F', AF, ipiv)
-    @test if_ == 0 && isapprox(Xf, Xref; rtol = 1e-4)
+    @test if_ == 0 && isapprox(Xf, Xref; rtol = 1.0e-4)
 end
 
 @testitem "C-ABI gels rejects lda/ldb below LAPACK's minimum instead of writing past B" setup = [CabiRegion] begin
@@ -236,9 +240,11 @@ end
         A0 = randn(T, lda * N + 8); B0 = fill(sentinel(T), 16); B0[1:2] = randn(T, 2)
         function run(f)
             A = copy(A0); B = copy(B0); work = zeros(T, 256); keep, box = boxer(); info = [Int64(99)]
-            GC.@preserve keep A B work info f(box(UInt8('N')), box(Int64(M)), box(Int64(N)), box(Int64(R)),
+            GC.@preserve keep A B work info f(
+                box(UInt8('N')), box(Int64(M)), box(Int64(N)), box(Int64(R)),
                 pointer(A), box(Int64(lda)), pointer(B), box(Int64(ldb)), pointer(work), box(Int64(256)),
-                pointer(info), Clong(1))
+                pointer(info), Clong(1)
+            )
             return info[1], B
         end
         ipb, Bpb = run(pb)
@@ -267,7 +273,7 @@ end
             (rg, vl, vu, il, iu) in cases(N), ldz in unique((max(1, N), max(1, N - 1)))
         T = name == "zheevr" ? ComplexF64 : Float64
         pb = getfield(P, Symbol(name, "_64_"))
-        d0 = collect(1.0:max(N, 1)); e0 = fill(0.5, max(N, 1)); A0 = Matrix{T}(SymTridiagonal(d0, e0[1:end-1]))
+        d0 = collect(1.0:max(N, 1)); e0 = fill(0.5, max(N, 1)); A0 = Matrix{T}(SymTridiagonal(d0, e0[1:(end - 1)]))
         function run(f)
             keep, box = boxer(); d = copy(d0); e = copy(e0); A = copy(A0)
             w = fill(-7.25, N + 8); Z = zeros(T, ldz * max(N, 1) + 8); isuppz = zeros(Int64, 2N + 8)
@@ -277,8 +283,10 @@ end
                 head = name == "dstegr" ?
                     (box(UInt8(jz)), box(UInt8(rg)), box(Int64(N)), pointer(d), pointer(e)) :
                     (box(UInt8(jz)), box(UInt8(rg)), box(UInt8('L')), box(Int64(N)), pointer(A), box(Int64(max(N, 1))))
-                mid = (box(vl), box(vu), box(Int64(il)), box(Int64(iu)), box(0.0), pointer(m), pointer(w),
-                    pointer(Z), box(Int64(ldz)), pointer(isuppz), pointer(work), box(Int64(length(work))))
+                mid = (
+                    box(vl), box(vu), box(Int64(il)), box(Int64(iu)), box(0.0), pointer(m), pointer(w),
+                    pointer(Z), box(Int64(ldz)), pointer(isuppz), pointer(work), box(Int64(length(work))),
+                )
                 tail = name == "zheevr" ?
                     (pointer(rwork), box(Int64(length(rwork))), pointer(iwork), box(Int64(length(iwork))), pointer(info)) :
                     (pointer(iwork), box(Int64(length(iwork))), pointer(info))
@@ -303,8 +311,10 @@ end
     @test_throws ArgumentError P.geev!('N', 'V', copy(A))
     function gebal_info(f)
         keep, box = boxer(); B = copy(A); sc = zeros(2); ilo = [Int64(0)]; ihi = [Int64(0)]; info = [Int64(99)]
-        GC.@preserve keep B sc ilo ihi info f(box(UInt8('B')), box(Int64(2)), pointer(B), box(Int64(2)),
-            pointer(ilo), pointer(ihi), pointer(sc), pointer(info), Clong(1))
+        GC.@preserve keep B sc ilo ihi info f(
+            box(UInt8('B')), box(Int64(2)), pointer(B), box(Int64(2)),
+            pointer(ilo), pointer(ihi), pointer(sc), pointer(info), Clong(1)
+        )
         return info[1]
     end
     @test gebal_info(P.dgebal_64_) == gebal_info((a...) -> fcall(refsym("dgebal"), a...))
@@ -317,10 +327,12 @@ end
             keep, box = boxer(); dd = copy(d); ee = copy(e); m = [Int64(0)]; ns = [Int64(0)]
             ww = zeros(3); ib = zeros(Int64, 3); isp = zeros(Int64, 3); wk = zeros(12); iw = zeros(Int64, 9)
             info = [Int64(99)]
-            GC.@preserve keep dd ee m ns ww ib isp wk iw info f(box(UInt8('A')), box(UInt8('E')), box(Int64(3)),
+            GC.@preserve keep dd ee m ns ww ib isp wk iw info f(
+                box(UInt8('A')), box(UInt8('E')), box(Int64(3)),
                 box(0.0), box(0.0), box(Int64(1)), box(Int64(3)), box(0.0), pointer(dd), pointer(ee),
                 pointer(m), pointer(ns), pointer(ww), pointer(ib), pointer(isp), pointer(wk), pointer(iw),
-                pointer(info), Clong(1), Clong(1))
+                pointer(info), Clong(1), Clong(1)
+            )
             return info[1]
         end
         # The reference is not a usable oracle here: on these inputs it returns m = 0 with info = 0

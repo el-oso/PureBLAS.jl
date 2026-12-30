@@ -114,7 +114,7 @@ end
 
 _build_pins() = Set{String}(
     m.captures[1] for ln in (isfile(_BUILD) ? readlines(_BUILD) : String[])
-    for m in eachmatch(r"set_preferences!\(\s*PUREBLAS_UUID\s*,\s*\"([A-Za-z0-9_]+)\"\s*=>", split(ln, '#')[1])
+        for m in eachmatch(r"set_preferences!\(\s*PUREBLAS_UUID\s*,\s*\"([A-Za-z0-9_]+)\"\s*=>", split(ln, '#')[1])
 )
 
 # Hand-parsed rather than via TOML so this file keeps its zero-dependency, run-standalone property:
@@ -151,8 +151,10 @@ function pin_drift_scan()
     for n in sort!(collect(setdiff(b, t)))
         push!(hits, "DRIFT    $n  pinned in juliac/build.jl, not in test/Project.toml")
     end
-    for (n, where) in vcat([(n, "test/Project.toml") for n in sort!(collect(t))],
-        [(n, "juliac/build.jl") for n in sort!(collect(b))])
+    for (n, where) in vcat(
+            [(n, "test/Project.toml") for n in sort!(collect(t))],
+            [(n, "juliac/build.jl") for n in sort!(collect(b))]
+        )
         get(defs, n, true) && continue          # `nothing` default, or a key src does not read
         push!(hits, "OVERRIDE $n  pinned in $where though its src default is a formula, not `nothing`")
     end

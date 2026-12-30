@@ -37,13 +37,17 @@ for path in ARGS
     sort!(cells; by = c -> c[4])
     println("\n", "="^88, "\n", host, " — ", length(cells), " failing cells (worst first; `~` = arms measured across runs)\n", "="^88)
     for (lvl, op, n, g, r, xr) in cells
-        println(rpad(lvl, 5), rpad(op, 11), rpad("n=$n", 11), rpad(round(g; digits = 3), 8),
-                "vs ", rpad(r, 14), xr ? "~" : "")
+        println(
+            rpad(lvl, 5), rpad(op, 11), rpad("n=$n", 11), rpad(round(g; digits = 3), 8),
+            "vs ", rpad(r, 14), xr ? "~" : ""
+        )
     end
     byop = Dict{String, Float64}()
     for (_, op, _, g, _, _) in cells
         byop[op] = min(get(byop, op, 1.0), g)
     end
-    println("\n  failing OPS (worst cell): ",
-            join((string(k, " ", round(v; digits = 3)) for (k, v) in sort(collect(byop); by = last)), "  "))
+    println(
+        "\n  failing OPS (worst cell): ",
+        join((string(k, " ", round(v; digits = 3)) for (k, v) in sort(collect(byop); by = last)), "  ")
+    )
 end

@@ -30,30 +30,46 @@ _symm_hpd(n) = _hpd(Float64, n)
 
 # (name, context builder, PB closure) — mirrors bench/plots.jl's LP rows one-for-one.
 const CASES = Any[
-    ("potri", s -> (A = _hpd(Float64, s); LinearAlgebra.LAPACK.potrf!(LP, A); A),
-        c -> (PureBLAS.potri!(c; uplo = LP); c[1, 1])),
-    ("trtri", s -> tril(randn(Float64, s, s) + s * LinearAlgebra.I),
-        c -> (PureBLAS.trtri!(c; uplo = LP, diag = TN); c[1, 1])),
-    ("getri", function (s)
+    (
+        "potri", s -> (A = _hpd(Float64, s); LinearAlgebra.LAPACK.potrf!(LP, A); A),
+        c -> (PureBLAS.potri!(c; uplo = LP); c[1, 1]),
+    ),
+    (
+        "trtri", s -> tril(randn(Float64, s, s) + s * LinearAlgebra.I),
+        c -> (PureBLAS.trtri!(c; uplo = LP, diag = TN); c[1, 1]),
+    ),
+    (
+        "getri", function (s)
             F = Matrix{Float64}(randn(s, s) + s * LinearAlgebra.I)
             Fa, ip, _ = LinearAlgebra.LAPACK.getrf!(F)
             return (Fa, ip)
         end,
-        c -> (PureBLAS.getri!(c[1], c[2]); c[1][1, 1])),
-    ("sytri", function (s)
+        c -> (PureBLAS.getri!(c[1], c[2]); c[1][1, 1]),
+    ),
+    (
+        "sytri", function (s)
             A = _symm_hpd(s); ip = Vector{Int}(undef, s)
             PureBLAS.sytrf!(A, ip; uplo = LP)
             return (A, ip, randn(s))
         end,
-        c -> (PureBLAS.sytri!(c[1], c[2]; uplo = LP); c[1][1, 1])),
-    ("gelsy", s -> (randn(Float64, s, s), randn(Float64, s, 1), zeros(Int, s)),
-        c -> (PureBLAS.gelsy!(c[1], c[2], c[3], -1.0); c[2][1])),
-    ("gelsd", s -> (randn(Float64, s, s), randn(Float64, s, 1)),
-        c -> (PureBLAS.gelsd!(c[1], c[2], -1.0); c[2][1])),
-    ("geev", s -> randn(Float64, s, s),
-        c -> (PureBLAS.geev!(TN, TN, c); c[1, 1])),
-    ("gels", s -> (randn(s, s), randn(s, 1)),
-        c -> (PureBLAS.gels!(TN, c[1], c[2]); c[2][1])),
+        c -> (PureBLAS.sytri!(c[1], c[2]; uplo = LP); c[1][1, 1]),
+    ),
+    (
+        "gelsy", s -> (randn(Float64, s, s), randn(Float64, s, 1), zeros(Int, s)),
+        c -> (PureBLAS.gelsy!(c[1], c[2], c[3], -1.0); c[2][1]),
+    ),
+    (
+        "gelsd", s -> (randn(Float64, s, s), randn(Float64, s, 1)),
+        c -> (PureBLAS.gelsd!(c[1], c[2], -1.0); c[2][1]),
+    ),
+    (
+        "geev", s -> randn(Float64, s, s),
+        c -> (PureBLAS.geev!(TN, TN, c); c[1, 1]),
+    ),
+    (
+        "gels", s -> (randn(s, s), randn(s, 1)),
+        c -> (PureBLAS.gels!(TN, c[1], c[2]); c[2][1]),
+    ),
 ]
 
 const N = 32          # small enough that any per-call allocation is unmissable, big enough to be real

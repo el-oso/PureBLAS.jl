@@ -33,8 +33,10 @@ const _EXTRA_ACCESSORS = Dict("_trmm_bpf" => Set(["trmm_bpf"]))   # role outside
 # EVERY NAME HERE MUST RESOLVE TO A DEFINITION IN src/ OR ws_scan() ERRORS — the edges below were silently
 # dropped for their whole existence because `applyf`/`apply!` are anonymous-function assignments that
 # `_bodies` did not record, and a filtered-away edge looks exactly like a working one.
-const _CALLBACK_EDGES = Dict("_lacn2!" => ["applyop!"],                  # gecon.jl:49  ← gecon!/trcon!/pocon!
-                             "_lacn2_estimate" => ["apply!", "applyf"])  # trsen.jl:402 ← trsen!/trrfs!
+const _CALLBACK_EDGES = Dict(
+    "_lacn2!" => ["applyop!"],                  # gecon.jl:49  ← gecon!/trcon!/pocon!
+    "_lacn2_estimate" => ["apply!", "applyf"]
+)  # trsen.jl:402 ← trsen!/trrfs!
 
 # `src/verify.jl` is EXCLUDED, and that is a correctness fix, not a convenience. It is a probe harness:
 # `@verify_strict SIMDBackend begin … end` names a few hundred routines SEQUENTIALLY at one nesting level.
@@ -47,20 +49,26 @@ const _CALLBACK_EDGES = Dict("_lacn2!" => ["applyop!"],                  # gecon
 # every following line to it — including the `@strict_contract` member lists, which name every routine
 # in the package. That made `tbsv!` look like it called `gesvd!`. It defines no accessor either.
 const _SKIP = Set(["verify.jl", "contracts.jl"])
-_srcfiles() = sort!([joinpath(r, f) for (r, _, fs) in walkdir(_SRC)
-                     for f in fs if endswith(f, ".jl") && !(f in _SKIP)])
+_srcfiles() = sort!(
+    [
+        joinpath(r, f) for (r, _, fs) in walkdir(_SRC)
+            for f in fs if endswith(f, ".jl") && !(f in _SKIP)
+    ]
+)
 
 # EVERY GKH-owned scratch struct, not just L3Workspace. `SVDWorkspace`, `_DCWork`, `_EDCWork`, `_TRDWork`
 # and `_GVDWork` hold reusable buffers with exactly the same self-alias hazard, and covering only
 # L3Workspace left ~70 roles unwatched (kb `gkh-borrow-design`, ranked item #2). Roles are keyed
 # `<Struct>.<field>` because field names COLLIDE across them — n, e, W, Z, tmp all recur — and merging
 # them by bare name would invent findings across unrelated workspaces.
-const _OWNER_CALLS = Dict("L3Workspace" => "_l3ws(",
-                          "SVDWorkspace" => "_svdws(",
-                          "_DCWork" => "_get_dcwork(",
-                          "_EDCWork" => "_edcws(",
-                          "_TRDWork" => "_trdws(",
-                          "_GVDWork" => "_gvdws(")
+const _OWNER_CALLS = Dict(
+    "L3Workspace" => "_l3ws(",
+    "SVDWorkspace" => "_svdws(",
+    "_DCWork" => "_get_dcwork(",
+    "_EDCWork" => "_edcws(",
+    "_TRDWork" => "_trdws(",
+    "_GVDWork" => "_gvdws("
+)
 
 # Struct => its field names. Two traps this must survive, both of them the SILENT-hole class:
 #   * several fields per line (`ec::Vector{T}; z::Vector{T}`) — `_EDCWork` is written that way, and a
@@ -262,14 +270,21 @@ function ws_scan()
     for (f, gs) in _CALLBACK_EDGES
         f in names || error("workspace lint: declared callback edge source `$f` is not a definition in src/")
         bad = filter(g -> !(g in names), gs)
-        isempty(bad) || error("workspace lint: declared callback edge(s) `$f` -> $bad do not resolve to a " *
-                              "definition in src/ (renamed callback, or a def form _bodies cannot see)")
+        isempty(bad) || error(
+            "workspace lint: declared callback edge(s) `$f` -> $bad do not resolve to a " *
+                "definition in src/ (renamed callback, or a def form _bodies cannot see)"
+        )
         union!(get!(calls, f, Set{String}()), gs)
     end
-    reach(f) = (seen = Set{String}(); st = [f];
-                while !isempty(st); x = pop!(st);
-                    for y in get(calls, x, ()); (y in seen) || (push!(seen, y); push!(st, y)); end
-                end; seen)
+    reach(f) = (
+        seen = Set{String}(); st = [f];
+        while !isempty(st)
+            x = pop!(st)
+            for y in get(calls, x, ())
+                (y in seen) || (push!(seen, y); push!(st, y))
+            end
+        end; seen
+    )
     viols = String[]
     for (f, cs) in claims, fld in cs, g in reach(f)
         haskey(acc, g) && continue                # the accessor itself IS f's claim, not a second one
@@ -283,8 +298,10 @@ _key(s) = strip(split(s, '#')[1])
 
 function ws_lint()
     cur = Set(ws_scan())
-    base = Set(_key(l) for l in (isfile(_BASELINE) ? readlines(_BASELINE) : String[])
-               if !isempty(strip(l)) && !startswith(strip(l), "#"))
+    base = Set(
+        _key(l) for l in (isfile(_BASELINE) ? readlines(_BASELINE) : String[])
+            if !isempty(strip(l)) && !startswith(strip(l), "#")
+    )
     return (new = sort(collect(setdiff(cur, base))), stale = sort(collect(setdiff(base, cur))))
 end
 

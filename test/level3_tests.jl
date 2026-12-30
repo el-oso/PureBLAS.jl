@@ -6,7 +6,7 @@
     const ALPHA = 3.7
     (isfinite(ALPHA) && !iszero(ALPHA) && abs(significand(ALPHA)) != 1) || error(
         "L3Alpha.ALPHA = $ALPHA is zero, non-finite, or ±2^j: scaling by it is exact, so a " *
-        "misplaced alpha returns the same bits and the trmm threading items cannot see it"
+            "misplaced alpha returns the same bits and the trmm threading items cannot see it"
     )
 end
 
@@ -166,9 +166,9 @@ end
     using LinearAlgebra, PureBLAS
     T = ComplexF64
     for (ul, sd, ta) in (
-            ('U', 'L', 'N'), ('L', 'L', 'N'), ('U', 'R', 'N'),
-            ('L', 'R', 'N'), ('U', 'R', 'C'), ('L', 'R', 'C'),
-        ), At in (Float64, ComplexF32)
+                ('U', 'L', 'N'), ('L', 'L', 'N'), ('U', 'R', 'N'),
+                ('L', 'R', 'N'), ('U', 'R', 'C'), ('L', 'R', 'C'),
+            ), At in (Float64, ComplexF32)
         k, n = 64, 8                                    # k > _ZGT_W and > any direct-base cutoff
         A = At <: Real ? triu(rand(At, k, k) .+ At(4)) : (rand(At, k, k) + At(4) * I)
         B = sd == 'L' ? rand(T, k, n) : rand(T, n, k)
@@ -239,7 +239,7 @@ end
             B0 = randn(T, k, nrhs)
             opA = tA == 'N' ? A : (tA == 'T' ? transpose(A) : adjoint(A))
             oracle = opA \ B0
-            tol = (T <: Union{Float32, ComplexF32}) ? 1.0f-3 : 1e-9
+            tol = (T <: Union{Float32, ComplexF32}) ? 1.0f-3 : 1.0e-9
             for rep in 1:2                      # the 2nd call is the one that used to corrupt
                 B = copy(B0)
                 PureBLAS.trsm!(B, A; side = 'L', uplo = 'L', transA = tA, diag = 'N', alpha = one(T))
@@ -385,49 +385,49 @@ end
         # kernel while the serial call takes `trmm!`'s tiny path — a different pair to hold equal.
         ks = (P._TRMM_BASE_R ÷ 2, max(lo, 4 * P._TRMM_BASE_R), 2 * P._TRMM_PACK_MIN)
         for k in ks
-        # the narrowest B that clears the flop floor, doubled so the floor is not the thing under test
-        n = max(2 * P._NR, 2 * cld(P._gemm_mt_work(), k * k))
-        # LIVENESS, read from the pool's own publish counter rather than from a buffer. `gen` is
-        # bumped to publish a job and its low bits carry the worker count, so a bumped `gen` with
-        # nw > 1 means a split actually ran. This cannot be satisfied by a build that threads
-        # nothing, which is how this class of item goes quiet — and unlike a pack-slot count it does
-        # not assume WHICH route serves the call, so it needs no per-host guard.
-        #
-        # It is still guarded on whether the entry ARMS, using the entry's own worker function: a
-        # host whose floor declines this shape would otherwise fail for threading correctly.
-        # ARMED MEANS THE ENTRY'S WHOLE CONDITION, not just the worker count. Asking only
-        # `_trsm_workers` is how this item once failed on a host that declined the k it had chosen:
-        # the workers said yes, the entry said no, and the witness then asserted that a job the entry
-        # had declined to publish had been published. `_trmm_left_owns` IS that condition, so the
-        # item and the entry cannot drift apart.
-        A = triu(randn(k, k)) + k * I
-        B0 = randn(k, n)
-        P.set_num_threads(max(2, nthreads()))
-        armed = P._trmm_left_owns(A, B0, 'N', true, k) && P._trsm_workers(k, n) > 1
-        P.set_num_threads(1)
-        r = copy(B0); P.trmm!(r, A; side = 'L', uplo = 'U', transA = 'N', diag = 'N', alpha = L3Alpha.ALPHA)
-        if armed
-            pool = P._gemm_pool(Float64)
+            # the narrowest B that clears the flop floor, doubled so the floor is not the thing under test
+            n = max(2 * P._NR, 2 * cld(P._gemm_mt_work(), k * k))
+            # LIVENESS, read from the pool's own publish counter rather than from a buffer. `gen` is
+            # bumped to publish a job and its low bits carry the worker count, so a bumped `gen` with
+            # nw > 1 means a split actually ran. This cannot be satisfied by a build that threads
+            # nothing, which is how this class of item goes quiet — and unlike a pack-slot count it does
+            # not assume WHICH route serves the call, so it needs no per-host guard.
+            #
+            # It is still guarded on whether the entry ARMS, using the entry's own worker function: a
+            # host whose floor declines this shape would otherwise fail for threading correctly.
+            # ARMED MEANS THE ENTRY'S WHOLE CONDITION, not just the worker count. Asking only
+            # `_trsm_workers` is how this item once failed on a host that declined the k it had chosen:
+            # the workers said yes, the entry said no, and the witness then asserted that a job the entry
+            # had declined to publish had been published. `_trmm_left_owns` IS that condition, so the
+            # item and the entry cannot drift apart.
+            A = triu(randn(k, k)) + k * I
+            B0 = randn(k, n)
             P.set_num_threads(max(2, nthreads()))
-            g0 = @atomic pool.gen
-            Bw = copy(B0); P.trmm!(Bw, A; side = 'L', uplo = 'U', transA = 'N', diag = 'N', alpha = L3Alpha.ALPHA)
-            g1 = @atomic pool.gen
-            @test g1 != g0                               # a job was published
-            @test P._mt_gen_nw(g1) > 1                   # and with more than one worker
-        else
-            @test_skip "the amortisation floor declines this shape on this host"
-        end
-        for up in ('L', 'U'), tr in ('N', 'T'), dg in ('N', 'U')
-            G = up == 'U' ? triu(randn(k, k)) + k * I : tril(randn(k, k)) + k * I
-            X0 = randn(k, n)
+            armed = P._trmm_left_owns(A, B0, 'N', true, k) && P._trsm_workers(k, n) > 1
             P.set_num_threads(1)
-            ref = copy(X0); P.trmm!(ref, G; side = 'L', uplo = up, transA = tr, diag = dg, alpha = L3Alpha.ALPHA)
-            for nt in 2:nthreads()
-                P.set_num_threads(nt)
-                g = copy(X0); P.trmm!(g, G; side = 'L', uplo = up, transA = tr, diag = dg, alpha = L3Alpha.ALPHA)
-                @test bitsame(g, ref)
+            r = copy(B0); P.trmm!(r, A; side = 'L', uplo = 'U', transA = 'N', diag = 'N', alpha = L3Alpha.ALPHA)
+            if armed
+                pool = P._gemm_pool(Float64)
+                P.set_num_threads(max(2, nthreads()))
+                g0 = @atomic pool.gen
+                Bw = copy(B0); P.trmm!(Bw, A; side = 'L', uplo = 'U', transA = 'N', diag = 'N', alpha = L3Alpha.ALPHA)
+                g1 = @atomic pool.gen
+                @test g1 != g0                               # a job was published
+                @test P._mt_gen_nw(g1) > 1                   # and with more than one worker
+            else
+                @test_skip "the amortisation floor declines this shape on this host"
             end
-        end
+            for up in ('L', 'U'), tr in ('N', 'T'), dg in ('N', 'U')
+                G = up == 'U' ? triu(randn(k, k)) + k * I : tril(randn(k, k)) + k * I
+                X0 = randn(k, n)
+                P.set_num_threads(1)
+                ref = copy(X0); P.trmm!(ref, G; side = 'L', uplo = up, transA = tr, diag = dg, alpha = L3Alpha.ALPHA)
+                for nt in 2:nthreads()
+                    P.set_num_threads(nt)
+                    g = copy(X0); P.trmm!(g, G; side = 'L', uplo = up, transA = tr, diag = dg, alpha = L3Alpha.ALPHA)
+                    @test bitsame(g, ref)
+                end
+            end
         end     # for k in ks
         P.set_num_threads(1)
     end
@@ -688,8 +688,12 @@ end
     k = 128
     # Widths of the off-diagonal products one side-R solve issues: the recursion halves `k` and
     # updates across the split until a level fits the base.
-    offwidths(kk) = (ws = Int[]; q = kk;
-        while q > P._trsm_base(); h = P._trsplit(q); push!(ws, h); q -= h; end; ws)
+    offwidths(kk) = (
+        ws = Int[]; q = kk;
+        while q > P._trsm_base()
+            h = P._trsplit(q); push!(ws, h); q -= h
+        end; ws
+    )
     bandlens(m, nw) = (P._trsm_rchunk(m, nw, i, Float64)[2] for i in 1:nw)
     if nthreads() < 2
         @test_skip "needs >= 2 julia threads: with no pool the rows are never split, so the \
@@ -758,7 +762,7 @@ end
         PureBLAS.hemm!(pb, A, B; side = side, uplo = uplo, alpha = one(T), beta = zero(T))
         ob = zeros(T, size(B))
         BLAS.hemm!(side, uplo, one(T), A, B, zero(T), ob)
-        @test isapprox(pb, ob; rtol = T === ComplexF32 ? 1.0f-4 : 1e-12)
+        @test isapprox(pb, ob; rtol = T === ComplexF32 ? 1.0f-4 : 1.0e-12)
     end
 end
 
@@ -779,6 +783,6 @@ end
         pb = zeros(T, size(B)); ob = zeros(T, size(B))
         PureBLAS.hemm!(pb, A, B; side = 'L', uplo, alpha = one(T), beta = zero(T))
         BLAS.hemm!('L', uplo, one(T), A, B, zero(T), ob)
-        @test isapprox(pb, ob; rtol = T === ComplexF32 ? 1.0f-4 : 1e-12)
+        @test isapprox(pb, ob; rtol = T === ComplexF32 ? 1.0f-4 : 1.0e-12)
     end
 end

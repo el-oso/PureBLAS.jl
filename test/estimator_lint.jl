@@ -13,8 +13,10 @@
 # timings with min/mean. Use Chairmarks `@be` and the median (bench/measure.jl `tstat`).
 #
 # Run standalone: julia test/estimator_lint.jl
-const _BENCHDIRS = [joinpath(@__DIR__, "..", "bench"), joinpath(@__DIR__, "..", "bench", "probes"),
-                    joinpath(@__DIR__, "..", "diagnostics")]
+const _BENCHDIRS = [
+    joinpath(@__DIR__, "..", "bench"), joinpath(@__DIR__, "..", "bench", "probes"),
+    joinpath(@__DIR__, "..", "diagnostics")
+]
 
 # ── src/ AUTO-TUNES ────────────────────────────────────────────────────────────────────────────────
 # The PDM Measure tier puts a real timing loop INSIDE the package: `OncePerProcess` harnesses that pick
@@ -26,9 +28,11 @@ const _BENCHDIRS = [joinpath(@__DIR__, "..", "bench"), joinpath(@__DIR__, "..", 
 # harnesses reduced with `min(t, time_ns() - s)` over 3-5 samples. That is the exact combination that
 # ranked an iamax unroll backwards and cost a day — except here it selects the code that SHIPS, on every
 # user's machine, and the bench-only lint could never see it.
-const _SRCDIRS = [joinpath(@__DIR__, "..", "src"), joinpath(@__DIR__, "..", "src", "blas1"),
-                  joinpath(@__DIR__, "..", "src", "blas2"), joinpath(@__DIR__, "..", "src", "blas3"),
-                  joinpath(@__DIR__, "..", "src", "lapack"), joinpath(@__DIR__, "..", "src", "cabi")]
+const _SRCDIRS = [
+    joinpath(@__DIR__, "..", "src"), joinpath(@__DIR__, "..", "src", "blas1"),
+    joinpath(@__DIR__, "..", "src", "blas2"), joinpath(@__DIR__, "..", "src", "blas3"),
+    joinpath(@__DIR__, "..", "src", "lapack"), joinpath(@__DIR__, "..", "src", "cabi")
+]
 # `min`/`minimum` applied to something that came out of a clock. Anchored on the timing idiom so an
 # ordinary `min` over sizes or indices is not a false hit.
 const _SRCBADRED = [
@@ -72,8 +76,12 @@ function src_estimator_scan()
             code = split(ln, '#')[1]
             for re in _SRCBADRED
                 occursin(re, code) || continue
-                push!(viols, string("src/", basename(f), ":", i,
-                                    "  auto-tune reduces timings with min — use the MEDIAN: ", strip(code)))
+                push!(
+                    viols, string(
+                        "src/", basename(f), ":", i,
+                        "  auto-tune reduces timings with min — use the MEDIAN: ", strip(code)
+                    )
+                )
                 break
             end
         end
@@ -93,8 +101,12 @@ function estimator_scan()
             end
             for re in _BADRED
                 occursin(re, code) || continue
-                push!(viols, string(basename(f), ":", i, "  min/mean over samples — use the median: ",
-                                    strip(code)))
+                push!(
+                    viols, string(
+                        basename(f), ":", i, "  min/mean over samples — use the median: ",
+                        strip(code)
+                    )
+                )
                 break
             end
         end

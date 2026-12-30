@@ -42,8 +42,12 @@ const FIFO_R = open(FIFO, read = true, write = true)
 Revise.includet(joinpath(@__DIR__, "measure.jl"))
 # mtime high-water mark for the src/ scan in the loop below (see the HOT-REVISE note there).
 const SRC = joinpath(@__DIR__, "..", "src")
-const LAST_SRC = Ref(maximum(mtime(f) for (r, _, fs) in walkdir(SRC) for f in joinpath.(r, fs)
-                             if endswith(f, ".jl"); init = 0.0))
+const LAST_SRC = Ref(
+    maximum(
+        mtime(f) for (r, _, fs) in walkdir(SRC) for f in joinpath.(r, fs)
+            if endswith(f, ".jl"); init = 0.0
+    )
+)
 println("<<<HOT-READY>>> pid=", getpid())
 flush(stdout)
 
@@ -63,8 +67,10 @@ while true
         # It is verified, not assumed — the mtime high-water mark says whether src/ changed, and if it did
         # but Revise applied nothing, that is the silent-staleness failure and we say so loudly and fall
         # back to the whole-module re-eval rather than running a probe against stale code.
-        newest = maximum(mtime(f) for (r, _, fs) in walkdir(SRC) for f in joinpath.(r, fs)
-                         if endswith(f, ".jl"); init = 0.0)
+        newest = maximum(
+            mtime(f) for (r, _, fs) in walkdir(SRC) for f in joinpath.(r, fs)
+                if endswith(f, ".jl"); init = 0.0
+        )
         if newest > LAST_SRC[]
             nq = length(Revise.revision_queue)
             Revise.revise()

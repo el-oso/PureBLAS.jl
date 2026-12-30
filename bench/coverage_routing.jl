@@ -94,8 +94,10 @@ function cells(paths)
         end
         pba, refs = arm_pair(d)                # serial or threaded, read from the cell — gatecrit.jl
         haskey(d, pba) || continue
-        rr(q) = (n = min(length(q), length(d[pba])) ÷ QN;
-            n == 0 ? NaN : med([med([q[(r - 1) * QN + i] / d[pba][(r - 1) * QN + i] for i in 1:QN]) for r in 1:n]))
+        rr(q) = (
+            n = min(length(q), length(d[pba])) ÷ QN;
+            n == 0 ? NaN : med([med([q[(r - 1) * QN + i] / d[pba][(r - 1) * QN + i] for i in 1:QN]) for r in 1:n])
+        )
         rs = [rr(d[r]) for r in refs]
         rs = filter(isfinite, rs)
         isempty(rs) && continue
@@ -189,8 +191,10 @@ function main()
     # split). Same reasoning bench/coverage_ops.jl already applies to the BLAS tables.
     boxes = [(uarch_of(p), p) for p in paths]
     length(unique(first.(boxes))) == length(boxes) ||
-        error("two caches report the same uarch — that would silently overwrite a column: " *
-            join(first.(boxes), ", "))
+        error(
+        "two caches report the same uarch — that would silently overwrite a column: " *
+            join(first.(boxes), ", ")
+    )
     gates_by = Dict(u => cells([p]) for (u, p) in boxes)
     # geo/worst are a per-REFERENCE detail, not a per-box verdict, and the header names which box they
     # describe. They used to be scoped to `boxes[1]`, i.e. to POSITION — which silently re-pointed them
@@ -199,8 +203,10 @@ function main()
     # reference box are independent decisions and the header cannot drift out of sync with the data.
     refu = get(ENV, "PUREBLAS_COVERAGE_REF", "Zen4")
     refi = findfirst(b -> occursin(refu, first(b)), boxes)
-    isnothing(refi) && error("geo/worst reference \"$refu\" is not among the caches given: " *
-        join(first.(boxes), ", ") * "  (set PUREBLAS_COVERAGE_REF)")
+    isnothing(refi) && error(
+        "geo/worst reference \"$refu\" is not among the caches given: " *
+            join(first.(boxes), ", ") * "  (set PUREBLAS_COVERAGE_REF)"
+    )
     ob = refstats([last(boxes[refi])], "openblas"); ao = refstats([last(boxes[refi])], "aocl")
     gates = gates_by[first(boxes[refi])]
     println("geo/worst reference: ", first(boxes[refi]), "   column order: ", join(first.(boxes), " | "))
@@ -215,10 +221,10 @@ function main()
         occursin(r"🐰|🐢|<span class=\"pbg|\| *\*{0,2}[01]\.?[0-9]*\*{0,2} *\|", ln) || continue
         parts = split(ln, "|")
         # TWO TABLE SHAPES: 8 columns (with geo/worst) and 5 (verdict only, e.g. eigensolvers).
-# The 5-column form was skipped by an earlier `>= 8` guard, which is why glyphs survived there.
-# Shapes now scale with the number of boxes. With B per-box columns a row splits to
-#   narrow: Op|Routines|Types|Routes|<B verdicts>            -> 4 + B + 2 parts
-#   wide:   … plus vs-OB and vs-AOCL geo/worst               -> 4 + B + 2 + 2 parts
+        # The 5-column form was skipped by an earlier `>= 8` guard, which is why glyphs survived there.
+        # Shapes now scale with the number of boxes. With B per-box columns a row splits to
+        #   narrow: Op|Routines|Types|Routes|<B verdicts>            -> 4 + B + 2 parts
+        #   wide:   … plus vs-OB and vs-AOCL geo/worst               -> 4 + B + 2 + 2 parts
         nb = length(boxes)
         length(parts) >= 6 + nb || continue
         wide = length(parts) >= 8 + nb
@@ -243,9 +249,11 @@ function main()
         # Reported, not silenced — but as a KNOWN category, so it cannot be mistaken for a mapping bug
         # and cannot hide one either. The row's verdict is computed from its gateable routines only, and
         # this line says which ones were left out and why.
-        isempty(noref) || push!(nogate, "line $i: " * join(noref, ", ") *
-            " — implemented and routed, but LinearAlgebra exposes no reference wrapper, so the row's " *
-            "verdict covers its OTHER routines only")
+        isempty(noref) || push!(
+            nogate, "line $i: " * join(noref, ", ") *
+                " — implemented and routed, but LinearAlgebra exposes no reference wrapper, so the row's " *
+                "verdict covers its OTHER routines only"
+        )
         w = minimum(gs)
         # ⚠ MARKDOWN-SAFE, NOT INLINE HTML. A `<span>` inside a markdown table cell is ESCAPED by the
         # Vitepress pipeline and publishes as literal `&lt;span class=&quot;pbg&quot;…` text — I shipped

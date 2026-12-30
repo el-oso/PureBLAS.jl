@@ -8,8 +8,12 @@
 # (Run standalone: `julia test/probe_refblas_lint.jl`)
 const _PROBE_DIR = joinpath(@__DIR__, "..", "bench", "probes")
 const _PAT = r"AOCL_jll|libaocl64|aocl_blas_ilp64|aocl_lapack_ilp64|OpenBLAS_jll|libopenblas"
-const _BASELINE = Set(filter(l -> !isempty(l) && !startswith(l, "#"),
-    strip.(readlines(joinpath(@__DIR__, "probe_refblas_baseline.txt")))))
+const _BASELINE = Set(
+    filter(
+        l -> !isempty(l) && !startswith(l, "#"),
+        strip.(readlines(joinpath(@__DIR__, "probe_refblas_baseline.txt")))
+    )
+)
 
 function probe_refblas_scan()
     isdir(_PROBE_DIR) || return String[]

@@ -6,9 +6,9 @@
 #   julia --project=bench bench/sweep_times.jl <cache.txt> <commit> [commit...]
 
 using Dates
-const ORDER = ["L1","L2","L3","LP","CL1","CL2","CL3","CLP","DL1","DL2","DL3","DLP"]
+const ORDER = ["L1", "L2", "L3", "LP", "CL1", "CL2", "CL3", "CLP", "DL1", "DL2", "DL3", "DLP"]
 function times(path, commits)
-    t = Dict{String,Vector{DateTime}}()
+    t = Dict{String, Vector{DateTime}}()
     for ln in eachline(path)
         p = split(ln, "\t"); length(p) < 4 && continue
         for f in p[4:end]
@@ -23,6 +23,8 @@ t = times(ARGS[1], Tuple(ARGS[2:end]))
 for g in ORDER
     haskey(t, g) || (println(rpad(g, 4), " not measured at these commits"); continue)
     a, b = extrema(t[g])
-    println(rpad(g, 4), " ", Dates.format(a, "HH:MM"), "–", Dates.format(b, "HH:MM"), "  ",
-        Dates.value(b - a) ÷ 60000, " min")
+    println(
+        rpad(g, 4), " ", Dates.format(a, "HH:MM"), "–", Dates.format(b, "HH:MM"), "  ",
+        Dates.value(b - a) ÷ 60000, " min"
+    )
 end

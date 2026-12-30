@@ -28,11 +28,13 @@ const _FN_LOCAL = joinpath(_FN_ROOT, "bench", "fleet.local.sh")
 """Names to look for: this machine, plus the ssh aliases it syncs to. Empty when neither is available."""
 function fleet_names()
     names = String[]
-    h = strip(try
-        gethostname()
-    catch
-        ""
-    end)
+    h = strip(
+        try
+            gethostname()
+        catch
+            ""
+        end
+    )
     # A bare hostname only. A fully-qualified name's leading label is the part that would appear in a
     # comment, and matching the whole string would miss it.
     isempty(h) || push!(names, String(first(split(h, '.'))))
@@ -125,10 +127,18 @@ if abspath(PROGRAM_FILE) == @__FILE__
         end
     else
         println("fleet-name lint: FAIL")
-        foreach(h -> println("  NAME   ", h, "\n           → name the MICROARCHITECTURE (Zen3/Zen4/Zen5/arm64), ",
-                "not the machine"), r.names)
-        foreach(h -> println("  SHAPE  ", h, "\n           → a box states its own values in bench/fleet.local.sh; ",
-                "see bench/fleet.local.example.sh"), r.shapes)
+        foreach(
+            h -> println(
+                "  NAME   ", h, "\n           → name the MICROARCHITECTURE (Zen3/Zen4/Zen5/arm64), ",
+                "not the machine"
+            ), r.names
+        )
+        foreach(
+            h -> println(
+                "  SHAPE  ", h, "\n           → a box states its own values in bench/fleet.local.sh; ",
+                "see bench/fleet.local.example.sh"
+            ), r.shapes
+        )
         exit(1)
     end
 end

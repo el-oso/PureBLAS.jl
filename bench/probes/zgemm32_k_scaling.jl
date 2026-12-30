@@ -33,8 +33,10 @@ P = PureBLAS
 _med(b) = median(Float64[s.time for s in b.samples])
 
 m = n = 32
-@printf("W=%d  _CMR=%d  _CNR_SMALL=%d  _CGEMM_UNPACK_MAX=%d   (m=n=%d fixed, k varies)\n",
-        P._vwidth(Float64), P._CMR, P._CNR_SMALL, P._CGEMM_UNPACK_MAX, m)
+@printf(
+    "W=%d  _CMR=%d  _CNR_SMALL=%d  _CGEMM_UNPACK_MAX=%d   (m=n=%d fixed, k varies)\n",
+    P._vwidth(Float64), P._CMR, P._CNR_SMALL, P._CGEMM_UNPACK_MAX, m
+)
 println("k       us       ns/flop    rel_to_k16   (flat => in-loop/shuffle; falling => per-tile boundary)")
 base = 0.0
 for k in (16, 32, 64, 128, 256)
@@ -44,7 +46,7 @@ for k in (16, 32, 64, 128, 256)
         c -> P._gemm_cmplx_unpacked_go!(false, false, m, n, k, 1.0 + 0im, c[1], c[2], 0.0 + 0im, c[3])
     ) evals = 1
     t = _med(b)
-    nspf = t * 1e9 / (m * n * k)
+    nspf = t * 1.0e9 / (m * n * k)
     global base; k == 16 && (base = nspf)
-    @printf("%-7d %-8.3f %-10.5f %.3f\n", k, t * 1e6, nspf, nspf / base)
+    @printf("%-7d %-8.3f %-10.5f %.3f\n", k, t * 1.0e6, nspf, nspf / base)
 end

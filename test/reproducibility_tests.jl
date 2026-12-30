@@ -13,16 +13,16 @@
 # equality is not asserted either.
 
 @testmodule ReproHelp begin
-export shifted, biteq, biteqv
-# same values placed contiguously at byte-offset `off` in a fresh buffer → different alignment,
-# returned as a unit-stride view (so every offset, incl. 0, takes the SAME code path).
-shifted(v, off) = (
-    buf = Vector{eltype(v)}(undef, length(v) + off);
-    buf[(off + 1):(off + length(v))] .= v; view(buf, (off + 1):(off + length(v)))
-)
-biteq(a, b) = reinterpret(UInt64, Float64(a)) == reinterpret(UInt64, Float64(b))
-biteqv(A, B) = length(A) == length(B) &&
-    all(reinterpret(UInt64, vec(collect(A))) .== reinterpret(UInt64, vec(collect(B))))
+    export shifted, biteq, biteqv
+    # same values placed contiguously at byte-offset `off` in a fresh buffer → different alignment,
+    # returned as a unit-stride view (so every offset, incl. 0, takes the SAME code path).
+    shifted(v, off) = (
+        buf = Vector{eltype(v)}(undef, length(v) + off);
+        buf[(off + 1):(off + length(v))] .= v; view(buf, (off + 1):(off + length(v)))
+    )
+    biteq(a, b) = reinterpret(UInt64, Float64(a)) == reinterpret(UInt64, Float64(b))
+    biteqv(A, B) = length(A) == length(B) &&
+        all(reinterpret(UInt64, vec(collect(A))) .== reinterpret(UInt64, vec(collect(B))))
 end
 
 @testitem "Reproducibility: BLAS-1 run-to-run bit-identity" setup = [ReproHelp] begin

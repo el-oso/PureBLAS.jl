@@ -82,13 +82,17 @@ const _L2OPS = ("gemvN", "gemvT", "trmv", "gbmvN")
 const _L3OPS = ("trmmL", "trmmR", "syrk", "ztrsmR", "ztrsmL", "trsmL", "trsmRg")
 # plots.jl's `tri(s)`, character for character. Conditioned so repeated in-place `B := A*B` is stable,
 # which is what lets the gate omit a per-rep restore; see the note at the L3 registry entries.
-_tri(s) = (A = randn(s, s) ./ (2s); for i in 1:s
+_tri(s) = (
+    A = randn(s, s) ./ (2s); for i in 1:s
         A[i, i] = 1 + abs(A[i, i])
-    end; A)
+    end; A
+)
 # plots.jl's `ctri(s)` for the CL3 cells, same conditioning for the same reason.
-_ctri(s) = (A = randn(ComplexF64, s, s) ./ (2s); for i in 1:s
+_ctri(s) = (
+    A = randn(ComplexF64, s, s) ./ (2s); for i in 1:s
         A[i, i] = 1 + abs(A[i, i])
-    end; A)
+    end; A
+)
 
 # op => (setup, pb work, reference work). Reference goes through LinearAlgebra.BLAS, which LBT points
 # at whichever library is forwarded below.
@@ -391,10 +395,12 @@ haskey(OPS, OP) || error("cellrep: unknown op $OP (have: $(join(sort(collect(key
 # `lbt_forward`s OpenBLAS AND AOCL. That is the one thing in this file that carries an authorisation
 # cost, and reaching it by typing `1` where `6` was meant gave no diagnostic at all. Refuse instead:
 # there is no self-speedup to measure at one thread, and silently measuring something else is worse.
-(length(ARGS) >= 3 && NT <= 1) && error("""
+(length(ARGS) >= 3 && NT <= 1) && error(
+    """
     cellrep: a thread count of $(NT) has no self-speedup to measure (the ratio would be 1 by
     construction). OMIT the third argument for the reference-arm mode — but note that mode forwards
-    OpenBLAS and AOCL, which needs authorisation. Pass 2 or more for self-speedup.""")
+    OpenBLAS and AOCL, which needs authorisation. Pass 2 or more for self-speedup."""
+)
 (OP in _L3OPS && NT <= 1) &&
     error("cellrep: $OP is self-speedup only — pass a thread count, e.g. `cellrep.jl $OP $N 6`")
 mk, pbw, refw = OPS[OP]
@@ -422,13 +428,15 @@ function armtime(work)
         # Accumulate the returned element so the calls cannot be elided, as `sweep_heavy` does. Seeded
         # from the first context rather than `zero(Float64)` so the accumulator takes the op's own
         # element type instead of forcing real.
-        @be [mk() for _ in 1:reps] (cs -> begin
-            s = work(cs[1], 1)
-            for i in 2:lastindex(cs)
-                s += work(cs[i], 1)
+        @be [mk() for _ in 1:reps] (
+            cs -> begin
+                s = work(cs[1], 1)
+                for i in 2:lastindex(cs)
+                    s += work(cs[i], 1)
+                end
+                s
             end
-            s
-        end) evals = 1 samples = 96 seconds = 1.0
+        ) evals = 1 samples = 96 seconds = 1.0
     else
         @be mk() (c -> work(c, reps)) evals = 1 samples = 96 seconds = 1.0
     end
@@ -482,8 +490,10 @@ if NT > 1
     end
     # The pinned set is a WITNESS, not decoration: an unpinned threaded arm is a different regime from
     # the cell it replicates, and an empty field here is how a reader tells that happened.
-    @printf("%s\t%d\t%d\t%d\t%.6g\t%.6g\t%.6g\t%s\n", OP, N, NT, ntgot, t1 / tn, t1, tn,
-        isempty(PINNED) ? "UNPINNED" : PINNED)
+    @printf(
+        "%s\t%d\t%d\t%d\t%.6g\t%.6g\t%.6g\t%s\n", OP, N, NT, ntgot, t1 / tn, t1, tn,
+        isempty(PINNED) ? "UNPINNED" : PINNED
+    )
 else
     out = Dict{String, Float64}()
     for (nm, lib) in ("openblas" => nothing, "aocl" => AOCL_jll.libaocl64)

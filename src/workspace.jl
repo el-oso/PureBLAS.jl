@@ -233,9 +233,11 @@ end
 # edge when the leaf call was added, and its closing instruction is to switch the owner rather than
 # baseline the yield — `_gpackws` and `_m3ws` are the precedents.
 const _STR_F64 = Base.OncePerTask{Tuple{Vector{Vector{Float64}}, Vector{Float64}}}(
-    () -> (Vector{Float64}[], Float64[]))
+    () -> (Vector{Float64}[], Float64[])
+)
 const _STR_F32 = Base.OncePerTask{Tuple{Vector{Vector{Float32}}, Vector{Float32}}}(
-    () -> (Vector{Float32}[], Float32[]))
+    () -> (Vector{Float32}[], Float32[])
+)
 const _STR_OTHER = Base.OncePerTask{IdDict{DataType, Any}}(IdDict{DataType, Any})
 @noinline _strws(::Type{Float64}) = _STR_F64()
 @noinline _strws(::Type{Float32}) = _STR_F32()

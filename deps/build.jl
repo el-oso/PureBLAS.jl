@@ -28,8 +28,10 @@ function measure_keepawake_onset()
     nt = max(2, Sys.EFFECTIVE_CPU_THREADS ÷ 2)
     probe = joinpath(@__DIR__, "keepawake_probe.jl")
     # Pkg starts this process with -O0, and `julia_cmd` carries that over; the probe times a kernel.
-    cmd = addenv(`$(Base.julia_cmd()) -O2 --startup-file=no --threads=$nt,0 $probe`,
-                 "JULIA_THREAD_SLEEP_THRESHOLD" => string(PROBE_SLEEP_NS))
+    cmd = addenv(
+        `$(Base.julia_cmd()) -O2 --startup-file=no --threads=$nt,0 $probe`,
+        "JULIA_THREAD_SLEEP_THRESHOLD" => string(PROBE_SLEEP_NS)
+    )
     p = open(pipeline(cmd; stderr))
     if timedwait(() -> process_exited(p), PROBE_TIMEOUT_S) !== :ok
         kill(p)

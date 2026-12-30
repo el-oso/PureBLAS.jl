@@ -1,8 +1,8 @@
 @testmodule L2Oracle begin
-using LinearAlgebra
-export l2err, l2tol
-l2err(a, b) = norm(a .- b) / max(norm(b), eps(Float64))
-l2tol(::Type{T}) where {T} = T <: Union{Float32, ComplexF32} ? 1.0e-3 : 1.0e-10
+    using LinearAlgebra
+    export l2err, l2tol
+    l2err(a, b) = norm(a .- b) / max(norm(b), eps(Float64))
+    l2tol(::Type{T}) where {T} = T <: Union{Float32, ComplexF32} ? 1.0e-3 : 1.0e-10
 end
 
 @testitem "gemv vs OpenBLAS" setup = [L2Oracle] begin
@@ -50,8 +50,10 @@ end
     @testset "all cfg arms are callable" begin
         T = ComplexF64
         A = randn(T, 4, 4); x = randn(T, 4); y = zeros(T, 4); a = one(T); b = zero(T)
-        for (nc, half) in ((8, true), (4, true), (4, false), (2, false),
-                (PureBLAS._CGEMVT_NC, PureBLAS._CGEMVT_HALF)), cj in (false, true)
+        for (nc, half) in (
+                    (8, true), (4, true), (4, false), (2, false),
+                    (PureBLAS._CGEMVT_NC, PureBLAS._CGEMVT_HALF),
+                ), cj in (false, true)
             @test applicable(PureBLAS._gemv_tc_run!, 4, 4, a, A, x, b, y, Val(cj), Val(nc), Val(half))
         end
     end
@@ -534,7 +536,13 @@ end
         # CONCURRENT: several callers at once, so all but one LOSE the claim and run the fallback.
         # Every result must equal the serial one, which is what pins the fallback to the same arm.
         # Each task owns its operand (`let`), so no variable is shared across the spawned closures.
-        tasks = [@spawn (let w = copy(A0); P.ger!(0.75, x, y, w); w end) for _ in 1:(nt + 1)]
+        tasks = [
+            @spawn (
+                let w = copy(A0)
+                    P.ger!(0.75, x, y, w); w
+                end
+            ) for _ in 1:(nt + 1)
+        ]
         got = fetch.(tasks)
         @test allunique(objectid.(got))
         for g in got
@@ -680,7 +688,13 @@ end
             # CONCURRENT: all but one caller loses the claim and runs the fallback, which must reach
             # the same route as the winner's chunks.
             # Each task owns its operand (`let`), so no variable is shared across the spawned closures.
-            tasks = [@spawn (let w = copy(y0); P.gemv!(w, A, x; alpha = α, beta = β); w end) for _ in 1:(2 * nt)]
+            tasks = [
+                @spawn (
+                    let w = copy(y0)
+                        P.gemv!(w, A, x; alpha = α, beta = β); w
+                    end
+                ) for _ in 1:(2 * nt)
+            ]
             got = fetch.(tasks)
             @test allunique(objectid.(got))
             for g in got
@@ -804,7 +818,13 @@ end
                 @test yf == y2
             end
             # Each task owns its operand (`let`), so no variable is shared across the spawned closures.
-            tasks = [@spawn (let w = copy(y0); P.gemv!(w, A, x; alpha = α, beta = β, trans = 'T'); w end) for _ in 1:(2 * nt)]
+            tasks = [
+                @spawn (
+                    let w = copy(y0)
+                        P.gemv!(w, A, x; alpha = α, beta = β, trans = 'T'); w
+                    end
+                ) for _ in 1:(2 * nt)
+            ]
             got = fetch.(tasks)
             @test allunique(objectid.(got))
             for g in got
@@ -899,7 +919,13 @@ end
                 @test bitsame(xf, want)
             end
             # Each task owns its operand (`let`), so no variable is shared across the spawned closures.
-            tasks = [@spawn (let w = copy(x0); tmv!(A, w, ul); w end) for _ in 1:(2 * nt)]
+            tasks = [
+                @spawn (
+                    let w = copy(x0)
+                        tmv!(A, w, ul); w
+                    end
+                ) for _ in 1:(2 * nt)
+            ]
             got = fetch.(tasks)
             @test allunique(objectid.(got))
             for g in got
@@ -1021,7 +1047,13 @@ end
             @test P._MT_LOST[] == lost0 + 1
             @test bitsame(xf, want)
             # Each task owns its operand (`let`), so no variable is shared across the spawned closures.
-            tasks = [@spawn (let w = copy(x0); nmv!(A, w, ul, dg); w end) for _ in 1:(2 * nt)]
+            tasks = [
+                @spawn (
+                    let w = copy(x0)
+                        nmv!(A, w, ul, dg); w
+                    end
+                ) for _ in 1:(2 * nt)
+            ]
             got = fetch.(tasks)
             @test allunique(objectid.(got))
             for g in got
@@ -1162,7 +1194,13 @@ end
                 @test yf == y2
             end
             # Each task owns its operand (`let`), so no variable is shared across the spawned closures.
-            tasks = [@spawn (let w = copy(yi); P.symv!(w, Ai, xi; uplo = 'L', alpha = α, beta = β); w end) for _ in 1:(nt + 1)]
+            tasks = [
+                @spawn (
+                    let w = copy(yi)
+                        P.symv!(w, Ai, xi; uplo = 'L', alpha = α, beta = β); w
+                    end
+                ) for _ in 1:(nt + 1)
+            ]
             got = fetch.(tasks)
             @test allunique(objectid.(got))
             for g in got
@@ -1297,7 +1335,13 @@ end
         @test P._MT_LOST[] == lost0 + 1
         @test yf == y2
         # Each task owns its operand (`let`), so no variable is shared across the spawned closures.
-        tasks = [@spawn (let w = copy(y0); P.gbmv!(w, AB, x, m, kl, ku; alpha = 0.75, beta = 2.5); w end) for _ in 1:(2 * nt)]
+        tasks = [
+            @spawn (
+                let w = copy(y0)
+                    P.gbmv!(w, AB, x, m, kl, ku; alpha = 0.75, beta = 2.5); w
+                end
+            ) for _ in 1:(2 * nt)
+        ]
         got = fetch.(tasks)
         @test allunique(objectid.(got))
         for g in got
@@ -1464,7 +1508,7 @@ end
     # matrix has every column misaligned.
     Ab = Matrix{Float64}(undef, lda_al, cs + 1)
     if UInt(pointer(Ab)) % line == 0
-        a1 = view(Ab, 1:lda_al - 1, :); a2 = view(Ab, 2:lda_al, :)
+        a1 = view(Ab, 1:(lda_al - 1), :); a2 = view(Ab, 2:lda_al, :)
         r(A) = P._gemvn_rowblock_route(size(A, 1), size(A, 2), stride(A, 2), UInt(pointer(A)), Float64)
         @test r(a1) == (rb > cs)
         @test !r(a2)

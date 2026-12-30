@@ -11,9 +11,11 @@
 using Statistics, Printf
 host = length(ARGS) >= 1 ? ARGS[1] : "Zen3"
 f = "bench/plots_data_$(host).txt"
-isfile(f) || error("gate_summary.jl reads the RETIRED v1 cache `$f`, which no longer exists, and its " *
-                   "0.96 threshold is not the gate criterion. Use: julia --project=bench " *
-                   "bench/gate_gaps.jl bench/plots_data_*.txt")
+isfile(f) || error(
+    "gate_summary.jl reads the RETIRED v1 cache `$f`, which no longer exists, and its " *
+        "0.96 threshold is not the gate criterion. Use: julia --project=bench " *
+        "bench/gate_gaps.jl bench/plots_data_*.txt"
+)
 below = Tuple{String, String, Int, Float64}[]
 for ln in eachline(f)
     parts = split(ln, '\t')

@@ -92,15 +92,19 @@ function calibrate_ger_np(::Type{T} = Float64) where {T}
     inc = PureBLAS._ger_np()
     cands = filter(!=(inc), [1, 2, 4, 8])
     arms = vcat([inc => (c -> runnp(c, inc))], [np => (c -> runnp(c, np)) for np in cands])
-    @printf("  ger_panel_np @ n=%d (A = %.0f MB, DRAM): incumbent %d, candidates %s\n",
-            n, n^2 * sizeof(T) / 2^20, inc, cands)
+    @printf(
+        "  ger_panel_np @ n=%d (A = %.0f MB, DRAM): incumbent %d, candidates %s\n",
+        n, n^2 * sizeof(T) / 2^20, inc, cands
+    )
     res, ok, drift = with_anchor(() -> Measure.ab(arms; rounds = ROUNDS, setup = setup); tol = TOL)
     for r in res
         @printf("    np=%-2d  %.4f  [%.4f, %.4f]\n", r.name, r.ratio, r.lo, r.hi)
     end
     if !ok
-        @printf("    ⇒ REFUSED: machine state moved %.1f%% across the measurement — not adjudicable\n",
-                100 * drift)
+        @printf(
+            "    ⇒ REFUSED: machine state moved %.1f%% across the measurement — not adjudicable\n",
+            100 * drift
+        )
         return Pair{String, Any}[]
     end
     name, verdict = decide(res; delta = DELTA)
@@ -120,8 +124,10 @@ end
 # is bimodal on Zen4 (A = 2x L3) and forcing it would fit noise.
 const _GEMVT_SIZES = (512, 1024, 2048, 4096)
 
-@noinline _route!(y, A, x, mode) = (PureBLAS._GEMVT_PERSCAN_REF[] = mode;
-                                    PureBLAS.gemv!(y, A, x; alpha = 1.0, beta = 0.0, trans = 'T'))
+@noinline _route!(y, A, x, mode) = (
+    PureBLAS._GEMVT_PERSCAN_REF[] = mode;
+    PureBLAS.gemv!(y, A, x; alpha = 1.0, beta = 0.0, trans = 'T')
+)
 
 function calibrate_gemvt_window()
     @static if !isnothing(PureBLAS._GEMVT_PERSCAN_PREF)
@@ -133,20 +139,26 @@ function calibrate_gemvt_window()
     try
         for n in _GEMVT_SIZES
             setup() = (zeros(Float64, n), randn(Float64, n, n), randn(Float64, n))
-            arms = ["blocked" => (c -> _route!(c[1], c[2], c[3], 0)),
-                    "percol"  => (c -> _route!(c[1], c[2], c[3], 2))]
-            res, ok, drift = with_anchor(() -> Measure.ab(arms; rounds = ROUNDS, reps = _l2rep(n),
-                                                          setup = setup); tol = TOL)
+            arms = [
+                "blocked" => (c -> _route!(c[1], c[2], c[3], 0)),
+                "percol" => (c -> _route!(c[1], c[2], c[3], 2)),
+            ]
+            res, ok, drift = with_anchor(
+                () -> Measure.ab(
+                    arms; rounds = ROUNDS, reps = _l2rep(n),
+                    setup = setup
+                ); tol = TOL
+            )
             r = res[2]
             if !ok
                 @printf("    n=%-5d REFUSED (machine moved %.1f%%) — treated as don't-care\n", n, 100 * drift)
                 obs[n] = nothing
-            # BOTH BARS, the same two `decide` applies: a CI excluding 1.0 says the difference is
-            # resolvable, and the `DELTA` margin says it is worth acting on. The margin stops a
-            # window being fitted to an effect too small to adjudicate — req#1 settles the gate at two
-            # significant digits because per-cell drift on this fleet runs 1-6%, so a ratio inside the
-            # margin rounds to 1.00 and is a tie by the project's own criterion however tight its
-            # interval happens to come out in one process.
+                # BOTH BARS, the same two `decide` applies: a CI excluding 1.0 says the difference is
+                # resolvable, and the `DELTA` margin says it is worth acting on. The margin stops a
+                # window being fitted to an effect too small to adjudicate — req#1 settles the gate at two
+                # significant digits because per-cell drift on this fleet runs 1-6%, so a ratio inside the
+                # margin rounds to 1.00 and is a tie by the project's own criterion however tight its
+                # interval happens to come out in one process.
             elseif r.lo > 1.0 && r.ratio > 1 + DELTA
                 @printf("    n=%-5d percol  %.4f [%.4f, %.4f]  WINS\n", n, r.ratio, r.lo, r.hi)
                 obs[n] = true
@@ -165,12 +177,16 @@ function calibrate_gemvt_window()
     # CANDIDATE SET IS DERIVED, not a range: the edges only ever sit at cache-geometry boundaries.
     amins = unique([_L2_BYTES, 2 * _L2_BYTES, 4 * _L2_BYTES])
     xmaxs = unique([_L1_BYTES ÷ 2, _L1_BYTES ÷ 4, _L1_BYTES ÷ 8, 8192, 4096])
-    fits(a, x) = all(n -> isnothing(obs[n]) ||
-                          obs[n] == ((n * n * 8 > a) && (n * 8 <= x)), _GEMVT_SIZES)
+    fits(a, x) = all(
+        n -> isnothing(obs[n]) ||
+            obs[n] == ((n * n * 8 > a) && (n * 8 <= x)), _GEMVT_SIZES
+    )
     hit = [(a, x) for a in amins, x in xmaxs if fits(a, x)]
     if isempty(hit)
-        println("    ⇒ NO window reproduces the measured winners — the knob's SHAPE is wrong for this " *
-                "box, not just its value. Reporting, not pinning.")
+        println(
+            "    ⇒ NO window reproduces the measured winners — the knob's SHAPE is wrong for this " *
+                "box, not just its value. Reporting, not pinning."
+        )
         return Pair{String, Any}[]
     end
     # NARROWEST fitting window, not the widest. Per-column is the NON-DEFAULT arm, so it is enabled only
@@ -206,13 +222,15 @@ function calibrate_potrf_udirect(::Type{T} = Float64) where {T}
     cands = filter(!=(inc), [8, 12, 16, 20, 24])
     ns = (8, 12, 16, 20, 24, 32)
     setup() = [(A = randn(T, n, n); (Matrix(A * A' + n * I), Matrix{T}(undef, n, n))) for n in ns]
-    run(v) = (cs -> begin
-        PureBLAS._FKR_potrf_upper_direct_max[] = v
-        for c in cs
-            copyto!(c[2], c[1]); PureBLAS.potrf!(c[2]; uplo = 'U')
+    run(v) = (
+        cs -> begin
+            PureBLAS._FKR_potrf_upper_direct_max[] = v
+            for c in cs
+                copyto!(c[2], c[1]); PureBLAS.potrf!(c[2]; uplo = 'U')
+            end
+            c1 = cs[1][2]; c1[1]
         end
-        c1 = cs[1][2]; c1[1]
-    end)
+    )
     arms = vcat([inc => run(inc)], [v => run(v) for v in cands])
     @printf("  potrf_upper_direct_max: incumbent %d, candidates %s (n = %s)\n", inc, cands, ns)
     res, ok, drift = with_anchor(() -> Measure.ab(arms; rounds = ROUNDS, setup = setup); tol = TOL)
@@ -221,15 +239,15 @@ function calibrate_potrf_udirect(::Type{T} = Float64) where {T}
         @printf("    %-6s %.4f [%.4f, %.4f]\n", r.name, r.ratio, r.lo, r.hi)
     end
     name, verdict = decide(res; delta = DELTA)
-# Contract: a calibrator returns Pair{String,Any}[] — EMPTY on a tie, so tune!() pins nothing and
-# the in-code default stands. That is the whole safety property for a knob like this one, whose own
-# history is four different answers from one binary.
-if verdict !== :win
-    println(noswitch_msg(verdict))
-    return Pair{String, Any}[]
-end
-@printf("    ⇒ WINNER cutoff=%s\n", name)
-return Pair{String, Any}["potrf_upper_direct_max" => parse(Int, string(name))]
+    # Contract: a calibrator returns Pair{String,Any}[] — EMPTY on a tie, so tune!() pins nothing and
+    # the in-code default stands. That is the whole safety property for a knob like this one, whose own
+    # history is four different answers from one binary.
+    if verdict !== :win
+        println(noswitch_msg(verdict))
+        return Pair{String, Any}[]
+    end
+    @printf("    ⇒ WINNER cutoff=%s\n", name)
+    return Pair{String, Any}["potrf_upper_direct_max" => parse(Int, string(name))]
 end
 
 # ── sytrf complex blocking multiplier ───────────────────────────────────────────────────────────────
@@ -245,13 +263,17 @@ function calibrate_sytrf_cmult(::Type{T} = ComplexF64) where {T}
     # setup (excluded from timing) so the measured region is the factorization alone. The matrix is
     # COMPLEX SYMMETRIC (A + transpose(A)), not Hermitian — sytrf is the symmetric factorization, and
     # `A + A'` would build a Hermitian matrix and exercise a different numerical path.
-    setup() = (A = randn(T, n, n); H = A + transpose(A);
-               (Matrix(H), Matrix{T}(undef, n, n), Vector{Int}(undef, n)))
-    run(v) = (c -> begin
-        PureBLAS._FKR_sytrf_cmult[] = v
-        copyto!(c[2], c[1]); PureBLAS.sytrf!(c[2], c[3]; uplo = 'L')
-        c[2][1]
-    end)
+    setup() = (
+        A = randn(T, n, n); H = A + transpose(A);
+        (Matrix(H), Matrix{T}(undef, n, n), Vector{Int}(undef, n))
+    )
+    run(v) = (
+        c -> begin
+            PureBLAS._FKR_sytrf_cmult[] = v
+            copyto!(c[2], c[1]); PureBLAS.sytrf!(c[2], c[3]; uplo = 'L')
+            c[2][1]
+        end
+    )
     arms = vcat([inc => run(inc)], [v => run(v) for v in cands])
     @printf("  sytrf_cmult: incumbent %d, candidates %s (n = %d, %s)\n", inc, cands, n, T)
     res, ok, drift = with_anchor(() -> Measure.ab(arms; rounds = ROUNDS, setup = setup); tol = TOL)
@@ -260,15 +282,15 @@ function calibrate_sytrf_cmult(::Type{T} = ComplexF64) where {T}
         @printf("    %-6s %.4f [%.4f, %.4f]\n", r.name, r.ratio, r.lo, r.hi)
     end
     name, verdict = decide(res; delta = DELTA)
-# Contract: a calibrator returns Pair{String,Any}[] — EMPTY on a tie, so tune!() pins nothing and
-# the in-code default stands. That is the whole safety property for a knob like this one, whose own
-# history is four different answers from one binary.
-if verdict !== :win
-    println(noswitch_msg(verdict))
-    return Pair{String, Any}[]
-end
-@printf("    ⇒ WINNER cmult=%s\n", name)
-return Pair{String, Any}["sytrf_cmult" => parse(Int, string(name))]
+    # Contract: a calibrator returns Pair{String,Any}[] — EMPTY on a tie, so tune!() pins nothing and
+    # the in-code default stands. That is the whole safety property for a knob like this one, whose own
+    # history is four different answers from one binary.
+    if verdict !== :win
+        println(noswitch_msg(verdict))
+        return Pair{String, Any}[]
+    end
+    @printf("    ⇒ WINNER cmult=%s\n", name)
+    return Pair{String, Any}["sytrf_cmult" => parse(Int, string(name))]
 end
 
 # ── gemv-T prefetch distance ────────────────────────────────────────────────────────────────────────
@@ -288,14 +310,20 @@ function calibrate_gemvt_pf(::Type{T} = Float64) where {T}
     PureBLAS._gemvt_deep(T, n, n, n) && (println("  gemvt_pf: deep shape eligible at n=$n — no regime to calibrate"); return Pair{String, Any}[])
     reps = _l2rep(n)
     setup() = (randn(T, n, n), randn(T, n), zeros(T, n))
-    run(v) = (c -> begin
-        PureBLAS._GEMVT_PF_REF[] = v
-        for _ in 1:reps; PureBLAS.gemv!(c[3], c[1], c[2]; trans = 'T'); end
-        c[3][1]
-    end)
+    run(v) = (
+        c -> begin
+            PureBLAS._GEMVT_PF_REF[] = v
+            for _ in 1:reps
+                PureBLAS.gemv!(c[3], c[1], c[2]; trans = 'T')
+            end
+            c[3][1]
+        end
+    )
     arms = vcat([inc => run(inc)], [v => run(v) for v in cands])
-    @printf("  gemvt_pf: incumbent %d, candidates %s (n=%d, A=%.1f MiB ~ L2)\n",
-            inc, cands, n, n^2 * sizeof(T) / 2^20)
+    @printf(
+        "  gemvt_pf: incumbent %d, candidates %s (n=%d, A=%.1f MiB ~ L2)\n",
+        inc, cands, n, n^2 * sizeof(T) / 2^20
+    )
     res, ok, drift = with_anchor(() -> Measure.ab(arms; rounds = ROUNDS, setup = setup); tol = TOL)
     PureBLAS._GEMVT_PF_REF[] = inc
     for r in res
@@ -319,18 +347,28 @@ function calibrate_trmv_fused_min(::Type{T} = Float64) where {T}
     inc = PureBLAS._trmv_fused_min_raw()
     cands = filter(!=(inc), [-1, 64, 128, 256])
     ns = (64, 128, 256, 512)
-    setup() = [(A = randn(T, n, n) ./ (2n); for i in 1:n; A[i, i] = 1 + abs(A[i, i]); end;
-                (A, randn(T, n), Vector{T}(undef, n))) for n in ns]
-    run(v) = (cs -> begin
-        PureBLAS._TRMV_FUSED_MIN_REF[] = v
-        for c in cs
-            copyto!(c[3], c[2]); PureBLAS.trmv!(c[1], c[3]; uplo = 'U')
+    setup() = [
+        (
+            A = randn(T, n, n) ./ (2n); for i in 1:n
+                A[i, i] = 1 + abs(A[i, i])
+            end;
+            (A, randn(T, n), Vector{T}(undef, n))
+        ) for n in ns
+    ]
+    run(v) = (
+        cs -> begin
+            PureBLAS._TRMV_FUSED_MIN_REF[] = v
+            for c in cs
+                copyto!(c[3], c[2]); PureBLAS.trmv!(c[1], c[3]; uplo = 'U')
+            end
+            cs[1][3][1]
         end
-        cs[1][3][1]
-    end)
+    )
     arms = vcat([inc => run(inc)], [v => run(v) for v in cands])
-    @printf("  trmv_fused_min: incumbent %d (-1 = fused8 everywhere), candidates %s, n = %s\n",
-            inc, cands, ns)
+    @printf(
+        "  trmv_fused_min: incumbent %d (-1 = fused8 everywhere), candidates %s, n = %s\n",
+        inc, cands, ns
+    )
     res, ok, drift = with_anchor(() -> Measure.ab(arms; rounds = ROUNDS, setup = setup); tol = TOL)
     PureBLAS._TRMV_FUSED_MIN_REF[] = inc
     for r in res
@@ -361,15 +399,21 @@ function calibrate_gbtrf_cmult(::Type{T} = Float64) where {T}
     # gbtrf!(kl, ku, m, AB) — band storage, factored IN PLACE. The pristine band and a working copy are
     # both built in setup (excluded from timing) so the measured region is the factorization alone.
     # Diagonally dominant so pivoting stays trivial and every arm does the same amount of work.
-    setup() = [(ab = randn(T, 3kl + 1, n); ab[2kl + 1, :] .+= 4kl;
-                (ab, copy(ab), kl)) for kl in kls]
-    run(v) = (cs -> begin
-        PureBLAS._FKR_gbtrf_cmult[] = v
-        for c in cs
-            copyto!(c[2], c[1]); PureBLAS.gbtrf!(c[3], c[3], n, c[2])
+    setup() = [
+        (
+            ab = randn(T, 3kl + 1, n); ab[2kl + 1, :] .+= 4kl;
+            (ab, copy(ab), kl)
+        ) for kl in kls
+    ]
+    run(v) = (
+        cs -> begin
+            PureBLAS._FKR_gbtrf_cmult[] = v
+            for c in cs
+                copyto!(c[2], c[1]); PureBLAS.gbtrf!(c[3], c[3], n, c[2])
+            end
+            cs[1][2][1]
         end
-        cs[1][2][1]
-    end)
+    )
     arms = vcat([inc => run(inc)], [v => run(v) for v in cands])
     @printf("  gbtrf_cmult: incumbent %d, candidates %s (n=%d, kl = %s)\n", inc, cands, n, kls)
     res, ok, drift = with_anchor(() -> Measure.ab(arms; rounds = ROUNDS, setup = setup); tol = TOL)
@@ -410,8 +454,10 @@ function calibrate_gemv_mr(::Type{T} = Float64) where {T}
         PureBLAS._gemv_n_paneldrv!(n, n, one(T), c[1], c[2], c[3], zero(T), Val(true), Val(4)) :
         PureBLAS._gemv_n_paneldrv!(n, n, one(T), c[1], c[2], c[3], zero(T), Val(true), Val(8))
     arms = vcat([inc => (c -> run(c, inc))], [mr => (c -> run(c, mr)) for mr in cands])
-    @printf("  gemv_mr @ n=%d (cache-resident, where the fleet split is largest): incumbent %d, candidates %s\n",
-        n, inc, cands)
+    @printf(
+        "  gemv_mr @ n=%d (cache-resident, where the fleet split is largest): incumbent %d, candidates %s\n",
+        n, inc, cands
+    )
     res, ok, drift = with_anchor(() -> Measure.ab(arms; rounds = ROUNDS, setup = setup); tol = TOL)
     for r in res
         @printf("    MR=%-2d  %.4f  [%.4f, %.4f]\n", r.name, r.ratio, r.lo, r.hi)
@@ -456,14 +502,18 @@ end
 function calibrate_gemm_mt_work(::Type{T} = Float64) where {T}
     nt = Threads.nthreads()
     if nt < 2
-        println("  gemm_mt_work: DECLINED — a fork-join cost cannot be measured in a single-threaded " *
+        println(
+            "  gemm_mt_work: DECLINED — a fork-join cost cannot be measured in a single-threaded " *
                 "process (Threads.nthreads()=$(nt)). Re-run `julia -t N`; this knob is the only one here " *
-                "that needs threads.")
+                "that needs threads."
+        )
         return Pair{String, Any}[]
     end
     if !isnothing(PureBLAS._GEMM_MT_WORK_PREF)
-        println("  gemm_mt_work: DECLINED — already pinned to $(PureBLAS._GEMM_MT_WORK_PREF), and a " *
-                "pinned build does not measure its host. Clear the pin to recalibrate.")
+        println(
+            "  gemm_mt_work: DECLINED — already pinned to $(PureBLAS._GEMM_MT_WORK_PREF), and a " *
+                "pinned build does not measure its host. Clear the pin to recalibrate."
+        )
         return Pair{String, Any}[]
     end
     # Creating the pool takes the library's own reading: the floor this result is held against, and
@@ -477,10 +527,12 @@ function calibrate_gemm_mt_work(::Type{T} = Float64) where {T}
     join_s = median([median(@be _cal_empty_join() seconds = 0.2).time for _ in 1:5])
     PureBLAS.set_num_threads(1)
 
-    join_ns = join_s * 1e9
+    join_ns = join_s * 1.0e9
     floor_flops = ceil(Int, PureBLAS._MT_AMORTISE * join_ns * rate)
-    @printf("  gemm_mt_work: join %.0fns (driver and one worker) at %.1f flops/ns ⇒ floor %d flops\n",
-            join_ns, rate, floor_flops)
+    @printf(
+        "  gemm_mt_work: join %.0fns (driver and one worker) at %.1f flops/ns ⇒ floor %d flops\n",
+        join_ns, rate, floor_flops
+    )
     @printf("    the library measured %d in this process — this is %.2fx that\n", lib, floor_flops / lib)
     # BOUNDED AGAINST THE LIBRARY'S OWN FLOOR, and a value outside ¼×…4× of it is REPORTED rather than
     # pinned. Two measurements of one host that far apart mean one of them caught something other than
@@ -527,8 +579,10 @@ const SME_NJP_CEIL_N = (512, 1024)
 """Crossover `njp` for reading A in place, or no pin when this machine cannot be adjudicated."""
 function calibrate_sme_inplace_njp(::Type{T} = Float64) where {T}
     if !(PureBLAS._SME_F64 && PureBLAS._SME_ENTRY[] != C_NULL)
-        println("  sme_inplace_njp: DECLINED — no live SME build. The knob gates the coprocessor path " *
-                "only, and its kernels are not callable in this process.")
+        println(
+            "  sme_inplace_njp: DECLINED — no live SME build. The knob gates the coprocessor path " *
+                "only, and its kernels are not callable in this process."
+        )
         return Pair{String, Any}[]
     end
     MR = PureBLAS._SME_MR; NR = PureBLAS._SME_NR; L = PureBLAS._SME_L
@@ -541,8 +595,10 @@ function calibrate_sme_inplace_njp(::Type{T} = Float64) where {T}
     lda = n
     sets = PureBLAS._L1_WAY_BYTES ÷ gcd(lda * sizeof(T), PureBLAS._L1_WAY_BYTES)
     if sets < 2
-        println("  sme_inplace_njp: DECLINED — lda=$(lda) spans $(sets) L1 set on this part, which is " *
-                "the derived half of this knob, not the knob.")
+        println(
+            "  sme_inplace_njp: DECLINED — lda=$(lda) spans $(sets) L1 set on this part, which is " *
+                "the derived half of this knob, not the knob."
+        )
         return Pair{String, Any}[]
     end
     MC, _, KC = PureBLAS._sme_blocks(n, n, n)
@@ -557,12 +613,16 @@ function calibrate_sme_inplace_njp(::Type{T} = Float64) where {T}
     ceil_njp = min(inc, blockceil)
     grid = filter(<=(ceil_njp), SME_NJP_GRID)
     if isempty(grid)
-        println("  sme_inplace_njp: DECLINED — no grid value sits at or below the ceiling " *
-                "njp=$(ceil_njp), so every candidate would raise the cut past where it is safe.")
+        println(
+            "  sme_inplace_njp: DECLINED — no grid value sits at or below the ceiling " *
+                "njp=$(ceil_njp), so every candidate would raise the cut past where it is safe."
+        )
         return Pair{String, Any}[]
     end
-    @printf("  sme_inplace_njp @ n=%d: block %dx%d, %d L1 set(s), ceiling njp %d, grid %s\n",
-            n, mce, kce, sets, ceil_njp, grid)
+    @printf(
+        "  sme_inplace_njp @ n=%d: block %dx%d, %d L1 set(s), ceiling njp %d, grid %s\n",
+        n, mce, kce, sets, ceil_njp, grid
+    )
     A = randn(T, lda, kpad)
     Ap = zeros(T, mpad * kpad)
     Bp = randn(T, kpad * NR * j2)
@@ -574,7 +634,8 @@ function calibrate_sme_inplace_njp(::Type{T} = Float64) where {T}
             pA = pointer(A); pa = pointer(Ap); pb = pointer(Bp); pc = pointer(Cp)
             mac(p, aip, aks, njp) = PureBLAS._sme_macro!(
                 pc, mpad, p, pb, nip, njp, kpad, aip, aks, kpad * NR, NR,
-                mce - (nip - 1) * MR, NR, true)
+                mce - (nip - 1) * MR, NR, true
+            )
             pk() = PureBLAS._sme_pack_A!(pa, pA, lda, 0, 0, mce, kce, kpad, 1.0)
             pk()                                          # warm, and fills Ap for the packed arm
             mac(pa, kpad * MR, MR, j1)
@@ -590,25 +651,33 @@ function calibrate_sme_inplace_njp(::Type{T} = Float64) where {T}
         end
     end
     if !ok
-        @printf("    ⇒ REFUSED: machine state moved %.1f%% across the measurement — not adjudicable\n",
-                100 * drift)
+        @printf(
+            "    ⇒ REFUSED: machine state moved %.1f%% across the measurement — not adjudicable\n",
+            100 * drift
+        )
         return Pair{String, Any}[]
     end
     Cm = (costs.cp2 - costs.cp1) / (j2 - j1)
     Sm = (costs.ip2 - costs.ip1) / (j2 - j1)
-    @printf("    pack %.2fus  packed panel %.3fus  in-place panel %.3fus  sigma %.3f\n",
-            costs.P * 1e6, Cm * 1e6, Sm * 1e6, Cm > 0 ? Sm / Cm : NaN)
+    @printf(
+        "    pack %.2fus  packed panel %.3fus  in-place panel %.3fus  sigma %.3f\n",
+        costs.P * 1.0e6, Cm * 1.0e6, Sm * 1.0e6, Cm > 0 ? Sm / Cm : NaN
+    )
     if !(Sm > Cm)
-        println("    ⇒ no pin: a panel costs no more in place than packed here, so no crossover " *
-                "exists and this evidence cannot move the cut.")
+        println(
+            "    ⇒ no pin: a panel costs no more in place than packed here, so no crossover " *
+                "exists and this evidence cannot move the cut."
+        )
         return Pair{String, Any}[]
     end
     njpstar = costs.P / (Sm - Cm)
     pin = grid[argmin(abs.(grid .- njpstar))]
     @printf("    njp* %.1f  ⇒ grid %d (incumbent %d)\n", njpstar, pin, inc)
     if pin == inc
-        println("    ⇒ no pin: the measured crossover rounds to the in-code default. That is a " *
-                "result — the default is adequate here.")
+        println(
+            "    ⇒ no pin: the measured crossover rounds to the in-code default. That is a " *
+                "result — the default is adequate here."
+        )
         return Pair{String, Any}[]
     end
     return Pair{String, Any}["sme_inplace_njp" => pin]
@@ -638,18 +707,26 @@ function _sme_l1_cross(key::String, ::Type{T} = Float64) where {T}
         return nothing
     end
     ops = (
-        (key = "sme_dot_min", inc = PureBLAS._SME_DOT_MIN,
-         za = n -> (x = randn(T, n); y = randn(T, n); () -> PureBLAS._sme_dot(n, x, y)),
-         nb = n -> (x = randn(T, n); y = randn(T, n); () -> PureBLAS._dot_simd(n, x, y, T))),
-        (key = "sme_asum_min", inc = PureBLAS._SME_ASUM_MIN,
-         za = n -> (x = randn(T, n); () -> PureBLAS._sme_asum(n, x)),
-         nb = n -> (x = randn(T, n); () -> PureBLAS._asum_simd(n, x, T))),
-        (key = "sme_scal_min", inc = PureBLAS._SME_SCAL_MIN,
-         za = n -> (x = randn(T, n); () -> PureBLAS._sme_scal!(n, T(1.5), x)),
-         nb = n -> (x = randn(T, n); () -> PureBLAS._scal_simd!(n, T(1.5), x))),
-        (key = "sme_axpy_min", inc = PureBLAS._SME_AXPY_MIN,
-         za = n -> (x = randn(T, n); y = randn(T, n); () -> PureBLAS._sme_axpy!(n, T(1.5), x, y)),
-         nb = n -> (x = randn(T, n); y = randn(T, n); () -> PureBLAS._axpy_simd!(n, T(1.5), x, y))),
+        (
+            key = "sme_dot_min", inc = PureBLAS._SME_DOT_MIN,
+            za = n -> (x = randn(T, n); y = randn(T, n); () -> PureBLAS._sme_dot(n, x, y)),
+            nb = n -> (x = randn(T, n); y = randn(T, n); () -> PureBLAS._dot_simd(n, x, y, T)),
+        ),
+        (
+            key = "sme_asum_min", inc = PureBLAS._SME_ASUM_MIN,
+            za = n -> (x = randn(T, n); () -> PureBLAS._sme_asum(n, x)),
+            nb = n -> (x = randn(T, n); () -> PureBLAS._asum_simd(n, x, T)),
+        ),
+        (
+            key = "sme_scal_min", inc = PureBLAS._SME_SCAL_MIN,
+            za = n -> (x = randn(T, n); () -> PureBLAS._sme_scal!(n, T(1.5), x)),
+            nb = n -> (x = randn(T, n); () -> PureBLAS._scal_simd!(n, T(1.5), x)),
+        ),
+        (
+            key = "sme_axpy_min", inc = PureBLAS._SME_AXPY_MIN,
+            za = n -> (x = randn(T, n); y = randn(T, n); () -> PureBLAS._sme_axpy!(n, T(1.5), x, y)),
+            nb = n -> (x = randn(T, n); y = randn(T, n); () -> PureBLAS._axpy_simd!(n, T(1.5), x, y)),
+        ),
     )
     op = ops[findfirst(o -> o.key == key, ops)::Int]
     gains, ok, drift = with_anchor(; tol = TOL) do
@@ -665,14 +742,18 @@ function _sme_l1_cross(key::String, ::Type{T} = Float64) where {T}
         @printf("  %s: REFUSED — machine state moved %.1f%% across the measurement\n", key, 100 * drift)
         return nothing
     end
-    @printf("  %-13s gains %s\n", key,
-            join((@sprintf("%d:%.2f", n, g) for (n, g) in zip(SME_L1_MIN_GRID, gains)), "  "))
+    @printf(
+        "  %-13s gains %s\n", key,
+        join((@sprintf("%d:%.2f", n, g) for (n, g) in zip(SME_L1_MIN_GRID, gains)), "  ")
+    )
     # The floor belongs at the SMALLEST candidate the ZA route wins by more than the margin. Below it
     # the route loses, and a floor sitting below its own crossing is the defect this measures away from.
     i = findfirst(>(1 + DELTA), collect(gains))
     if isnothing(i)
-        println("    ⇒ no pin: the ZA route does not win by the margin at any candidate on this " *
-                "grid, so this evidence cannot place a floor.")
+        println(
+            "    ⇒ no pin: the ZA route does not win by the margin at any candidate on this " *
+                "grid, so this evidence cannot place a floor."
+        )
         return nothing
     end
     star = SME_L1_MIN_GRID[i]
@@ -738,17 +819,25 @@ function calibrate_geqp3_blk_area(::Type{T} = Float64) where {T}
             A0, A0buf = _aligned_matrix(T, m, n)
             copyto!(A0, randn(Xoshiro(m * 4099 + n), T, m, n))
             setup() = (A0, _aligned_matrix(T, m, n)..., zeros(Int, n), zeros(T, min(m, n)), A0buf)
-            run(v) = (c -> (PureBLAS._FKR_geqp3_blk_area[] = v; copyto!(c[2], c[1]);
-                            PureBLAS.geqp3!(c[2], c[4], c[5]); c[2][1]))
-            res = Measure.ab(["unblocked" => run(typemax(Int)), "panels" => run(0)];
-                             rounds = ROUNDS, setup, seconds = 0.05)
+            run(v) = (
+                c -> (
+                    PureBLAS._FKR_geqp3_blk_area[] = v; copyto!(c[2], c[1]);
+                    PureBLAS.geqp3!(c[2], c[4], c[5]); c[2][1]
+                )
+            )
+            res = Measure.ab(
+                ["unblocked" => run(typemax(Int)), "panels" => run(0)];
+                rounds = ROUNDS, setup, seconds = 0.05
+            )
             res[2].ratio                                  # > 1: the panels are faster on this shape
         end
     end
     PureBLAS._FKR_geqp3_blk_area[] = -1
     if !ok
-        @printf("    ⇒ REFUSED: machine state moved %.1f%% across the measurement — not adjudicable\n",
-                100 * drift)
+        @printf(
+            "    ⇒ REFUSED: machine state moved %.1f%% across the measurement — not adjudicable\n",
+            100 * drift
+        )
         return Pair{String, Any}[]
     end
     cost(a) = sum(i -> blocks(shapes[i], a) ? 1 / gains[i] : 1.0, eachindex(shapes))
@@ -762,8 +851,10 @@ function calibrate_geqp3_blk_area(::Type{T} = Float64) where {T}
     gain = isempty(moved) ? 1.0 :
         sum(i -> blocks(shapes[i], inc) ? 1 / gains[i] : 1.0, moved) /
         sum(i -> blocks(shapes[i], best) ? 1 / gains[i] : 1.0, moved)
-    @printf("    best area %d: %d shapes routed differently from %d, %.3f× faster on them\n",
-            best, length(moved), inc, gain)
+    @printf(
+        "    best area %d: %d shapes routed differently from %d, %.3f× faster on them\n",
+        best, length(moved), inc, gain
+    )
     if best == inc || gain <= 1 + DELTA
         println("    ⇒ no pin: the in-code default is within the margin on this machine.")
         return Pair{String, Any}[]
@@ -796,32 +887,32 @@ const KNOBS = (
 locked, why = freq_locked()
 if !locked && !UNLOCKED
     @error "REFUSING TO TUNE — $why.\n" *
-           "  WITHOUT root (the normal case), re-run in unlocked mode:\n" *
-           "      PureBLAS.tune!(unlocked = true)          # the documented entry point\n" *
-           "      julia --project=bench bench/calibrate.jl unlocked   # or the script directly\n" *
-           "  It decides in CYCLES, which a boosting clock cannot bias, and tightens its drift " *
-           "tolerance, win margin and round count to compensate for the missing lock.\n" *
-           "  WITH root, you can instead pin the clock: `sudo bench/fleet_freqlock.sh lock`."
+        "  WITHOUT root (the normal case), re-run in unlocked mode:\n" *
+        "      PureBLAS.tune!(unlocked = true)          # the documented entry point\n" *
+        "      julia --project=bench bench/calibrate.jl unlocked   # or the script directly\n" *
+        "  It decides in CYCLES, which a boosting clock cannot bias, and tightens its drift " *
+        "tolerance, win margin and round count to compensate for the missing lock.\n" *
+        "  WITH root, you can instead pin the clock: `sudo bench/fleet_freqlock.sh lock`."
     exit(4)
 end
 if !locked
     @warn "UNLOCKED calibration — $why.\n" *
-          "  Deciding on CYCLES, not wall time, so boost cancels rather than biasing an arm.\n" *
-          "  Tightened: anchor tol $(TOL), win margin $(DELTA), $(ROUNDS) rounds.\n" *
-          "  Emitted pins are stamped `measured_unlocked = true`. For the most reliable result, " *
-          "close other applications and leave the machine idle while this runs (~1 min)."
+        "  Deciding on CYCLES, not wall time, so boost cancels rather than biasing an arm.\n" *
+        "  Tightened: anchor tol $(TOL), win margin $(DELTA), $(ROUNDS) rounds.\n" *
+        "  Emitted pins are stamped `measured_unlocked = true`. For the most reliable result, " *
+        "close other applications and leave the machine idle while this runs (~1 min)."
 else
     println("freq: $why")
 end
 la, busy = contention()
 if busy
     @warn "machine is busy (1-min load $la) — a knob decided against someone else's workload is decided " *
-          "wrong. Re-run on an idle machine."
+        "wrong. Re-run on an idle machine."
     exit(3)
 end
 println("stabilising (burning the boost window so the ramp does not bias the first candidate)…")
 anchor, khz, steady = stabilise!()
-@printf("  anchor=%.3fus  clock=%.0fMHz  steady=%s\n", anchor * 1e6, khz / 1000, steady)
+@printf("  anchor=%.3fus  clock=%.0fMHz  steady=%s\n", anchor * 1.0e6, khz / 1000, steady)
 steady || @warn "did not reach steady state; results may be biased by a moving clock"
 # ACHIEVED vs REQUESTED — the settings check above is NOT sufficient, which is the whole lesson here.
 # Zen5 2026-08-21 reported boost=0, scaling_min==scaling_max==2000 MHz, governor `performance`
@@ -832,11 +923,11 @@ steady || @warn "did not reach steady state; results may be biased by a moving c
 let capfile = "/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq"
     cap = isfile(capfile) ? tryparse(Int, strip(read(capfile, String))) : nothing   # no cpufreq (e.g. macOS/ARM) -- nothing to sanity-check against, same "unchecked" degradation as FreqLock.lock_state
     if !isnothing(cap) && khz > 1.05 * cap
-        @error "REFUSING TO TUNE — achieved $(round(Int, khz/1000)) MHz against a requested cap of " *
-               "$(cap ÷ 1000) MHz. The cpufreq SETTINGS look locked but the clock is floating; the " *
-               "driver is ignoring them. Run `sudo bench/fleet_freqlock.sh lock` and check its verify " *
-               "step passes. A pin taken here would be measured on a clock that drifts BETWEEN the " *
-               "arms of an A/B — the one error paired measurement cannot cancel."
+        @error "REFUSING TO TUNE — achieved $(round(Int, khz / 1000)) MHz against a requested cap of " *
+            "$(cap ÷ 1000) MHz. The cpufreq SETTINGS look locked but the clock is floating; the " *
+            "driver is ignoring them. Run `sudo bench/fleet_freqlock.sh lock` and check its verify " *
+            "step passes. A pin taken here would be measured on a clock that drifts BETWEEN the " *
+            "arms of an A/B — the one error paired measurement cannot cancel."
         exit(5)
     end
 end
@@ -863,9 +954,11 @@ end
 for k in KNOBS
     isnothing(ONLY) || k.name == ONLY || continue
     if haskey(_ACTIVE_PREFS, k.name)
-        println("\n── $(k.name) ── SKIPPED: already pinned in LocalPreferences.toml " *
+        println(
+            "\n── $(k.name) ── SKIPPED: already pinned in LocalPreferences.toml " *
                 "(the pin compiles out the resolver this calibrator drives, and outranks it anyway). " *
-                "Clear the pin to re-tune this knob.")
+                "Clear the pin to re-tune this knob."
+        )
         continue
     end
     println("\n── $(k.name) ──")

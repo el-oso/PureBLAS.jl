@@ -40,7 +40,7 @@
     end
     line = only(l for l in split(out, '\n') if startswith(l, "RESULT "))
     nd, ni, nw, ts, tp = parse.(Float64, split(line)[2:end])
-    @info "threaded getrf under -t auto" default_threads = nd interactive = ni workers = nw serial_ms = ts / 1e-3 threaded_ms = tp / 1e-3
+    @info "threaded getrf under -t auto" default_threads = nd interactive = ni workers = nw serial_ms = ts / 1.0e-3 threaded_ms = tp / 1.0e-3
     @test nw >= 1
     if cpus
         # At least 40% parallel efficiency on the 4 CPUs. On Zen4, CPUs 0-3 (2 cores x 2 SMT): the

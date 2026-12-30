@@ -41,7 +41,8 @@ mkl_set_threads(n) = ccall((:MKL_Set_Num_Threads, MKL.MKL_jll.libmkl_rt), Cvoid,
 # Back to MKL at `nt` threads.
 function use_mkl(nt = NT)
     PureBLAS.deactivate(); MKL.__init__()
-    mkl_set_threads(nt); BLAS.set_num_threads(nt)
+    mkl_set_threads(nt)
+    return BLAS.set_num_threads(nt)
 end
 
 # FAIL BEFORE TIMING ANYTHING if either backend is not what this script claims to be measuring:
@@ -50,13 +51,13 @@ function check_backends()
     A = randn(300, 200); B = randn(200, 250); ref = [sum(A[i, l] * B[l, j] for l in 1:200) for i in 1:300, j in 1:250]
     PureBLAS.activate()
     PureBLAS.is_active() || error("PureBLAS.activate() did not take effect")
-    pb_ok = isapprox(A * B, ref; rtol = 1e-12)
+    pb_ok = isapprox(A * B, ref; rtol = 1.0e-12)
     use_mkl()
     libs = [basename(l.libname) for l in BLAS.get_config().loaded_libs]
     any(contains("mkl"), libs) || error("after use_mkl() the loaded BLAS is $libs, not MKL")
-    mkl_ok = isapprox(A * B, ref; rtol = 1e-12)
+    mkl_ok = isapprox(A * B, ref; rtol = 1.0e-12)
     (pb_ok && mkl_ok) || error("wrong product: PureBLAS ok=$pb_ok, MKL ok=$mkl_ok")
-    println("backends checked: PureBLAS active/inactive round trip lands on ", join(libs, ", "), "; both products correct")
+    return println("backends checked: PureBLAS active/inactive round trip lands on ", join(libs, ", "), "; both products correct")
 end
 
 # One op at one thread count: alternate the two backends, pool each backend's samples, take medians.
@@ -117,8 +118,10 @@ function cases()
 end
 
 function main()
-    println("PureBLAS vs MKL on ", Sys.CPU_NAME, ", ", Sys.CPU_THREADS, " hardware threads, Julia started with ",
-            NT, " thread", NT == 1 ? "" : "s", "  (ratio = MKL time / PureBLAS time; >1 means PureBLAS is faster)")
+    println(
+        "PureBLAS vs MKL on ", Sys.CPU_NAME, ", ", Sys.CPU_THREADS, " hardware threads, Julia started with ",
+        NT, " thread", NT == 1 ? "" : "s", "  (ratio = MKL time / PureBLAS time; >1 means PureBLAS is faster)"
+    )
     println("PureBLAS detected ", PureBLAS._HW)
     NT == 1 && println("  note: started with one thread, so only the single-threaded column runs. Use `julia -t auto`.")
     check_backends(); println()
@@ -126,16 +129,18 @@ function main()
     threads = unique((1, PureBLAS.set_num_threads(NT)))
     NT > last(threads) && println("  note: $NT Julia threads, $(last(threads)) physical cores; both libraries use $(last(threads)).")
     @printf("%-10s %8s", "op", "n")
-    for nt in threads; @printf("   %18s", "$(nt) thread$(nt == 1 ? "" : "s")"); end
+    for nt in threads
+        @printf("   %18s", "$(nt) thread$(nt == 1 ? "" : "s")")
+    end
     println()
     for (name, n, fl, setup, f) in cases()
         @printf("%-10s %8d", name, n)
         for nt in threads
             tm, tp = compare(f, setup, nt; mut = name in ("trsm", "potrf", "getrf"))
-            @printf("   %5.2fx  %6.1f GF/s", tm / tp, fl / tp / 1e9)
+            @printf("   %5.2fx  %6.1f GF/s", tm / tp, fl / tp / 1.0e9)
         end
         println(); flush(stdout)
     end
-    println("\nGF/s is PureBLAS's throughput. Numbers are indicative — see the header of this script.")
+    return println("\nGF/s is PureBLAS's throughput. Numbers are indicative — see the header of this script.")
 end
 @isdefined(QUICK_VS_MKL_NO_MAIN) || main()    # quick_chol_diag.jl defines it to reuse the functions above

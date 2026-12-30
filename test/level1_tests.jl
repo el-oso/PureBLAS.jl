@@ -1,11 +1,11 @@
 @testmodule Oracle begin
-using LinearAlgebra
-import LinearAlgebra.BLAS as B
-export relerr, tol, B, TYPES, SIZES
-relerr(a, b) = norm(a .- b) / max(norm(b), eps(Float64))
-tol(::Type{T}) where {T} = T <: Union{Float32, ComplexF32} ? 1.0e-3 : 1.0e-10
-const TYPES = (Float32, Float64, ComplexF32, ComplexF64)
-const SIZES = (1, 2, 7, 8, 9, 16, 31, 1000)
+    using LinearAlgebra
+    import LinearAlgebra.BLAS as B
+    export relerr, tol, B, TYPES, SIZES
+    relerr(a, b) = norm(a .- b) / max(norm(b), eps(Float64))
+    tol(::Type{T}) where {T} = T <: Union{Float32, ComplexF32} ? 1.0e-3 : 1.0e-10
+    const TYPES = (Float32, Float64, ComplexF32, ComplexF64)
+    const SIZES = (1, 2, 7, 8, 9, 16, 31, 1000)
 end
 
 @testitem "Level-1 contiguous vs OpenBLAS" setup = [Oracle] begin
@@ -337,7 +337,7 @@ end
 @testitem "iamax kernels by name: NaN/tie contract per kernel, independent of dispatch" begin
     using PureBLAS
     using PureBLAS: _iamax_tree!, _iamax_thresh!, _iamax_chain4!,
-                    _IAMAX_NB_TREE, _IAMAX_NB_RESIDENT, _IAMAX_NB_STREAM, _vwidth
+        _IAMAX_NB_TREE, _IAMAX_NB_RESIDENT, _IAMAX_NB_STREAM, _vwidth
 
     function ref_iamax(x)                                  # netlib idamax: strict >, so NaN never wins
         n = length(x)
@@ -358,10 +358,12 @@ end
         # netlib oracle rather than against its own raw convention. `_iamax_chain4!` still seeds
         # internally and keeps the plain two-argument shape.
         nl(f) = (n, p) -> (v = f(n, p, abs(unsafe_load(p, 1))); iszero(v) ? 1 : v)
-        kernels = (("tree", nl((n, p, s) -> _iamax_tree!(Val(_IAMAX_NB_TREE), n, p, s))),
-                   ("thresh_resident", nl((n, p, s) -> _iamax_thresh!(Val(_IAMAX_NB_RESIDENT), n, p, s))),
-                   ("thresh_stream", nl((n, p, s) -> _iamax_thresh!(Val(_IAMAX_NB_STREAM), n, p, s))),
-                   ("chain4", (n, p) -> _iamax_chain4!(n, p)))
+        kernels = (
+            ("tree", nl((n, p, s) -> _iamax_tree!(Val(_IAMAX_NB_TREE), n, p, s))),
+            ("thresh_resident", nl((n, p, s) -> _iamax_thresh!(Val(_IAMAX_NB_RESIDENT), n, p, s))),
+            ("thresh_stream", nl((n, p, s) -> _iamax_thresh!(Val(_IAMAX_NB_STREAM), n, p, s))),
+            ("chain4", (n, p) -> _iamax_chain4!(n, p)),
+        )
         run(k, x) = GC.@preserve x k(length(x), pointer(x))
 
         for (_, k) in kernels
@@ -439,11 +441,13 @@ end
             # The asum kernel folds 8 chains before the horizontal sum, so a block must be a whole
             # number of 8-wide steps or the last block reduces by a different tree than the others.
             @test B % (8 * W) == 0
-            ns = (B ÷ 2,            # below admission: must not thread, and must still be right
-                  4B,               # smallest threaded n; exact multiple, no ragged block
-                  4B + 1,           # ragged final block, scalar tail of one
-                  4B + W,           # ragged final block, one whole vector step
-                  2 * nt * B + 3)   # every worker busy, ragged
+            ns = (
+                B ÷ 2,            # below admission: must not thread, and must still be right
+                4B,               # smallest threaded n; exact multiple, no ragged block
+                4B + 1,           # ragged final block, scalar tail of one
+                4B + W,           # ragged final block, one whole vector step
+                2 * nt * B + 3,
+            )   # every worker busy, ragged
             @testset "n=$n" for n in ns
                 x = randn(T, n)
                 y = randn(T, n)
@@ -501,10 +505,12 @@ end
             # the same wrong index everywhere, and invariance alone would pass one that is
             # consistently wrong.
             let n = 2 * nt * B + 3
-                nlref(v) = (d = abs(v[1]); ix = 1;
+                nlref(v) = (
+                    d = abs(v[1]); ix = 1;
                     for k in 2:length(v)
                         abs(v[k]) > d && (d = abs(v[k]); ix = k)
-                    end; ix)
+                    end; ix
+                )
                 cases = (
                     # Equal maxima in different blocks: the lower index must win, which is the fold's
                     # strict `>` in block order rather than any per-block property.
@@ -566,11 +572,11 @@ end
         # one always use it. Off SME hardware every predicate is false and all seven thread, which is
         # the arrangement CI sees.
         pooled(f, sme) = ran(f) == !sme
-        @test pooled(() -> P.dot(x, y),               P._sme_dot_ok(Float64, n, x, y))
-        @test pooled(() -> P.asum(x),                 P._sme_asum_ok(Float64, n, x))
-        @test pooled(() -> P.nrm2(x),                 false)
+        @test pooled(() -> P.dot(x, y), P._sme_dot_ok(Float64, n, x, y))
+        @test pooled(() -> P.asum(x), P._sme_asum_ok(Float64, n, x))
+        @test pooled(() -> P.nrm2(x), false)
         @test pooled(() -> P.axpy!(copy(y), 0.75, x), P._sme_axpy_ok(Float64, n, x, y))
-        @test pooled(() -> P.scal!(2.5, copy(x)),     P._sme_scal_ok(Float64, n, x))
+        @test pooled(() -> P.scal!(2.5, copy(x)), P._sme_scal_ok(Float64, n, x))
         @test pooled(() -> P.blascopy!(similar(y), x), false)
         @test pooled(() -> P.swap!(copy(x), copy(y)), false)
         # `iamax` has NO SME route — there is no `_sme_iamax_ok` — so it always uses the pool, on
@@ -678,11 +684,13 @@ end
             W = P._vwidth(R)
             @test B % (8 * W) == 0              # same 8-chain requirement as the real item
             @test iseven(B)                     # or a block boundary could split a complex element
-            ns = (B ÷ 4,                        # 2n < B: below admission, must not thread, still right
-                  2B,                           # 2n = 4B: smallest threaded, exact multiple
-                  2B + 1,                       # 2n = 4B+2: ragged final block, one complex element
-                  2B + W ÷ 2,                   # 2n = 4B+W: ragged by one whole vector step
-                  nt * B + 1)                   # every worker busy, ragged
+            ns = (
+                B ÷ 4,                        # 2n < B: below admission, must not thread, still right
+                2B,                           # 2n = 4B: smallest threaded, exact multiple
+                2B + 1,                       # 2n = 4B+2: ragged final block, one complex element
+                2B + W ÷ 2,                   # 2n = 4B+W: ragged by one whole vector step
+                nt * B + 1,
+            )                   # every worker busy, ragged
             @testset "n=$n" for n in ns
                 x = randn(T, n)
                 P.set_num_threads(1)

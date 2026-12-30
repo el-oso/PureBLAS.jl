@@ -25,14 +25,22 @@
     _sme_axpy_cf() = throw(AssertionError("SME trampoline requested without SME"))
     _sme_scal_cf() = throw(AssertionError("SME trampoline requested without SME"))
 elseif _SME_STATIC
-    _sme_dot_cf() = @cfunction(_sme_dot_cabi, Cvoid,
-        (Ptr{Float64}, Ptr{Float64}, Ptr{Float64}, Int))
-    _sme_asum_cf() = @cfunction(_sme_asum_cabi, Cvoid,
-        (Ptr{Float64}, Ptr{Float64}, Int))
-    _sme_axpy_cf() = @cfunction(_sme_axpy_cabi, Cvoid,
-        (Ptr{Float64}, Ptr{Float64}, Float64, Int))
-    _sme_scal_cf() = @cfunction(_sme_scal_cabi, Cvoid,
-        (Ptr{Float64}, Ptr{Float64}, Float64, Int))
+    _sme_dot_cf() = @cfunction(
+        _sme_dot_cabi, Cvoid,
+        (Ptr{Float64}, Ptr{Float64}, Ptr{Float64}, Int)
+    )
+    _sme_asum_cf() = @cfunction(
+        _sme_asum_cabi, Cvoid,
+        (Ptr{Float64}, Ptr{Float64}, Int)
+    )
+    _sme_axpy_cf() = @cfunction(
+        _sme_axpy_cabi, Cvoid,
+        (Ptr{Float64}, Ptr{Float64}, Float64, Int)
+    )
+    _sme_scal_cf() = @cfunction(
+        _sme_scal_cabi, Cvoid,
+        (Ptr{Float64}, Ptr{Float64}, Float64, Int)
+    )
 else
     function _sme_dot_cf()
         d = Base.inferencebarrier(_sme_dot_cabi)

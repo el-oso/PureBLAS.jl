@@ -104,8 +104,10 @@ function _sysctl_probe(name::String)
     return try
         out = Ref{Int64}(0)
         sz = Ref{Csize_t}(sizeof(Int64))
-        rc = ccall(:sysctlbyname, Cint, (Cstring, Ptr{Cvoid}, Ptr{Csize_t}, Ptr{Cvoid}, Csize_t),
-                   name, out, sz, C_NULL, 0)
+        rc = ccall(
+            :sysctlbyname, Cint, (Cstring, Ptr{Cvoid}, Ptr{Csize_t}, Ptr{Cvoid}, Csize_t),
+            name, out, sz, C_NULL, 0
+        )
         rc == 0 ? (true, Int(out[])) : (false, 0)
     catch
         (false, 0)
@@ -202,8 +204,8 @@ function _check_l1_geometry(l1::Int, assoc::Int, line::Int; assoc_pinned::Bool =
         "no cache-geometry preference is set, so all three values come from detection; this indicates an unsupported or virtualized CPU"
     error(
         "PureBLAS: inconsistent L1d cache geometry: L1 size $l1 B is not a whole multiple of " *
-        "associativity $assoc x line $line B (way size $(l1 / max(assoc, 1)) B is not a whole " *
-        "number of lines); $src."
+            "associativity $assoc x line $line B (way size $(l1 / max(assoc, 1)) B is not a whole " *
+            "number of lines); $src."
     )
 end
 const _L1_GEOMETRY_CHECKED = _check_l1_geometry(
@@ -328,8 +330,10 @@ function _sysctl_i32(name::String)
     return try
         out = Ref{Int32}(0)
         sz = Ref{Csize_t}(sizeof(Int32))
-        rc = ccall(:sysctlbyname, Cint, (Cstring, Ptr{Cvoid}, Ptr{Csize_t}, Ptr{Cvoid}, Csize_t),
-                   name, out, sz, C_NULL, 0)
+        rc = ccall(
+            :sysctlbyname, Cint, (Cstring, Ptr{Cvoid}, Ptr{Csize_t}, Ptr{Cvoid}, Csize_t),
+            name, out, sz, C_NULL, 0
+        )
         (rc == 0 && sz[] == sizeof(Int32)) ? Int(out[]) : 0
     catch
         0
@@ -444,17 +448,32 @@ const _NVREG = _nvreg(_SIMD_BYTES)
 # max-leaf guard and Intel returns the highest basic leaf's data for out-of-range queries, which would
 # make bit 2 garbage there.
 # PDM: Derived — the detected FP datapath width itself (CPUID Fn8000_001A FP128/FP256/FP512, else the register width); the preference exists for cross-compile and trim builds. | tune: n/a
-const _FP_DATAPATH_BYTES = @load_preference("fp_datapath_bytes", let w = _SIMD_BYTES
-        ok = (Sys.ARCH === :x86_64 || Sys.ARCH === :i686) && (try
+const _FP_DATAPATH_BYTES = @load_preference(
+    "fp_datapath_bytes", let w = _SIMD_BYTES
+        ok = (Sys.ARCH === :x86_64 || Sys.ARCH === :i686) && (
+            try
                 hasleaf(0x8000_001a)
             catch
                 false
-            end)
+            end
+        )
         if !ok
             w
-        elseif (try cpufeature(:FP128) catch; false end)
+        elseif (
+                try
+                    cpufeature(:FP128)
+                catch
+                    false
+                end
+            )
             min(w, 16)
-        elseif (try cpufeature(:FP256) catch; false end)
+        elseif (
+                try
+                    cpufeature(:FP256)
+                catch
+                    false
+                end
+            )
             min(w, 32)
         else
             w
@@ -1022,12 +1041,14 @@ Reading `ENV` here is trim-safe by placement, not by luck: every call site sits 
 #
 # ALWAYS COMPILED, the trimmed shared library included: every `_fh_<knob>()` accessor reads its
 # `_FKR_<knob>` Ref unconditionally, so the Refs cannot be switched off without the accessors.
-const _FK_NAMES = ("gbtrf_cmult", "bt_nb", "cgemm_3m_kmin", "cgemm_3m_max", "cgemm_3m_min", "cgemm_tiny", "csyr2k_pack_cut", "csyrk_3m_min", "csyrk_pack_cut", "csyrk_pack_cut_t", "ctrmm_pack_min", "ctrsm_direct_max", "ctrsm_ncut", "ctrsm_rec_l", "qr_nb_c", "strassen_maxdepth", "strassen_min", "syrk_dbase", "syrk_pack_cut", "syr2k_pack_cut", "syrk_unified_max", "potrf_unative_min", "tri_c_t_unb", "tri_t_unb", "trmm_ddirect", "trmm_rkc", "trmm_rpack", "trsm_narrow_max", "zhemv_pf_tiles", "trsm_base", "trsm_ncut", "trsm_ncut_r", "trsm_dbase", "trsm_r_fuse", "trmm_rpanel", "trtri_base", "syrk_base",
-                   "ger_panel_np", "brd_nb", "potrf_upper_direct_max", "sytrf_cmult", "gbtrf_cross",
-                   "pbtrf_nb", "pbtrf_nb_small", "pbtrf_cross_kd", "pbtrf_u_native_kd",
-                   "axpy_unroll", "axpy_dram", "zaxpy_narrow", "gemvt_perscan", "gemm_split_max",
-                   "gemvn_rb", "gemvn_mb", "cger_cold_den", "strassen_nopad", "strassen_base",
-                   "geqp3_blk_area")
+const _FK_NAMES = (
+    "gbtrf_cmult", "bt_nb", "cgemm_3m_kmin", "cgemm_3m_max", "cgemm_3m_min", "cgemm_tiny", "csyr2k_pack_cut", "csyrk_3m_min", "csyrk_pack_cut", "csyrk_pack_cut_t", "ctrmm_pack_min", "ctrsm_direct_max", "ctrsm_ncut", "ctrsm_rec_l", "qr_nb_c", "strassen_maxdepth", "strassen_min", "syrk_dbase", "syrk_pack_cut", "syr2k_pack_cut", "syrk_unified_max", "potrf_unative_min", "tri_c_t_unb", "tri_t_unb", "trmm_ddirect", "trmm_rkc", "trmm_rpack", "trsm_narrow_max", "zhemv_pf_tiles", "trsm_base", "trsm_ncut", "trsm_ncut_r", "trsm_dbase", "trsm_r_fuse", "trmm_rpanel", "trtri_base", "syrk_base",
+    "ger_panel_np", "brd_nb", "potrf_upper_direct_max", "sytrf_cmult", "gbtrf_cross",
+    "pbtrf_nb", "pbtrf_nb_small", "pbtrf_cross_kd", "pbtrf_u_native_kd",
+    "axpy_unroll", "axpy_dram", "zaxpy_narrow", "gemvt_perscan", "gemm_split_max",
+    "gemvn_rb", "gemvn_mb", "cger_cold_den", "strassen_nopad", "strassen_base",
+    "geqp3_blk_area",
+)
 # One NAMED const Ref per knob, so a knob read is a const-resolved Ref load — never a keyed lookup.
 #
 # This block used to be a `Dict{String,Ref}` read through `_fk(name) = _FK[name][]`, and its own
@@ -1043,7 +1064,8 @@ for _n in _FK_NAMES
     @eval const $(Symbol("_FKR_", _n)) = Ref(-1)
 end
 const _FK = Dict{String, Base.RefValue{Int}}(
-    n => getfield(@__MODULE__, Symbol("_FKR_", n)) for n in _FK_NAMES)
+    n => getfield(@__MODULE__, Symbol("_FKR_", n)) for n in _FK_NAMES
+)
 # Keyed reader — for __init__ and probes ONLY. Never call it from a kernel: it is the very lookup
 # the named Refs exist to avoid.
 @inline _fk(name::String) = _FK[name][]
@@ -1338,8 +1360,10 @@ Advisory and best-effort: any failure is ignored. Returns nothing.
                     s = (p + _HUGEPAGE_BYTES - 1) & ~UInt(_HUGEPAGE_BYTES - 1)
                     if s < p + nb
                         len = (p + nb - s) & ~UInt(_HUGEPAGE_BYTES - 1)
-                        len == 0 || @ccall madvise(Ptr{Cvoid}(s)::Ptr{Cvoid}, len::Csize_t,
-                                                   _MADV_HUGEPAGE::Cint)::Cint
+                        len == 0 || @ccall madvise(
+                            Ptr{Cvoid}(s)::Ptr{Cvoid}, len::Csize_t,
+                            _MADV_HUGEPAGE::Cint
+                        )::Cint
                     end
                 end
             end
@@ -1358,8 +1382,10 @@ end
                 s = (p + _HUGEPAGE_BYTES - 1) & ~UInt(_HUGEPAGE_BYTES - 1)
                 if s < p + nb
                     len = (p + nb - s) & ~UInt(_HUGEPAGE_BYTES - 1)
-                    len == 0 || @ccall madvise(Ptr{Cvoid}(s)::Ptr{Cvoid}, len::Csize_t,
-                                               _MADV_HUGEPAGE::Cint)::Cint
+                    len == 0 || @ccall madvise(
+                        Ptr{Cvoid}(s)::Ptr{Cvoid}, len::Csize_t,
+                        _MADV_HUGEPAGE::Cint
+                    )::Cint
                 end
             end
         end
