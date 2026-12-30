@@ -58,6 +58,11 @@ comparison** can therefore take a different branch depending on the seed directi
 factorization that is correct-looking and whose derivative is wrong — and no ordinary correctness
 test detects it, because any single seed is self-consistent.
 
+`sytrf`/`hetrf`, `gbtrf`, `gttrf` and `gtsv` choose pivots from the magnitudes of the values alone, so
+their pivoting cannot depend on the seed. A pivot whose value is zero is reported as singular (`sytrf`
+and `gbtrf` through `info`, `gtsv`/`gttrf` by `SingularException`) and as not positive definite by
+`pbtrf`, `pptrf` and `pttrf`, whatever its partials.
+
 `bench/probes/dual_seed_independence.jl` holds the value plane fixed, varies only the partial plane,
 and asserts the value part of the output is bit-identical. It is clean for everything that dispatches:
 

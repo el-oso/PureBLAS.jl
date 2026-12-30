@@ -27,24 +27,24 @@ default. Part of the **Pure Julia Ecosystem** (sibling of PureFFT.jl).
   `SIMD.jl` fast paths; complex, strided, and any other `T<:Number` (including `ForwardDiff.Dual`) run
   one generic kernel. `nrm2` uses LAPACK scaled accumulation (`lassq`), so intermediate squares do not
   overflow or underflow.
-- **LAPACK.** Every LAPACK symbol that Julia's standard library calls goes to PureBLAS: Cholesky, LU,
-  QR and SVD, the eigensolvers, Schur reordering, generalized SVD, expert drivers such as `gesvx`, and
-  the banded and packed routines. A test walks every wrapped symbol and fails if one still reaches
-  OpenBLAS.
+- **LAPACK.** Nearly every LAPACK symbol that Julia's standard library calls goes to PureBLAS:
+  Cholesky, LU, QR and SVD, the eigensolvers, Schur reordering, generalized SVD, expert drivers such as
+  `gesvx`, and the banded and packed routines. A test reads the symbols from the installed standard
+  library and fails if one is neither routed nor on the exception list in the README.
 - **Two ways to use it, sharing one set of kernels:**
   - *Native API* — `PureBLAS.axpy!`, `PureBLAS.gemm!`, `PureBLAS.getrf!`, … Direct Julia calls with no
     `ccall` boundary, so forward-mode automatic differentiation (`ForwardDiff.Dual`) runs through them.
   - *Whole-ecosystem reroute* — `PureBLAS.activate()` sends all of LinearAlgebra's BLAS/LAPACK to
     PureBLAS in the running process, through libblastrampoline. After it, `A*B`, `mul!`, `cholesky`,
-    `qr`, `svd` and `LinearAlgebra.BLAS.*` use PureBLAS with no code change; `deactivate()` restores
-    OpenBLAS.
+    `qr`, `svd` and `LinearAlgebra.BLAS.*` use PureBLAS with no code change; `deactivate()` reloads
+    the libraries that were loaded before `activate()`.
 - **`libpureblas.so` for non-Julia hosts.** `juliac --trim` builds the same ILP64 BLAS symbols into a
   shared library that C, C++ or Rust can link. CI builds it on every push and calls it from C.
 - **Multithreading.** `PureBLAS.set_num_threads(n)` enables a worker pool for BLAS-2, BLAS-3,
   LAPACK, and the `dot`, `asum`, `nrm2` and `iamax` reductions ([Threading](docs/src/threading.md)). Threading is off
   until it is called. Results are bit-identical for every thread count on one machine.
 - **Hardware-adaptive tuning.** Block sizes, base-case cutoffs, panel widths and unroll factors are
-  derived when the package loads, from the detected CPU (cache sizes, vector width, vendor and
+  derived when the package is precompiled, from the detected CPU (cache sizes, vector width, vendor and
   microarchitecture), so PureBLAS sizes itself to machines it was never benchmarked on. `Preferences`
   can pin any of them. `PureBLAS.tune!()` measures the few that no formula predicts, and
   `PureBLAS.tuning_status()` reports what is set.
@@ -53,6 +53,62 @@ default. Part of the **Pure Julia Ecosystem** (sibling of PureFFT.jl).
 - **Quality gates.** Aqua.jl, StrictMode checks (type stability, no allocation, trim safety, no
   register spills), TypeContracts interface contracts, the `juliac --trim` build, and an OpenBLAS
   oracle suite over `s`/`d`/`c`/`z` with many sizes, strides and edge cases.
+
+### Behavior
+
+Arguments and options:
+
+- Option letters other than the documented ones are an `ArgumentError`. The C interface reads them in
+  either case. In the Julia API, the level-3 routines other than `gemm!`, the banded solves and
+  `potrf!`, `potrs!`, `trtrs!`, `getrs!`, `trtri!`, `potri!`, `trcon!`, `pocon!`, `gels!`, `ormqr!`,
+  `ormlq!`, `ormql!`, `ormrq!`, `ormhr!` and `hseqr!` read either case; `gemm!` and the remaining
+  routines require uppercase. Through the C interface an invalid LAPACK argument sets
+  `info < 0` and an invalid BLAS argument makes the call return without doing anything.
+- Outputs that are too small throw `DimensionMismatch` before anything is written. `gbtrs!`, `pbtrs!`,
+  `pttrs!`, `gttrs!`, `sytrs!`, `hetrs!`, `gghrd!`, `hgeqz!`, `tgevc!` and the in-place `ggev!`/`gges!`
+  check their sizes; `pbtrf!`/`pbtrs!` reject `kd < 0`; `gtsv!`/`gttrf!` accept `n = 0`.
+- With a BLAS-float output, level-3 operands of a narrower element type are promoted; an operand the
+  output cannot hold (complex into real, `Float64` into `Float32`) is an `ArgumentError`. Mixed
+  element types in `gemm` run the generic loop.
+
+Failures:
+
+- `gesvd!`, `gesvd_vals!`, `bdsqr!`, `bdsdc!`, `geev!`, `gees!`, `trexc!`, `trsen!`, `ggev!`, `gges!`,
+  `tgsen!`, `ggsvd!`, `stein!`, `sygvd!` and `hegvd!` throw `LAPACKException(info)` when an iteration
+  does not converge. The C entries store the same `info`.
+- `gels!` with an all-zero `A` returns `X = 0`.
+
+Special values and empty input:
+
+- `axpy!` with alpha exactly zero and `ger!` with a zero coefficient leave the output untouched; in
+  level 3, alpha exactly zero means `A` and `B` are not read. `gemv!` propagates NaN and Inf from a
+  column whose `x[j]` is zero.
+- `asum`/`iamax` return 0 for `incx < 1`; `scal` through the C interface does nothing for `incx ≤ 0`;
+  `gemv`/`gbmv` through the C interface leave `y` untouched when `m` or `n` is zero; `gemm!` returns
+  for an empty `C`; `gecon!`/`pocon!` return 1 for `n = 0`.
+- `trsv!` divides when the reciprocal of a diagonal entry is not a normal number.
+- Complex `gemm` and Strassen shapes can return NaN where the reference returns Inf when an
+  intermediate overflows or an operand holds Inf.
+
+Routines:
+
+- After `activate()`, `dot` (the `cblas_` symbols), `axpby!`, complex `symv` and `laic1` run PureBLAS.
+- `sytrd`, `hetrd`, `orgtr`, `ungtr`, `ormtr` and `unmtr` handle `uplo = 'U'` with LAPACK's storage, and
+  `ormtr`/`unmtr` handle `side = 'R'`, so `hessenberg(Symmetric(A))` works after `activate()`.
+- `gesdd` accepts `jobz = 'O'`. `syevr`, `heevr` and `stegr` do not write `isuppz` when `jobz = 'N'`.
+  A workspace query is recognized from any of `lwork`, `lrwork`, `liwork` being -1.
+- `gesvx!` uses `equed`, `R`, `C` only when `fact = 'F'`; its `rcond` norm follows `trans`. The default
+  `pstrf!` tolerance and the `gesvx!`/`trrfs!` epsilon are LAPACK's `eps/2`. `pstrf!` leaves `A`
+  untouched at rank 0.
+- `gglse!` overwrites `c` with the residual form of `dgglse` and leaves `A` and `d` unchanged.
+  `gelsd!` does not overwrite `A`. Native `geqp3!`/`gelsy!` treat `jpvt` as output only.
+- Complex `bdsqr!` returns `(d, Vt, U, C)`. Generic real `gesvd_vals!`/`bdsqr!` run the `dbdsqr`
+  iteration, and `gesvd_vals!` requires `length(S) ≥ min(m, n)`. Complex `hseqr!` returns a real
+  `info`; `hseqr!` with job `'S'` clears the part below the Schur form.
+- Dual numbers: a pivot whose value is zero is singular whatever its partials; `nrm2` handles zero and
+  NaN values; `scal!`/`axpy!` with a dual alpha keep Inf values.
+- `libpureblas.so` checks the processor when it is loaded. If the processor lacks an instruction set
+  the library was built for, it prints one line naming the feature and aborts.
 
 ### Performance
 

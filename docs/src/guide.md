@@ -25,6 +25,24 @@ portable interleaved `Vec` operations rather than anything x86-specific. Strided
 element types fall to a generic scalar loop, which is slower but is also what lets `Dual` numbers
 through.
 
+### Options, element types and special values
+
+- `gemm!` takes `transA`/`transB` as uppercase `'N'`, `'T'` or `'C'`; anything else is an
+  `ArgumentError`.
+- `trmm!`, `trsm!`, `syrk!`, `herk!`, `syr2k!`, `her2k!`, `symm!` and `hemm!` read their option letters
+  in either case; anything else is an `ArgumentError`. Complex `syrk!`/`syr2k!` accept `'N'` and `'T'`
+  only, and complex `herk!`/`her2k!` accept `'N'` and `'C'` only.
+- When the output has a BLAS float element type, level-3 operands of a narrower element type are
+  promoted through arena scratch, so nothing is allocated after the first call. An operand the output
+  cannot hold (complex into real, `Float64` into `Float32`) is an `ArgumentError`.
+- With alpha exactly zero, level 3 does not read `A` (or `B`): `trsm!`/`trmm!` set `B` to zero, and the
+  rank-k routines and `symm!`/`hemm!` compute `C := beta*C`.
+- Complex `gemm!` and the Strassen shapes can return NaN where the reference returns Inf, when an
+  intermediate overflows or an operand holds Inf.
+- The LAPACK drivers throw `LinearAlgebra.LAPACKException(info)` when an iteration does not converge,
+  `DimensionMismatch` for an output that is too small, and `ArgumentError` for an unknown option.
+  `stein!` needs its eigenvalues in block order (`stebz!` with `order = 'B'`).
+
 ### Differentiating
 
 ```julia
@@ -40,10 +58,13 @@ handle, so it runs on the scalar path. Reverse mode is not supported.
 
 `PureBLAS.activate()` reroutes LinearAlgebra's BLAS and LAPACK calls to PureBLAS inside the running
 process, MKL.jl-style. After it, `A*B`, `mul!`, `\`, `cholesky`, `qr`, `svd`, `eigen` and
-`LinearAlgebra.BLAS.*` all go to PureBLAS. `deactivate()` puts the original backend back.
+`LinearAlgebra.BLAS.*` all go to PureBLAS. `deactivate()` reloads the libraries that were loaded when
+`activate()` was called; without a preceding `activate()` it does nothing.
 
-Every LAPACK symbol `LinearAlgebra` can `ccall` is covered — see [Coverage](coverage.md), which a
-ratchet test keeps honest by failing if anything falls through to OpenBLAS.
+Nearly every BLAS and LAPACK symbol `LinearAlgebra` can `ccall` is covered. The symbols that are not
+(`gemmt`, `syr`, `her`, `rot`, `geqrt3`, `ilaver`) stay on the previous library, and a test fails if
+the standard library calls a symbol that is neither routed nor on that list. The README lists them
+together with the options that are not implemented.
 
 ```julia
 using LinearAlgebra, PureBLAS
@@ -84,6 +105,29 @@ julia juliac/build.jl     # -> juliac/build/libpureblas.so, exporting daxpy_64_,
 
 This is for calling PureBLAS from C, C++ or Rust; `juliac/ctest.c` is a worked example. Inside a live Julia
 process use `activate()`; see [Design](design.md).
+
+### Build it on the machine that will run it
+
+The library is compiled for one processor target and uses that target's instruction-set extensions
+(AVX2, FMA and AVX-512 on x86; SVE and SME on ARM). Build it on the machine that will run it, or on one
+with the same extensions. Set `JULIA_CPU_TARGET` before the build to choose another target, for
+example `x86-64-v3` for a library that runs on any x86 processor with AVX2 and FMA.
+
+When the library is loaded it compares the extensions it was built for with those of the running
+processor. If one is missing it prints a line like this to standard error and calls `abort()`:
+
+```
+libpureblas: this processor does not support AVX-512F, which this library was built to use. The library was built for another processor; rebuild it on this machine with `julia juliac/build.jl`.
+```
+
+The fix is to rebuild on that machine. The program is stopped because a BLAS routine cannot return
+this error, and the first kernel would otherwise end in an "illegal instruction" signal with no
+message. A different cache size or processor model is not an error: the library runs, possibly with
+block sizes that suit the build machine better.
+
+The check covers x86 (with GCC or Clang) and AArch64 on Linux and macOS. Elsewhere nothing is checked.
+When the target is a processor name other than `native`, `generic` or `x86-64-v2`/`v3`/`v4`, only
+the features the target string adds with `+` are checked; the build log says so.
 
 ## Testing
 

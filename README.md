@@ -7,14 +7,16 @@ can link — so the same kernels serve both worlds. It is part of the Pure Julia
 pure-Julia replacements for Julia's non-Julia default libraries (sibling:
 [PureFFT.jl](https://github.com/el-oso/PureFFT.jl)).
 
-Requires Julia 1.13. MIT licensed.
+Requires Julia 1.13. MIT licensed; ported parts are credited in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Why bother
 
 OpenBLAS and AOCL ship kernels that were hand-written for each microarchitecture and baked in when
 those libraries were compiled. Run them on a CPU nobody benchmarked and they are guessing. PureBLAS
-reads the cache sizes, vector width and register count when it loads, and works its block sizes out
-from those. It adapts to the machine instead of recognizing it.
+reads the cache sizes, vector width and register count when it is precompiled, and works its block
+sizes out from those. It adapts to the machine instead of recognizing it. The values are stored in the
+precompiled package, so a package depot shared between different machines keeps the values of the
+machine that precompiled it.
 
 That is also why it is roughly 68k lines of code, against a few hundred thousand lines of x86 kernels
 in OpenBLAS alone — one generic kernel does the job of a table of hand-written ones.
@@ -53,7 +55,7 @@ C = randn(512, 512) |> A -> A * A'   # gemm  → PureBLAS
 cholesky(C)                          # potrf → PureBLAS
 svd(C)                               # gesdd → PureBLAS
 
-PureBLAS.deactivate()                # back to OpenBLAS
+PureBLAS.deactivate()                # back to the libraries loaded before activate()
 ```
 
 `activate()` registers function pointers with libblastrampoline in the running process, so there is
@@ -62,10 +64,35 @@ if you need to differentiate, call `PureBLAS.*` directly and read the section be
 
 ## What works
 
-Every LAPACK symbol Julia can call goes to PureBLAS — not just the headline factorizations, but the
-eigensolvers, Schur reordering, generalized SVD, expert drivers like `gesvx`, and the banded and packed
-routines too. A test walks every symbol the standard library wraps and fails if any of them still lands
-on OpenBLAS.
+Nearly every BLAS and LAPACK symbol Julia's standard library calls goes to PureBLAS: the
+factorizations, the eigensolvers, Schur reordering, generalized SVD, expert drivers like `gesvx`, and
+the banded and packed routines. A test reads the symbols out of the installed standard library and
+fails if one is neither routed nor on the list below.
+
+These symbols stay on the library that was loaded before `activate()` (OpenBLAS by default);
+`PureBLAS.status()` prints the same list:
+
+- `gemmt` (`s`/`d`/`c`/`z`)
+- `syr` (`s`/`d`/`c`/`z`) and `her` (`c`/`z`)
+- `rot` (`s`/`d`/`c`/`z`, `csrot`, `zdrot`)
+- `geqrt3` (`s`/`d`/`c`/`z`)
+- `ilaver`
+
+A few options of routed routines are not implemented. Through the C interface they return `info < 0`
+for the option's argument, which LinearAlgebra reports as an `ArgumentError`:
+
+- left eigenvectors: `geev`/`geevx` and `ggev` with `jobvl = 'V'`; `trevc` with `side = 'L'` or `'B'`,
+  or with `howmny = 'S'`
+- sorted Schur forms: `gees` and `gges` with `sort = 'S'`
+- `tgsen` with `ijob ≠ 0` (condition estimates)
+- `gebrd` with fewer rows than columns
+- real `bdsqr` with `ncc ≠ 0`, and `bdsdc` with `compq = 'P'`
+
+The C interface reads option letters in either case (`'u'` means `'U'`); any other letter sets
+`info < 0`. In the Julia API an unknown letter is an `ArgumentError`; uppercase always works, and
+lowercase is accepted by some routines only (the CHANGELOG lists them). An invalid argument to a BLAS routine through
+the C interface makes the call return without doing anything (the reference library would call
+`xerbla`).
 
 For speed the bar is `max(OpenBLAS, AOCL-BLIS)`, so beating one of them and losing to the other counts
 as a loss. About 88% of benchmarked cells clear it, single-threaded, on frequency-locked Zen3, Zen4 and
@@ -110,15 +137,17 @@ None of that is written yet. It is milestone M6 in [`ROADMAP.md`](ROADMAP.md).
 ## A shared library other languages can link
 
 Something we are deliberately aiming at, rather than a side effect: a BLAS written in Julia that any
-language can use. A C program, a Rust crate or a Python extension links `libpureblas.so` exactly as it
-would link OpenBLAS, and never has to care what it was written in.
+language can use. A C program, a Rust crate or a Python extension links `libpureblas.so` and never
+has to care what it was written in.
 
 ```bash
 julia juliac/build.jl        # builds libpureblas.so
 ```
 
-It exports the usual ILP64 BLAS symbols and starts its own embedded runtime, so a non-Julia program can
-use it as its BLAS backend. CI builds it on every push and then calls into it from C, because a library
+It exports the ILP64 Fortran names with the `64_` suffix (`dgemm_64_`), and starts its own embedded
+runtime. It has no LP64 names, no unsuffixed names (`dgemm_`), no `cblas_` interface apart from the dot
+family, no `xerbla` and no call to set a thread count: it runs on one thread. Its block sizes are
+those of the machine that built it. CI builds it on every push and then calls into it from C, because a library
 that compiles but does not actually work would otherwise sail through. See
 [`juliac/ctest.c`](juliac/ctest.c).
 
@@ -126,6 +155,10 @@ It builds and it works, but `juliac --trim` is experimental, so this is promisin
 something to put in production. The same `@ccallable` symbols serve both the
 shared library and the in-process reroute above, which keeps the C entry points exercised instead of
 quietly rotting.
+
+Build the library on the machine that will run it. When it is loaded on a processor that lacks an
+instruction set it was built for, it prints one line naming the missing feature and aborts; see
+[Building the shared library](docs/src/guide.md).
 
 > Do not load this `.so` into a running Julia process. It embeds its own libjulia, which double-initializes
 > and aborts. Inside Julia, use `PureBLAS.activate()` instead — it needs no shared library at all.

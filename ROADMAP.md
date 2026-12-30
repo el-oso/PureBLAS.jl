@@ -539,6 +539,11 @@ The ecosystem's current answer is "call AppleAccelerate.jl" — i.e. shell out t
 Also still unresolved whenever a kernel does land: streaming mode changes vector register state, so a ZA
 region must not allocate, yield, or hit a GC safepoint.
 
+## Future work
+
+- Ready-made libraries for several processor types plus a small C starter that picks one; only when
+  there is demand.
+
 ## Release — 0.1.0, not yet tagged or registered
 
 The first registered release is `0.1.0`. Release criteria: every gate cell below 0.90 is fixed, and

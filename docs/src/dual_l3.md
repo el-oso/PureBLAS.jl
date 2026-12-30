@@ -124,8 +124,8 @@ lines), one interleaved `_combine_dual!` per shape class (full, triangular; dual
 * **Conjugation.** `gemm!(…, transA='C')` on duals gives the transpose; `cA/cB` are ignored.
 * **Thin k.** The split moves `2(mk + kn)` elements and the combine `2mn`, so at small k the O(n²) passes
   are of the same order as the work. There is no k floor.
-* **Strassen.** The sub-gemms go through `_gemm_core!`, not `_gemm_real_dims!`, so they take Strassen where
-  real gemm does.
+* **Strassen.** The sub-gemms run the classical route (`_STR_OFF`) on one thread; they do not take
+  Strassen.
 * **Small n.** The complex twins' tiny-k trmm/trsm arms (`_trmm_cmplx_small_L!` `:395`, the gemmtrsm leaf
   `:4048`) have no dual counterpart at n ≤ 48.
 * **Correctness tests.** Dual gemm/syrk/trmm/trsm against the generic loop on awkward `(m, n, k)`, all
@@ -150,8 +150,8 @@ zgemm ÷ dual on identical bytes, with dgemm for scale:
 | 1024 | 117.9 | 124.3 | 37.3 | 1.05 | 1.06 |
 | 2048 | 834 | 977 | 272 | **1.17** | 1.02 |
 
-Dual is at or above zgemm from n = 48; at 2048, where the twin leaves its 3M window and the dual
-sub-gemms ride Strassen, dual is 17 % faster. The `dual/(3·dgemm)` column is the O(n²) overhead share:
+Dual is at or above zgemm from n = 48. The table was measured when the dual sub-gemms took Strassen at
+n = 2048; they now run classically, so the 2048 row has to be measured again. The `dual/(3·dgemm)` column is the O(n²) overhead share:
 2–15 %, shrinking with n.
 
 Thin k, m = n = 1024: dual beats the generic loop at every k (1.5× at k = 1, 7.7× at k = 32) and beats

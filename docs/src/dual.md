@@ -18,8 +18,9 @@ Same as `reinterpret(Float64, ComplexF64[1+2im, 3+4im])`. `Dual` is `value::V` +
 `partials::Partials{N,V}` wrapping an `NTuple{N,V}`, so at `N = 1` it is exactly an interleaved pair.
 Every load, store, stride, alignment and in-lane shuffle transfers unchanged.
 
-The extension asserts this at load time (`sizeof == 16 && fieldoffset(..., 2) == 8`), so a future
-ForwardDiff layout change becomes a load error rather than silent garbage.
+The layout is checked when a type is first used (`_pair_ok`: `sizeof == 16 && fieldoffset(..., 2) == 8`).
+A type that fails the check takes the generic loop, so a future ForwardDiff layout change costs speed,
+not correctness.
 
 ## The trap the layout creates
 
@@ -68,8 +69,10 @@ useful quantity in both lanes:
 (`signbit(x) ? -1 : 1`) bit-for-bit at ±0.0.
 
 `dupEven` also removes a NaN hazard. With `sgn = [0, b, …]` the even lane computes `t + 0·x_p`, so an
-infinite partial makes `0·Inf = NaN` poison the **value**. Putting the `0·` on the value lane instead
-means it only misbehaves when the value is already `Inf`, where the scalar result is `Inf` too.
+infinite partial makes `0·Inf = NaN` poison the **value**. `axpy`, `scal` and `ger` multiply no lane by
+a zero taken from `x`, so an infinite value or partial gives the same result as the scalar loop.
+
+`iamax` on `Complex{Dual}` compares `|value of Re| + |value of Im|`.
 
 ## Per-op decisions
 
@@ -79,7 +82,7 @@ means it only misbehaves when the value is already `Inf`, where the scalar resul
 | axpy, scal | shared tagged body; real-alpha bypass to the real kernel over 2n | — |
 | dotu | shared body, per-algebra epilogue | value `= Σ x_v y_v`; the `Σ x_p y_p` lane is the ε² term and is **discarded** |
 | dotc | identical to dotu | `Dual <: Real` and ForwardDiff defines no `conj`, so `conj(::Real) = x`. **The ring involution `a − bε` is wrong for AD**: `dot(x,x)` would give `Σa²` with a zero partial, i.e. `d‖x‖²/dx = 0` |
-| nrm2 | standalone; `dupEven` body, not the complex `_sumsq_simd` | `√(Σx_v²) + (Σ x_v x_p / ‖x_v‖) ε`. Fast path guards `isfinite(ss) && !iszero(ss) && isfinite(sp)`; falls back to the existing Dual lassq loop only on overflow |
+| nrm2 | standalone; `dupEven` body, not the complex `_sumsq_simd` | `√(Σx_v²) + (Σ x_v x_p / ‖x_v‖) ε`. Fast path guards `_sumsq_ok(ss) && isfinite(sp)`; otherwise `_nrm2_dual_scaled` computes the scaled sums, which covers overflow, underflow, zero values and NaN |
 | asum | standalone; `dupEven` + `flipsign` | value `Σ\|x_v\|`, partial `Σ flipsign(x_p, x_v)` |
 | iamax | magnitude functor on the existing argmax scaffold | **argmax of `\|value\|`, first occurrence on ties** — see below |
 

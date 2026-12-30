@@ -81,7 +81,7 @@ detail.
 
 This is the one structural advantage a JIT-compiled BLAS has over a statically shipped one, and much of
 the point of the project. OpenBLAS and BLIS have to choose their block sizes when *they* are compiled;
-PureBLAS chooses yours when it loads.
+PureBLAS chooses yours when it is precompiled on your machine.
 
 MIT licensed. See the [Guide](guide.md), [Design](design.md), [Scratch Arena](arena.md) and
 [SIMD & Hardware Adaptation](simd.md).

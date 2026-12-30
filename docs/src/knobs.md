@@ -27,7 +27,7 @@ Every `@load_preference` key in `src/` — 171 of them.
 
 | Knob | Default | Tier | Why | `tune!()` |
 |---|---|---|---|---|
-| `cgemv_mr` | literal | Literal | panel height of `_gemv_n_cmplx!`, which hemv uses. | candidate, hemv shapes |
+| `cgemv_mr` | literal | Literal | row-tile height of `_gemv_n_cmplx!`, which no BLAS entry calls, so no call reads it. | n/a |
 | `cgemv_rb` | formula | Derived | L2/16: the m*n threshold where a resident panel stops beating a stream. | n/a |
 | `cgemvn_nc` | literal | Literal | 4 columns per panel, matching what OpenBLAS uses; not swept independently. | candidate |
 | `cgemvn_nc_big` | formula | Derived | formula over detected consts: `3 * _vwidth(Float64) ÷ 2` | — |

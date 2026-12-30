@@ -80,6 +80,13 @@ columns follow. `trmv` hands its off-diagonal scatter to `gemv` from n = 512; `s
 off-diagonal into a `gemv`-N and a `gemv`-T from n = 384, reading that block twice in exchange for
 the bandwidth.
 
+Three properties of the SME routes that a caller can observe:
+
+- The SME `scal!` and `axpy!` kernels store `+0.0` where the other kernels store `-0.0`.
+- The SME kernels do not follow the lazy-save protocol of the SME ABI (`TPIDR2_EL0` is not read). A
+  non-Julia program that keeps ZA live across a call into `libpureblas` loses its contents.
+- The `sme_min` preference changes no routing: no route reads it.
+
 ## Two harness properties this page depends on
 
 Both are part of how the numbers are produced; a reproduction needs both.
