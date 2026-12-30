@@ -343,11 +343,15 @@ function _getri!(A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}, nb::Int)
                 end
             end
             if j + jb <= n
-                gemm!(view(A, 1:n, j:(j + jb - 1)), view(A, 1:n, (j + jb):n), view(W, (j + jb):n, 1:jb);
-                      alpha = -one(T), beta = one(T))
+                gemm!(
+                    view(A, 1:n, j:(j + jb - 1)), view(A, 1:n, (j + jb):n), view(W, (j + jb):n, 1:jb);
+                    alpha = -one(T), beta = one(T)
+                )
             end
-            trsm!(view(A, 1:n, j:(j + jb - 1)), view(W, j:(j + jb - 1), 1:jb);
-                  side = 'R', uplo = 'L', transA = 'N', diag = 'U', alpha = one(T))
+            trsm!(
+                view(A, 1:n, j:(j + jb - 1)), view(W, j:(j + jb - 1), 1:jb);
+                side = 'R', uplo = 'L', transA = 'N', diag = 'U', alpha = one(T)
+            )
             j -= nb
         end
         @inbounds for jj in (n - 1):-1:1                        # 3. undo the column pivots

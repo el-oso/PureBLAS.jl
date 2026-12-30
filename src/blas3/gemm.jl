@@ -3357,10 +3357,10 @@ function _gemm_cmplx_unpacked!(
         nrsel == 0 || nrsel == 6 || throw(ArgumentError("_EXPINT[3] must be 0 or 6"))
         if nrsel == 6
             _res_tb!(Val(6), Cp, ldc, Ap, lda, Bp, ldb, m, n, k, alr, ali, W, mr, tB, Val(SA), Val(SB), b0, a1, ar)
-        # FROM `nrt`: this selects the microkernel's COLUMN TILE WIDTH, so a column band that picked a
-        # different one would group its accumulators differently from the undivided problem. Live only
-        # where `_CNR != _CNR_SMALL` (AVX2); on AVX-512 `_CUKER_NR6_MIN` is `typemax` and both arms are
-        # the same width, which is why Zen4 cannot witness this one.
+            # FROM `nrt`: this selects the microkernel's COLUMN TILE WIDTH, so a column band that picked a
+            # different one would group its accumulators differently from the undivided problem. Live only
+            # where `_CNR != _CNR_SMALL` (AVX2); on AVX-512 `_CUKER_NR6_MIN` is `typemax` and both arms are
+            # the same width, which is why Zen4 cannot witness this one.
         elseif max(m, nrt, k) >= _CUKER_NR6_MIN   # full-tile mid-n: NR=6 (latency slack). tiny-n: NR=4.
             _res_tb!(Val(_CNR), Cp, ldc, Ap, lda, Bp, ldb, m, n, k, alr, ali, W, mr, tB, Val(SA), Val(SB), b0, a1, ar)
         else
@@ -4275,12 +4275,12 @@ end
         else
             _gemm_blocked!(tA, tB, m, n, k, alpha, A, B, beta, C, nw, wi)
         end
-    # ROUTING USES `nrt`, THE WHOLE PROBLEM'S n, exactly as the real branch above does — a chunk must
-    # route as its parent did or it computes different arithmetic. All four predicates in this branch
-    # read it: the tiny cut here, the two 3M bounds, and the unpacked cut. Keyed on the band's own `n`
-    # instead, a column slice could enter 3M where the whole problem took the unpacked kernel, and
-    # Karatsuba's three-product form rounds differently from a direct complex multiply — so the split
-    # would not be bitwise reproducible across thread counts (req #11).
+        # ROUTING USES `nrt`, THE WHOLE PROBLEM'S n, exactly as the real branch above does — a chunk must
+        # route as its parent did or it computes different arithmetic. All four predicates in this branch
+        # read it: the tiny cut here, the two 3M bounds, and the unpacked cut. Keyed on the band's own `n`
+        # instead, a column slice could enter 3M where the whole problem took the unpacked kernel, and
+        # Karatsuba's three-product form rounds differently from a direct complex multiply — so the split
+        # would not be bitwise reproducible across thread counts (req #11).
     elseif T <: BlasComplex && _strided1(C) && max(m, nrt, k) > _fh_cgemm_tiny()
         # `_strided1(A)/(B)` is REQUIRED, not defensive: `_split3!` honours an arbitrary COLUMN stride via
         # `ldm` but hardcodes ROW stride 1 (`unsafe_load(pm, (j-1)*ldm*2 + 2i - 1)`). Its docstring says
@@ -5600,8 +5600,10 @@ end
 # The zeroing lives HERE and not in the driver on purpose: it is per-block over exactly the rows
 # `_symv_rows` allows, which is what makes this identical to `_symv_blocked!`'s serial loop. Doing it
 # in the driver would sweep all of `n` per block and cost more than the fold.
-@inline function _symv_run_block!(p::GemmPool{T}, b::Int, nblk::Int, n::Int, NB::Int,
-        part, npad::Int, Am)::Nothing where {T}
+@inline function _symv_run_block!(
+        p::GemmPool{T}, b::Int, nblk::Int, n::Int, NB::Int,
+        part, npad::Int, Am
+    )::Nothing where {T}
     j0, j1 = _symv_cols(b, nblk, n, NB)
     j1 > j0 || return nothing
     if isone(b)
@@ -6168,6 +6170,7 @@ function (j::XferJob)()
         Base.Threads.atomic_fence()
         GC.safepoint()
     end
+    return
 end
 struct AffinityJob
     cpu::Vector{Int}
@@ -6253,7 +6256,7 @@ function _mt_group_split(tids::Vector{Int}, shared::Vector{UInt64}, deadline::UI
     rd = [Float64[] for _ in tids]
     prev = nothing
     r = 0
-    try
+    return try
         while true
             for w in eachindex(tids)
                 fill!(shared, r % UInt64)
@@ -6316,6 +6319,7 @@ function _mt_clock_step()
         d >= s && return s
         s = d
     end
+    return
 end
 
 # ns per call of `f`, timed over `b` consecutive calls.
@@ -6409,6 +6413,7 @@ function _mt_join_cost(step::Int, deadline::UInt64)
             _MT_LOST[] == lost && return ns
             yield()
         end
+        return
     end
     return _mt_settled(() -> _mt_settled(reading, deadline), deadline)
 end

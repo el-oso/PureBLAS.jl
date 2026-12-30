@@ -221,9 +221,9 @@ end
 # for bit (req #11). The token's `n` slot is what carries the parent's width past that decision.
 @inline _gemm_acc!(C, A, B, tr::Bool, cj::Bool, nroute::Int = -1) =
     _gemm_core!(
-        C, A, B, one(eltype(C)), one(eltype(C)), tr, false, cj, false,
-        nroute < 0 ? _RT_NONE : (-1, nroute, -1)
-    )
+    C, A, B, one(eltype(C)), one(eltype(C)), tr, false, cj, false,
+    nroute < 0 ? _RT_NONE : (-1, nroute, -1)
+)
 
 # ── trmm side='L':  B := op(A)·B,  A k×k triangular (k=size(B,1)), unscaled ──────────────────────
 # NOTE: trmm! routes large real side-L to the single-pass `_trmm_packed!` (the proven-fastest path); a
@@ -911,7 +911,7 @@ end
 # them, and whether a join is worth paying is `_trsm_workers`'s question at the call site.
 @inline _trmm_left_owns(A, B, transA::Char, sl::Bool, k::Int) =
     sl && eltype(B) === Float64 && transA != 'C' &&
-        _strided1(A) && _strided1(B) && size(B, 1) == k
+    _strided1(A) && _strided1(B) && size(B, 1) == k
 
 # `nroute` is the UNDIVIDED column count of B, or -1 for an unsplit call. Every predicate in this
 # function and in its bases keys on `k`, the triangular dimension, which a COLUMN split leaves whole
@@ -1995,7 +1995,13 @@ end
         row = Any[:(s = rows[$(ii + 1)])]
         for jj in (UP ? ((ii + 1):(W - 1)) : (0:(ii - 1)))
             upd = :(s = muladd($V(-unsafe_load(pL, _clidx(rb + $ii, rb + $jj, ld0))), $(xs[jj + 1]), s))
-            push!(row, (FULL || !UP) ? upd : :(if $jj < nr; $upd; end))
+            push!(
+                row, (FULL || !UP) ? upd : :(
+                        if $jj < nr
+                            $upd
+                    end
+                    )
+            )
         end
         UNIT || push!(row, :(s = s * $V(rv[$(ii + 1)])))
         push!(row, :($(xs[ii + 1]) = s))
@@ -5759,8 +5765,10 @@ function trsm!(
     # alpha=1 both diverge bitwise at every worker count 2..6. Square power-of-two B does NOT — every
     # band is then a multiple of the 8-row granule — which is why a square-only check passes it.
     if !sl && !iszero(alpha) && eltype(B) <: BlasReal && _strided1(A) && _strided1(B) && size(B, 2) == k
-        nwr = _trsmr_sme_nw(eltype(B), _trsm_workers_r(k, size(B, 1), eltype(B)), k,
-                            size(B, 1), A, B, transA == 'C')
+        nwr = _trsmr_sme_nw(
+            eltype(B), _trsm_workers_r(k, size(B, 1), eltype(B)), k,
+            size(B, 1), A, B, transA == 'C'
+        )
         if nwr > 1
             rA = _root(A); rB = _root(B)
             GC.@preserve rA rB _gemm_threaded!(

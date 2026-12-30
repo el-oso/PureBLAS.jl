@@ -671,10 +671,12 @@ function orgqr!(A::AbstractMatrix{T}, tau::AbstractVector{T}, k::Int = length(ta
     (0 <= k <= n <= m) || throw(DimensionMismatch("orgqr!: requires k ≤ n ≤ m"))
     # Fail fast on faer's τ rather than returning a NaN Q: LAPACK τ is always finite (0 ⇒ identity),
     # while faer marks an identity reflector with Inf.
-    all(isfinite, tau) || throw(ArgumentError(
-        "orgqr!: τ contains a non-finite entry. Real `geqrf!` stores faer τ (1/τ_LAPACK, Inf ⇒ " *
-        "identity); convert it with `geqrf_tau_lapack!(tau)` before calling."
-    ))
+    all(isfinite, tau) || throw(
+        ArgumentError(
+            "orgqr!: τ contains a non-finite entry. Real `geqrf!` stores faer τ (1/τ_LAPACK, Inf ⇒ " *
+                "identity); convert it with `geqrf_tau_lapack!(tau)` before calling."
+        )
+    )
     @inbounds begin
         for j in (k + 1):n
             for l in 1:m

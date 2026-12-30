@@ -472,14 +472,18 @@ The 5-argument form takes the caller's `w` (complex, length n), `VS` (n×n for `
 function gees!(jobvs::AbstractChar, A::AbstractMatrix{T}) where {T <: Real}
     Base.require_one_based_indexing(A)
     n = size(A, 1)
-    return gees!(jobvs, A, Vector{Complex{T}}(undef, n),
-                 Matrix{T}(undef, n, Char(jobvs) === 'V' ? n : 0), Vector{T}(undef, n))
+    return gees!(
+        jobvs, A, Vector{Complex{T}}(undef, n),
+        Matrix{T}(undef, n, Char(jobvs) === 'V' ? n : 0), Vector{T}(undef, n)
+    )
 end
 function gees!(jobvs::AbstractChar, A::AbstractMatrix{T}) where {T <: Complex}
     Base.require_one_based_indexing(A)
     n = size(A, 1)
-    return gees!(jobvs, A, zeros(T, n),
-                 Matrix{T}(undef, n, Char(jobvs) === 'V' ? n : 0), Vector{real(T)}(undef, n))
+    return gees!(
+        jobvs, A, zeros(T, n),
+        Matrix{T}(undef, n, Char(jobvs) === 'V' ? n : 0), Vector{real(T)}(undef, n)
+    )
 end
 function gees!(
         jobvs::AbstractChar, A::AbstractMatrix{T}, w::AbstractVector{<:Complex},

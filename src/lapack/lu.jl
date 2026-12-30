@@ -497,8 +497,10 @@ function _laswp_mt!(A, ipiv, k1::Int, k2::Int, j1::Int, j2::Int)
     GC.@preserve r ipiv begin
         C = _pm(Aj)
         lup = LuPanel{T}(Ptr{T}(0), 1, 0, k2 - k1 + 1, pointer(ipiv), 0, k1 - 1, -1)
-        _gemm_threaded!(C, C, C, one(T), zero(T), false, false, false, false, nw,
-            _MT_KIND_LASWP, false, false, false, lup)
+        _gemm_threaded!(
+            C, C, C, one(T), zero(T), false, false, false, false, nw,
+            _MT_KIND_LASWP, false, false, false, lup
+        )
     end
     return
 end
@@ -509,8 +511,10 @@ function _copy2d_mt!(dst::Ptr{T}, ldd::Int, src::Ptr{T}, lds::Int, m::Int, n::In
     nw = _lu_move_workers(m, n, T)
     nw > 1 || return _copy2d!(dst, ldd, src, lds, m, n)
     S = PtrMatrix{T}(src, m, n, lds)
-    _gemm_threaded!(PtrMatrix{T}(dst, m, n, ldd), S, S, one(T), zero(T), false, false, false, false,
-        nw, _MT_KIND_COPY2D)
+    _gemm_threaded!(
+        PtrMatrix{T}(dst, m, n, ldd), S, S, one(T), zero(T), false, false, false, false,
+        nw, _MT_KIND_COPY2D
+    )
     return nothing
 end
 
@@ -565,8 +569,10 @@ function _getrf_lookahead!(A, ipiv, m::Int, n::Int, k::Int, pc::Int, pb::Int, jt
         rAn = _root(L21); rUn = _root(Un); rCn = _root(Cn)
         GC.@preserve rAn rUn rCn begin
             lupn = LuPanel{T}(Ptr{T}(0), 1, 0, 0, Ptr{Int}(0), 0, 0, wid)
-            _gemm_threaded!(_pm(Cn), _pm(L21), _pm(Un), mo, bo, false, false, false, false,
-                nwn, _MT_KIND_GEMM, false, false, false, lupn)
+            _gemm_threaded!(
+                _pm(Cn), _pm(L21), _pm(Un), mo, bo, false, false, false, false,
+                nwn, _MT_KIND_GEMM, false, false, false, lupn
+            )
         end
     else
         _gemm_core!(Cn, L21, Un, mo, bo, false, false, false, false, (-1, wid, -1))
@@ -582,12 +588,16 @@ function _getrf_lookahead!(A, ipiv, m::Int, n::Int, k::Int, pc::Int, pb::Int, jt
     Pn = view(A, jt0:m, jt0:(jt0 + pb2 - 1))
     rA = _root(A); rU = _root(Uw); rC = _root(Cw); rP = _root(Pn)
     GC.@preserve rA rU rC rP ipiv begin
-        lup = LuPanel{T}(pointer(Pn), stride(Pn, 2), m - jt0 + 1, pb2,
-            pointer(ipiv), jt0 - 1, jt0 - 1, wid)
+        lup = LuPanel{T}(
+            pointer(Pn), stride(Pn, 2), m - jt0 + 1, pb2,
+            pointer(ipiv), jt0 - 1, jt0 - 1, wid
+        )
         # The panel's `info` is the return value, read inside the claim (or by a loser from its own
         # panel); the pool field belongs to the next job once the claim is released.
-        pinfo = _gemm_threaded!(_pm(Cw), _pm(L21), _pm(Uw), mo, bo, false, false, false, false,
-            nw, _MT_KIND_LUAHEAD, false, false, false, lup)
+        pinfo = _gemm_threaded!(
+            _pm(Cw), _pm(L21), _pm(Uw), mo, bo, false, false, false, false,
+            nw, _MT_KIND_LUAHEAD, false, false, false, lup
+        )
     end
     return Int(pinfo)
 end
@@ -763,8 +773,10 @@ function _lustep_try!(A, ipiv, m::Int, n::Int, k::Int, pc::Int, pb::Int, jt0::In
         C = _pm(A)
         lup = LuPanel{T}(Ptr{T}(0), 1, g0, pb2, pointer(ipiv), jt0 - 1, jt0 - 1, wid)
         Threads.atomic_add!(_MT_LUSTEPS, 1)
-        _gemm_threaded!(C, PtrMatrix{T}(C.ptr, C.m, pb, C.ld), C, -one(T), one(T),
-            false, false, false, false, nw, _MT_KIND_LUSTEP, false, false, false, lup)
+        _gemm_threaded!(
+            C, PtrMatrix{T}(C.ptr, C.m, pb, C.ld), C, -one(T), one(T),
+            false, false, false, false, nw, _MT_KIND_LUSTEP, false, false, false, lup
+        )
     end
     return Int(info)
 end

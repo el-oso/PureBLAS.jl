@@ -348,8 +348,12 @@ function _pbtrf_blocked!(AB::AbstractMatrix{T}, n::Int, kd::Int, nb::Int = _pbtr
                 # stored lower triangle of A11 in (zeroing the upper half so the factor kernel sees
                 # fully-defined data), run the tuned blocked potrf! there, copy the factor back.
                 @inbounds for q in 1:ib
-                    for p in 1:(q - 1); S[p, q] = zero(T); end
-                    for p in q:ib; S[p, q] = AB[1 + p - q, i + q - 1]; end
+                    for p in 1:(q - 1)
+                        S[p, q] = zero(T)
+                    end
+                    for p in q:ib
+                        S[p, q] = AB[1 + p - q, i + q - 1]
+                    end
                 end
                 Sv = PtrMatrix(ps, ib, ib, nb)
                 ok = true
@@ -519,8 +523,12 @@ function _pbtrf_blocked_U!(AB::AbstractMatrix{T}, n::Int, kd::Int, nb::Int = _pb
                 # dpbtrf: CALL DPOTF2('U', IB, AB(KD+1,I), LDAB-1, II) — via the dense scratch (zero the
                 # unused lower half so the factor kernel sees fully-defined data).
                 @inbounds for q in 1:ib
-                    for p in 1:q; S[p, q] = AB[kd + 1 + p - q, i + q - 1]; end
-                    for p in (q + 1):ib; S[p, q] = zero(T); end
+                    for p in 1:q
+                        S[p, q] = AB[kd + 1 + p - q, i + q - 1]
+                    end
+                    for p in (q + 1):ib
+                        S[p, q] = zero(T)
+                    end
                 end
                 Sv = PtrMatrix(ps, ib, ib, nb)
                 ok = true
@@ -535,8 +543,12 @@ function _pbtrf_blocked_U!(AB::AbstractMatrix{T}, n::Int, kd::Int, nb::Int = _pb
                     # potf2-ordered factor (the reference's pivot sequence). If it succeeds (a blocked-vs-
                     # scalar roundoff tie on a borderline pivot) keep ITS factor and continue.
                     @inbounds for q in 1:ib
-                        for p in 1:q; S[p, q] = AB[kd + 1 + p - q, i + q - 1]; end
-                        for p in (q + 1):ib; S[p, q] = zero(T); end
+                        for p in 1:q
+                            S[p, q] = AB[kd + 1 + p - q, i + q - 1]
+                        end
+                        for p in (q + 1):ib
+                            S[p, q] = zero(T)
+                        end
                     end
                     col = _potf2U_col!(S, ib)
                     col != 0 && throw(PosDefException(i - 1 + col))

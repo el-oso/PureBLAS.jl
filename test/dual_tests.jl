@@ -1,13 +1,13 @@
-        # THE HISTOGRAM COMPARISON IS ASSERTED ONLY WHERE IT WAS DERIVED. On x86 the two
-        # instantiations compile to the same instructions, which is what "share the SIMD loop"
-        # means and what an ε²-leak would break. On aarch64 they do not: measured here at W=2, the
-        # two loops differ by eight `ext.16b` lane shuffles, and which side carries them is not the
-        # same for every spec. That is a codegen difference this item was not written to adjudicate,
-        # and a weaker stand-in assertion invented for it would claim more than has been established.
-        #
-        # The positive control still runs everywhere, so a spec whose loop disappears is still caught.
-        # What is NOT checked off x86 is the equality itself -- stated rather than silently dropped.
-        strict = Sys.ARCH === :x86_64 || Sys.ARCH === :i686
+# THE HISTOGRAM COMPARISON IS ASSERTED ONLY WHERE IT WAS DERIVED. On x86 the two
+# instantiations compile to the same instructions, which is what "share the SIMD loop"
+# means and what an ε²-leak would break. On aarch64 they do not: measured here at W=2, the
+# two loops differ by eight `ext.16b` lane shuffles, and which side carries them is not the
+# same for every spec. That is a codegen difference this item was not written to adjudicate,
+# and a weaker stand-in assertion invented for it would claim more than has been established.
+#
+# The positive control still runs everywhere, so a spec whose loop disappears is still caught.
+# What is NOT checked off x86 is the equality itself -- stated rather than silently dropped.
+strict = Sys.ARCH === :x86_64 || Sys.ARCH === :i686
 # Dual-number BLAS-1 (docs/src/dual.md). A dense `Dual{Tag,V,1}` vector is byte-identical to a
 # `Complex{V}` one, so it rides the real SIMD kernels where no element×element product occurs and its own
 # `dupEven` kernels for the reductions, through the ForwardDiff extension. Every item here is a correctness
@@ -356,9 +356,11 @@ end
         # dual loop no longer than the complex one, with no cross-term shuffle, says that directly
         # and is a tighter statement than equality on a machine where equality cannot hold.
         strict = Sys.ARCH === :x86_64 || Sys.ARCH === :i686
-        shuffles(h) = sum(v for (k, v) in h if startswith(k, "ext.") || startswith(k, "vperm") ||
-                                               startswith(k, "vshuf") || startswith(k, "zip") ||
-                                               startswith(k, "uzp") || startswith(k, "trn"); init = 0)
+        shuffles(h) = sum(
+            v for (k, v) in h if startswith(k, "ext.") || startswith(k, "vperm") ||
+                startswith(k, "vshuf") || startswith(k, "zip") ||
+                startswith(k, "uzp") || startswith(k, "trn"); init = 0
+        )
         for (nm, (f, tc, td)) in specs
             lc = DualNative.loop(f, (C, tc...)); ld = DualNative.loop(f, (D, td...))
             @test count(DualNative.isfma, lc) >= 2                       # positive control: a real unrolled FMA loop was found
@@ -497,7 +499,7 @@ end
             Qr = value.(E.vectors); Qv = value.(ZV)
             sg = [sign(dot(Qr[:, j], Qv[:, j])) for j in 1:n]
             @test Qv ≈ Qr .* sg'
-            @test partials.(ZV, 1) ≈ partials.(E.vectors, 1) .* sg' atol = 1e-7 * n * maximum(abs, Ap)
+            @test partials.(ZV, 1) ≈ partials.(E.vectors, 1) .* sg' atol = 1.0e-7 * n * maximum(abs, Ap)
         end
     end
     # DEGENERATE cluster: λ = 1 (×3) — the first-order derivatives of the ascending branches are the
@@ -510,15 +512,15 @@ end
         w, Z, _ = PureBLAS._syev!('V', 'L', DualT.mkd(Av, Ap))
         Qc = eigen(Symmetric(Av)).vectors[:, 1:3]
         blk = eigvals(Symmetric(Qc' * Ap * Qc))
-        @test partials.(w[1:3], 1) ≈ blk rtol = 1e-8
-        h = 1e-6
+        @test partials.(w[1:3], 1) ≈ blk rtol = 1.0e-8
+        h = 1.0e-6
         fd = (eigvals(Symmetric(Av .+ h .* Ap)) .- eigvals(Symmetric(Av))) ./ h
-        @test partials.(w, 1) ≈ fd rtol = 1e-4
+        @test partials.(w, 1) ≈ fd rtol = 1.0e-4
         # the cluster's vectors were rotated onto the block's eigenvectors: they diagonalise the projected A_p
         Qv = value.(Z)[:, 1:3]
-        @test Qv' * Qv ≈ I atol = 1e-12
+        @test Qv' * Qv ≈ I atol = 1.0e-12
         M = Qv' * Ap * Qv
-        @test M ≈ Diagonal(diag(M)) atol = 1e-10
+        @test M ≈ Diagonal(diag(M)) atol = 1.0e-10
     end
 end
 

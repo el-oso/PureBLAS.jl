@@ -152,7 +152,7 @@ function gbtrf!(
     # a 1.6× win into the routine's only gate miss. Narrow bands stay on the unblocked kernel, where
     # PureBLAS already gates.
     if T <: BlasFloat && _strided1(AB) && Int(kl) >= max(2 * nb, _gbtrf_cross(T)) &&
-min(Int(m), n) > nb
+            min(Int(m), n) > nb
         info = _gbtrf_blocked!(kl, ku, m, AB, ipiv, nb)
     else
         info = _gbtf2!(kl, ku, m, AB, ipiv)
@@ -433,17 +433,23 @@ function _gbtrf_blocked!(
                     # L11 → dense scratch (deviation (1)): unit lower, strictly-upper zeroed so the
                     # kernel never reads live U11 through the aliasing triangle.
                     for q in 1:jb
-                        for p in 1:(q - 1); S[p, q] = z; end
+                        for p in 1:(q - 1)
+                            S[p, q] = z
+                        end
                         S[q, q] = one(T)
-                        for p in (q + 1):jb; S[p, q] = AB[kv + 1 + p - q, j + q - 1]; end
+                        for p in (q + 1):jb
+                            S[p, q] = AB[kv + 1 + p - q, j + q - 1]
+                        end
                     end
                     Lv = PtrMatrix(ps, jb, jb, nb)
                     A21v = _pb_blk(p0, ld2, ldabs, kv + 1 + jb, j, i2, jb)
 
                     if j2 > 0
                         A12v = _pb_blk(p0, ld2, ldabs, kv + 1 - jb, j + jb, jb, j2)
-                        trsm!(A12v, Lv; side = 'L', uplo = 'L', transA = 'N', diag = 'U',
-                            alpha = one(T))
+                        trsm!(
+                            A12v, Lv; side = 'L', uplo = 'L', transA = 'N', diag = 'U',
+                            alpha = one(T)
+                        )
                         if i2 > 0
                             A22v = _pb_blk(p0, ld2, ldabs, kv + 1, j + jb, i2, j2)
                             _gemm_core!(A22v, A21v, A12v, -one(T), one(T), false, false, false, false)
@@ -462,8 +468,10 @@ function _gbtrf_blocked!(
                             end
                         end
                         W13v = PtrMatrix(p13, jb, j3, ldw)
-                        trsm!(W13v, Lv; side = 'L', uplo = 'L', transA = 'N', diag = 'U',
-                            alpha = one(T))
+                        trsm!(
+                            W13v, Lv; side = 'L', uplo = 'L', transA = 'N', diag = 'U',
+                            alpha = one(T)
+                        )
                         if i2 > 0
                             A23v = _pb_blk(p0, ld2, ldabs, 1 + jb, j + kv, i2, j3)
                             _gemm_core!(A23v, A21v, W13v, -one(T), one(T), false, false, false, false)

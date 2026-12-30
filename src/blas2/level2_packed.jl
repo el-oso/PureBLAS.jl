@@ -534,8 +534,10 @@ end
                 xj = unsafe_load(xp, j)
                 # Packed column j is AP[_pkL(j,n)+1 : … + (n-j+1)] — n-j+1 elements. Both operands
                 # validated: the x run too, since it is offset by (j-1) from a different array.
-                iszero(xj) || _axpy_simd!(n - j + 1, α * xj, _seg(x, xp, j - 1, n - j + 1),
-                    _seg(AP, Ap, _pkL(j, n), n - j + 1))
+                iszero(xj) || _axpy_simd!(
+                    n - j + 1, α * xj, _seg(x, xp, j - 1, n - j + 1),
+                    _seg(AP, Ap, _pkL(j, n), n - j + 1)
+                )
             end
         end
     end

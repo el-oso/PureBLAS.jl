@@ -329,8 +329,10 @@ function _tricopy_mt!(dst::Ptr{T}, ldd::Int, src::Ptr{T}, lds::Int, n::Int, up::
     nw = _lu_move_workers((n + 1) ÷ 2, n, T)
     nw > 1 || return _tricopy!(dst, ldd, src, lds, n, up, 0, n)
     S = PtrMatrix{T}(src, n, n, lds)
-    _gemm_threaded!(PtrMatrix{T}(dst, n, n, ldd), S, S, one(T), zero(T), false, false, false, false,
-        nw, _MT_KIND_COPY2D, up, false, true)
+    _gemm_threaded!(
+        PtrMatrix{T}(dst, n, n, ldd), S, S, one(T), zero(T), false, false, false, false,
+        nw, _MT_KIND_COPY2D, up, false, true
+    )
     return nothing
 end
 
@@ -1042,8 +1044,10 @@ function _chol_rl_f64!(p::Ptr{T}, n::Int, ld::Int, block_size::Int, threshold::I
             # The trsm above KEEPS its private kernel: that one measures 1.14-1.25x of the public
             # `trsm!` on Zen4, and it is 11-20% of the work here against syrk's 80-89%, so routing it
             # too would spend ~2.4% of the serial budget to thread a fifth of the work.
-            syrk!(PtrMatrix{T}(p11, m, m, ld), PtrMatrix{T}(p10, m, bs, ld);
-                uplo = 'L', trans = 'N', alpha = -one(T), beta = one(T))
+            syrk!(
+                PtrMatrix{T}(p11, m, m, ld), PtrMatrix{T}(p10, m, bs, ld);
+                uplo = 'L', trans = 'N', alpha = -one(T), beta = one(T)
+            )
         end
         j += bs
     end

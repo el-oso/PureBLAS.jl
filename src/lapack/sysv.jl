@@ -105,8 +105,10 @@ end
 #   Zen3 (W=4):  best 12 = 3W; 2W within 1%
 @inline _sytri_inline_max(::Type{T}) where {T} = 2 * _vwidth(real(T))
 
-@inline function _sytri_col!(A::AbstractMatrix{T}, c::Int, lo::Int, hi::Int, work, herm::Bool,
-                             up::Bool) where {T}
+@inline function _sytri_col!(
+        A::AbstractMatrix{T}, c::Int, lo::Int, hi::Int, work, herm::Bool,
+        up::Bool
+    ) where {T}
     m = hi - lo + 1
     if m > _sytri_inline_max(T)
         wv = view(work, 1:m); yv = view(A, lo:hi, c); S = view(A, lo:hi, lo:hi)

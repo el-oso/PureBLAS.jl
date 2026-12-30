@@ -466,7 +466,8 @@ end
         end
         quarantined(p) = any(
             i -> UInt(P._ARENA_QUAR_PTR[i]) <= p < UInt(P._ARENA_QUAR_PTR[i]) + P._ARENA_QUAR_LEN[i],
-            eachindex(P._ARENA_QUAR_PTR))
+            eachindex(P._ARENA_QUAR_PTR)
+        )
         ptrs = three()
         @test P._ARENA_FENCE_PEAK[] >= 3
         @test all(quarantined, ptrs)

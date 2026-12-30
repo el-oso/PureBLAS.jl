@@ -173,8 +173,10 @@ function pair_make end
     isconcretetype(P) || return false
     np = pair_nplanes(P)
     np == 2 || throw(ArgumentError("pair_nplanes($P) = $np, but the SIMD pair paths support only 2 planes (a value and one partial)"))
-    (isbitstype(P) && fieldcount(P) == 2 && sizeof(P) == np * sizeof(V) && fieldoffset(P, 2) == sizeof(V) &&
-        fieldtype(P, 1) === V && _planes_of(fieldtype(P, 2), V)) ||
+    (
+        isbitstype(P) && fieldcount(P) == 2 && sizeof(P) == np * sizeof(V) && fieldoffset(P, 2) == sizeof(V) &&
+            fieldtype(P, 1) === V && _planes_of(fieldtype(P, 2), V)
+    ) ||
         throw(ArgumentError("pair_eltype($P) = $V, but $P is not an isbits struct of two fields, a $V value and a partial built only from $V (such as `$V` or `NTuple{1,$V}`), at byte offsets 0 and sizeof($V)"))
     return true
 end

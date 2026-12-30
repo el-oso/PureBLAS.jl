@@ -195,62 +195,67 @@ function _sme_macro_ir(overwrite::Bool, T)
             println(io, "  %$(tag)q$s$n = getelementptr inbounds $(T.ty), ptr %$(tag)p$s$n, i64 $row")
             println(io, "  call void @llvm.aarch64.sme.$op.vert($(T.pred) splat (i1 true), ptr %$(tag)q$s$n, i32 $tile, i32 $sl)")
         end
+        return
     end
     # The live C slices of an edge tile: a loop over the live columns with a register slice index,
     # rows under `%prlo`/`%prhi`. Columns below L live in tiles 0/2, the rest in tiles 1/3.
     # Entered from `pre` by a plain branch; leaves to `next`.
     live = function (op, t, pre, next)
-        print(io, """
-  %nlo$t = icmp slt i64 %cols, $L
-  %clo$t = select i1 %nlo$t, i64 %cols, i64 $L
-  br label %$(t)lo
+        return print(
+            io, """
+              %nlo$t = icmp slt i64 %cols, $L
+              %clo$t = select i1 %nlo$t, i64 %cols, i64 $L
+              br label %$(t)lo
 
-$(t)lo:
-  %j$(t)lo = phi i64 [ 0, %$pre ], [ %j$(t)lon, %$(t)lo ]
-  %o$(t)lo = mul nsw i64 %j$(t)lo, %ldc
-  %p$(t)lo = getelementptr inbounds $(T.ty), ptr %ci, i64 %o$(t)lo
-  %q$(t)lo = getelementptr inbounds $(T.ty), ptr %p$(t)lo, i64 $L
-  %s$(t)lo = trunc i64 %j$(t)lo to i32
-  call void @llvm.aarch64.sme.$op.vert($(T.pred) %prlo, ptr %p$(t)lo, i32 0, i32 %s$(t)lo)
-  call void @llvm.aarch64.sme.$op.vert($(T.pred) %prhi, ptr %q$(t)lo, i32 2, i32 %s$(t)lo)
-  %j$(t)lon = add nuw nsw i64 %j$(t)lo, 1
-  %d$(t)lo = icmp slt i64 %j$(t)lon, %clo$t
-  br i1 %d$(t)lo, label %$(t)lo, label %$(t)mid
+            $(t)lo:
+              %j$(t)lo = phi i64 [ 0, %$pre ], [ %j$(t)lon, %$(t)lo ]
+              %o$(t)lo = mul nsw i64 %j$(t)lo, %ldc
+              %p$(t)lo = getelementptr inbounds $(T.ty), ptr %ci, i64 %o$(t)lo
+              %q$(t)lo = getelementptr inbounds $(T.ty), ptr %p$(t)lo, i64 $L
+              %s$(t)lo = trunc i64 %j$(t)lo to i32
+              call void @llvm.aarch64.sme.$op.vert($(T.pred) %prlo, ptr %p$(t)lo, i32 0, i32 %s$(t)lo)
+              call void @llvm.aarch64.sme.$op.vert($(T.pred) %prhi, ptr %q$(t)lo, i32 2, i32 %s$(t)lo)
+              %j$(t)lon = add nuw nsw i64 %j$(t)lo, 1
+              %d$(t)lo = icmp slt i64 %j$(t)lon, %clo$t
+              br i1 %d$(t)lo, label %$(t)lo, label %$(t)mid
 
-$(t)mid:
-  %any$(t)hi = icmp sgt i64 %cols, $L
-  br i1 %any$(t)hi, label %$(t)hi, label %$next
+            $(t)mid:
+              %any$(t)hi = icmp sgt i64 %cols, $L
+              br i1 %any$(t)hi, label %$(t)hi, label %$next
 
-$(t)hi:
-  %j$(t)hi = phi i64 [ $L, %$(t)mid ], [ %j$(t)hin, %$(t)hi ]
-  %o$(t)hi = mul nsw i64 %j$(t)hi, %ldc
-  %p$(t)hi = getelementptr inbounds $(T.ty), ptr %ci, i64 %o$(t)hi
-  %q$(t)hi = getelementptr inbounds $(T.ty), ptr %p$(t)hi, i64 $L
-  %r$(t)hi = sub nsw i64 %j$(t)hi, $L
-  %s$(t)hi = trunc i64 %r$(t)hi to i32
-  call void @llvm.aarch64.sme.$op.vert($(T.pred) %prlo, ptr %p$(t)hi, i32 1, i32 %s$(t)hi)
-  call void @llvm.aarch64.sme.$op.vert($(T.pred) %prhi, ptr %q$(t)hi, i32 3, i32 %s$(t)hi)
-  %j$(t)hin = add nuw nsw i64 %j$(t)hi, 1
-  %d$(t)hi = icmp slt i64 %j$(t)hin, %cols
-  br i1 %d$(t)hi, label %$(t)hi, label %$next
+            $(t)hi:
+              %j$(t)hi = phi i64 [ $L, %$(t)mid ], [ %j$(t)hin, %$(t)hi ]
+              %o$(t)hi = mul nsw i64 %j$(t)hi, %ldc
+              %p$(t)hi = getelementptr inbounds $(T.ty), ptr %ci, i64 %o$(t)hi
+              %q$(t)hi = getelementptr inbounds $(T.ty), ptr %p$(t)hi, i64 $L
+              %r$(t)hi = sub nsw i64 %j$(t)hi, $L
+              %s$(t)hi = trunc i64 %r$(t)hi to i32
+              call void @llvm.aarch64.sme.$op.vert($(T.pred) %prlo, ptr %p$(t)hi, i32 1, i32 %s$(t)hi)
+              call void @llvm.aarch64.sme.$op.vert($(T.pred) %prhi, ptr %q$(t)hi, i32 3, i32 %s$(t)hi)
+              %j$(t)hin = add nuw nsw i64 %j$(t)hi, 1
+              %d$(t)hi = icmp slt i64 %j$(t)hin, %cols
+              br i1 %d$(t)hi, label %$(t)hi, label %$next
 
-""")
+            """
+        )
     end
     # Emits the k-loop of body `s`, continuing the block `from` (already open).
     kloop = function (s, pred, from)
-        print(io, """
-  %kpos$s = icmp sgt i64 %kce, 0
-  br i1 %kpos$s, label %kloop_$s, label %tstore_$s
+        print(
+            io, """
+              %kpos$s = icmp sgt i64 %kce, 0
+              br i1 %kpos$s, label %kloop_$s, label %tstore_$s
 
-kloop_$s:
-  %kk$s = phi i64 [ 0, %$from ], [ %kkn$s, %kloop_$s ]
-  %aoff$s = mul nsw i64 %kk$s, %aks
-  %boff$s = mul nsw i64 %kk$s, %bks
-  %pa0$s = getelementptr inbounds $(T.ty), ptr %api, i64 %aoff$s
-  %pa1$s = getelementptr inbounds $(T.ty), ptr %pa0$s, i64 $L
-  %pb0$s = getelementptr inbounds $(T.ty), ptr %bpj, i64 %boff$s
-  %pb1$s = getelementptr inbounds $(T.ty), ptr %pb0$s, i64 $L
-""")
+            kloop_$s:
+              %kk$s = phi i64 [ 0, %$from ], [ %kkn$s, %kloop_$s ]
+              %aoff$s = mul nsw i64 %kk$s, %aks
+              %boff$s = mul nsw i64 %kk$s, %bks
+              %pa0$s = getelementptr inbounds $(T.ty), ptr %api, i64 %aoff$s
+              %pa1$s = getelementptr inbounds $(T.ty), ptr %pa0$s, i64 $L
+              %pb0$s = getelementptr inbounds $(T.ty), ptr %bpj, i64 %boff$s
+              %pb1$s = getelementptr inbounds $(T.ty), ptr %pb0$s, i64 $L
+            """
+        )
         if pred
             println(io, "  %va0$s = call $(T.vec) @$(T.ld1)($(T.pred) %prlo, ptr %pa0$s)")
             println(io, "  %va1$s = call $(T.vec) @$(T.ld1)($(T.pred) %prhi, ptr %pa1$s)")
@@ -264,56 +269,60 @@ kloop_$s:
         println(io, mopa(1, 0, 1, s))
         println(io, mopa(2, 1, 0, s))
         println(io, mopa(3, 1, 1, s))
-        print(io, """
-  %kkn$s = add nuw nsw i64 %kk$s, 1
-  %kdone$s = icmp eq i64 %kkn$s, %kce
-  br i1 %kdone$s, label %tstore_$s, label %kloop_$s
+        return print(
+            io, """
+              %kkn$s = add nuw nsw i64 %kk$s, 1
+              %kdone$s = icmp eq i64 %kkn$s, %kce
+              br i1 %kdone$s, label %tstore_$s, label %kloop_$s
 
-tstore_$s:
-""")
+            tstore_$s:
+            """
+        )
     end
-    print(io, """
-define void @entry($args) {
-  call void @macro($args)
-  ret void
-}
+    print(
+        io, """
+        define void @entry($args) {
+          call void @macro($args)
+          ret void
+        }
 
-define internal void @macro($args) #0 {
-entry:
-  call void @llvm.aarch64.sme.za.enable()
-  %ldcnr = mul nsw i64 %ldc, $(T.NR)
-  %anyi = icmp sgt i64 %nip, 0
-  %anyj = icmp sgt i64 %njp, 0
-  %go = and i1 %anyi, %anyj
-  br i1 %go, label %jploop, label %done
+        define internal void @macro($args) #0 {
+        entry:
+          call void @llvm.aarch64.sme.za.enable()
+          %ldcnr = mul nsw i64 %ldc, $(T.NR)
+          %anyi = icmp sgt i64 %nip, 0
+          %anyj = icmp sgt i64 %njp, 0
+          %go = and i1 %anyi, %anyj
+          br i1 %go, label %jploop, label %done
 
-jploop:
-  %jp = phi i64 [ 0, %entry ], [ %jpn, %jpend ]
-  %jpn = add nuw nsw i64 %jp, 1
-  %lastj = icmp eq i64 %jpn, %njp
-  %cols = select i1 %lastj, i64 %nrem, i64 $(T.NR)
-  %jrag = icmp ne i64 %cols, $(T.NR)
-  %bo = mul nsw i64 %jp, %bjp
-  %bpj = getelementptr inbounds $(T.ty), ptr %bp, i64 %bo
-  %co = mul nsw i64 %jp, %ldcnr
-  %cj = getelementptr inbounds $(T.ty), ptr %c, i64 %co
-  br label %iploop
+        jploop:
+          %jp = phi i64 [ 0, %entry ], [ %jpn, %jpend ]
+          %jpn = add nuw nsw i64 %jp, 1
+          %lastj = icmp eq i64 %jpn, %njp
+          %cols = select i1 %lastj, i64 %nrem, i64 $(T.NR)
+          %jrag = icmp ne i64 %cols, $(T.NR)
+          %bo = mul nsw i64 %jp, %bjp
+          %bpj = getelementptr inbounds $(T.ty), ptr %bp, i64 %bo
+          %co = mul nsw i64 %jp, %ldcnr
+          %cj = getelementptr inbounds $(T.ty), ptr %c, i64 %co
+          br label %iploop
 
-iploop:
-  %ip = phi i64 [ 0, %jploop ], [ %ipn, %ipend ]
-  %ipn = add nuw nsw i64 %ip, 1
-  %lasti = icmp eq i64 %ipn, %nip
-  %rows = select i1 %lasti, i64 %mrem, i64 $(T.MR)
-  %irag = icmp ne i64 %rows, $(T.MR)
-  %edge = or i1 %irag, %jrag
-  %ao = mul nsw i64 %ip, %aip
-  %api = getelementptr inbounds $(T.ty), ptr %ap, i64 %ao
-  %cio = mul nsw i64 %ip, $(T.MR)
-  %ci = getelementptr inbounds $(T.ty), ptr %cj, i64 %cio
-  br i1 %edge, label %tile_e, label %tile_f
+        iploop:
+          %ip = phi i64 [ 0, %jploop ], [ %ipn, %ipend ]
+          %ipn = add nuw nsw i64 %ip, 1
+          %lasti = icmp eq i64 %ipn, %nip
+          %rows = select i1 %lasti, i64 %mrem, i64 $(T.MR)
+          %irag = icmp ne i64 %rows, $(T.MR)
+          %edge = or i1 %irag, %jrag
+          %ao = mul nsw i64 %ip, %aip
+          %api = getelementptr inbounds $(T.ty), ptr %ap, i64 %ao
+          %cio = mul nsw i64 %ip, $(T.MR)
+          %ci = getelementptr inbounds $(T.ty), ptr %cj, i64 %cio
+          br i1 %edge, label %tile_e, label %tile_f
 
-tile_f:
-""")
+        tile_f:
+        """
+    )
     # A WHOLE tile: the instruction stream of a kernel with no edge support at all.
     if overwrite
         println(io, "  call void @llvm.aarch64.sme.zero(i32 255)")
@@ -339,18 +348,20 @@ tile_f:
     println(io, "kdis_e:")
     kloop("e", true, "kdis_e")
     live("st1$(T.sfx)", "st", "tstore_e", "ipend")
-    print(io, """
-ipend:
-  br i1 %lasti, label %jpend, label %iploop
+    print(
+        io, """
+        ipend:
+          br i1 %lasti, label %jpend, label %iploop
 
-jpend:
-  br i1 %lastj, label %done, label %jploop
+        jpend:
+          br i1 %lastj, label %done, label %jploop
 
-done:
-  call void @llvm.aarch64.sme.za.disable()
-  ret void
-}
-""")
+        done:
+          call void @llvm.aarch64.sme.za.disable()
+          ret void
+        }
+        """
+    )
     print(io, _sme_attrs(T))
     return String(take!(io))
 end
@@ -440,37 +451,39 @@ function _sme_packb_ir(T)
     io = IOBuffer()
     print(io, _sme_decls(T))
     args = "ptr %bp, ptr %b, i64 %ldb, i64 %kpad, i64 %kce, i64 %nce, i64 %ncb"
-    print(io, """
-define void @entry($args) {
-  call void @packb($args)
-  ret void
-}
+    print(
+        io, """
+        define void @entry($args) {
+          call void @packb($args)
+          ret void
+        }
 
-define internal void @packb($args) #0 {
-entry:
-  call void @llvm.aarch64.sme.za.enable()
-  %kb = sdiv i64 %kpad, $L
-  %anycb = icmp sgt i64 %ncb, 0
-  %anykb = icmp sgt i64 %kb, 0
-  %go = and i1 %anycb, %anykb
-  br i1 %go, label %cbloop, label %done
+        define internal void @packb($args) #0 {
+        entry:
+          call void @llvm.aarch64.sme.za.enable()
+          %kb = sdiv i64 %kpad, $L
+          %anycb = icmp sgt i64 %ncb, 0
+          %anykb = icmp sgt i64 %kb, 0
+          %go = and i1 %anycb, %anykb
+          br i1 %go, label %cbloop, label %done
 
-cbloop:
-  %cb = phi i64 [ 0, %entry ], [ %cbnext, %cbend ]
-  %jp = lshr i64 %cb, 1
-  %jblk = and i64 %cb, 1
-  %jpoff = mul nsw i64 %jp, %kpad
-  %jpoffn = mul nsw i64 %jpoff, $(T.NR)
-  %jbo = mul nsw i64 %jblk, $L
-  %dstbase = add nsw i64 %jpoffn, %jbo
-  %colbase = mul nsw i64 %cb, $L
-  br label %pbloop
+        cbloop:
+          %cb = phi i64 [ 0, %entry ], [ %cbnext, %cbend ]
+          %jp = lshr i64 %cb, 1
+          %jblk = and i64 %cb, 1
+          %jpoff = mul nsw i64 %jp, %kpad
+          %jpoffn = mul nsw i64 %jpoff, $(T.NR)
+          %jbo = mul nsw i64 %jblk, $L
+          %dstbase = add nsw i64 %jpoffn, %jbo
+          %colbase = mul nsw i64 %cb, $L
+          br label %pbloop
 
-pbloop:
-  %pb = phi i64 [ 0, %cbloop ], [ %pbnext, %pbloop ]
-  %p0 = mul nsw i64 %pb, $L
-  %pk = call $(T.pred) @$(T.wl)(i64 %p0, i64 %kce)
-""")
+        pbloop:
+          %pb = phi i64 [ 0, %cbloop ], [ %pbnext, %pbloop ]
+          %p0 = mul nsw i64 %pb, $L
+          %pk = call $(T.pred) @$(T.wl)(i64 %p0, i64 %kce)
+        """
+    )
     for jj in 0:(L - 1)
         println(io, "  %c$jj = add nsw i64 %colbase, $jj")
         println(io, "  %ck$jj = icmp slt i64 %c$jj, %nce")
@@ -488,21 +501,23 @@ pbloop:
         println(io, "  %dp$i = getelementptr inbounds $(T.ty), ptr %bp, i64 %do$i")
         println(io, "  call void @llvm.aarch64.sme.st1$(T.sfx).horiz($(T.pred) splat (i1 true), ptr %dp$i, i32 0, i32 $i)")
     end
-    print(io, """
-  %pbnext = add nuw nsw i64 %pb, 1
-  %pbdone = icmp eq i64 %pbnext, %kb
-  br i1 %pbdone, label %cbend, label %pbloop
+    print(
+        io, """
+          %pbnext = add nuw nsw i64 %pb, 1
+          %pbdone = icmp eq i64 %pbnext, %kb
+          br i1 %pbdone, label %cbend, label %pbloop
 
-cbend:
-  %cbnext = add nuw nsw i64 %cb, 1
-  %cbdone = icmp eq i64 %cbnext, %ncb
-  br i1 %cbdone, label %done, label %cbloop
+        cbend:
+          %cbnext = add nuw nsw i64 %cb, 1
+          %cbdone = icmp eq i64 %cbnext, %ncb
+          br i1 %cbdone, label %done, label %cbloop
 
-done:
-  call void @llvm.aarch64.sme.za.disable()
-  ret void
-}
-""")
+        done:
+          call void @llvm.aarch64.sme.za.disable()
+          ret void
+        }
+        """
+    )
     print(io, _sme_attrs(T))
     return String(take!(io))
 end
@@ -1092,8 +1107,10 @@ function _sme_entry_cabi(
         m::Int, n::Int, k::Int, alpha::Float64, beta::Float64, tA::Int, tB::Int,
         Ap::Ptr{Float64}, Bp::Ptr{Float64}, MC::Int, NC::Int, KC::Int
     )
-    _sme_gemm!(C, ldc, A, lda, B, ldb, m, n, k, alpha, beta, tA != 0, tB != 0,
-               Ap, Bp, MC, NC, KC)
+    _sme_gemm!(
+        C, ldc, A, lda, B, ldb, m, n, k, alpha, beta, tA != 0, tB != 0,
+        Ap, Bp, MC, NC, KC
+    )
     return nothing
 end
 
@@ -1102,8 +1119,10 @@ function _sme_entry32_cabi(
         m::Int, n::Int, k::Int, alpha::Float32, beta::Float32, tA::Int, tB::Int,
         Ap::Ptr{Float32}, Bp::Ptr{Float32}, MC::Int, NC::Int, KC::Int
     )
-    _sme_gemm_f32!(C, ldc, A, lda, B, ldb, m, n, k, alpha, beta, tA != 0, tB != 0,
-                   Ap, Bp, MC, NC, KC)
+    _sme_gemm_f32!(
+        C, ldc, A, lda, B, ldb, m, n, k, alpha, beta, tA != 0, tB != 0,
+        Ap, Bp, MC, NC, KC
+    )
     return nothing
 end
 
@@ -1152,8 +1171,10 @@ function _sme_selftest()
         end
     end
     # gemv: several ladder blocks plus a scrap below one group, and an accumulate form
-    for (m, bet) in ((_SME_GEMV_BLK * _SME_GEMV_NGMAX + _SME_GEMV_BLK * 2 + 5, 0.0),
-                     (_SME_GEMV_BLK * 3, 0.5))
+    for (m, bet) in (
+            (_SME_GEMV_BLK * _SME_GEMV_NGMAX + _SME_GEMV_BLK * 2 + 5, 0.0),
+            (_SME_GEMV_BLK * 3, 0.5),
+        )
         n = 7
         A = gen(m, n); x = [1.0 + 0.25 * j for j in 1:n]; y0 = gen(m, 1)[:, 1]
         want = copy(y0)
@@ -1170,8 +1191,10 @@ function _sme_selftest()
     end
     # gemv-T: a row count that is NOT a multiple of the group height and a column count that is not
     # a multiple of NC, so both tails run, plus an accumulate form.
-    for (m, n, bet) in ((_SME_GEMVT_MINM + 4 * _SME_L + 5, _SME_GEMVT_NC * 3 + 1, 0.0),
-                        (_SME_GEMVT_MINM, _SME_GEMVT_NC * 2, 0.5))
+    for (m, n, bet) in (
+            (_SME_GEMVT_MINM + 4 * _SME_L + 5, _SME_GEMVT_NC * 3 + 1, 0.0),
+            (_SME_GEMVT_MINM, _SME_GEMVT_NC * 2, 0.5),
+        )
         A = gen(m, n); x = [1.0 + 0.25 * i for i in 1:m]; y0 = gen(n, 1)[:, 1]
         want = copy(y0)
         for j in 1:n
@@ -1299,7 +1322,7 @@ function _sme_init!()
             _SME_ENTRY[] = C_NULL; _SME_GEMV_ENTRY[] = C_NULL; _SME_GEMVT_ENTRY[] = C_NULL
             rethrow(e)
         end
-        if !(err < 1e-12)
+        if !(err < 1.0e-12)
             _SME_ENTRY[] = C_NULL; _SME_GEMV_ENTRY[] = C_NULL; _SME_GEMVT_ENTRY[] = C_NULL
             # The message carries NO interpolated value and prints nothing. `__init__` is in the
             # trim graph, where `error("...$x...")` lowers to `print_to_string` over a
@@ -1322,7 +1345,7 @@ function _sme_init!()
             _SME_ENTRY32[] = C_NULL
             rethrow(e)
         end
-        if !(err32 < 1e-6)
+        if !(err32 < 1.0e-6)
             _SME_ENTRY32[] = C_NULL
             error(_SME_SELFTEST32_MSG)
         end
@@ -1426,9 +1449,9 @@ end
 # site of either precision keeps exactly one branch and no runtime type check.
 @inline _sme_eligible(::Type{T}, m, n, k, tA, tB, cA, cB, C, A, B) where {T} =
     !cA && !cB && _strided1(C) && _strided1(A) && _strided1(B) && (
-        (T === Float64 && _SME_F64 && _sme_tile_ok(m, n) && _SME_ENTRY[] !== C_NULL) ||
-            (T === Float32 && _SME_F32 && _sme_tile_ok32(m, n) && _SME_ENTRY32[] !== C_NULL)
-    )
+    (T === Float64 && _SME_F64 && _sme_tile_ok(m, n) && _SME_ENTRY[] !== C_NULL) ||
+        (T === Float32 && _SME_F32 && _sme_tile_ok32(m, n) && _SME_ENTRY32[] !== C_NULL)
+)
 
 # AN SME-ELIGIBLE CALL IS NOT COLUMN-SPLIT, for the same reason a Strassen call is not: splitting it
 # does not divide the work between units, it queues the workers behind one of them. The coprocessor
@@ -1474,54 +1497,59 @@ function _gemv_ir(ng::Int, acc::Bool = true, L::Int = _SME_L)
     # above 2L aliases onto low groups and silently sums the wrong rows into y. That is the same
     # wrap the slice-argument note above records, reached the other way. Refuse it here rather than
     # let a machine with a narrower streaming vector build a kernel that returns wrong answers.
-    ng <= 2 * L || throw(ArgumentError(
-        "SME gemv: $ng slice groups exceeds the $(2L) that ZA can address at $L lanes"))
+    ng <= 2 * L || throw(
+        ArgumentError(
+            "SME gemv: $ng slice groups exceeds the $(2L) that ZA can address at $L lanes"
+        )
+    )
     q = Char(34)
     T4 = "{ <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double> }"
     rb = 4 * L * ng                   # rows of y per block: ng groups of four L-lane vectors
     io = IOBuffer()
-    print(io, """
-declare void @llvm.aarch64.sme.za.enable()
-declare void @llvm.aarch64.sme.za.disable()
-declare void @llvm.aarch64.sme.zero(i32)
-declare target($(q)aarch64.svcount$(q)) @llvm.aarch64.sve.ptrue.c64()
-declare $T4 @llvm.aarch64.sve.ld1.pn.x4.nxv2f64(target($(q)aarch64.svcount$(q)), ptr)
-declare void @llvm.aarch64.sme.fmla.single.vg1x4.nxv2f64(i32, <vscale x 2 x double>,
-  <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>)
-declare $T4 @llvm.aarch64.sme.read.vg1x4.nxv2f64(i32)
+    print(
+        io, """
+        declare void @llvm.aarch64.sme.za.enable()
+        declare void @llvm.aarch64.sme.za.disable()
+        declare void @llvm.aarch64.sme.zero(i32)
+        declare target($(q)aarch64.svcount$(q)) @llvm.aarch64.sve.ptrue.c64()
+        declare $T4 @llvm.aarch64.sve.ld1.pn.x4.nxv2f64(target($(q)aarch64.svcount$(q)), ptr)
+        declare void @llvm.aarch64.sme.fmla.single.vg1x4.nxv2f64(i32, <vscale x 2 x double>,
+          <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>)
+        declare $T4 @llvm.aarch64.sme.read.vg1x4.nxv2f64(i32)
 
-define void @entry(ptr %y, ptr %a, i64 %lda, ptr %x, i64 %n, double %alpha, i64 %nb) {
-  call void @k(ptr %y, ptr %a, i64 %lda, ptr %x, i64 %n, double %alpha, i64 %nb)
-  ret void
-}
+        define void @entry(ptr %y, ptr %a, i64 %lda, ptr %x, i64 %n, double %alpha, i64 %nb) {
+          call void @k(ptr %y, ptr %a, i64 %lda, ptr %x, i64 %n, double %alpha, i64 %nb)
+          ret void
+        }
 
-define internal void @k(ptr %y, ptr %a, i64 %lda, ptr %x, i64 %n, double %alpha, i64 %nb) #0 {
-entry:
-  call void @llvm.aarch64.sme.za.enable()
-  %pn = call target($(q)aarch64.svcount$(q)) @llvm.aarch64.sve.ptrue.c64()
-  %anyb = icmp sgt i64 %nb, 0
-  br i1 %anyb, label %blk, label %fin
+        define internal void @k(ptr %y, ptr %a, i64 %lda, ptr %x, i64 %n, double %alpha, i64 %nb) #0 {
+        entry:
+          call void @llvm.aarch64.sme.za.enable()
+          %pn = call target($(q)aarch64.svcount$(q)) @llvm.aarch64.sve.ptrue.c64()
+          %anyb = icmp sgt i64 %nb, 0
+          br i1 %anyb, label %blk, label %fin
 
-blk:
-  %b = phi i64 [ 0, %entry ], [ %bn, %bend ]
-  %boff = mul nsw i64 %b, $rb
-  %ablk = getelementptr inbounds double, ptr %a, i64 %boff
-  %yblk = getelementptr inbounds double, ptr %y, i64 %boff
-  call void @llvm.aarch64.sme.zero(i32 255)
-  %anyc = icmp sgt i64 %n, 0
-  br i1 %anyc, label %col, label %rd
+        blk:
+          %b = phi i64 [ 0, %entry ], [ %bn, %bend ]
+          %boff = mul nsw i64 %b, $rb
+          %ablk = getelementptr inbounds double, ptr %a, i64 %boff
+          %yblk = getelementptr inbounds double, ptr %y, i64 %boff
+          call void @llvm.aarch64.sme.zero(i32 255)
+          %anyc = icmp sgt i64 %n, 0
+          br i1 %anyc, label %col, label %rd
 
-col:
-  %j = phi i64 [ 0, %blk ], [ %jn, %col ]
-  %xp = getelementptr inbounds double, ptr %x, i64 %j
-  %xs = load double, ptr %xp, align 8
-  %xa = fmul double %xs, %alpha
-  %e0 = insertelement <vscale x 2 x double> poison, double %xa, i32 0
-  %bc = shufflevector <vscale x 2 x double> %e0, <vscale x 2 x double> poison, <vscale x 2 x i32> zeroinitializer
-  %co = mul nsw i64 %j, %lda
-  %cp = getelementptr inbounds double, ptr %ablk, i64 %co
-""")
-    for g in 0:(ng-1)
+        col:
+          %j = phi i64 [ 0, %blk ], [ %jn, %col ]
+          %xp = getelementptr inbounds double, ptr %x, i64 %j
+          %xs = load double, ptr %xp, align 8
+          %xa = fmul double %xs, %alpha
+          %e0 = insertelement <vscale x 2 x double> poison, double %xa, i32 0
+          %bc = shufflevector <vscale x 2 x double> %e0, <vscale x 2 x double> poison, <vscale x 2 x i32> zeroinitializer
+          %co = mul nsw i64 %j, %lda
+          %cp = getelementptr inbounds double, ptr %ablk, i64 %co
+        """
+    )
+    for g in 0:(ng - 1)
         println(io, "  %p$g = getelementptr inbounds double, ptr %cp, i64 $(4 * L * g)")
         println(io, "  %r$g = call $T4 @llvm.aarch64.sve.ld1.pn.x4.nxv2f64(target($(q)aarch64.svcount$(q)) %pn, ptr %p$g)")
         for k in 0:3
@@ -1531,14 +1559,16 @@ col:
         println(io, "    <vscale x 2 x double> %w$(g)_0, <vscale x 2 x double> %w$(g)_1,")
         println(io, "    <vscale x 2 x double> %w$(g)_2, <vscale x 2 x double> %w$(g)_3, <vscale x 2 x double> %bc)")
     end
-    print(io, """
-  %jn = add nuw nsw i64 %j, 1
-  %cdone = icmp eq i64 %jn, %n
-  br i1 %cdone, label %rd, label %col
+    print(
+        io, """
+          %jn = add nuw nsw i64 %j, 1
+          %cdone = icmp eq i64 %jn, %n
+          br i1 %cdone, label %rd, label %col
 
-rd:
-""")
-    for g in 0:(ng-1)
+        rd:
+        """
+    )
+    for g in 0:(ng - 1)
         println(io, "  %o$g = call $T4 @llvm.aarch64.sme.read.vg1x4.nxv2f64(i32 $g)")
         for k in 0:3
             off = 4 * L * g + L * k
@@ -1556,22 +1586,24 @@ rd:
             end
         end
     end
-    print(io, """
-  br label %bend
+    print(
+        io, """
+          br label %bend
 
-bend:
-  %bn = add nuw nsw i64 %b, 1
-  %bdone = icmp eq i64 %bn, %nb
-  br i1 %bdone, label %fin, label %blk
+        bend:
+          %bn = add nuw nsw i64 %b, 1
+          %bdone = icmp eq i64 %bn, %nb
+          br i1 %bdone, label %fin, label %blk
 
-fin:
-  call void @llvm.aarch64.sme.za.disable()
-  ret void
-}
+        fin:
+          call void @llvm.aarch64.sme.za.disable()
+          ret void
+        }
 
-attributes #0 = { noinline "aarch64_inout_za" "aarch64_pstate_sm_body"
-  "target-features"="+sme,+sme2,+sme-f64f64" }
-""")
+        attributes #0 = { noinline "aarch64_inout_za" "aarch64_pstate_sm_body"
+          "target-features"="+sme,+sme2,+sme-f64f64" }
+        """
+    )
     return String(take!(io))
 end
 
@@ -1602,21 +1634,29 @@ const _SME_GEMV_IR = Dict{Tuple{Int, Bool}, String}(
 for ng in _SME_GEMV_NGS, acc in (true, false)
     nm = Symbol(acc ? "_sme_gemv_acc" : "_sme_gemv_sto", ng)
     ir = _SME_GEMV_IR[(ng, acc)]
-    @eval @inline $nm(y, a, l, x, n, al, nb) = Base.llvmcall(($ir, "entry"), Cvoid,
+    @eval @inline $nm(y, a, l, x, n, al, nb) = Base.llvmcall(
+        ($ir, "entry"), Cvoid,
         Tuple{Ptr{Float64}, Ptr{Float64}, Int64, Ptr{Float64}, Int64, Float64, Int64},
-        y, a, Int64(l), x, Int64(n), al, Int64(nb))
+        y, a, Int64(l), x, Int64(n), al, Int64(nb)
+    )
 end
 
 # Dispatch on the GROUP COUNT, which is what the kernel is parameterised by; the caller converts a
 # row block to groups. A chain of `==` over the detected set keeps this a compile-time ladder rather
 # than a dynamic lookup, and it cannot drift from `_SME_GEMV_NGS` because it is generated from it.
 @eval @inline function _sme_gemv_run_ng(ng::Int, y, a, l, x, n, al, nb, store::Bool)
-    $(Expr(:block, (quote
-        if ng == $g
-            return store ? $(Symbol("_sme_gemv_sto", g))(y, a, l, x, n, al, nb) :
-                           $(Symbol("_sme_gemv_acc", g))(y, a, l, x, n, al, nb)
-        end
-    end for g in _SME_GEMV_NGS)...))
+    $(
+        Expr(
+            :block, (
+                quote
+                    if ng == $g
+                        return store ? $(Symbol("_sme_gemv_sto", g))(y, a, l, x, n, al, nb) :
+                            $(Symbol("_sme_gemv_acc", g))(y, a, l, x, n, al, nb)
+                    end
+                end for g in _SME_GEMV_NGS
+            )...
+        )
+    )
     return nothing
 end
 
@@ -1652,8 +1692,10 @@ end
 # clear of it, and it admits every square shape from n=64 up. ⚠ If the row driver or the trampoline
 # cost changes again, this cut is a frozen comparison against the arm as it stood — re-derive it.
 # PDM: Derived — formula over detected consts: a quarter of L1 in elements, `_L1_BYTES ÷ (4 * sizeof(Float64))`, the panel size at which the per-block ZA fill and readback disappear into the stream.
-const _SME_GEMV_MINWORK = @load_preference("sme_gemv_minwork",
-    _L1_BYTES ÷ (4 * sizeof(Float64)))::Int
+const _SME_GEMV_MINWORK = @load_preference(
+    "sme_gemv_minwork",
+    _L1_BYTES ÷ (4 * sizeof(Float64))
+)::Int
 
 # A NON-MULTIPLE IS ADMISSIBLE ONLY WITH beta == 0. Its trailing rows are covered by an overlapping
 # full block, which recomputes rows it shares with the previous one -- sound when those rows are
@@ -1718,9 +1760,9 @@ const _SME_GEMV_MINWORK = @load_preference("sme_gemv_minwork",
 #     staircase alternative is worse (its panels are 64 columns wide, and narrow costs rows).
 @inline _sme_gemv_eligible(::Type{T}, m, n, trans, cj, A, x, y, incx, incy, beta) where {T} =
     T === Float64 && _SME_F64 && !trans && !cj && incx == 1 && incy == 1 &&
-        eltype(x) === Float64 && eltype(y) === Float64 &&
-        _strided1(A) && _dense1(x) && _dense1(y) &&
-        _sme_gemv_shape_ok(m, n, beta) && n > 0 && _SME_GEMV_ENTRY[] !== C_NULL
+    eltype(x) === Float64 && eltype(y) === Float64 &&
+    _strided1(A) && _dense1(x) && _dense1(y) &&
+    _sme_gemv_shape_ok(m, n, beta) && n > 0 && _SME_GEMV_ENTRY[] !== C_NULL
 
 
 # THE KERNEL MUST NOT ENTER THE PACKAGE IMAGE, and a runtime guard cannot achieve that: codegen
@@ -1878,8 +1920,10 @@ function _sme_gemv_cabi(
         # SCALAR branch below instead. That branch is what lets `_sme_gemv_shape_ok` admit a ragged m
         # with beta != 0 at all; requiring an exact multiple there cost 4-7x (see its note).
         if st
-            _sme_gemv_run(_SME_GEMV_BLK, y + (m - _SME_GEMV_BLK) * 8,
-                          a + (m - _SME_GEMV_BLK) * 8, lda, x, n, alpha, 1, true)
+            _sme_gemv_run(
+                _SME_GEMV_BLK, y + (m - _SME_GEMV_BLK) * 8,
+                a + (m - _SME_GEMV_BLK) * 8, lda, x, n, alpha, 1, true
+            )
         else
             for j in 0:(n - 1)
                 s = alpha * unsafe_load(x + j * 8)
@@ -1993,8 +2037,11 @@ const _SME_GEMV_ENTRY = Ref{Ptr{Cvoid}}(C_NULL)
 # NC IS FIXED AT 8 HERE and the generator enforces it: the layout above is a statement about where a
 # vg1x4 group sits inside a tile, and it only lands on tile 0 for the pair of groups {0, 8}.
 function _gemvt_za_ir(nc::Int)
-    nc == 8 || throw(ArgumentError(
-        "SME gemv-T ZA drain: NC must be 8, not $nc — groups 0 and 8 are what tile 0 is made of"))
+    nc == 8 || throw(
+        ArgumentError(
+            "SME gemv-T ZA drain: NC must be 8, not $nc — groups 0 and 8 are what tile 0 is made of"
+        )
+    )
     L = _SME_L
     T4 = "{ <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double> }"
     q = Char(34)
@@ -2005,8 +2052,10 @@ function _gemvt_za_ir(nc::Int)
     for qq in 0:1
         push!(win, qq == 0 ? "mov x10, \$0" : "add x10, \$0, \$1")
         for j in 0:3
-            push!(win, "ld1d {z$(16 + j).d, z$(20 + j).d, z$(24 + j).d, z$(28 + j).d}, pn8/z, [x10, x9, lsl #3]",
-                       "add x10, x10, x12")
+            push!(
+                win, "ld1d {z$(16 + j).d, z$(20 + j).d, z$(24 + j).d, z$(28 + j).d}, pn8/z, [x10, x9, lsl #3]",
+                "add x10, x10, x12"
+            )
         end
         for k in 0:3
             g = 8qq + k
@@ -2017,56 +2066,58 @@ function _gemvt_za_ir(nc::Int)
     loop = join((setup..., "1:", win..., "add x9, x9, #$(4L)", "cmp x9, \$3", "b.lt 1b"), "\\0A")
     tailw = join((setup..., win...), "\\0A")
     clob = join(("~{z$i}" for i in 0:31), ",") * "," * join(("~{p$i}" for i in 0:15), ",") *
-           ",~{x8},~{x9},~{x10},~{x11},~{x12},~{memory},~{cc}"
+        ",~{x8},~{x9},~{x10},~{x11},~{x12},~{memory},~{cc}"
     io = IOBuffer()
-    print(io, """
-declare void @llvm.aarch64.sme.za.enable()
-declare void @llvm.aarch64.sme.za.disable()
-declare void @llvm.aarch64.sme.zero(i32)
-declare $T4 @llvm.aarch64.sme.read.vg1x4.nxv2f64(i32)
-declare $T4 @llvm.aarch64.sme.read.ver.vg4.nxv2f64(i32, i32)
-declare void @llvm.aarch64.sme.add.za64.vg1x4.nxv2f64(i32,
-  <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>)
+    print(
+        io, """
+        declare void @llvm.aarch64.sme.za.enable()
+        declare void @llvm.aarch64.sme.za.disable()
+        declare void @llvm.aarch64.sme.zero(i32)
+        declare $T4 @llvm.aarch64.sme.read.vg1x4.nxv2f64(i32)
+        declare $T4 @llvm.aarch64.sme.read.ver.vg4.nxv2f64(i32, i32)
+        declare void @llvm.aarch64.sme.add.za64.vg1x4.nxv2f64(i32,
+          <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>)
 
-define void @entry(ptr %y, ptr %a, i64 %lda, ptr %x, i64 %m, double %alpha, i64 %nblk, ptr %atl, ptr %xt) {
-  call void @k(ptr %y, ptr %a, i64 %lda, ptr %x, i64 %m, double %alpha, i64 %nblk, ptr %atl, ptr %xt)
-  ret void
-}
+        define void @entry(ptr %y, ptr %a, i64 %lda, ptr %x, i64 %m, double %alpha, i64 %nblk, ptr %atl, ptr %xt) {
+          call void @k(ptr %y, ptr %a, i64 %lda, ptr %x, i64 %m, double %alpha, i64 %nblk, ptr %atl, ptr %xt)
+          ret void
+        }
 
-define internal void @k(ptr %y, ptr %a, i64 %lda, ptr %x, i64 %m, double %alpha, i64 %nblk, ptr %atl, ptr %xt) #0 {
-entry:
-  call void @llvm.aarch64.sme.za.enable()
-  %ldab = shl i64 %lda, 3
-  %av = insertelement <vscale x 2 x double> poison, double %alpha, i64 0
-  %asplat = shufflevector <vscale x 2 x double> %av, <vscale x 2 x double> poison, <vscale x 2 x i32> zeroinitializer
-  %anyb = icmp sgt i64 %nblk, 0
-  br i1 %anyb, label %blk, label %fin
+        define internal void @k(ptr %y, ptr %a, i64 %lda, ptr %x, i64 %m, double %alpha, i64 %nblk, ptr %atl, ptr %xt) #0 {
+        entry:
+          call void @llvm.aarch64.sme.za.enable()
+          %ldab = shl i64 %lda, 3
+          %av = insertelement <vscale x 2 x double> poison, double %alpha, i64 0
+          %asplat = shufflevector <vscale x 2 x double> %av, <vscale x 2 x double> poison, <vscale x 2 x i32> zeroinitializer
+          %anyb = icmp sgt i64 %nblk, 0
+          br i1 %anyb, label %blk, label %fin
 
-blk:
-  %b = phi i64 [ 0, %entry ], [ %bn, %bend ]
-  %jb = mul nsw i64 %b, $nc
-  %yblk = getelementptr inbounds double, ptr %y, i64 %jb
-  %aoff = mul nsw i64 %jb, %lda
-  %ablk = getelementptr inbounds double, ptr %a, i64 %aoff
-  call void @llvm.aarch64.sme.zero(i32 255)
-  %anyr = icmp sgt i64 %m, 0
-  br i1 %anyr, label %row, label %tailchk
+        blk:
+          %b = phi i64 [ 0, %entry ], [ %bn, %bend ]
+          %jb = mul nsw i64 %b, $nc
+          %yblk = getelementptr inbounds double, ptr %y, i64 %jb
+          %aoff = mul nsw i64 %jb, %lda
+          %ablk = getelementptr inbounds double, ptr %a, i64 %aoff
+          call void @llvm.aarch64.sme.zero(i32 255)
+          %anyr = icmp sgt i64 %m, 0
+          br i1 %anyr, label %row, label %tailchk
 
-row:
-  call void asm sideeffect "$loop", "r,r,r,r,$clob"(ptr %ablk, i64 %ldab, ptr %x, i64 %m)
-  br label %tailchk
+        row:
+          call void asm sideeffect "$loop", "r,r,r,r,$clob"(ptr %ablk, i64 %ldab, ptr %x, i64 %m)
+          br label %tailchk
 
-tailchk:
-  %notl = icmp eq ptr %atl, null
-  br i1 %notl, label %rd, label %tail
+        tailchk:
+          %notl = icmp eq ptr %atl, null
+          br i1 %notl, label %rd, label %tail
 
-tail:
-  %atlblk = getelementptr double, ptr %atl, i64 %aoff
-  call void asm sideeffect "$tailw", "r,r,r,$clob"(ptr %atlblk, i64 %ldab, ptr %xt)
-  br label %rd
+        tail:
+          %atlblk = getelementptr double, ptr %atl, i64 %aoff
+          call void asm sideeffect "$tailw", "r,r,r,$clob"(ptr %atlblk, i64 %ldab, ptr %xt)
+          br label %rd
 
-rd:
-""")
+        rd:
+        """
+    )
     # Fold each quad's four row phases into its base group, exactly as the other arms do.
     for (base, g1, g2, g3) in ((0, 1, 2, 3), (8, 9, 10, 11))
         for src in (g1, g2, g3)
@@ -2079,11 +2130,13 @@ rd:
             println(io, "    <vscale x 2 x double> %fv$(src)_2, <vscale x 2 x double> %fv$(src)_3)")
         end
     end
-    print(io, """
-  call void @llvm.aarch64.sme.zero(i32 2)
-  %v0 = call $T4 @llvm.aarch64.sme.read.ver.vg4.nxv2f64(i32 0, i32 0)
-  %v4 = call $T4 @llvm.aarch64.sme.read.ver.vg4.nxv2f64(i32 0, i32 4)
-""")
+    print(
+        io, """
+          call void @llvm.aarch64.sme.zero(i32 2)
+          %v0 = call $T4 @llvm.aarch64.sme.read.ver.vg4.nxv2f64(i32 0, i32 0)
+          %v4 = call $T4 @llvm.aarch64.sme.read.ver.vg4.nxv2f64(i32 0, i32 4)
+        """
+    )
     for (nm, v) in (("v0", "v0"), ("v4", "v4"))
         for k in 0:3
             println(io, "  %$(nm)e$k = extractvalue $T4 %$v, $k")
@@ -2092,35 +2145,37 @@ rd:
         println(io, "    <vscale x 2 x double> %$(nm)e0, <vscale x 2 x double> %$(nm)e1,")
         println(io, "    <vscale x 2 x double> %$(nm)e2, <vscale x 2 x double> %$(nm)e3)")
     end
-    print(io, """
-  %t = call $T4 @llvm.aarch64.sme.read.vg1x4.nxv2f64(i32 1)
-  %t0 = extractvalue $T4 %t, 0
-  %t1 = extractvalue $T4 %t, 1
-  %t2 = extractvalue $T4 %t, 2
-  %t3 = extractvalue $T4 %t, 3
-  %s01 = fadd reassoc <vscale x 2 x double> %t0, %t1
-  %s23 = fadd reassoc <vscale x 2 x double> %t2, %t3
-  %sum = fadd reassoc <vscale x 2 x double> %s01, %s23
-  %yold = load <vscale x 2 x double>, ptr %yblk, align 8
-  %scaled = call <vscale x 2 x double> @llvm.fma.nxv2f64(<vscale x 2 x double> %sum, <vscale x 2 x double> %asplat, <vscale x 2 x double> %yold)
-  store <vscale x 2 x double> %scaled, ptr %yblk, align 8
-  br label %bend
+    print(
+        io, """
+          %t = call $T4 @llvm.aarch64.sme.read.vg1x4.nxv2f64(i32 1)
+          %t0 = extractvalue $T4 %t, 0
+          %t1 = extractvalue $T4 %t, 1
+          %t2 = extractvalue $T4 %t, 2
+          %t3 = extractvalue $T4 %t, 3
+          %s01 = fadd reassoc <vscale x 2 x double> %t0, %t1
+          %s23 = fadd reassoc <vscale x 2 x double> %t2, %t3
+          %sum = fadd reassoc <vscale x 2 x double> %s01, %s23
+          %yold = load <vscale x 2 x double>, ptr %yblk, align 8
+          %scaled = call <vscale x 2 x double> @llvm.fma.nxv2f64(<vscale x 2 x double> %sum, <vscale x 2 x double> %asplat, <vscale x 2 x double> %yold)
+          store <vscale x 2 x double> %scaled, ptr %yblk, align 8
+          br label %bend
 
-bend:
-  %bn = add nuw nsw i64 %b, 1
-  %bdone = icmp eq i64 %bn, %nblk
-  br i1 %bdone, label %fin, label %blk
+        bend:
+          %bn = add nuw nsw i64 %b, 1
+          %bdone = icmp eq i64 %bn, %nblk
+          br i1 %bdone, label %fin, label %blk
 
-fin:
-  call void @llvm.aarch64.sme.za.disable()
-  ret void
-}
+        fin:
+          call void @llvm.aarch64.sme.za.disable()
+          ret void
+        }
 
-declare <vscale x 2 x double> @llvm.fma.nxv2f64(<vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>)
+        declare <vscale x 2 x double> @llvm.fma.nxv2f64(<vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>)
 
-attributes #0 = { noinline "aarch64_inout_za" "aarch64_pstate_sm_body"
-  "target-features"="+sme,+sme2,+sme-f64f64" }
-""")
+        attributes #0 = { noinline "aarch64_inout_za" "aarch64_pstate_sm_body"
+          "target-features"="+sme,+sme2,+sme-f64f64" }
+        """
+    )
     return String(take!(io))
 end
 
@@ -2146,55 +2201,60 @@ end
 # quads instead of one reused quad (verified in the emitted assembly). It measures 1.00x at every
 # size — this core renames the write-after-read away, so the interleaved order costs nothing.
 function _gemvt_mm_ir(nc::Int)
-    nc <= 2 * _SME_L || throw(ArgumentError(
-        "SME gemv-T: $nc column groups exceeds the $(2 * _SME_L) that ZA can address at $(_SME_L) lanes"))
+    nc <= 2 * _SME_L || throw(
+        ArgumentError(
+            "SME gemv-T: $nc column groups exceeds the $(2 * _SME_L) that ZA can address at $(_SME_L) lanes"
+        )
+    )
     L = _SME_L
     q = Char(34)
     T4 = "{ <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double> }"
     io = IOBuffer()
-    print(io, """
-declare void @llvm.aarch64.sme.za.enable()
-declare void @llvm.aarch64.sme.za.disable()
-declare void @llvm.aarch64.sme.zero(i32)
-declare target($(q)aarch64.svcount$(q)) @llvm.aarch64.sve.ptrue.c64()
-declare $T4 @llvm.aarch64.sve.ld1.pn.x4.nxv2f64(target($(q)aarch64.svcount$(q)), ptr)
-declare void @llvm.aarch64.sme.fmla.vg1x4.nxv2f64(i32,
-  <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>,
-  <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>)
-declare $T4 @llvm.aarch64.sme.read.vg1x4.nxv2f64(i32)
-declare double @llvm.vector.reduce.fadd.nxv2f64(double, <vscale x 2 x double>)
+    print(
+        io, """
+        declare void @llvm.aarch64.sme.za.enable()
+        declare void @llvm.aarch64.sme.za.disable()
+        declare void @llvm.aarch64.sme.zero(i32)
+        declare target($(q)aarch64.svcount$(q)) @llvm.aarch64.sve.ptrue.c64()
+        declare $T4 @llvm.aarch64.sve.ld1.pn.x4.nxv2f64(target($(q)aarch64.svcount$(q)), ptr)
+        declare void @llvm.aarch64.sme.fmla.vg1x4.nxv2f64(i32,
+          <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>,
+          <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>)
+        declare $T4 @llvm.aarch64.sme.read.vg1x4.nxv2f64(i32)
+        declare double @llvm.vector.reduce.fadd.nxv2f64(double, <vscale x 2 x double>)
 
-define void @entry(ptr %y, ptr %a, i64 %lda, ptr %x, i64 %m, double %alpha, i64 %nblk, ptr %atl, ptr %xt) {
-  call void @k(ptr %y, ptr %a, i64 %lda, ptr %x, i64 %m, double %alpha, i64 %nblk, ptr %atl, ptr %xt)
-  ret void
-}
+        define void @entry(ptr %y, ptr %a, i64 %lda, ptr %x, i64 %m, double %alpha, i64 %nblk, ptr %atl, ptr %xt) {
+          call void @k(ptr %y, ptr %a, i64 %lda, ptr %x, i64 %m, double %alpha, i64 %nblk, ptr %atl, ptr %xt)
+          ret void
+        }
 
-define internal void @k(ptr %y, ptr %a, i64 %lda, ptr %x, i64 %m, double %alpha, i64 %nblk, ptr %atl, ptr %xt) #0 {
-entry:
-  call void @llvm.aarch64.sme.za.enable()
-  %pn = call target($(q)aarch64.svcount$(q)) @llvm.aarch64.sve.ptrue.c64()
-  %anyb = icmp sgt i64 %nblk, 0
-  br i1 %anyb, label %blk, label %fin
+        define internal void @k(ptr %y, ptr %a, i64 %lda, ptr %x, i64 %m, double %alpha, i64 %nblk, ptr %atl, ptr %xt) #0 {
+        entry:
+          call void @llvm.aarch64.sme.za.enable()
+          %pn = call target($(q)aarch64.svcount$(q)) @llvm.aarch64.sve.ptrue.c64()
+          %anyb = icmp sgt i64 %nblk, 0
+          br i1 %anyb, label %blk, label %fin
 
-blk:
-  %b = phi i64 [ 0, %entry ], [ %bn, %bend ]
-  %jb = mul nsw i64 %b, $nc
-  %yblk = getelementptr inbounds double, ptr %y, i64 %jb
-  %aoff = mul nsw i64 %jb, %lda
-  %ablk = getelementptr inbounds double, ptr %a, i64 %aoff
-  call void @llvm.aarch64.sme.zero(i32 255)
-  %anyr = icmp sgt i64 %m, 0
-  br i1 %anyr, label %row, label %tailchk
+        blk:
+          %b = phi i64 [ 0, %entry ], [ %bn, %bend ]
+          %jb = mul nsw i64 %b, $nc
+          %yblk = getelementptr inbounds double, ptr %y, i64 %jb
+          %aoff = mul nsw i64 %jb, %lda
+          %ablk = getelementptr inbounds double, ptr %a, i64 %aoff
+          call void @llvm.aarch64.sme.zero(i32 255)
+          %anyr = icmp sgt i64 %m, 0
+          br i1 %anyr, label %row, label %tailchk
 
-row:
-  %i = phi i64 [ 0, %blk ], [ %in, %row ]
-  %xp = getelementptr inbounds double, ptr %x, i64 %i
-  %xr = call $T4 @llvm.aarch64.sve.ld1.pn.x4.nxv2f64(target($(q)aarch64.svcount$(q)) %pn, ptr %xp)
-  %xv0 = extractvalue $T4 %xr, 0
-  %xv1 = extractvalue $T4 %xr, 1
-  %xv2 = extractvalue $T4 %xr, 2
-  %xv3 = extractvalue $T4 %xr, 3
-""")
+        row:
+          %i = phi i64 [ 0, %blk ], [ %in, %row ]
+          %xp = getelementptr inbounds double, ptr %x, i64 %i
+          %xr = call $T4 @llvm.aarch64.sve.ld1.pn.x4.nxv2f64(target($(q)aarch64.svcount$(q)) %pn, ptr %xp)
+          %xv0 = extractvalue $T4 %xr, 0
+          %xv1 = extractvalue $T4 %xr, 1
+          %xv2 = extractvalue $T4 %xr, 2
+          %xv3 = extractvalue $T4 %xr, 3
+        """
+    )
     for c in 0:(nc - 1)
         println(io, "  %co$c = mul nsw i64 %lda, $c")
         println(io, "  %cb$c = getelementptr inbounds double, ptr %ablk, i64 %co$c")
@@ -2209,23 +2269,25 @@ row:
         println(io, "    <vscale x 2 x double> %xv0, <vscale x 2 x double> %xv1,")
         println(io, "    <vscale x 2 x double> %xv2, <vscale x 2 x double> %xv3)")
     end
-    print(io, """
-  %in = add nuw nsw i64 %i, $(4 * L)
-  %rdone = icmp sge i64 %in, %m
-  br i1 %rdone, label %tailchk, label %row
+    print(
+        io, """
+          %in = add nuw nsw i64 %i, $(4 * L)
+          %rdone = icmp sge i64 %in, %m
+          br i1 %rdone, label %tailchk, label %row
 
-tailchk:
-  %notl = icmp eq ptr %atl, null
-  br i1 %notl, label %rd, label %tail
+        tailchk:
+          %notl = icmp eq ptr %atl, null
+          br i1 %notl, label %rd, label %tail
 
-tail:
-  %atlblk = getelementptr double, ptr %atl, i64 %aoff
-  %xtr = call $T4 @llvm.aarch64.sve.ld1.pn.x4.nxv2f64(target($(q)aarch64.svcount$(q)) %pn, ptr %xt)
-  %txv0 = extractvalue $T4 %xtr, 0
-  %txv1 = extractvalue $T4 %xtr, 1
-  %txv2 = extractvalue $T4 %xtr, 2
-  %txv3 = extractvalue $T4 %xtr, 3
-""")
+        tail:
+          %atlblk = getelementptr double, ptr %atl, i64 %aoff
+          %xtr = call $T4 @llvm.aarch64.sve.ld1.pn.x4.nxv2f64(target($(q)aarch64.svcount$(q)) %pn, ptr %xt)
+          %txv0 = extractvalue $T4 %xtr, 0
+          %txv1 = extractvalue $T4 %xtr, 1
+          %txv2 = extractvalue $T4 %xtr, 2
+          %txv3 = extractvalue $T4 %xtr, 3
+        """
+    )
     # The ragged rows ride in the SAME ZA accumulators as the full-window rows, exactly as in the
     # strided kernel: one extra 4L-row window per column, `%xt` zero over the overlap.
     for c in 0:(nc - 1)
@@ -2241,11 +2303,13 @@ tail:
         println(io, "    <vscale x 2 x double> %txv0, <vscale x 2 x double> %txv1,")
         println(io, "    <vscale x 2 x double> %txv2, <vscale x 2 x double> %txv3)")
     end
-    print(io, """
-  br label %rd
+    print(
+        io, """
+          br label %rd
 
-rd:
-""")
+        rd:
+        """
+    )
     for c in 0:(nc - 1)
         println(io, "  %o$c = call $T4 @llvm.aarch64.sme.read.vg1x4.nxv2f64(i32 $c)")
         for k in 0:3
@@ -2262,21 +2326,23 @@ rd:
         println(io, "  %r$c = call double @llvm.fmuladd.f64(double %h$c, double %alpha, double %yo$c)")
         println(io, "  store double %r$c, ptr %yp$c, align 8")
     end
-    print(io, """
-  br label %bend
+    print(
+        io, """
+          br label %bend
 
-bend:
-  %bn = add nuw nsw i64 %b, 1
-  %bdone = icmp eq i64 %bn, %nblk
-  br i1 %bdone, label %fin, label %blk
+        bend:
+          %bn = add nuw nsw i64 %b, 1
+          %bdone = icmp eq i64 %bn, %nblk
+          br i1 %bdone, label %fin, label %blk
 
-fin:
-  call void @llvm.aarch64.sme.za.disable()
-  ret void
-}
+        fin:
+          call void @llvm.aarch64.sme.za.disable()
+          ret void
+        }
 
-declare double @llvm.fmuladd.f64(double, double, double)
-""")
+        declare double @llvm.fmuladd.f64(double, double, double)
+        """
+    )
     print(io, _SME_ATTRS)
     return String(take!(io))
 end
@@ -2293,16 +2359,22 @@ const _SME_GEMVT_MM_IR = Dict{Int, String}(nc => _gemvt_mm_ir(nc) for nc in _SME
 const _SME_GEMVT_ZA_NC = 8   # req8-ok: not tuning — a vg1x4 group occupies ZA vectors {g, g+16, g+32, g+48}, so only the pair {0, 8} spans a whole tile, which is what the vertical read needs
 const _SME_GEMVT_ZA_IR = _gemvt_za_ir(_SME_GEMVT_ZA_NC)
 @eval @inline _sme_gemvt_za(y, a, l, x, m, al, nb, atl, xt) =
-    Base.llvmcall(($_SME_GEMVT_ZA_IR, "entry"), Cvoid, _SME_GEMVT_ARGT,
-        y, a, Int64(l), x, Int64(m), al, Int64(nb), atl, xt)
+    Base.llvmcall(
+    ($_SME_GEMVT_ZA_IR, "entry"), Cvoid, _SME_GEMVT_ARGT,
+    y, a, Int64(l), x, Int64(m), al, Int64(nb), atl, xt
+)
 
-const _SME_GEMVT_ARGT = Tuple{Ptr{Float64}, Ptr{Float64}, Int64, Ptr{Float64}, Int64, Float64, Int64,
-                              Ptr{Float64}, Ptr{Float64}}
+const _SME_GEMVT_ARGT = Tuple{
+    Ptr{Float64}, Ptr{Float64}, Int64, Ptr{Float64}, Int64, Float64, Int64,
+    Ptr{Float64}, Ptr{Float64},
+}
 
 for nc in _SME_GEMVT_NCS
     @eval @inline $(Symbol("_sme_gemvtm", nc))(y, a, l, x, m, al, nb, atl, xt) =
-        Base.llvmcall(($(_SME_GEMVT_MM_IR[nc]), "entry"), Cvoid, _SME_GEMVT_ARGT,
-            y, a, Int64(l), x, Int64(m), al, Int64(nb), atl, xt)
+        Base.llvmcall(
+        ($(_SME_GEMVT_MM_IR[nc]), "entry"), Cvoid, _SME_GEMVT_ARGT,
+        y, a, Int64(l), x, Int64(m), al, Int64(nb), atl, xt
+    )
 end
 
 # ⚠ THE HORIZONTAL REDUCTION IS TWO THIRDS OF THE PER-COLUMN COST, AND NEITHER WAY OUT PAYS.
@@ -2550,9 +2622,12 @@ const _SME_GEMVT_NC = @load_preference("sme_gemvt_nc", 4)::Int   # req8-ok: fals
 # A pinned value outside the candidate set must fail HERE, at load: the DRAM arm's dispatch
 # dispatch on NC without a fallback branch, so an unserved value would run the NC=8 kernel while
 # `_sme_gemvt_cabi` sized its blocks and scratch for the pinned one — out-of-bounds stores, silently.
-_SME_GEMVT_NC in _SME_GEMVT_NCS || throw(ArgumentError(
-    "preference sme_gemvt_nc=$(_SME_GEMVT_NC) is not one of $(_SME_GEMVT_NCS): the SME gemv-T kernel " *
-    "exists only for those column counts"))
+_SME_GEMVT_NC in _SME_GEMVT_NCS || throw(
+    ArgumentError(
+        "preference sme_gemvt_nc=$(_SME_GEMVT_NC) is not one of $(_SME_GEMVT_NCS): the SME gemv-T kernel " *
+            "exists only for those column counts"
+    )
+)
 
 # THE FLOOR IS ON m, NOT ON m*n, and that is the whole difference from the N form's cut. The fixed
 # cost here is per COLUMN — zero ZA, read four slices back, fold — and the work a column does is
@@ -2725,9 +2800,9 @@ const _SME_GEMVT_ENTRY = Ref{Ptr{Cvoid}}(C_NULL)
 # column-major Float64 with unit row stride.
 @inline _sme_gemvt_eligible(::Type{T}, m, n, trans, cj, A, x, y, incx, incy) where {T} =
     T === Float64 && _SME_F64 && trans && !cj && !(@inbounds _EXPFLAG[_EXP19]) && incx == 1 && incy == 1 &&
-        eltype(x) === Float64 && eltype(y) === Float64 &&
-        _strided1(A) && _dense1(x) && _dense1(y) &&
-        m >= _SME_GEMVT_MINM && n > 0 && _SME_GEMVT_ENTRY[] !== C_NULL
+    eltype(x) === Float64 && eltype(y) === Float64 &&
+    _strided1(A) && _dense1(x) && _dense1(y) &&
+    m >= _SME_GEMVT_MINM && n > 0 && _SME_GEMVT_ENTRY[] !== C_NULL
 
 # Mode 1 hands `x` and `y` as RAW POINTERS (`cabi_l2.jl` wraps only A, as a `PtrMatrix`), and
 # `_dense1` admits those by design, so the operands here are `Ptr` or `Vector` depending on which
@@ -2832,7 +2907,7 @@ function _sme_ger_ir(G::Int)
         println(io, "  %be$sfx = insertelement <vscale x 2 x double> poison, double %ya$sfx, i32 0")
         println(io, "  %bc$sfx = shufflevector <vscale x 2 x double> %be$sfx, <vscale x 2 x double> poison, <vscale x 2 x i32> zeroinitializer")
         println(io, "  %cf$sfx = mul nsw i64 $jexpr, %lda")
-        println(io, "  %ac$sfx = getelementptr inbounds double, ptr %a, i64 %cf$sfx")
+        return println(io, "  %ac$sfx = getelementptr inbounds double, ptr %a, i64 %cf$sfx")
     end
     # One whole block of column `sfx` through ZA group `g`, with the block of x already in %xv*.
     blk = function (g, sfx, off)
@@ -2851,7 +2926,7 @@ function _sme_ger_ir(G::Int)
         for k in 0:3
             println(io, "  %q$(sfx)_$k = extractvalue $T4 %z$sfx, $k")
         end
-        println(io, "  call void @llvm.aarch64.sve.st1.pn.x4.nxv2f64(<vscale x 2 x double> %q$(sfx)_0, <vscale x 2 x double> %q$(sfx)_1, <vscale x 2 x double> %q$(sfx)_2, <vscale x 2 x double> %q$(sfx)_3, $SC %pn, ptr %pa$sfx)")
+        return println(io, "  call void @llvm.aarch64.sve.st1.pn.x4.nxv2f64(<vscale x 2 x double> %q$(sfx)_0, <vscale x 2 x double> %q$(sfx)_1, <vscale x 2 x double> %q$(sfx)_2, <vscale x 2 x double> %q$(sfx)_3, $SC %pn, ptr %pa$sfx)")
     end
     # Rows below one whole block, for column `sfx`, predicated.
     scrap = function (sfx, lbl, pred)
@@ -2865,144 +2940,156 @@ function _sme_ger_ir(G::Int)
         println(io, "  %sr$sfx = call <vscale x 2 x double> @llvm.fma.nxv2f64(<vscale x 2 x double> %bc$sfx, <vscale x 2 x double> %sxv$sfx, <vscale x 2 x double> %sav$sfx)")
         println(io, "  call void @llvm.aarch64.sve.st1.nxv2f64(<vscale x 2 x double> %sr$sfx, <vscale x 2 x i1> %sg$sfx, ptr %sa$sfx)")
         println(io, "  %sn$sfx = add nsw i64 %si$sfx, %lanes")
-        println(io, "  %sd$sfx = icmp slt i64 %sn$sfx, %m")
+        return println(io, "  %sd$sfx = icmp slt i64 %sn$sfx, %m")
     end
-    print(io, """
-declare void @llvm.aarch64.sme.za.enable()
-declare void @llvm.aarch64.sme.za.disable()
-declare void @llvm.aarch64.sme.zero(i32)
-declare $SC @llvm.aarch64.sve.ptrue.c64()
-declare <vscale x 2 x i1> @llvm.aarch64.sve.whilelt.nxv2i1.i64(i64, i64)
-declare $T4 @llvm.aarch64.sve.ld1.pn.x4.nxv2f64($SC, ptr)
-declare void @llvm.aarch64.sve.st1.pn.x4.nxv2f64(<vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>, $SC, ptr)
-declare <vscale x 2 x double> @llvm.aarch64.sve.ld1.nxv2f64(<vscale x 2 x i1>, ptr)
-declare void @llvm.aarch64.sve.st1.nxv2f64(<vscale x 2 x double>, <vscale x 2 x i1>, ptr)
-declare void @llvm.aarch64.sme.fmla.single.vg1x4.nxv2f64(i32, <vscale x 2 x double>,
-  <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>)
-declare $T4 @llvm.aarch64.sme.read.vg1x4.nxv2f64(i32)
-declare <vscale x 2 x double> @llvm.fma.nxv2f64(<vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>)
-declare i64 @llvm.vscale.i64()
+    print(
+        io, """
+        declare void @llvm.aarch64.sme.za.enable()
+        declare void @llvm.aarch64.sme.za.disable()
+        declare void @llvm.aarch64.sme.zero(i32)
+        declare $SC @llvm.aarch64.sve.ptrue.c64()
+        declare <vscale x 2 x i1> @llvm.aarch64.sve.whilelt.nxv2i1.i64(i64, i64)
+        declare $T4 @llvm.aarch64.sve.ld1.pn.x4.nxv2f64($SC, ptr)
+        declare void @llvm.aarch64.sve.st1.pn.x4.nxv2f64(<vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>, $SC, ptr)
+        declare <vscale x 2 x double> @llvm.aarch64.sve.ld1.nxv2f64(<vscale x 2 x i1>, ptr)
+        declare void @llvm.aarch64.sve.st1.nxv2f64(<vscale x 2 x double>, <vscale x 2 x i1>, ptr)
+        declare void @llvm.aarch64.sme.fmla.single.vg1x4.nxv2f64(i32, <vscale x 2 x double>,
+          <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>)
+        declare $T4 @llvm.aarch64.sme.read.vg1x4.nxv2f64(i32)
+        declare <vscale x 2 x double> @llvm.fma.nxv2f64(<vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>)
+        declare i64 @llvm.vscale.i64()
 
-define void @entry(ptr %a, i64 %lda, ptr %x, ptr %y, i64 %m, i64 %n, double %alpha) {
-  call void @k(ptr %a, i64 %lda, ptr %x, ptr %y, i64 %m, i64 %n, double %alpha)
-  ret void
-}
-define internal void @k(ptr %a, i64 %lda, ptr %x, ptr %y, i64 %m, i64 %n, double %alpha) #0 {
-entry:
-  call void @llvm.aarch64.sme.za.enable()
-  %pn = call $SC @llvm.aarch64.sve.ptrue.c64()
-  %vs = call i64 @llvm.vscale.i64()
-  %lanes = shl i64 %vs, 1
-  %w = shl i64 %vs, 3
-  %e1 = insertelement <vscale x 2 x double> poison, double 1.0, i32 0
-  %one = shufflevector <vscale x 2 x double> %e1, <vscale x 2 x double> poison, <vscale x 2 x i32> zeroinitializer
-  %nb = sdiv i64 %m, %w
-  %whole = mul nsw i64 %nb, %w
-  %hasrow = icmp sgt i64 %nb, 0
-  %hasscrap = icmp slt i64 %whole, %m
-  %cg = sdiv i64 %n, $G
-  %cov = mul nsw i64 %cg, $G
-  %anyg = icmp sgt i64 %cg, 0
-  br i1 %anyg, label %cgrp, label %ctailchk
-cgrp:
-  %jg = phi i64 [ 0, %entry ], [ %jgn, %cgend ]
-  %j0 = mul nsw i64 %jg, $G
-""")
+        define void @entry(ptr %a, i64 %lda, ptr %x, ptr %y, i64 %m, i64 %n, double %alpha) {
+          call void @k(ptr %a, i64 %lda, ptr %x, ptr %y, i64 %m, i64 %n, double %alpha)
+          ret void
+        }
+        define internal void @k(ptr %a, i64 %lda, ptr %x, ptr %y, i64 %m, i64 %n, double %alpha) #0 {
+        entry:
+          call void @llvm.aarch64.sme.za.enable()
+          %pn = call $SC @llvm.aarch64.sve.ptrue.c64()
+          %vs = call i64 @llvm.vscale.i64()
+          %lanes = shl i64 %vs, 1
+          %w = shl i64 %vs, 3
+          %e1 = insertelement <vscale x 2 x double> poison, double 1.0, i32 0
+          %one = shufflevector <vscale x 2 x double> %e1, <vscale x 2 x double> poison, <vscale x 2 x i32> zeroinitializer
+          %nb = sdiv i64 %m, %w
+          %whole = mul nsw i64 %nb, %w
+          %hasrow = icmp sgt i64 %nb, 0
+          %hasscrap = icmp slt i64 %whole, %m
+          %cg = sdiv i64 %n, $G
+          %cov = mul nsw i64 %cg, $G
+          %anyg = icmp sgt i64 %cg, 0
+          br i1 %anyg, label %cgrp, label %ctailchk
+        cgrp:
+          %jg = phi i64 [ 0, %entry ], [ %jgn, %cgend ]
+          %j0 = mul nsw i64 %jg, $G
+        """
+    )
     for g in 0:(G - 1)
         println(io, "  %jj$g = add nsw i64 %j0, $g")
         bcast("%jj$g", "m$g")
     end
-    print(io, """
-  br i1 %hasrow, label %row, label %mscrapchk
-row:
-  %b = phi i64 [ 0, %cgrp ], [ %bn, %row ]
-  %ro = mul nsw i64 %b, %w
-  call void @llvm.aarch64.sme.zero(i32 255)
-  %pxb = getelementptr inbounds double, ptr %x, i64 %ro
-  %rxb = call $T4 @llvm.aarch64.sve.ld1.pn.x4.nxv2f64($SC %pn, ptr %pxb)
-  %xv0 = extractvalue $T4 %rxb, 0
-  %xv1 = extractvalue $T4 %rxb, 1
-  %xv2 = extractvalue $T4 %rxb, 2
-  %xv3 = extractvalue $T4 %rxb, 3
-""")
+    print(
+        io, """
+          br i1 %hasrow, label %row, label %mscrapchk
+        row:
+          %b = phi i64 [ 0, %cgrp ], [ %bn, %row ]
+          %ro = mul nsw i64 %b, %w
+          call void @llvm.aarch64.sme.zero(i32 255)
+          %pxb = getelementptr inbounds double, ptr %x, i64 %ro
+          %rxb = call $T4 @llvm.aarch64.sve.ld1.pn.x4.nxv2f64($SC %pn, ptr %pxb)
+          %xv0 = extractvalue $T4 %rxb, 0
+          %xv1 = extractvalue $T4 %rxb, 1
+          %xv2 = extractvalue $T4 %rxb, 2
+          %xv3 = extractvalue $T4 %rxb, 3
+        """
+    )
     for g in 0:(G - 1)
         blk(g, "m$g", "%ro")
     end
-    print(io, """
-  %bn = add nuw nsw i64 %b, 1
-  %bd = icmp eq i64 %bn, %nb
-  br i1 %bd, label %mscrapchk, label %row
-mscrapchk:
-  br i1 %hasscrap, label %mscrap0, label %cgend
-""")
+    print(
+        io, """
+          %bn = add nuw nsw i64 %b, 1
+          %bd = icmp eq i64 %bn, %nb
+          br i1 %bd, label %mscrapchk, label %row
+        mscrapchk:
+          br i1 %hasscrap, label %mscrap0, label %cgend
+        """
+    )
     for g in 0:(G - 1)
         lbl = "mscrap$g"
         pred = g == 0 ? "mscrapchk" : "mscrap$(g)chk"
         g > 0 && println(io, "$pred:\n  br label %$lbl")
         scrap("m$g", lbl, pred)
-        nxt = g == G - 1 ? "cgend" : "mscrap$(g+1)chk"
+        nxt = g == G - 1 ? "cgend" : "mscrap$(g + 1)chk"
         println(io, "  br i1 %sdm$g, label %$lbl, label %$nxt")
     end
-    print(io, """
-cgend:
-  %jgn = add nuw nsw i64 %jg, 1
-  %jgd = icmp eq i64 %jgn, %cg
-  br i1 %jgd, label %ctailchk, label %cgrp
-ctailchk:
-  %hastailc = icmp slt i64 %cov, %n
-  br i1 %hastailc, label %ctail, label %fin
-ctail:
-  %jt = phi i64 [ %cov, %ctailchk ], [ %jtn, %ctend ]
-""")
+    print(
+        io, """
+        cgend:
+          %jgn = add nuw nsw i64 %jg, 1
+          %jgd = icmp eq i64 %jgn, %cg
+          br i1 %jgd, label %ctailchk, label %cgrp
+        ctailchk:
+          %hastailc = icmp slt i64 %cov, %n
+          br i1 %hastailc, label %ctail, label %fin
+        ctail:
+          %jt = phi i64 [ %cov, %ctailchk ], [ %jtn, %ctend ]
+        """
+    )
     bcast("%jt", "t")
-    print(io, """
-  br i1 %hasrow, label %trow, label %tscrapchk
-trow:
-  %tb = phi i64 [ 0, %ctail ], [ %tbn, %trow ]
-  %tro = mul nsw i64 %tb, %w
-  call void @llvm.aarch64.sme.zero(i32 255)
-  %tpx = getelementptr inbounds double, ptr %x, i64 %tro
-  %trx = call $T4 @llvm.aarch64.sve.ld1.pn.x4.nxv2f64($SC %pn, ptr %tpx)
-  %xv0t = extractvalue $T4 %trx, 0
-  %xv1t = extractvalue $T4 %trx, 1
-  %xv2t = extractvalue $T4 %trx, 2
-  %xv3t = extractvalue $T4 %trx, 3
-  %tpa = getelementptr inbounds double, ptr %act, i64 %tro
-  %tra = call $T4 @llvm.aarch64.sve.ld1.pn.x4.nxv2f64($SC %pn, ptr %tpa)
-  %tav0 = extractvalue $T4 %tra, 0
-  %tav1 = extractvalue $T4 %tra, 1
-  %tav2 = extractvalue $T4 %tra, 2
-  %tav3 = extractvalue $T4 %tra, 3
-  call void @llvm.aarch64.sme.fmla.single.vg1x4.nxv2f64(i32 0,
-    <vscale x 2 x double> %tav0, <vscale x 2 x double> %tav1,
-    <vscale x 2 x double> %tav2, <vscale x 2 x double> %tav3, <vscale x 2 x double> %one)
-  call void @llvm.aarch64.sme.fmla.single.vg1x4.nxv2f64(i32 0,
-    <vscale x 2 x double> %xv0t, <vscale x 2 x double> %xv1t,
-    <vscale x 2 x double> %xv2t, <vscale x 2 x double> %xv3t, <vscale x 2 x double> %bct)
-  %tz = call $T4 @llvm.aarch64.sme.read.vg1x4.nxv2f64(i32 0)
-  %tq0 = extractvalue $T4 %tz, 0
-  %tq1 = extractvalue $T4 %tz, 1
-  %tq2 = extractvalue $T4 %tz, 2
-  %tq3 = extractvalue $T4 %tz, 3
-  call void @llvm.aarch64.sve.st1.pn.x4.nxv2f64(<vscale x 2 x double> %tq0, <vscale x 2 x double> %tq1, <vscale x 2 x double> %tq2, <vscale x 2 x double> %tq3, $SC %pn, ptr %tpa)
-  %tbn = add nuw nsw i64 %tb, 1
-  %tbd = icmp eq i64 %tbn, %nb
-  br i1 %tbd, label %tscrapchk, label %trow
-tscrapchk:
-  br i1 %hasscrap, label %tscrap, label %ctend
-""")
+    print(
+        io, """
+          br i1 %hasrow, label %trow, label %tscrapchk
+        trow:
+          %tb = phi i64 [ 0, %ctail ], [ %tbn, %trow ]
+          %tro = mul nsw i64 %tb, %w
+          call void @llvm.aarch64.sme.zero(i32 255)
+          %tpx = getelementptr inbounds double, ptr %x, i64 %tro
+          %trx = call $T4 @llvm.aarch64.sve.ld1.pn.x4.nxv2f64($SC %pn, ptr %tpx)
+          %xv0t = extractvalue $T4 %trx, 0
+          %xv1t = extractvalue $T4 %trx, 1
+          %xv2t = extractvalue $T4 %trx, 2
+          %xv3t = extractvalue $T4 %trx, 3
+          %tpa = getelementptr inbounds double, ptr %act, i64 %tro
+          %tra = call $T4 @llvm.aarch64.sve.ld1.pn.x4.nxv2f64($SC %pn, ptr %tpa)
+          %tav0 = extractvalue $T4 %tra, 0
+          %tav1 = extractvalue $T4 %tra, 1
+          %tav2 = extractvalue $T4 %tra, 2
+          %tav3 = extractvalue $T4 %tra, 3
+          call void @llvm.aarch64.sme.fmla.single.vg1x4.nxv2f64(i32 0,
+            <vscale x 2 x double> %tav0, <vscale x 2 x double> %tav1,
+            <vscale x 2 x double> %tav2, <vscale x 2 x double> %tav3, <vscale x 2 x double> %one)
+          call void @llvm.aarch64.sme.fmla.single.vg1x4.nxv2f64(i32 0,
+            <vscale x 2 x double> %xv0t, <vscale x 2 x double> %xv1t,
+            <vscale x 2 x double> %xv2t, <vscale x 2 x double> %xv3t, <vscale x 2 x double> %bct)
+          %tz = call $T4 @llvm.aarch64.sme.read.vg1x4.nxv2f64(i32 0)
+          %tq0 = extractvalue $T4 %tz, 0
+          %tq1 = extractvalue $T4 %tz, 1
+          %tq2 = extractvalue $T4 %tz, 2
+          %tq3 = extractvalue $T4 %tz, 3
+          call void @llvm.aarch64.sve.st1.pn.x4.nxv2f64(<vscale x 2 x double> %tq0, <vscale x 2 x double> %tq1, <vscale x 2 x double> %tq2, <vscale x 2 x double> %tq3, $SC %pn, ptr %tpa)
+          %tbn = add nuw nsw i64 %tb, 1
+          %tbd = icmp eq i64 %tbn, %nb
+          br i1 %tbd, label %tscrapchk, label %trow
+        tscrapchk:
+          br i1 %hasscrap, label %tscrap, label %ctend
+        """
+    )
     scrap("t", "tscrap", "tscrapchk")
-    print(io, """
-  br i1 %sdt, label %tscrap, label %ctend
-ctend:
-  %jtn = add nuw nsw i64 %jt, 1
-  %jtd = icmp eq i64 %jtn, %n
-  br i1 %jtd, label %fin, label %ctail
-fin:
-  call void @llvm.aarch64.sme.za.disable()
-  ret void
-}
-""")
+    print(
+        io, """
+          br i1 %sdt, label %tscrap, label %ctend
+        ctend:
+          %jtn = add nuw nsw i64 %jt, 1
+          %jtd = icmp eq i64 %jtn, %n
+          br i1 %jtd, label %fin, label %ctail
+        fin:
+          call void @llvm.aarch64.sme.za.disable()
+          ret void
+        }
+        """
+    )
     print(io, _SME_ATTRS)
     return String(take!(io))
 end
@@ -3026,29 +3113,41 @@ const _SME_GER_GS = Tuple(1 << i for i in 0:Int(log2(_SME_GER_G)))
 const _SME_GER_IRS = Dict{Int, String}(g => _sme_ger_ir(g) for g in _SME_GER_GS)
 
 for g in _SME_GER_GS
-    @eval @inline $(Symbol("_sme_ger_k", g))(a::Ptr{Float64}, lda::Int, x::Ptr{Float64},
-            y::Ptr{Float64}, m::Int, n::Int, alpha::Float64) =
-        Base.llvmcall(($(_SME_GER_IRS[g]), "entry"), Cvoid,
-                      Tuple{Ptr{Float64}, Int64, Ptr{Float64}, Ptr{Float64}, Int64, Int64, Float64},
-                      a, Int64(lda), x, y, Int64(m), Int64(n), alpha)
+    @eval @inline $(Symbol("_sme_ger_k", g))(
+        a::Ptr{Float64}, lda::Int, x::Ptr{Float64},
+        y::Ptr{Float64}, m::Int, n::Int, alpha::Float64
+    ) =
+        Base.llvmcall(
+        ($(_SME_GER_IRS[g]), "entry"), Cvoid,
+        Tuple{Ptr{Float64}, Int64, Ptr{Float64}, Ptr{Float64}, Int64, Int64, Float64},
+        a, Int64(lda), x, y, Int64(m), Int64(n), alpha
+    )
 end
 
 # A compile-time ladder over the detected set, generated from it so the two cannot drift.
 @eval @inline function _sme_ger_run(g::Int, a, lda, x, y, m, n, alpha)
-    $(Expr(:block, (quote
-        if g == $gg
-            return $(Symbol("_sme_ger_k", gg))(a, lda, x, y, m, n, alpha)
-        end
-    end for gg in _SME_GER_GS)...))
+    $(
+        Expr(
+            :block, (
+                quote
+                    if g == $gg
+                        return $(Symbol("_sme_ger_k", gg))(a, lda, x, y, m, n, alpha)
+                    end
+                end for gg in _SME_GER_GS
+            )...
+        )
+    )
     return nothing
 end
 
 const _SME_GER_CALLS = Threads.Atomic{Int}(0)
 const _SME_GER_TRAMPOLINE = Ref{Any}(nothing)
-const _SME_GER_ENTRY      = Ref{Ptr{Cvoid}}(C_NULL)
+const _SME_GER_ENTRY = Ref{Ptr{Cvoid}}(C_NULL)
 
-function _sme_ger_cabi(a::Ptr{Float64}, lda::Int, x::Ptr{Float64}, y::Ptr{Float64},
-                       m::Int, n::Int, alpha::Float64)
+function _sme_ger_cabi(
+        a::Ptr{Float64}, lda::Int, x::Ptr{Float64}, y::Ptr{Float64},
+        m::Int, n::Int, alpha::Float64
+    )
     g = 1
     while 2 * g <= n && 2 * g <= _SME_GER_G
         g *= 2
@@ -3130,10 +3229,10 @@ const _SME_GER_MINM = @load_preference("sme_ger_minm", 4 * _SME_L)::Int
 # Overlap is only sound when the kernel STORES.
 @inline _sme_ger_eligible(::Type{T}, m, n, cj, A, x, y, incx, incy) where {T} =
     T === Float64 && _SME_F64 && !cj && incx == 1 && incy == 1 &&
-        eltype(x) === Float64 && eltype(y) === Float64 &&
-        _strided1(A) && _dense1(x) && _dense1(y) &&
-        m >= _SME_GER_MINM && m % _SME_L == 0 && stride(A, 2) % _SME_L == 0 &&
-        n > 0 && _SME_GER_ENTRY[] !== C_NULL
+    eltype(x) === Float64 && eltype(y) === Float64 &&
+    _strided1(A) && _dense1(x) && _dense1(y) &&
+    m >= _SME_GER_MINM && m % _SME_L == 0 && stride(A, 2) % _SME_L == 0 &&
+    n > 0 && _SME_GER_ENTRY[] !== C_NULL
 
 @noinline function _sme_ger!(m::Int, n::Int, alpha::Float64, x, y, A)
     Threads.atomic_add!(_SME_GER_CALLS, 1)
@@ -3148,8 +3247,10 @@ const _SME_GER_MINM = @load_preference("sme_ger_minm", 4 * _SME_L)::Int
     return A
 end
 
-@noinline function _gemm_sme!(C, A, B, alpha::Float64, beta::Float64, m::Int, n::Int, k::Int,
-                             tA::Bool, tB::Bool)
+@noinline function _gemm_sme!(
+        C, A, B, alpha::Float64, beta::Float64, m::Int, n::Int, k::Int,
+        tA::Bool, tB::Bool
+    )
     Threads.atomic_add!(_SME_CALLS, 1)
     asz, bsz, MC, NC, KC = _sme_scratch_sizes(m, n, k)
     # The pack buffers are per-TASK (`_gemm_scratch` -> `_gpackws`), not per-thread: cooperative
@@ -3161,9 +3262,11 @@ end
     GC.@preserve C A B Ap Bp begin
         ccall(
             _SME_ENTRY[], Cvoid,
-            (Ptr{Float64}, Int, Ptr{Float64}, Int, Ptr{Float64}, Int,
-             Int, Int, Int, Float64, Float64, Int, Int,
-             Ptr{Float64}, Ptr{Float64}, Int, Int, Int),
+            (
+                Ptr{Float64}, Int, Ptr{Float64}, Int, Ptr{Float64}, Int,
+                Int, Int, Int, Float64, Float64, Int, Int,
+                Ptr{Float64}, Ptr{Float64}, Int, Int, Int,
+            ),
             pointer(C), ldc, pointer(A), lda, pointer(B), ldb,
             m, n, k, alpha, beta, tA ? 1 : 0, tB ? 1 : 0,
             pointer(Ap), pointer(Bp), MC, NC, KC
@@ -3175,8 +3278,10 @@ end
 # The Float32 twin of `_gemm_sme!`. Same shape, same scratch source, same reason for the `ccall`
 # through a published pointer rather than a direct call: the barrier is what keeps the streaming
 # kernel out of the package image on a build whose target does not name `+sme`.
-@noinline function _gemm_sme_f32!(C, A, B, alpha::Float32, beta::Float32, m::Int, n::Int, k::Int,
-                                  tA::Bool, tB::Bool)
+@noinline function _gemm_sme_f32!(
+        C, A, B, alpha::Float32, beta::Float32, m::Int, n::Int, k::Int,
+        tA::Bool, tB::Bool
+    )
     Threads.atomic_add!(_SME_CALLS, 1)
     asz, bsz, MC, NC, KC = _sme_scratch_sizes(Float32, m, n, k)
     Ap, Bp = _gemm_scratch(Float32, asz, bsz)
@@ -3184,9 +3289,11 @@ end
     GC.@preserve C A B Ap Bp begin
         ccall(
             _SME_ENTRY32[], Cvoid,
-            (Ptr{Float32}, Int, Ptr{Float32}, Int, Ptr{Float32}, Int,
-             Int, Int, Int, Float32, Float32, Int, Int,
-             Ptr{Float32}, Ptr{Float32}, Int, Int, Int),
+            (
+                Ptr{Float32}, Int, Ptr{Float32}, Int, Ptr{Float32}, Int,
+                Int, Int, Int, Float32, Float32, Int, Int,
+                Ptr{Float32}, Ptr{Float32}, Int, Int, Int,
+            ),
             pointer(C), ldc, pointer(A), lda, pointer(B), ldb,
             m, n, k, alpha, beta, tA ? 1 : 0, tB ? 1 : 0,
             pointer(Ap), pointer(Bp), MC, NC, KC
@@ -3203,21 +3310,21 @@ end
 # would not exist yet at that point; `_sme_init!` only reads it when `__init__` runs, by which time
 # the module is fully loaded.
 const _SME_SELFTEST_MSG = """
-    SME self-test failed against a scalar reference. Call `PureBLAS._sme_selftest()` for the
-    measured relative error. The kernels built and ran, so this is a geometry assumption that
-    does not hold on this machine -- lanes=$(_SME_LANES), L=$(_SME_L), MR=$(_SME_MR), NR=$(_SME_NR), gemv blocks up
-    to $(_SME_GEMV_BLK * _SME_GEMV_NGMAX) rows. Please report it.
-    Set `sme_f64 = false` in LocalPreferences.toml to keep the SIMD path meanwhile."""
+SME self-test failed against a scalar reference. Call `PureBLAS._sme_selftest()` for the
+measured relative error. The kernels built and ran, so this is a geometry assumption that
+does not hold on this machine -- lanes=$(_SME_LANES), L=$(_SME_L), MR=$(_SME_MR), NR=$(_SME_NR), gemv blocks up
+to $(_SME_GEMV_BLK * _SME_GEMV_NGMAX) rows. Please report it.
+Set `sme_f64 = false` in LocalPreferences.toml to keep the SIMD path meanwhile."""
 
 # The Float32 route's failure text, built at PRECOMPILE from consts for the same reasons as the
 # Float64 one above: `__init__` is in the trim graph, where an interpolated `error` lowers to
 # `print_to_string` over a `Vararg{Any}` tuple and `--trim=safe` rejects it.
 const _SME_SELFTEST32_MSG = """
-    SME Float32 self-test failed against an exact reference. Call
-    `PureBLAS._sme_selftest32()` for the measured relative error. The kernels built and ran, so
-    this is a geometry assumption that does not hold on this machine -- lanes=$(_SME_LANES_F32),
-    L=$(_SME_L32), MR=$(_SME_MR32), NR=$(_SME_NR32). Please report it.
-    Set `sme_f32 = false` in LocalPreferences.toml to keep the SIMD path meanwhile."""
+SME Float32 self-test failed against an exact reference. Call
+`PureBLAS._sme_selftest32()` for the measured relative error. The kernels built and ran, so
+this is a geometry assumption that does not hold on this machine -- lanes=$(_SME_LANES_F32),
+L=$(_SME_L32), MR=$(_SME_MR32), NR=$(_SME_NR32). Please report it.
+Set `sme_f32 = false` in LocalPreferences.toml to keep the SIMD path meanwhile."""
 
 # ⛔ THE BARRIER COSTS ~50 ns PER CALL AND CANNOT BE SKIPPED BY TESTING THE `-C` TARGET.
 #
@@ -3283,51 +3390,79 @@ elseif _SME_STATIC
     # falls to the branch below and keeps the barrier — correct, just not barrier-free — where
     # splitting this block per precision would compile the Float64 constant form there and drag the
     # Float64 kernel in by inference, which is the hazard the first branch exists to prevent.
-    _sme_entry_cf() = @cfunction(_sme_entry_cabi, Cvoid,
-        (Ptr{Float64}, Int, Ptr{Float64}, Int, Ptr{Float64}, Int,
-         Int, Int, Int, Float64, Float64, Int, Int,
-         Ptr{Float64}, Ptr{Float64}, Int, Int, Int))
-    _sme_entry32_cf() = @cfunction(_sme_entry32_cabi, Cvoid,
-        (Ptr{Float32}, Int, Ptr{Float32}, Int, Ptr{Float32}, Int,
-         Int, Int, Int, Float32, Float32, Int, Int,
-         Ptr{Float32}, Ptr{Float32}, Int, Int, Int))
-    _sme_gemv_cf() = @cfunction(_sme_gemv_cabi, Cvoid,
-        (Ptr{Float64}, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Float64, Int))
-    _sme_gemvt_cf() = @cfunction(_sme_gemvt_cabi, Cvoid,
-        (Ptr{Float64}, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Float64))
-    _sme_ger_cf() = @cfunction(_sme_ger_cabi, Cvoid,
-        (Ptr{Float64}, Int, Ptr{Float64}, Ptr{Float64}, Int, Int, Float64))
+    _sme_entry_cf() = @cfunction(
+        _sme_entry_cabi, Cvoid,
+        (
+            Ptr{Float64}, Int, Ptr{Float64}, Int, Ptr{Float64}, Int,
+            Int, Int, Int, Float64, Float64, Int, Int,
+            Ptr{Float64}, Ptr{Float64}, Int, Int, Int,
+        )
+    )
+    _sme_entry32_cf() = @cfunction(
+        _sme_entry32_cabi, Cvoid,
+        (
+            Ptr{Float32}, Int, Ptr{Float32}, Int, Ptr{Float32}, Int,
+            Int, Int, Int, Float32, Float32, Int, Int,
+            Ptr{Float32}, Ptr{Float32}, Int, Int, Int,
+        )
+    )
+    _sme_gemv_cf() = @cfunction(
+        _sme_gemv_cabi, Cvoid,
+        (Ptr{Float64}, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Float64, Int)
+    )
+    _sme_gemvt_cf() = @cfunction(
+        _sme_gemvt_cabi, Cvoid,
+        (Ptr{Float64}, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Float64)
+    )
+    _sme_ger_cf() = @cfunction(
+        _sme_ger_cabi, Cvoid,
+        (Ptr{Float64}, Int, Ptr{Float64}, Ptr{Float64}, Int, Int, Float64)
+    )
 else
     # `getfield(@__MODULE__, :name)` is NOT opaque — module and symbol are both constants, so
     # inference folds it back to the concrete function and walks into the kernel anyway.
     # `inferencebarrier` forces the value to `Any`, which is what actually stops it.
     function _sme_entry_cf()
         f = Base.inferencebarrier(_sme_entry_cabi)
-        return @cfunction($f, Cvoid,
-            (Ptr{Float64}, Int, Ptr{Float64}, Int, Ptr{Float64}, Int,
-             Int, Int, Int, Float64, Float64, Int, Int,
-             Ptr{Float64}, Ptr{Float64}, Int, Int, Int))
+        return @cfunction(
+            $f, Cvoid,
+            (
+                Ptr{Float64}, Int, Ptr{Float64}, Int, Ptr{Float64}, Int,
+                Int, Int, Int, Float64, Float64, Int, Int,
+                Ptr{Float64}, Ptr{Float64}, Int, Int, Int,
+            )
+        )
     end
     function _sme_entry32_cf()
         f32 = Base.inferencebarrier(_sme_entry32_cabi)
-        return @cfunction($f32, Cvoid,
-            (Ptr{Float32}, Int, Ptr{Float32}, Int, Ptr{Float32}, Int,
-             Int, Int, Int, Float32, Float32, Int, Int,
-             Ptr{Float32}, Ptr{Float32}, Int, Int, Int))
+        return @cfunction(
+            $f32, Cvoid,
+            (
+                Ptr{Float32}, Int, Ptr{Float32}, Int, Ptr{Float32}, Int,
+                Int, Int, Int, Float32, Float32, Int, Int,
+                Ptr{Float32}, Ptr{Float32}, Int, Int, Int,
+            )
+        )
     end
     function _sme_gemv_cf()
         g = Base.inferencebarrier(_sme_gemv_cabi)
-        return @cfunction($g, Cvoid,
-            (Ptr{Float64}, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Float64, Int))
+        return @cfunction(
+            $g, Cvoid,
+            (Ptr{Float64}, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Float64, Int)
+        )
     end
     function _sme_gemvt_cf()
         h = Base.inferencebarrier(_sme_gemvt_cabi)
-        return @cfunction($h, Cvoid,
-            (Ptr{Float64}, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Float64))
+        return @cfunction(
+            $h, Cvoid,
+            (Ptr{Float64}, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Float64)
+        )
     end
     function _sme_ger_cf()
         gr = Base.inferencebarrier(_sme_ger_cabi)
-        return @cfunction($gr, Cvoid,
-            (Ptr{Float64}, Int, Ptr{Float64}, Ptr{Float64}, Int, Int, Float64))
+        return @cfunction(
+            $gr, Cvoid,
+            (Ptr{Float64}, Int, Ptr{Float64}, Ptr{Float64}, Int, Int, Float64)
+        )
     end
 end

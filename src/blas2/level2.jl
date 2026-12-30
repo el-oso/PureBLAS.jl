@@ -698,9 +698,9 @@ end
         else
             _gemv_n_rowblock!(m, n, α, A, x, y, β, Val(B0), Val(2))
         end
-    # `mroute`, NOT `m`: this predicate selects between two drivers whose n-chunking differs — minner
-    # uses `_gemvn_minner_np` columns per panel, the old path a flat `_GEMV_NP` — so a row band that
-    # flipped it would accumulate `y[i]` in a different order. req#11, not tuning.
+        # `mroute`, NOT `m`: this predicate selects between two drivers whose n-chunking differs — minner
+        # uses `_gemvn_minner_np` columns per panel, the old path a flat `_GEMV_NP` — so a row band that
+        # flipped it would accumulate `y[i]` in a different order. req#11, not tuning.
     elseif _gemvn_minner() && mroute * n * sizeof(T) <= _GEMVN_MINNER_MAXA   # mid-n/L3 regime; large-n DRAM → old path (already gates)
         _gemv_n_paneldrv_minner!(m, n, α, A, x, y, β, Val(B0), mroute)
     else

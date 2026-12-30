@@ -71,7 +71,7 @@ end
 _live_count() = count(((name, p),) -> _live_forward(name) == p, _OUR_PTRS)
 
 function Base.show(io::IO, ::MIME"text/plain", ::RoutingStatus)
-    if is_active()
+    return if is_active()
         printstyled(io, "PureBLAS: ACTIVE"; bold = true, color = :green)
         print(io, " — $(_live_count())/$(length(_LBT_REGISTRARS)) BLAS/LAPACK symbols routed to PureBLAS\n")
         print(io, "  BLAS.get_config() still lists the loaded library; PureBLAS.status() explains why.")

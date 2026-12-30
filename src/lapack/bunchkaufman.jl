@@ -377,8 +377,10 @@ function _lasyf_lower!(
             for t in 1:(k - 1)
                 xs[t] = W[k, t]
             end
-            _gemv!(false, false, n - k + 1, k - 1, -one(T),
-                view(A, k:n, 1:(k - 1)), xs, 1, one(T), view(W, k:n, k), 1)
+            _gemv!(
+                false, false, n - k + 1, k - 1, -one(T),
+                view(A, k:n, 1:(k - 1)), xs, 1, one(T), view(W, k:n, k), 1
+            )
         end
 
         kstep = 1
@@ -414,8 +416,10 @@ function _lasyf_lower!(
                     for t in 1:(k - 1)
                         xs[t] = W[imax, t]
                     end
-                    _gemv!(false, false, n - k + 1, k - 1, -one(T),
-                        view(A, k:n, 1:(k - 1)), xs, 1, one(T), view(W, k:n, k + 1), 1)
+                    _gemv!(
+                        false, false, n - k + 1, k - 1, -one(T),
+                        view(A, k:n, 1:(k - 1)), xs, 1, one(T), view(W, k:n, k + 1), 1
+                    )
                 end
                 _, rowmax = _bk_colmax(W, k:(imax - 1), k + 1)
                 if imax < n
@@ -498,17 +502,21 @@ function _lasyf_lower!(
         j = k
         while j <= n
             jb = min(nb, n - j + 1)
-            _lasyf_diag!(view(A, j:(j + jb - 1), j:(j + jb - 1)),
-                view(A, j:(j + jb - 1), 1:kb), view(W, j:(j + jb - 1), 1:kb), false)  # up=false
+            _lasyf_diag!(
+                view(A, j:(j + jb - 1), j:(j + jb - 1)),
+                view(A, j:(j + jb - 1), 1:kb), view(W, j:(j + jb - 1), 1:kb), false
+            )  # up=false
             if j + jb <= n
                 # `_gemm_trailing!`, not the kwarg `gemm!`: the latter gates on `C isa StridedMatrix`,
                 # which PtrMatrix is NOT, so a Mode-1 / .so caller would silently take the generic
                 # kernel (banded_chol.jl:517-521 documents the same trap). It threads when the shape
                 # earns it; a bare `_gemm_core!` cannot, because its `nw` says which worker the caller
                 # IS rather than asking for any.
-                _gemm_trailing!(view(A, (j + jb):n, j:(j + jb - 1)),
+                _gemm_trailing!(
+                    view(A, (j + jb):n, j:(j + jb - 1)),
                     view(A, (j + jb):n, 1:kb), view(W, j:(j + jb - 1), 1:kb),
-                    -one(T), one(T), false, true, false)
+                    -one(T), one(T), false, true, false
+                )
             end
             j += jb
         end
@@ -581,8 +589,10 @@ function _lahef_lower!(
             for t in 1:(k - 1)
                 xs[t] = conj(W[k, t])                      # see deviation (1)
             end
-            _gemv!(false, false, n - k + 1, k - 1, -one(T),
-                view(A, k:n, 1:(k - 1)), xs, 1, one(T), view(W, k:n, k), 1)
+            _gemv!(
+                false, false, n - k + 1, k - 1, -one(T),
+                view(A, k:n, 1:(k - 1)), xs, 1, one(T), view(W, k:n, k), 1
+            )
         end
         W[k, k] = real(W[k, k])
 
@@ -617,8 +627,10 @@ function _lahef_lower!(
                     for t in 1:(k - 1)
                         xs[t] = conj(W[imax, t])
                     end
-                    _gemv!(false, false, n - k + 1, k - 1, -one(T),
-                        view(A, k:n, 1:(k - 1)), xs, 1, one(T), view(W, k:n, k + 1), 1)
+                    _gemv!(
+                        false, false, n - k + 1, k - 1, -one(T),
+                        view(A, k:n, 1:(k - 1)), xs, 1, one(T), view(W, k:n, k + 1), 1
+                    )
                 end
                 W[imax, k + 1] = real(W[imax, k + 1])
                 _, rowmax = _bk_colmax(W, k:(imax - 1), k + 1)
@@ -701,13 +713,17 @@ function _lahef_lower!(
             jb = min(nb, n - j + 1)
             # her2k additionally zeroes the imaginary diagonal for free, which is what zlahef's
             # A(JJ,JJ) = DBLE(...) bracketing exists to do.
-            her2k!(view(A, j:(j + jb - 1), j:(j + jb - 1)),
+            her2k!(
+                view(A, j:(j + jb - 1), j:(j + jb - 1)),
                 view(A, j:(j + jb - 1), 1:kb), view(W, j:(j + jb - 1), 1:kb);
-                uplo = 'L', trans = 'N', alpha = -one(T) / 2, beta = one(Tr))
+                uplo = 'L', trans = 'N', alpha = -one(T) / 2, beta = one(Tr)
+            )
             if j + jb <= n
-                _gemm_trailing!(view(A, (j + jb):n, j:(j + jb - 1)),
+                _gemm_trailing!(
+                    view(A, (j + jb):n, j:(j + jb - 1)),
                     view(A, (j + jb):n, 1:kb), view(W, j:(j + jb - 1), 1:kb),
-                    -one(T), one(T), false, true, true)             # cB=true ⇒ Wᴴ
+                    -one(T), one(T), false, true, true
+                )             # cB=true ⇒ Wᴴ
             end
             j += jb
         end
@@ -756,8 +772,10 @@ function _lasyf_upper!(
             for t in 1:(n - k)
                 xs[t] = W[k, kw + t]
             end
-            _gemv!(false, false, k, n - k, -one(T),
-                view(A, 1:k, (k + 1):n), xs, 1, one(T), view(W, 1:k, kw), 1)
+            _gemv!(
+                false, false, k, n - k, -one(T),
+                view(A, 1:k, (k + 1):n), xs, 1, one(T), view(W, 1:k, kw), 1
+            )
         end
 
         kstep = 1
@@ -790,8 +808,10 @@ function _lasyf_upper!(
                     for t in 1:(n - k)
                         xs[t] = W[imax, kw + t]
                     end
-                    _gemv!(false, false, k, n - k, -one(T),
-                        view(A, 1:k, (k + 1):n), xs, 1, one(T), view(W, 1:k, kw - 1), 1)
+                    _gemv!(
+                        false, false, k, n - k, -one(T),
+                        view(A, 1:k, (k + 1):n), xs, 1, one(T), view(W, 1:k, kw - 1), 1
+                    )
                 end
                 _, rowmax = _bk_colmax(W, (imax + 1):k, kw - 1)
                 if imax > 1
@@ -871,14 +891,18 @@ function _lasyf_upper!(
         while j >= 1
             jb = min(nb, k - j + 1)
             if jb > 0
-                _lasyf_diag!(view(A, j:(j + jb - 1), j:(j + jb - 1)),
+                _lasyf_diag!(
+                    view(A, j:(j + jb - 1), j:(j + jb - 1)),
                     view(A, j:(j + jb - 1), (k + 1):n),
-                    view(W, j:(j + jb - 1), (kw + 1):nb), true)
+                    view(W, j:(j + jb - 1), (kw + 1):nb), true
+                )
                 if j > 1
-                    _gemm_trailing!(view(A, 1:(j - 1), j:(j + jb - 1)),
+                    _gemm_trailing!(
+                        view(A, 1:(j - 1), j:(j + jb - 1)),
                         view(A, 1:(j - 1), (k + 1):n),
                         view(W, j:(j + jb - 1), (kw + 1):nb),
-                        -one(T), one(T), false, true, false)
+                        -one(T), one(T), false, true, false
+                    )
                 end
             end
             j -= nb
@@ -977,8 +1001,10 @@ function _lahef_upper!(
             for t in 1:(n - k)
                 xs[t] = conj(W[k, kw + t])
             end
-            _gemv!(false, false, k, n - k, -one(T),
-                view(A, 1:k, (k + 1):n), xs, 1, one(T), view(W, 1:k, kw), 1)
+            _gemv!(
+                false, false, k, n - k, -one(T),
+                view(A, 1:k, (k + 1):n), xs, 1, one(T), view(W, 1:k, kw), 1
+            )
             W[k, kw] = real(W[k, kw])
         end
 
@@ -1013,8 +1039,10 @@ function _lahef_upper!(
                     for t in 1:(n - k)
                         xs[t] = conj(W[imax, kw + t])
                     end
-                    _gemv!(false, false, k, n - k, -one(T),
-                        view(A, 1:k, (k + 1):n), xs, 1, one(T), view(W, 1:k, kw - 1), 1)
+                    _gemv!(
+                        false, false, k, n - k, -one(T),
+                        view(A, 1:k, (k + 1):n), xs, 1, one(T), view(W, 1:k, kw - 1), 1
+                    )
                     W[imax, kw - 1] = real(W[imax, kw - 1])
                 end
                 _, rowmax = _bk_colmax(W, (imax + 1):k, kw - 1)
@@ -1096,15 +1124,19 @@ function _lahef_upper!(
         while j >= 1
             jb = min(nb, k - j + 1)
             if jb > 0
-                her2k!(view(A, j:(j + jb - 1), j:(j + jb - 1)),
+                her2k!(
+                    view(A, j:(j + jb - 1), j:(j + jb - 1)),
                     view(A, j:(j + jb - 1), (k + 1):n),
                     view(W, j:(j + jb - 1), (kw + 1):nb);
-                    uplo = 'U', trans = 'N', alpha = -one(T) / 2, beta = one(Tr))
+                    uplo = 'U', trans = 'N', alpha = -one(T) / 2, beta = one(Tr)
+                )
                 if j > 1
-                    _gemm_trailing!(view(A, 1:(j - 1), j:(j + jb - 1)),
+                    _gemm_trailing!(
+                        view(A, 1:(j - 1), j:(j + jb - 1)),
                         view(A, 1:(j - 1), (k + 1):n),
                         view(W, j:(j + jb - 1), (kw + 1):nb),
-                        -one(T), one(T), false, true, true)          # cB=true ⇒ Wᴴ
+                        -one(T), one(T), false, true, true
+                    )          # cB=true ⇒ Wᴴ
                 end
             end
             j -= nb

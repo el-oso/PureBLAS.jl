@@ -606,9 +606,15 @@ end
 # the workspace to widen it: that is an ownership violation, and the direct-read gemm then reads off the
 # end — how the pre-existing OOB in `_uker_cmplx!` was surfaced.)
 const _BRD_NB_MAX = max(16, 2 * _vwidth(Float64))
-const _BRD_NB_CANDS = Tuple(sort!(collect(unique(
-    clamp.((_vwidth(Float64) ÷ 2, _vwidth(Float64), 2 * _vwidth(Float64), _BRD_NB_MAX), 2, _BRD_NB_MAX)
-))))::Tuple{Vararg{Int}}
+const _BRD_NB_CANDS = Tuple(
+    sort!(
+        collect(
+            unique(
+                clamp.((_vwidth(Float64) ÷ 2, _vwidth(Float64), 2 * _vwidth(Float64), _BRD_NB_MAX), 2, _BRD_NB_MAX)
+            )
+        )
+    )
+)::Tuple{Vararg{Int}}
 # NOTE (2026-09-07): this line used to read `const _BRD_NB = _BRD_NB_MAX`, and line ~559 below then
 # redefined the SAME name as the chosen panel width 8. The second definition won, so the buffer sizing
 # in `_svd_grow_bidiag!`/`_svd_grow!` (`nbb = _BRD_NB`) allocated 8 columns while `_BRD_NB_CANDS` still
@@ -1748,9 +1754,12 @@ function gesvd!(A::AbstractMatrix{T}; want_vectors::Bool = true) where {T <: Rea
     # reflectors into U and Vᵀ) plus vector-carrying bdsqr rotations. Not implemented — and an explicit
     # error is the honest outcome, since silently returning values where vectors were asked for is the
     # worse failure. Float64/complex keep the full driver.
-    want_vectors && throw(ArgumentError(
-        "gesvd!: singular vectors are implemented for Float64 and complex only; " *
-        "for $(T) pass want_vectors=false (singular values are supported)"))
+    want_vectors && throw(
+        ArgumentError(
+            "gesvd!: singular vectors are implemented for Float64 and complex only; " *
+                "for $(T) pass want_vectors=false (singular values are supported)"
+        )
+    )
     S = Vector{T}(undef, min(size(A)...))
     gesvd_vals!(A, S)
     return (S,)
@@ -1838,74 +1847,74 @@ function _zgesvd_core!(
     # would not silently drop them to the scalar path. That was written then as a change for a file the
     # arena had not reached yet; this is the commit that reaches it.
     @scope arn begin
-    d = borrow!(arn, Float64, n); fill!(d, 0.0)
-    e = borrow!(arn, Float64, max(n - 1, 0)); fill!(e, 0.0)
-    # `zeros`, not `undef`, in the original — kept. gebrd! writes both, but the zeroing was not verified
-    # dead and an O(n) fill against an O(mn²) reduction is not worth the risk of finding out here.
-    tauq = borrow!(arn, T, n); taup = borrow!(arn, T, n)
-    gebrd!(A, d, e, tauq, taup, ws)                     # complex bidiagonalization (real d,e; complex τ)
-    # REAL bidiagonal SVD: B = Lvec·diag(d)·Rvecᵀ (bdsqr for the trivial n ≤ 1, D&C otherwise — mirror the real
-    # core). Lvec/Rvec are REAL (B is real bidiagonal); the D&C reuses the Float64 global workspace.
-    Lvec = borrow!(arn, Float64, n, n); Rvec = borrow!(arn, Float64, n, n)
-    if _svd_vectors_by_qr(n)
-        fill!(Lvec, 0.0); fill!(Rvec, 0.0)
-        @inbounds for i in 1:n
-            Lvec[i, i] = 1.0; Rvec[i, i] = 1.0
+        d = borrow!(arn, Float64, n); fill!(d, 0.0)
+        e = borrow!(arn, Float64, max(n - 1, 0)); fill!(e, 0.0)
+        # `zeros`, not `undef`, in the original — kept. gebrd! writes both, but the zeroing was not verified
+        # dead and an O(n) fill against an O(mn²) reduction is not worth the risk of finding out here.
+        tauq = borrow!(arn, T, n); taup = borrow!(arn, T, n)
+        gebrd!(A, d, e, tauq, taup, ws)                     # complex bidiagonalization (real d,e; complex τ)
+        # REAL bidiagonal SVD: B = Lvec·diag(d)·Rvecᵀ (bdsqr for the trivial n ≤ 1, D&C otherwise — mirror the real
+        # core). Lvec/Rvec are REAL (B is real bidiagonal); the D&C reuses the Float64 global workspace.
+        Lvec = borrow!(arn, Float64, n, n); Rvec = borrow!(arn, Float64, n, n)
+        if _svd_vectors_by_qr(n)
+            fill!(Lvec, 0.0); fill!(Rvec, 0.0)
+            @inbounds for i in 1:n
+                Lvec[i, i] = 1.0; Rvec[i, i] = 1.0
+            end
+            bdsqr!(d, e, Lvec, Rvec)
+        else
+            rws = _svdws()                                  # grow the Float64 D&C staging on the real workspace
+            rws.dc_diag = _gv(rws.dc_diag, n); rws.dc_subdiag = _gv(rws.dc_subdiag, n)
+            rws.dc_U = _gm(rws.dc_U, n + 1, n + 1)
+            bdsdc!(d, e, Lvec, Rvec, rws)
         end
-        bdsqr!(d, e, Lvec, Rvec)
-    else
-        rws = _svdws()                                  # grow the Float64 D&C staging on the real workspace
-        rws.dc_diag = _gv(rws.dc_diag, n); rws.dc_subdiag = _gv(rws.dc_subdiag, n)
-        rws.dc_U = _gm(rws.dc_U, n + 1, n + 1)
-        bdsdc!(d, e, Lvec, Rvec, rws)
-    end
-    s = d
-    nb = _fh_bt_nb()                                          # grow the compact-WY back-transform buffers (complex ws)
-    ws.bt_T = _gm(ws.bt_T, nb, nb); ws.bt_G = _gm(ws.bt_G, nb, nb); ws.bt_W = _gm(ws.bt_W, nb, max(nu, n))
-    # U_A = Q·[Lvec 0; 0 I]: realify Lvec into the complex staging, push the n+1:nu unit columns through Q
-    # (they become the orthonormal complement of range(A) when full_u & m>n). Q applied BLOCKED (zunmbr).
-    UA = borrow!(arn, T, m, nu)
-    fill!(UA, zero(T))
-    @inbounds for j in 1:n, i in 1:n
-        UA[i, j] = T(Lvec[i, j])
-    end
-    @inbounds for j in (n + 1):nu
-        UA[j, j] = one(T)
-    end
-    VQ = borrow!(arn, T, m, n)                           # explicit unit-trapezoid Q panel (un-conjugated essentials)
-    fill!(VQ, zero(T))
-    @inbounds for j in 1:n
-        VQ[j, j] = one(T)
-        for i in (j + 1):m
-            VQ[i, j] = A[i, j]
+        s = d
+        nb = _fh_bt_nb()                                          # grow the compact-WY back-transform buffers (complex ws)
+        ws.bt_T = _gm(ws.bt_T, nb, nb); ws.bt_G = _gm(ws.bt_G, nb, nb); ws.bt_W = _gm(ws.bt_W, nb, max(nu, n))
+        # U_A = Q·[Lvec 0; 0 I]: realify Lvec into the complex staging, push the n+1:nu unit columns through Q
+        # (they become the orthonormal complement of range(A) when full_u & m>n). Q applied BLOCKED (zunmbr).
+        UA = borrow!(arn, T, m, nu)
+        fill!(UA, zero(T))
+        @inbounds for j in 1:n, i in 1:n
+            UA[i, j] = T(Lvec[i, j])
         end
-    end
-    _zapply_reflectors_left!(VQ, tauq, UA, n, nb, 0, ws)
-    # V_A = P·Rvec (realify Rvec, apply the right reflectors BLOCKED; P essentials are CONJUGATED).
-    VA = borrow!(arn, T, n, n)
-    @inbounds for j in 1:n, i in 1:n
-        VA[i, j] = T(Rvec[i, j])
-    end
-    if n > 1
-        VP = borrow!(arn, T, n, n - 1)   # an `if`, not a loop — one borrow per call, which @scope allows
-        fill!(VP, zero(T))
-        @inbounds for j in 1:(n - 1)
-            VP[j + 1, j] = one(T)
-            for r in (j + 2):n
-                VP[r, j] = conj(A[j, r])
+        @inbounds for j in (n + 1):nu
+            UA[j, j] = one(T)
+        end
+        VQ = borrow!(arn, T, m, n)                           # explicit unit-trapezoid Q panel (un-conjugated essentials)
+        fill!(VQ, zero(T))
+        @inbounds for j in 1:n
+            VQ[j, j] = one(T)
+            for i in (j + 1):m
+                VQ[i, j] = A[i, j]
             end
         end
-        _zapply_reflectors_left!(VP, taup, VA, n - 1, nb, 1, ws)
-    end
-    _svd_sort!(s, UA, VA)                                # descending; complement cols n+1:nu untouched
-    @inbounds for i in 1:n
-        S[i] = R(s[i])
-    end
-    @inbounds for j in 1:nu, i in 1:m
-        U[i, j] = UA[i, j]
-    end
-    _svd_ctranspose!(Vt, VA)                             # Vt = V_Aᴴ (CONJUGATE transpose — n×n)
-    return U, S, Vt
+        _zapply_reflectors_left!(VQ, tauq, UA, n, nb, 0, ws)
+        # V_A = P·Rvec (realify Rvec, apply the right reflectors BLOCKED; P essentials are CONJUGATED).
+        VA = borrow!(arn, T, n, n)
+        @inbounds for j in 1:n, i in 1:n
+            VA[i, j] = T(Rvec[i, j])
+        end
+        if n > 1
+            VP = borrow!(arn, T, n, n - 1)   # an `if`, not a loop — one borrow per call, which @scope allows
+            fill!(VP, zero(T))
+            @inbounds for j in 1:(n - 1)
+                VP[j + 1, j] = one(T)
+                for r in (j + 2):n
+                    VP[r, j] = conj(A[j, r])
+                end
+            end
+            _zapply_reflectors_left!(VP, taup, VA, n - 1, nb, 1, ws)
+        end
+        _svd_sort!(s, UA, VA)                                # descending; complement cols n+1:nu untouched
+        @inbounds for i in 1:n
+            S[i] = R(s[i])
+        end
+        @inbounds for j in 1:nu, i in 1:m
+            U[i, j] = UA[i, j]
+        end
+        _svd_ctranspose!(Vt, VA)                             # Vt = V_Aᴴ (CONJUGATE transpose — n×n)
+        return U, S, Vt
     end                                                  # @scope arn
 end
 

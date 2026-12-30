@@ -231,15 +231,15 @@ finally
         set_preferences!(PUREBLAS_UUID, "pbtrf_nb_small" => _prev_pbns; force = true)
     end
     if _prev_gbcr === nothing
-    delete_preferences!(PUREBLAS_UUID, "gbtrf_cross"; force = true)
-else
-    set_preferences!(PUREBLAS_UUID, "gbtrf_cross" => _prev_gbcr; force = true)
-end
-if _prev_gbnb === nothing
-    delete_preferences!(PUREBLAS_UUID, "gbtrf_nb"; force = true)
-else
-    set_preferences!(PUREBLAS_UUID, "gbtrf_nb" => _prev_gbnb; force = true)
-end
+        delete_preferences!(PUREBLAS_UUID, "gbtrf_cross"; force = true)
+    else
+        set_preferences!(PUREBLAS_UUID, "gbtrf_cross" => _prev_gbcr; force = true)
+    end
+    if _prev_gbnb === nothing
+        delete_preferences!(PUREBLAS_UUID, "gbtrf_nb"; force = true)
+    else
+        set_preferences!(PUREBLAS_UUID, "gbtrf_nb" => _prev_gbnb; force = true)
+    end
     if _prev_checks === nothing
         delete_preferences!(STRICTMODE_UUID, "checks_enabled"; force = true)
     else
