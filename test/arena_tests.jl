@@ -551,3 +551,22 @@ end
         @test all(isone, slabs)
     end
 end
+
+# The first borrow overflows the slab, and the second one fits in the spare part of the slab made for
+# it. The merged slab has to hold both, or the next call grows again.
+@testitem "arena: a call that grew the arena allocates nothing the second time" begin
+    using PureBLAS: PureBLAS as P
+    function two_borrows(k::Int)
+        return P.@scope s begin
+            a = P.borrow!(s, UInt8, k)
+            b = P.borrow!(s, UInt8, k ÷ 2)
+            a[1] = 0x01; b[1] = 0x02
+            Int(a[1]) + Int(b[1])
+        end
+    end
+    bytes(k) = @allocated two_borrows(k)
+    bytes(16); bytes(16)
+    k = length(P._arena().slabs[1]) + 64
+    @test bytes(k) > 0
+    @test bytes(k) == 0
+end

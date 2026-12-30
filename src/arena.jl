@@ -205,6 +205,9 @@ end
 
 @inline function _arena_exit!(s::ArenaScope)
     a = s.a
+    # A grown slab is larger than the borrow that forced it, and later borrows land in its spare part
+    # without a grow. Count them here, or the coalesced slab is too small and the next call grows again.
+    a.cur > 1 && (a.high = max(a.high, a.carried + a.off))
     a.cur = s.cur
     a.off = s.off
     # ABSOLUTE, not `a.depth -= 1`. `@leafscope` has no exception handler, so a throw passing through one
@@ -262,8 +265,8 @@ end
 @noinline function _arena_grow!(a::Arena, need::Int)
     # Record the true demand BEFORE switching slabs. `carried + off` is what this scope chain has already
     # consumed, `need` is what would not fit; their sum is the contiguous run the next coalesce must
-    # provide. This is the only place the high-water is updated, and it is the cold path — the hot
-    # `borrow!` bump stays a pointer add with no max() in it.
+    # provide. `_arena_exit!` adds what later borrows took from the slab made here. The hot `borrow!`
+    # bump stays a pointer add with no max() in it.
     a.carried += a.off
     a.high = max(a.high, a.carried + need)
     a.cur += 1
