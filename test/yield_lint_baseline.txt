@@ -290,3 +290,8 @@ blas3/sme_kernel.jl:return println(io, "  %ac$sfx = getelementptr inbounds doubl
 blas3/sme_kernel.jl:return println(io, "  %sd$sfx = icmp slt i64 %sn$sfx, %m")
 blas3/sme_kernel.jl:return println(io, "  call void @llvm.aarch64.sve.st1.pn.x4.nxv2f64(<vscale x 2 x double> %q$(sfx)_0, <vscale x 2 x double> %q$(sfx)_1, <vscale x 2 x double> %q$(sfx)_2, <vscale x 2 x double> %q$(sfx)_3, $SC %pn, ptr %pa$sfx)")
 blas3/gemm.jl:yield()
+# --- scratch.jl, the scratch accounting (`scratch_bytes` / `release!`). Not a kernel: it runs one
+#              short task on each thread and waits for it, from a public function that is called
+#              between PureBLAS calls and opens no `@scope`. `release!` refuses to run while an arena
+#              scope is open or the thread pool is claimed.
+scratch.jl:n += fetch(_mt_on_thread(f, tid))::Int

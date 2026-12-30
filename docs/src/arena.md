@@ -154,6 +154,46 @@ For a thrown error, the `@scope` above it gives the memory back. That works beca
 - **Two borrows in one block never overlap.** Each borrow is its own range, so a routine cannot write over its own scratch.
 - **Each borrow has an exact shape.** Its leading dimension is the value that the call asks for, on every call, whatever earlier calls asked for.
 
+## Reserving and releasing scratch
+
+A routine allocates only when its scratch has to grow. To keep that out of a time-critical or
+memory-limited section, grow the scratch before the section starts. Three functions do this for the
+arena and for every other workspace together:
+
+| function | what it does |
+|---|---|
+| `PureBLAS.scratch_bytes()` | returns the bytes of scratch that PureBLAS holds now |
+| `PureBLAS.reserve!(f)` | calls `f()` until a call leaves the scratch unchanged, then returns `scratch_bytes()` |
+| `PureBLAS.release!()` | gives the scratch back; `scratch_bytes()` is then 0 |
+
+```julia
+A0 = rand(500, 500); A = similar(A0); ipiv = zeros(Int, 500)
+lu!() = (copyto!(A, A0); PureBLAS.getrf!(A, ipiv))   # the call to reserve for, on sample data
+
+PureBLAS.release!()                 # start from empty scratch, so the number is for this call alone
+bytes = PureBLAS.reserve!(lu!)      # how much scratch `getrf!` needs at this size
+lu!()                               # allocates nothing, and so does every later call of this size
+```
+
+How to use them:
+
+1. Write `f` so that it makes the calls of the section, on operands of the same sizes, strides and
+   element type, with the same options. Sample values are enough, unless the routine's path depends
+   on the values.
+2. `f` runs more than once. If a routine overwrites an operand, `f` must restore it first, as
+   `copyto!(A, A0)` does above.
+3. Set the thread count (`PureBLAS.set_num_threads`) before you reserve. The pool workers have
+   scratch of their own, and `f` is what makes them grow it.
+4. Reserve in the task that will make the calls. Some workspaces belong to the task, so another task
+   must reserve for itself.
+5. Scratch that belongs to a thread is reserved on the thread that `f` ran on. The main task and an
+   `@async` task stay on their thread. A `Threads.@spawn` task can move to another thread, and its
+   first call there can allocate.
+6. Call `release!` and `scratch_bytes` only when no PureBLAS call is running on any task.
+
+The number is the size of the buffers. It does not count the small objects that hold them, and it
+does not count workspaces of other tasks, which are freed when those tasks are collected.
+
 ## Threads
 
 There is one arena per THREAD (`_ARENA` is a `Base.OncePerThread`), and that is safe only because of

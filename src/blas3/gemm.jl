@@ -6095,9 +6095,13 @@ struct PoolWorkerJob{T}
 end
 (w::PoolWorkerJob)() = _gemm_pool_worker(w.p, w.i)
 
+# Every pool worker, so that the scratch accounting (scratch.jl) can reach a worker's per-task owners.
+const _MT_WORKER_TASKS = Task[]
+
 @noinline function _gemm_pool_start!(p::GemmPool)
     for i in 1:length(p.evs)
         t = Task(PoolWorkerJob(p, i))
+        push!(_MT_WORKER_TASKS, t)
         t.sticky = true
         ok = ccall(:jl_set_task_tid, Cint, (Any, Cint), t, p.tids[i] - 1)
         isone(ok) || error("PureBLAS: could not bind pool worker $i to thread $(p.tids[i])")

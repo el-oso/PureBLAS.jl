@@ -12,6 +12,9 @@ using LinearAlgebra: Adjoint, Transpose
 # The dual-number protocol (docs/src/dual.md); defined in simd_kernels.jl.
 public pair_eltype, pair_nplanes, pair_parts, pair_make
 
+# Scratch accounting (docs/src/arena.md); defined in scratch.jl.
+public scratch_bytes, reserve!, release!
+
 include("core.jl")          # type aliases, _ld/_st! accessors, lassq, |·|
 include("ptrmat.jl")        # PtrMatrix/PtrVector: isbits Ptr-backed operands for the C-ABI boundary
 include("overlap.jl")       # output/input overlap checks for the native entry points
@@ -81,6 +84,7 @@ include("lapack/syconv.jl")        # LAPACK: Bunch-Kaufman factorization convert
 include("lapack/trrfs.jl")         # LAPACK: triangular-solve forward/backward error bounds (trrfs)
 include("lapack/tgsen.jl")         # LAPACK: generalized Schur reorder (tgsen) — real (with 2×2 blocks) and complex
 include("lapack/gesvx.jl")         # LAPACK: expert general solve (gesvx) — equilibrate + LU + refine + error bounds
+include("scratch.jl")              # scratch accounting: scratch_bytes / reserve! / release!
 include("cabi/cabi.jl")          # @ccallable Fortran-ABI symbols (Mode 1): BLAS-1 + gemm
 include("cabi/cabi_cdot.jl")     # Mode 1: complex BLAS-1 dot (c/zdotu, c/zdotc) — needs _dotu/_dotc in scope from cabi.jl
 include("cabi/cabi_l2.jl")       # Mode 1: BLAS-2 (gemv/ger/symv/…, packed, banded)
