@@ -16,11 +16,11 @@ Pkg.activate(; temp = true, io = devnull)
 Pkg.develop(; path = ROOT, io = devnull)
 Pkg.add("Chairmarks"; io = devnull)
 
-using PureBLAS, LinearAlgebra, Dates, Libdl, Statistics
+using PureBLAS, LinearAlgebra, Dates, Libdl
 using Chairmarks: @be
 include(joinpath(ROOT, "bench", "measure.jl"))    # Measure.tstat: the approved estimator (median)
 include(joinpath(@__DIR__, "reportformat.jl"))
-using .ReportFormat: clock_chain, clock_drift, write_head, write_cell, write_tail, ROUNDS
+using .ReportFormat: clock_chain, clock_drift, another_round, reduce_rounds, write_head, write_cell, write_tail
 
 const P = PureBLAS
 const B = LinearAlgebra.BLAS
@@ -112,7 +112,8 @@ med(b) = Measure.tstat(Float64[s.time for s in b.samples])
 # goes first alternates. An arm's time divided by the length of a clock cycle around it is its cycle
 # count (in units of `clock_chain`), and the round's ratio is the ratio of those counts. The clock
 # measurement sees the core that runs it, between the arms: a clock that changes during a long call and
-# returns before its end shows up only as disagreement between rounds.
+# returns before its end shows up only as disagreement between rounds. A round whose arms ran at
+# different clocks is discarded and never enters the ratio.
 function measure_cell(n, (op, prep, pb, ob, res, evals))
     w = prep(); pb(w); rp = copy(res(w))
     w = prep(); ob(w); ro = copy(res(w))
@@ -120,9 +121,9 @@ function measure_cell(n, (op, prep, pb, ob, res, evals))
     arms = (pb, ob)
     ratios = Float64[]; drifts = Float64[]
     cycles = zeros(2); chain = zeros(3)
-    for r in 1:ROUNDS
+    while another_round(drifts)
         chain[1] = med(@be rand(UInt64) clock_chain evals = 1 seconds = 0.005)
-        for (k, arm) in enumerate(isodd(r) ? (1, 2) : (2, 1))
+        for (k, arm) in enumerate(iseven(length(drifts)) ? (1, 2) : (2, 1))
             f = arms[arm]
             t = med(@be prep() f evals = evals seconds = 0.1)
             chain[k + 1] = med(@be rand(UInt64) clock_chain evals = 1 seconds = 0.005)
@@ -130,9 +131,7 @@ function measure_cell(n, (op, prep, pb, ob, res, evals))
         end
         push!(ratios, cycles[2] / cycles[1]); push!(drifts, clock_drift(chain))
     end
-    q1, q3 = quantile(ratios, [0.25, 0.75])
-    # The worst round decides: one round at two clocks makes the cell unusable.
-    return (; op, n, ratio = Measure.tstat(ratios), q1, q3, drift = maximum(drifts), correct)
+    return (; op, n, correct, reduce_rounds(Measure.tstat, ratios, drifts)...)
 end
 
 # ── report ───────────────────────────────────────────────────────────────────────────────────────
