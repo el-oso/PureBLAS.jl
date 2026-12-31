@@ -447,11 +447,12 @@ end
     catch err
         err isa ArgumentError || rethrow(); false
     end
-    differ = 0; valid = Ref(0); total = Ref(0)
+    valid = Ref(0); total = Ref(0)
     differs(ip) = (total[] += 1; w = walk(ip); valid[] += w; w != accepts(ip))
-    for n in 0:5
-        differ += count(t -> differs(collect(Int, t)), Iterators.product(ntuple(_ -> (-n - 1):(n + 1), n)...))
+    short = sum(0:5) do n
+        count(t -> differs(collect(Int, t)), Iterators.product(ntuple(_ -> (-n - 1):(n + 1), n)...))
     end
+    @test short == 0
     rng = MersenneTwister(53)
     lists = map(1:20_000) do _
         ip = Int[]; n = rand(rng, 6:40)
@@ -461,7 +462,6 @@ end
         rand(rng, Bool) && (ip[rand(rng, eachindex(ip))] = rand(rng, -4:4))
         ip
     end
-    differ += count(differs, lists)
-    @test differ == 0
+    @test count(differs, lists) == 0
     @test 1000 < valid[] < total[] - 1000                       # both verdicts occur
 end
