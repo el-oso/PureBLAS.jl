@@ -357,6 +357,8 @@ end
 # The slots come from the blocked-gemm pool because the two can never be live together — the gemm pool
 # admits one job at a time under `_MT_CLAIM`, a side-R job never reaches `_gemm_blocked!`, and a serial
 # gemm takes its private buffer rather than this one (`coop = nw > 1`).
+# The side-L packed driver takes its worker slot here as well (`_trmm_packed!`, `_trmml_prefit!`), on
+# the same argument: its bands never reach `_gemm_blocked!` either.
 #
 # THE DRIVER MUST SIZE THESE BEFORE PUBLISHING THE JOB. A chunk body that grows a buffer allocates
 # inside the published job, and an allocation there stalls the pool: the driver and the idle workers
