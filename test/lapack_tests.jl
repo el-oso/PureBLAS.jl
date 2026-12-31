@@ -1802,6 +1802,45 @@ end
     @test twobytwo[] > 0
 end
 
+@testitem "sytri 'L': trailing blocks at every row offset, storage and thread count" tags = [:checks] begin
+    using PureBLAS, LinearAlgebra, Random
+    using Base.Threads: nthreads
+    const P = PureBLAS
+    bitsame(X, Y) = reinterpret(UInt8, vec(X)) == reinterpret(UInt8, vec(Y))
+    # The column update of the lower inverse takes single columns up to the next multiple of the
+    # vector width and symv on the rest. All row offsets occur within one call; the parent offsets
+    # below move the block against the cache lines, which must not change a bit.
+    @testset "$T n=$n" for T in (Float64, Float32), n in (19, 67, 130, 257)
+        Random.seed!("sytri lower $T $n")
+        X = randn(T, n, n); H = X + transpose(X)
+        F, ipiv = LinearAlgebra.LAPACK.sytrf!('L', copy(H))
+        ref = LinearAlgebra.LAPACK.sytri!('L', copy(F), copy(ipiv))
+        got = P.sytri!(copy(F), copy(ipiv); uplo = 'L')
+        @test isapprox(tril(got), tril(ref); rtol = sqrt(eps(T)) * n)
+        for off in 1:3                                     # the same matrix `off` rows into a parent
+            Q = fill(T(NaN), n + 5, n); V = view(Q, (off + 1):(off + n), :); copyto!(V, F)
+            P.sytri!(V, copy(ipiv); uplo = 'L')
+            @test bitsame(tril(V), tril(got))
+            @test all(isnan, view(Q, 1:off, :)) && all(isnan, view(Q, (off + n + 1):(n + 5), :))
+        end
+    end
+    if nthreads() < 2
+        @test_skip "needs >= 2 julia threads"
+    else
+        n = 1500; Random.seed!(1500)
+        X = randn(n, n); H = X + transpose(X) + 4n * I
+        F = copy(H); ipiv = Vector{Int}(undef, n); P.sytrf!(F, ipiv; uplo = 'L')
+        P.set_num_threads(1); r = P.sytri!(copy(F), ipiv; uplo = 'L')
+        for nw in (2, nthreads())
+            P.set_num_threads(nw)
+            @test bitsame(P.sytri!(copy(F), ipiv; uplo = 'L'), r)
+        end
+        P.set_num_threads(1)
+        g(A, ip) = (P.sytri!(A, ip; uplo = 'L'); @allocated P.sytri!(A, ip; uplo = 'L'))
+        @test iszero(g(Matrix{Float64}(I, 300, 300), collect(1:300)))
+    end
+end
+
 @testitem "sysv/hesv (symmetric-indefinite/Hermitian solve) + sytri/hetri (inverse) vs LAPACK" begin
     using PureBLAS, LinearAlgebra
     tol(::Type{T}) where {T} = sqrt(eps(real(T))) * 200
