@@ -104,6 +104,51 @@ end
     end
 end
 
+@testitem "geev/gees n > 200 on graded, clustered, Grcar, companion and near-defective matrices" begin
+    using PureBLAS, LinearAlgebra, Random
+    P = PureBLAS
+    rng = MersenneTwister(33)
+    grcar(n) = [j == i - 1 ? -1.0 : (i <= j <= i + 3 ? 1.0 : 0.0) for i in 1:n, j in 1:n]
+    function companion(n)
+        C = zeros(n, n)
+        for i in 2:n
+            C[i, i - 1] = 1.0
+        end
+        C[:, n] .= randn(rng, n)
+        return C
+    end
+    function cases(n)
+        Q = Matrix(qr(randn(rng, n, n)).Q)
+        d = exp10.(range(-6, 6; length = n))
+        return (
+            "graded" => d .* randn(rng, n, n) ./ d',
+            "graded rows" => d .* randn(rng, n, n),
+            "clustered" => Q * (Diagonal(1 .+ 1.0e-9 .* randn(rng, n)) + triu(randn(rng, n, n), 1)) * Q',
+            "Grcar" => grcar(n),
+            "companion" => companion(n),
+            "near-defective" => Q * (Bidiagonal(fill(2.0, n), ones(n - 1), :U) + 1.0e-10 .* randn(rng, n, n)) * Q',
+        )
+    end
+    # Both parameter sets of the multishift driver (`_EXPINT[18]`), each with and without the alias-free copy.
+    try
+        for lap in (0, 1), inplace in (0, 1), n in (256, 301, 600), (name, A) in cases(n)
+            P._EXPINT[18] = lap; P._EXPINT[19] = inplace
+            nrm = opnorm(A, 1)
+            wr, wi, _, _ = P.geev!('N', 'N', copy(A))                 # throws if the iteration fails
+            @test all(isfinite, wr) && all(isfinite, wi)
+            @test abs(sum(wr) - tr(A)) <= 1.0e-10 * n * nrm
+            @test abs(sum(wi)) <= 1.0e-10 * n * nrm
+            T, Z, w = P.gees!('V', copy(A))
+            @test istriu(T, -1)
+            @test opnorm(Z' * Z - I, 1) <= 1.0e-11 * n
+            @test opnorm(Z * T * Z' - A, 1) <= 1.0e-11 * n * nrm
+            @test abs(sum(w) - tr(A)) <= 1.0e-10 * n * nrm
+        end
+    finally
+        P._EXPINT[18] = 0; P._EXPINT[19] = 0
+    end
+end
+
 @testitem "hseqr from gehrd/orghr returns a Schur form with a clean lower triangle" begin
     using PureBLAS, LinearAlgebra, Random
     P = PureBLAS

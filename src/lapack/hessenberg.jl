@@ -8,12 +8,24 @@
 # generator, real & complex, svd.jl), `_house_left!` (dlarf 'Left', svd.jl) and `_larf_right!` below.
 # Generic over T<:Number (s/d/c/z + AD), trim-safe.
 
-# Apply H = I − τ·v·vᴴ (v[1]≡1 implicit, essential v[2:] supplied) to C (nr×len) from the RIGHT: C := C·H.
-# conj is a no-op for T<:Real (reduces to the real formula) and the zlarf 'Right' conjugation for
-# T<:Complex.
-@inline function _larf_right!(C::AbstractMatrix{T}, v::AbstractVector{T}, τ::T) where {T <: Number}
+# Apply H = I − τ·v·vᴴ (v[1]≡1 implicit, essential v[2:] supplied) to C (nr×len) from the RIGHT: C := C·H,
+# as LAPACK's dlarf/zlarf 'Right' does: w = C·v (gemv), then C −= τ·w·vᴴ (gerc). Both walk C by columns.
+# v is often a row of a matrix (lq, gebd2), so it is copied to unit stride with v[1] = 1 written in.
+# conj is a no-op for T<:Real. Bit 2 of `_EXPINT[17]` selects the row-by-row form below (A/B arm).
+function _larf_right!(C::AbstractMatrix{T}, v::AbstractVector{T}, τ::T) where {T <: Number}
     iszero(τ) && return C
     nr, len = size(C)
+    (iszero(nr) || iszero(len)) && return C
+    if iszero(@inbounds(_EXPINT[17]) & 2)
+        @scope arn begin
+            u = borrow!(arn, T, len); w = borrow!(arn, T, nr)
+            u[1] = one(T)
+            copyto!(u, 2, v, 2, len - 1)
+            _gemv!(false, false, nr, len, one(T), C, u, 1, zero(T), w, 1)
+            _ger!(true, nr, len, -τ, w, 1, u, 1, C)
+        end
+        return C
+    end
     @inbounds for i in 1:nr
         w = C[i, 1]
         for j in 2:len

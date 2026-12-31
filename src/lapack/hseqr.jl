@@ -833,6 +833,47 @@ Returns `info`, which the caller must check: 0 = success; `i>0` = the iteration 
 Generic over `T<:Real` (real Schur form, 2×2 blocks for complex-conjugate pairs) and `T<:Complex`
 (triangular T). For real `T`, `w::AbstractVector{<:Complex}`.
 """
+# The real QR iteration behind `hseqr!`. `_dlaqr0!` (laqr.jl) is the multishift driver with aggressive
+# early deflation; it hands an active block of `_LAQR_NMIN` or fewer rows to `_dlahqr!`, so it is the
+# entry for every unit-stride matrix.
+#
+# Both kernels apply each reflection to three adjacent ROWS across many columns. When the column stride
+# is a multiple of a quarter of an L1 way those entries share a few cache sets and the row walks miss L1
+# (`_gehrd_needs_pad`, hessenberg.jl, is the same test for the same reason). The iteration then runs on a
+# copy with the alias-free leading dimension `_offway_ld` and the result is copied back: two n² copies
+# against an O(n³) iteration.
+# MEASURED on Zen4, hseqr eigenvalues only on randn(n, n), the same matrix stored with leading
+# dimension n + 8 against n, 3 seeds:   n=128 0.90 | 256 0.84 | 512 0.65 | 1000 1.01 | 1024 0.61
+# `_EXPINT[19] = 1` runs in place for an A/B.
+# ESCAPE AUDIT (@scope arn): `b` reaches `_dlaqr0!` and its callees, which read and write it
+# elementwise or pass it to `gemm!` as an operand; none keeps it. The copy back is inside the block.
+function _hseqr_real!(
+        wantt::Bool, wantz::Bool, H::AbstractMatrix{T}, ilo::Int, ihi::Int,
+        wr::AbstractVector{T}, wi::AbstractVector{T}, Z::AbstractMatrix{T}
+    ) where {T <: Real}
+    n = size(H, 1)
+    _strided1(H) || return _dlahqr!(wantt, wantz, H, ilo, ihi, wr, wi, 1, n, Z)
+    if T <: BlasReal && _gehrd_needs_pad(H, ihi - ilo + 1) && iszero(@inbounds _EXPINT[19])
+        @scope arn begin
+            ldb = _offway_ld(n, T)
+            b = borrow!(arn, T, n, n, ldb)
+            ldh = stride(H, 2); sz = sizeof(T)
+            GC.@preserve H b begin
+                ph = pointer(H); pb = pointer(b)
+                for j in 0:(n - 1)
+                    unsafe_copyto!(pb + (j * ldb) * sz, ph + (j * ldh) * sz, n)
+                end
+                info = _dlaqr0!(wantt, wantz, b, ilo, ihi, wr, wi, 1, n, Z)
+                for j in 0:(n - 1)
+                    unsafe_copyto!(ph + (j * ldh) * sz, pb + (j * ldb) * sz, n)
+                end
+            end
+            return info
+        end
+    end
+    return _dlaqr0!(wantt, wantz, H, ilo, ihi, wr, wi, 1, n, Z)
+end
+
 function hseqr!(
         job::AbstractChar, compz::AbstractChar, H::AbstractMatrix{T}, ilo::Integer,
         ihi::Integer, w::AbstractVector, Z::AbstractMatrix{T}
@@ -873,11 +914,7 @@ function hseqr!(
         @inbounds for i in (ihi + 1):n
             wr[i] = H[i, i]; wi[i] = zero(T)
         end
-        # `_dlaqr0!` (laqr.jl) is the multishift + aggressive-early-deflation driver; it falls back to
-        # `_dlahqr!` itself for an active block of `_LAQR_NMIN` or smaller, so this is the single entry
-        # point for both.
-        info = _strided1(H) ? _dlaqr0!(wantt, wantz, H, ilo, ihi, wr, wi, 1, n, Z) :
-            _dlahqr!(wantt, wantz, H, ilo, ihi, wr, wi, 1, n, Z)
+        info = _hseqr_real!(wantt, wantz, H, ilo, ihi, wr, wi, Z)
         # NON-CONVERGENCE: the QR kernels leave ilo:info unwritten, yet the loop below forms w[i] for ALL
         # i, and the borrowed staging holds whatever the previous occupant of those arena bytes wrote.
         # That range is zeroed so the caller never reads stale values; `info` is what reports the failure.

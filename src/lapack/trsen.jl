@@ -662,8 +662,14 @@ function _diag_eigs!(w::AbstractVector{<:Complex}, T::AbstractMatrix{R}) where {
     end
     @inbounds for k in 1:(n - 1)
         if T[k + 1, k] != zero(R)
-            wi = sqrt(abs(T[k, k + 1])) * sqrt(abs(T[k + 1, k]))
-            w[k] = Complex(real(w[k]), wi); w[k + 1] = Complex(real(w[k + 1]), -wi)
+            if _plainfloat(R)
+                wi = sqrt(abs(T[k, k + 1])) * sqrt(abs(T[k + 1, k]))
+                w[k] = Complex(real(w[k]), wi); w[k + 1] = Complex(real(w[k + 1]), -wi)
+            else
+                # A dual block is standardized in value only: the pair comes from the whole block.
+                _, _, _, _, r1r, r1i, r2r, r2i, _, _ = _dlanv2(T[k, k], T[k, k + 1], T[k + 1, k], T[k + 1, k + 1])
+                w[k] = Complex(r1r, r1i); w[k + 1] = Complex(r2r, r2i)
+            end
         end
     end
     return w
