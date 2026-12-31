@@ -25,14 +25,15 @@ end
 # ── Deflation with dual numbers ──────────────────────────────────────────────────────────────────────
 # Setting a subdiagonal entry to zero also discards its partials, so for a dual element type an entry
 # may be dropped only when its partials are negligible as well as its value. `_dpart(x)` is Σ|partials|
-# as a plain real: zero for every other number, and the ForwardDiff extension adds the `Dual` method.
+# as a plain real: zero for every number without partials. A type of the pair protocol gives them through
+# `pair_parts`; the ForwardDiff extension adds the `Dual` method.
 # `_pnegl(x, tol)` asks whether the partials of `x` are within `|tol| + Σ|∂tol|`, the same relative bound
 # the value test `|x| ≤ tol` applies. An entry that passes the value test only stays in the active block;
 # the next sweep then runs with converged shifts, and it reduces the partials of that entry as the
 # earlier sweeps reduced its value, so the Schur form is correct to first order when the entry is finally
 # dropped. A partial that never becomes negligible (NaN, or an eigenvalue with no derivative) ends in the
 # iteration limit and `info > 0`. For `BlasFloat`, `_pnegl` is the constant `true`.
-@inline _dpart(x::Real) = zero(x)
+@inline _dpart(x::T) where {T <: Real} = _pairT(T) ? sum(abs, Base.tail(pair_parts(x))) : zero(x)
 # Is `T` an IEEE-style float (real or complex), as opposed to a dual or other number type?
 _plainfloat(::Type{<:Union{AbstractFloat, Complex{<:AbstractFloat}}}) = true
 _plainfloat(::Type) = false
@@ -813,26 +814,6 @@ function _zlahqr!(
     return info
 end
 
-"""
-    hseqr!(job, compz, H, ilo, ihi, w, Z) -> info
-
-Schur decomposition of an upper-Hessenberg matrix by the Francis QR iteration (LAPACK `dhseqr`/`zhseqr`).
-A real `H` on unit-stride storage whose active block has more than `_LAQR_NMIN` rows takes the multishift
-iteration with aggressive early deflation (`dlaqr0`); every other case takes the double-shift `dlahqr`
-(real) or single-shift `zlahqr` (complex). `H` (n×n, upper Hessenberg on `ilo:ihi`, upper triangular
-outside) is overwritten; `w` (length ≥ n, complex) receives the eigenvalues; `Z` (n×n unless
-`compz='N'`) accumulates the Schur vectors so that (for `job='S'`, `compz∈{'I','V'}`) `H₀ = Z·T·Zᴴ`.
-
-- `job`  : `'E'` eigenvalues only, `'S'` full Schur form `T`. With `'S'` (and after a failure) every entry
-  below the first subdiagonal is zero on return.
-- `compz`: `'N'` no vectors, `'I'` `Z := I` then accumulate, `'V'` accumulate into the given `Z`.
-
-Returns `info`, which the caller must check: 0 = success; `i>0` = the iteration limit was reached,
-`w[i+1:ihi]` are the converged eigenvalues and `w[ilo:i]` are set to zero. `geev!` and `gees!` throw
-`LAPACKException(info)` in that case. Throws `ArgumentError` unless `1 ≤ ilo ≤ ihi ≤ n`.
-Generic over `T<:Real` (real Schur form, 2×2 blocks for complex-conjugate pairs) and `T<:Complex`
-(triangular T). For real `T`, `w::AbstractVector{<:Complex}`.
-"""
 # The real QR iteration behind `hseqr!`. `_dlaqr0!` (laqr.jl) is the multishift driver with aggressive
 # early deflation; it hands an active block of `_LAQR_NMIN` or fewer rows to `_dlahqr!`, so it is the
 # entry for every unit-stride matrix.
@@ -874,6 +855,26 @@ function _hseqr_real!(
     return _dlaqr0!(wantt, wantz, H, ilo, ihi, wr, wi, 1, n, Z)
 end
 
+"""
+    hseqr!(job, compz, H, ilo, ihi, w, Z) -> info
+
+Schur decomposition of an upper-Hessenberg matrix by the Francis QR iteration (LAPACK `dhseqr`/`zhseqr`).
+A real `H` on unit-stride storage whose active block has more than `_LAQR_NMIN` rows takes the multishift
+iteration with aggressive early deflation (`dlaqr0`); every other case takes the double-shift `dlahqr`
+(real) or single-shift `zlahqr` (complex). `H` (n×n, upper Hessenberg on `ilo:ihi`, upper triangular
+outside) is overwritten; `w` (length ≥ n, complex) receives the eigenvalues; `Z` (n×n unless
+`compz='N'`) accumulates the Schur vectors so that (for `job='S'`, `compz∈{'I','V'}`) `H₀ = Z·T·Zᴴ`.
+
+- `job`  : `'E'` eigenvalues only, `'S'` full Schur form `T`. With `'S'` (and after a failure) every entry
+  below the first subdiagonal is zero on return.
+- `compz`: `'N'` no vectors, `'I'` `Z := I` then accumulate, `'V'` accumulate into the given `Z`.
+
+Returns `info`, which the caller must check: 0 = success; `i>0` = the iteration limit was reached,
+`w[i+1:ihi]` are the converged eigenvalues and `w[ilo:i]` are set to zero. `geev!` and `gees!` throw
+`LAPACKException(info)` in that case. Throws `ArgumentError` unless `1 ≤ ilo ≤ ihi ≤ n`.
+Generic over `T<:Real` (real Schur form, 2×2 blocks for complex-conjugate pairs) and `T<:Complex`
+(triangular T). For real `T`, `w::AbstractVector{<:Complex}`.
+"""
 function hseqr!(
         job::AbstractChar, compz::AbstractChar, H::AbstractMatrix{T}, ilo::Integer,
         ihi::Integer, w::AbstractVector, Z::AbstractMatrix{T}

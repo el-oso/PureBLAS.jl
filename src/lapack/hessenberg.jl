@@ -11,14 +11,15 @@
 # Apply H = I − τ·v·vᴴ (v[1]≡1 implicit, essential v[2:] supplied) to C (nr×len) from the RIGHT: C := C·H,
 # as LAPACK's dlarf/zlarf 'Right' does: w = C·v (gemv), then C −= τ·w·vᴴ (gerc). Both walk C by columns.
 # v is often a row of a matrix (lq, gebd2), so it is copied to unit stride with v[1] = 1 written in.
-# conj is a no-op for T<:Real. A C whose columns fit one vector goes row by row instead: there the two
-# calls cost more than the products they vectorize (geev! n = 8: 3 %, complex gebd2! n = 8: 11 %).
-# PDM: Derived — one vector of `_vwidth(Float64)` rows. | tune: n/a
+# conj is a no-op for T<:Real. A small C goes row by row instead: there the scope and the two calls cost
+# more than the products they vectorize. The row form is faster at 8×8 and slower at 16×16 with 128-bit
+# and with 512-bit vectors, so the bound is a fixed amount of work and not a vector width.
+# PDM: Literal — fixed call cost, 128 elements between the two measured sizes. | tune: n/a
 function _larf_right!(C::AbstractMatrix{T}, v::AbstractVector{T}, τ::T) where {T <: Number}
     iszero(τ) && return C
     nr, len = size(C)
     (iszero(nr) || iszero(len)) && return C
-    if nr > _vwidth(Float64)
+    if nr * len > 128                              # req8-ok: fixed call cost, see above
         @scope arn begin
             u = borrow!(arn, T, len); w = borrow!(arn, T, nr)
             u[1] = one(T)

@@ -464,7 +464,8 @@ end
 # matrix comes from memory once per outer panel.
 #
 # `_qr_nbo` returns 0, which selects the plain loop,
-#   - when the matrix fits L3: nothing comes from memory then, and the plain loop makes fewer calls;
+#   - when the matrix is at most twice L3: the trailing matrix spends most of the reduction inside L3 then,
+#     and the plain loop makes fewer calls (between one and two L3: equal on one thread, 4 % ahead on six);
 #   - when the quarter is narrower than three inner widths: every block packs its V twice per chunk,
 #     and a chunk under nine inner widths does not pay that back;
 #   - for every element type but Float64, the only one measured.
@@ -482,7 +483,7 @@ end
 # the split between the two. The factor three in the second condition is the one number here that
 # comes from this table (96 columns gain at 5000², 64 lose at 8192×1024) and not from a cache size.
 @inline function _qr_nbo(::Type{T}, m::Int, n::Int, nb::Int) where {T}
-    (T === Float64 && m * n * sizeof(T) > _L3_BYTES) || return 0
+    (T === Float64 && m * n * sizeof(T) > 2 * _L3_BYTES) || return 0
     nbo = ((_L3_BYTES ÷ (m * sizeof(T))) ÷ (4 * nb)) * nb   # req8-ok: the quarter; flat in the table above
     return nbo >= 3 * nb ? nbo : 0                          # req8-ok: measured crossover, table above
 end

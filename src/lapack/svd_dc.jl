@@ -18,8 +18,8 @@
 # The secular solves and the base cases are serial, and the products go through `gemm!`, whose
 # result does not depend on the thread count; so neither does the result here.
 
-# PDM: Literal — LAPACK's SMLSIZ (ILAENV ispec 9 = 25): a subproblem of at most this many rows is
-# solved by the QR iteration instead of being divided. It is the same constant as `_STEDC_NB`.
+# PDM: Literal — LAPACK's SMLSIZ (ILAENV ispec 9 = 25): smaller subproblems go to the QR iteration.
+# It is the same constant as `_STEDC_NB`.
 const _BDSDC_SMLSIZ = 25   # req8-ok: LAPACK dbdsdc SMLSIZ, base case of the divide tree
 
 @noinline _throw_dc_root(i::Int, n::Int) =

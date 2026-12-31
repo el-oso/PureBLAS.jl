@@ -405,7 +405,7 @@ They are tuning constants that cannot be pinned or set by `tune!()`.
 
 | Const | Value | Tier | Why |
 |---|---|---|---|
-| `_BDSDC_SMLSIZ` | 25 | Literal | LAPACK's SMLSIZ (ILAENV ispec 9 = 25): a subproblem of at most this many rows is |
+| `_BDSDC_SMLSIZ` | 25 | Literal | LAPACK's SMLSIZ (ILAENV ispec 9 = 25): smaller subproblems go to the QR iteration. |
 
 ### gemm (BLAS-3)
 

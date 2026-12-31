@@ -69,10 +69,11 @@ end
 # the imaginary part of a complex α): β = ±‖x‖ has no derivative there, so neither has the factor
 # `op` computes. Never true for a plain floating-point x, where τ = 0 means the tail is exactly zero.
 @inline function _larfg_chk(op::Symbol, what::Symbol, i::Int, τ, x::AbstractVector)
-    (_exactzero(τ) && !(_larfg_tail_exactzero(x) && _exactzero(imag(@inbounds x[1])))) &&
-        _throw_larfg_nodiff(op, what, i)
+    _larfg_drops(τ, x) && _throw_larfg_nodiff(op, what, i)
     return nothing
 end
+@inline _larfg_drops(τ, x::AbstractVector) =
+    _exactzero(τ) && !(_larfg_tail_exactzero(x) && _exactzero(imag(@inbounds x[1])))
 @noinline _throw_larfg_nodiff(op::Symbol, what::Symbol, i::Int) = throw(
     ArgumentError(lazy"$op: $what $i is zero in value from the pivot on but not in its partials, so the factorization has no derivative at this matrix")
 )
@@ -732,11 +733,14 @@ end
 # Which reduction runs on an mm×nn block: the one-sweep unblocked form while the block stays in L1, the
 # blocked panels beyond. The unblocked form writes the block once per column; the blocked form only reads
 # it per column and writes it once per panel, which pays as soon as those writes leave L1. The bound is
-# twice L1: the remaining block shrinks with every column and averages a third of the first one.
-# `PUREBLAS_FORCE_brd_unb` sets the bound in bytes (0 turns the unblocked form off).
+# twice L1, the remaining block averaging a third of the first one, and at most 128 KiB, where the two
+# forms tie on a machine with a 128 KiB L1. The complex form needs at least four numbers per vector: with
+# one per vector it is slower at every size. `PUREBLAS_FORCE_brd_unb` sets the bound in bytes (0 turns the
+# unblocked form off).
 # PDM: Derived — L1 residency of the block over the whole reduction; `_L1_BYTES` is detected.
-@inline _brd_unb_bytes() = (f = _FKR_brd_unb[]; f >= 0 ? f : 2 * _L1_BYTES)
-@inline _brd_unb(mm::Int, nn::Int, ::Type{T}) where {T} = mm * nn * sizeof(T) <= _brd_unb_bytes()
+@inline _brd_unb_bytes() = (f = _FKR_brd_unb[]; f >= 0 ? f : min(2 * _L1_BYTES, 1 << 17))   # req8-ok: tie measured on a 128 KiB L1
+@inline _brd_fused(::Type{T}) where {T} = !iszero(_brd_unb_bytes()) && (T <: Real || _vwidth(real(T)) >= 8)   # req8-ok: 4 complex per vector
+@inline _brd_unb(mm::Int, nn::Int, ::Type{T}) where {T} = _brd_fused(T) && mm * nn * sizeof(T) <= _brd_unb_bytes()
 # Bidiagonalization panel width.
 #
 # `_BRD_NB_MAX` is the smallest column count the workspace growers give the panel buffers (`gebrd_X`,
@@ -1096,7 +1100,7 @@ function _gebrd_run!(
     end
     if i <= k                                  # unblocked tail
         mm = m - i + 1; nn = n - i + 1
-        if iszero(_brd_unb_bytes())     # forced off: the four-sweep tail, for an A/B against it
+        if !_brd_fused(eltype(A))                  # the four-sweep tail
             gebd2!(view(A, i:m, i:n), view(d, i:k), view(e, i:(k - 1)), view(tauq, i:k), view(taup, i:k))
         else
             _gebd2_fused!(
@@ -1148,7 +1152,7 @@ function gebrd!(
     end
     if i <= k
         mm = m - i + 1; nn = n - i + 1
-        if iszero(_brd_unb_bytes())     # forced off: the four-sweep tail, for an A/B against it
+        if !_brd_fused(eltype(A))                  # the four-sweep tail
             gebd2!(view(A, i:m, i:n), view(d, i:k), view(e, i:(k - 1)), view(tauq, i:k), view(taup, i:k))
         else
             _gebd2_fused!(
@@ -1165,9 +1169,19 @@ end
 # Generic over T<:Real. Used by the tridiagonal eigensolvers (eigen.jl) and the band reduction
 # (bidiag_band.jl), not by `bdsqr!`, which needs the scaled `_lartg`.
 @inline function _givens(f::T, g::T) where {T <: Real}
-    r = sqrt(f * f + g * g)          # unscaled: f² + g² must neither overflow nor underflow
-    r == zero(T) && return one(T), zero(T), zero(T)
+    r2 = f * f + g * g
+    _givens_inrange(r2) || return _givens_scaled(f, g)
+    r = sqrt(r2)
     return f / r, g / r, r
+end
+# c² + s² = 1 holds to rounding only where f² + g² is a normal number with room for its rounding errors.
+@inline _givens_inrange(r2::T) where {T <: AbstractFloat} = floatmin(T) / eps(T) <= r2 <= floatmax(T)
+@inline _givens_inrange(r2::Real) = _givens_inrange(_l1v(r2))
+@noinline function _givens_scaled(f::T, g::T) where {T <: Real}
+    u = _l1v(f) >= _l1v(g) ? abs(f) : abs(g)
+    _valzero(u) && return one(T), zero(T), zero(T)
+    fs = f / u; gs = g / u; rs = sqrt(fs * fs + gs * gs)
+    return fs / rs, gs / rs, rs * u
 end
 
 # M := M·G over columns (j1,j2), G = [[c,−s],[s,c]]: new_col_j1 = c·old_j1 + s·old_j2, etc. The two
@@ -1974,35 +1988,58 @@ end
 #
 # Unblocked bidiagonalisation, LAPACK dgebd2, m >= n. `_larfg!` leaves x[1] at α and writes the essential
 # v into x[2:], and both appliers take v[1] ≡ 1 implicitly — so the whole view is passed and α ignored.
+#
+# A column or row that is zero in value from the pivot on, but not in its partials, gets the identity as
+# its reflector and its partials are dropped. The factors then have no derivative, and `strict` throws.
+# The singular values may still have one: in value the bidiagonal splits there, and what was dropped
+# couples vectors of different blocks, which changes a simple nonzero singular value only to second
+# order. With `strict = false` the function returns whether anything was dropped.
 function _gebrd_unblocked!(
         A::AbstractMatrix{T}, d::AbstractVector{T}, e::AbstractVector{T},
-        tauq::AbstractVector{T}, taup::AbstractVector{T}
+        tauq::AbstractVector{T}, taup::AbstractVector{T}; strict::Bool = true
     ) where {T <: Real}
-    m, n = size(A)
+    m, n = size(A); dropped = false
     @inbounds for i in 1:n
         βq, τq = _larfg!(view(A, i:m, i))                       # annihilate below the diagonal
-        _larfg_chk(:gesvd!, :column, i, τq, view(A, i:m, i))
+        if _larfg_drops(τq, view(A, i:m, i))
+            strict && _throw_larfg_nodiff(:gebrd!, :column, i)
+            dropped = true
+        end
         d[i] = βq; tauq[i] = τq
         i < n && _house_left!(view(A, i:m, (i + 1):n), view(A, i:m, i), τq)
         if i < n
             βp, τp = _larfg!(view(A, i, (i + 1):n))             # annihilate right of the superdiagonal
-            _larfg_chk(:gesvd!, :row, i, τp, view(A, i, (i + 1):n))
+            if _larfg_drops(τp, view(A, i, (i + 1):n))
+                strict && _throw_larfg_nodiff(:gebrd!, :row, i)
+                dropped = true
+            end
             e[i] = βp; taup[i] = τp
             i < m && _larf_right!(view(A, (i + 1):m, (i + 1):n), view(A, i, (i + 1):n), τp)
         end
     end
-    return A
+    return dropped
 end
+# A singular value that is zero or repeated has no derivative of its own once partials were dropped.
+function _svals_nodiff_chk(S::AbstractVector, n::Int)
+    tol = n * eps(typeof(_l1v(S[1]))) * _l1v(S[1])
+    for i in 1:n
+        (_l1v(S[i]) <= tol || (i < n && _l1v(S[i] - S[i + 1]) <= tol)) && _throw_svals_nodiff(i)
+    end
+    return nothing
+end
+@noinline _throw_svals_nodiff(i::Int) =
+    throw(ArgumentError(lazy"gesvd!: singular value $i is zero or repeated and has no derivative at this matrix"))
 
 # Singular values of a tall (m ≥ n) generic-real A into S[1:n], with caller scratch. Returns `info`.
 function _svals_tall!(A::AbstractMatrix{T}, S::AbstractVector{T}, d, e, tauq, taup) where {T <: Real}
     n = size(A, 2)
-    _gebrd_unblocked!(A, d, e, tauq, taup)
+    dropped = _gebrd_unblocked!(A, d, e, tauq, taup; strict = false)
     info = _bdsqr_info!(d, e, nothing, nothing)
     iszero(info) || return info
     @inbounds for i in 1:n
         S[i] = d[i]
     end
+    dropped && _svals_nodiff_chk(S, n)
     return 0
 end
 

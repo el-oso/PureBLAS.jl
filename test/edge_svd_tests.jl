@@ -609,3 +609,24 @@ end
     @test_throws ArgumentError PureBLAS.gebrd!(randn(Float32, 3, 5), z5, zeros(Float32, 4), z5, z5)
     @test_throws DimensionMismatch PureBLAS.gebrd!(randn(Float32, 5, 3), zeros(Float32, 2), zeros(Float32, 2), z5, z5)
 end
+
+@testitem "edge svd: derivatives of singular values where the bidiagonal splits" begin
+    using PureBLAS, LinearAlgebra, Random, ForwardDiff
+    rng = MersenneTwister(43)
+    for A0 in (
+                Matrix(Diagonal([3.0, 2.0, 1.0])), Matrix(Diagonal([5.0, 4.0, 3.0, 2.0, 1.0])),
+                [2.0 1 0 0; 1 5 0 0; 0 0 3 1; 0 0 1 9], [Matrix(Diagonal([3.0, 2.0, 1.0])); zeros(2, 3)],
+            ), N in (1, 3)
+        E = [randn(rng, size(A0)...) for _ in 1:N]
+        A = [ForwardDiff.Dual{Nothing}(A0[i, j], ntuple(k -> E[k][i, j], N)) for i in axes(A0, 1), j in axes(A0, 2)]
+        (S,) = PureBLAS.gesvd!(A; want_vectors = false)
+        F = svd(A0)
+        for i in eachindex(F.S), k in 1:N
+            @test ForwardDiff.value(S[i]) ≈ F.S[i] rtol = 1.0e-13
+            @test ForwardDiff.partials(S[i], k) ≈ dot(F.U[:, i], E[k] * F.V[:, i]) atol = 1.0e-12
+        end
+    end
+    # A repeated value has no derivative of its own once partials were dropped.
+    A = ForwardDiff.Dual{Nothing}.(Matrix(2.0I, 3, 3), randn(rng, 3, 3))
+    @test_throws "has no derivative" PureBLAS.gesvd!(A; want_vectors = false)
+end

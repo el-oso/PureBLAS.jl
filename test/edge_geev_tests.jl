@@ -723,3 +723,59 @@ end
     Hs = ForwardDiff.hessian(f, [0.0, 0.0])
     @test Hs ≈ 2 .* [tr(E1 * E1) tr(E1 * E2); tr(E2 * E1) tr(E2 * E2)] rtol = 1.0e-7
 end
+
+# A dual type of the public pair protocol (docs/src/dual.md) that is not ForwardDiff's.
+@testmodule PairD2 begin
+    import PureBLAS
+    struct D2{V} <: Real
+        v::V
+        p::V
+    end
+    Base.convert(::Type{D2{V}}, x::D2{V}) where {V} = x
+    Base.convert(::Type{D2{V}}, x::Real) where {V} = D2{V}(V(x), zero(V))
+    D2{V}(x::Real) where {V} = D2{V}(V(x), zero(V))
+    D2{V}(x::D2{V}) where {V} = x
+    Base.promote_rule(::Type{D2{V}}, ::Type{S}) where {V, S <: Real} = D2{V}
+    Base.:+(a::D2{V}, b::D2{V}) where {V} = D2{V}(a.v + b.v, a.p + b.p)
+    Base.:-(a::D2{V}, b::D2{V}) where {V} = D2{V}(a.v - b.v, a.p - b.p)
+    Base.:-(a::D2{V}) where {V} = D2{V}(-a.v, -a.p)
+    Base.:*(a::D2{V}, b::D2{V}) where {V} = D2{V}(a.v * b.v, a.v * b.p + a.p * b.v)
+    Base.:/(a::D2{V}, b::D2{V}) where {V} = D2{V}(a.v / b.v, (a.p - (a.v / b.v) * b.p) / b.v)
+    Base.abs(a::D2) = signbit(a.v) ? -a : a
+    Base.sqrt(a::D2{V}) where {V} = (s = sqrt(a.v); D2{V}(s, a.p / (2s)))
+    Base.isless(a::D2, b::D2) = isless(a.v, b.v)
+    Base.:<(a::D2, b::D2) = a.v < b.v
+    Base.:<=(a::D2, b::D2) = a.v <= b.v
+    Base.:(==)(a::D2, b::D2) = a.v == b.v && a.p == b.p
+    Base.signbit(a::D2) = signbit(a.v)
+    Base.copysign(a::D2, b::D2) = signbit(a) == signbit(b) ? a : -a
+    Base.zero(::Type{D2{V}}) where {V} = D2{V}(zero(V), zero(V))
+    Base.one(::Type{D2{V}}) where {V} = D2{V}(one(V), zero(V))
+    Base.zero(::D2{V}) where {V} = zero(D2{V}); Base.one(::D2{V}) where {V} = one(D2{V})
+    Base.eps(::Type{D2{V}}) where {V} = D2{V}(eps(V)); Base.floatmin(::Type{D2{V}}) where {V} = D2{V}(floatmin(V))
+    Base.floatmax(::Type{D2{V}}) where {V} = D2{V}(floatmax(V))
+    Base.isfinite(a::D2) = isfinite(a.v); Base.isnan(a::D2) = isnan(a.v); Base.iszero(a::D2) = iszero(a.v) && iszero(a.p)
+    Base.muladd(a::D2, b::D2, c::D2) = a * b + c
+    Base.hypot(a::D2, b::D2) = sqrt(a * a + b * b)
+    Base.float(a::D2) = a
+    Base.AbstractFloat(a::D2) = a
+    PureBLAS.pair_eltype(::Type{D2{V}}) where {V <: Union{Float32, Float64}} = V
+    PureBLAS.pair_parts(d::D2) = (d.v, d.p)
+    PureBLAS.pair_make(::Type{D2{V}}, t::NTuple{2}) where {V} = D2{V}(t[1], t[2])
+end
+
+@testitem "geev on a pair type that is not ForwardDiff's: a coupled repeated eigenvalue is an error" setup = [PairD2] begin
+    using PureBLAS, LinearAlgebra, Random, ForwardDiff
+    using .PairD2: D2
+    using LinearAlgebra: LAPACKException
+    rng = MersenneTwister(41)
+    E = randn(rng, 3, 3); A = randn(rng, 3, 3); I3 = Matrix(1.0I, 3, 3)
+    @test_throws LAPACKException PureBLAS.geev!('N', 'N', D2{Float64}.(I3, E))
+    @test_throws LAPACKException PureBLAS.geev!('N', 'N', ForwardDiff.Dual{Nothing}.(I3, E))
+    r, i = PureBLAS.geev!('N', 'N', D2{Float64}.(A, E))[1:2]
+    p = eigen(A); want = diag(p.vectors \ (E * p.vectors))
+    for k in 1:3
+        j = argmin(abs.(p.values .- complex(r[k].v, i[k].v)))
+        @test complex(r[k].p, i[k].p) ≈ want[j] rtol = 1.0e-10
+    end
+end
