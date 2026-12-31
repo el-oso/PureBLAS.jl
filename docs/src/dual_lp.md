@@ -180,8 +180,8 @@ gemms. For `jobz='V'` (`dual_syev_v_ratio.jl`, vs ForwardDiff's `eigen(Symmetric
 
 ### 6.4 The `!` contract
 
-`bench/probes/lapack_entry_alloc.jl` (warm first, `@allocated` on the 2nd and 3rd call, n=64): all 14
-LAPACK bang entries read 0 B on Float64 and on Dual. `geqrf!` runs the blocked loop `_geqrf_wy!` over a
+`test/noalloc_table.jl` measures every public `!` function on dual numbers with one and three partials
+(second and third call, n = 5, 40 and 150): all that accept them read 0 B. `geqrf!` runs the blocked loop `_geqrf_wy!` over a
 supplied workspace: Float64 uses the owned pool, every other `T` borrows inside a `@scope`. In
 `_sytrd_lower!` non-BlasReal reals borrow `W`/`tmp` (`_sytrd_blocked!`). Both `_sytd2_lower!` and
 `_hetd2_lower!` borrow their `v`/`w` scratch from the arena inside the leaf: 0 B on Float64, ComplexF64

@@ -57,7 +57,9 @@ general eigensolvers. [Coverage](coverage.md) lists them with current numbers.
 Results are checked against OpenBLAS and LAPACK across types, sizes, strides and edge cases, and
 StrictMode contracts run against the hot paths as part of the suite — type stability and ownership
 through StrictMode's own `@assert_*`, and the allocation and `juliac --trim` guarantees through
-StrictModeTest's `@test_noalloc` / `@test_trim_compatible`, which prove rather than report.
+StrictModeTest's `@test_noalloc` / `@test_trim_compatible`, which prove rather than report. A routine whose
+workspace grows with the problem cannot have such a proof; its allocation is measured, for every public
+`!` function and every C entry (`test/noalloc_table.jl`).
 
 ## Differentiation
 

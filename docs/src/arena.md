@@ -71,7 +71,7 @@ The joined slab has the size of the **demand**. This keeps the arena at the larg
 - You can index it, take a `view` of it, and pass it to a kernel, as you do with an `Array`.
 - It passes into a function that is not inlined with no heap allocation.
 - A `view` of a `PtrMatrix` is a `PtrMatrix`. A column view is a `PtrVector`.
-- For an element type that is not a fixed-size value, such as `BigFloat`, `borrow!` gives a heap `Matrix`. That result is correct, but it allocates. No gated path uses such a type.
+- For an element type that is not a fixed-size value, such as `BigFloat`, `borrow!` gives a heap `Matrix`. That result is correct, but it allocates on every call. The arithmetic of such a type allocates too, so the promise in [Costs and properties](#Costs-and-properties) does not cover it.
 
 ## The rules `@scope` checks
 
@@ -138,7 +138,7 @@ flowchart TD
 
 For a thrown error, the `@scope` above it gives the memory back. That works because each block sets the position back to an exact recorded value. This is why a `@leafscope` needs a `@scope` above it.
 
-**A missing `@scope` above a `@leafscope` costs more than leaked bytes.** A thrown error leaves `depth` above zero, and a threaded `gemm!` refuses to run while `depth` is above zero (see [Threads](#Threads) below). That thread would then stop threading for the rest of the program.
+**A missing `@scope` above a `@leafscope` costs more than one leaked borrow.** A thrown error then leaves `depth` above zero for the rest of the program. The bytes stay taken, and because no block ends at depth 0 any more, the arena of that thread never joins its slabs again.
 
 ## Fast-path checks on borrowed operands
 
@@ -150,7 +150,13 @@ For a thrown error, the `@scope` above it gives the memory back. That works beca
 
 ## Costs and properties
 
-- **First call at a new largest size:** the routine allocates, because the arena grows. From the second call it allocates 0 bytes.
+- **A `!` function that writes into arrays you pass allocates 0 bytes from the second call on**, at a size not larger than one it has already seen, for the four BLAS types and for `ForwardDiff.Dual`. The same holds for the C entries that `activate()` registers. These calls do allocate:
+    - the first call, and a call at a new largest size, because the arena or another workspace grows;
+    - the first call of a new task, and the first on a thread that has not run the routine yet: some workspaces belong to the task and the others, the arena among them, to the thread;
+    - the first call after `set_num_threads` changed the thread count, because the threaded routes use workspaces of their own;
+    - a call that throws.
+- **A form that returns new arrays allocates those arrays and nothing else.** `getrf!(A)` returns a new pivot vector and `gesvd!(A)` new factors; `getrf!(A, ipiv)` and `gesvd!(A, U, S, Vt)` write into yours. Every such form has one that takes the arrays.
+- `test/noalloc_table.jl` measures the second call and the forms that return new arrays, for every method of every public `!` function and for every C entry, and `test/noalloc_tests.jl` fails when one of them has no case.
 - **Two borrows in one block never overlap.** Each borrow is its own range, so a routine cannot write over its own scratch.
 - **Each borrow has an exact shape.** Its leading dimension is the value that the call asks for, on every call, whatever earlier calls asked for.
 

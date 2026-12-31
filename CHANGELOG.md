@@ -49,8 +49,12 @@ default. Part of the **Pure Julia Ecosystem** (sibling of PureFFT.jl).
   microarchitecture), so PureBLAS sizes itself to machines it was never benchmarked on. `Preferences`
   can pin any of them. `PureBLAS.tune!()` measures the few that no formula predicts, and
   `PureBLAS.tuning_status()` reports what is set.
-- **Allocation-free `!` entry points.** Scratch comes from a per-thread arena, so a mutating call does
-  not allocate after its first use at a given size.
+- **Allocation-free `!` entry points.** A `!` function that writes into the arrays you pass allocates
+  nothing from the second call on, at a size not larger than one already seen, for the four BLAS types
+  and for `ForwardDiff.Dual`; so do the C entries behind `activate()`. The first call in a new task, on
+  a new thread or after a change of the thread count allocates workspace again. A form that returns new
+  arrays, such as `getrf!(A)`, allocates those arrays only. Element types that are not fixed-size
+  values, such as `BigFloat`, allocate on every call. See [Scratch arena](docs/src/arena.md).
 - **Quality gates.** Aqua.jl, StrictMode checks (type stability, no allocation, trim safety, no
   register spills), TypeContracts interface contracts, the `juliac --trim` build, and an OpenBLAS
   oracle suite over `s`/`d`/`c`/`z` with many sizes, strides and edge cases.
