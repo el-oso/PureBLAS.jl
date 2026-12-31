@@ -402,26 +402,40 @@ end
 # The same for the Bunch-Kaufman pivots of an n×n matrix. A 2×2 block is marked by two adjacent equal
 # negative entries. The solvers step over both, so a negative entry without its partner would lead them
 # to a row outside the matrix.
-function _check_ipiv_bk(routine::Symbol, ipiv::AbstractVector{<:Integer}, n::Int)
-    bad = false; second = false                           # `second`: entry i belongs to the block of i-1
-    for i in 1:n
-        p = ipiv[i]
-        bad |= iszero(p) | (p > n) | (p < -n)
-        bad |= second & (p != ipiv[max(i - 1, 1)])
-        second = (p < 0) & !second
+#
+# A list is valid if every entry is in range and every negative entry equals exactly one of its two
+# neighbors: equal negative entries then come in groups of two. That test vectorizes (32 pivots on Zen4:
+# 15 ns, against 54 ns for the exact scan, which is 8 % of a sytrs! with one right side). Two neighboring
+# blocks may share a pivot row, and then the test fails on a valid list, so `_ipiv_bk_valid` decides.
+# `@inbounds` is covered by `checkbounds` and the loop range 2:n-1.
+@inline function _check_ipiv_bk(routine::Symbol, ipiv::AbstractVector{<:Integer}, n::Int)
+    checkbounds(ipiv, 1:n)
+    n < 1 && return nothing
+    un = unsigned(n)
+    @inbounds begin
+        a = Int(ipiv[1]); z = Int(ipiv[n])
+        odd = (unsigned(abs(a) - 1) >= un) | (unsigned(abs(z) - 1) >= un)      # one compare for 1 <= |p| <= n
+        odd |= (a < 0) & (n == 1 || ipiv[2] != a)
+        odd |= (z < 0) & (n == 1 || ipiv[n - 1] != z)
+        @simd for i in 2:(n - 1)
+            p = Int(ipiv[i])
+            odd |= (unsigned(abs(p) - 1) >= un) | ((p < 0) & ((p == ipiv[i - 1]) == (p == ipiv[i + 1])))
+        end
     end
-    bad |= second
-    bad && _throw_ipiv_bk(routine, n)
+    odd && (_ipiv_bk_valid(ipiv, n) || _throw_ipiv_bk(routine, n))
     return nothing
+end
+@noinline function _ipiv_bk_valid(ipiv::AbstractVector{<:Integer}, n::Int)
+    bad = false; second = false; prev = 0                 # `second`: entry i belongs to the block of i-1
+    for i in 1:n
+        p = Int(ipiv[i])
+        bad |= iszero(p) | (p > n) | (p < -n) | (second & (p != prev))
+        second = (p < 0) & !second; prev = p
+    end
+    return !(bad | second)
 end
 @noinline _throw_ipiv_bk(routine::Symbol, n::Int) =
     throw(ArgumentError(lazy"$routine: ipiv holds a row index outside 1:$n or half of a 2×2 block"))
-# The same test one block at a time, for a solver that walks the blocks anyway: its branch on the sign of
-# ipiv[k] is taken already, so the test costs a predicted compare, where the scan above is 8 % of a solve
-# with 32 rows. The operands are partly overwritten when it throws. `k2` is the partner of row `k`.
-@inline _bk_chk1(op::Symbol, ipiv, k::Int, n::Int) = (@inbounds ipiv[k] <= n) || _throw_ipiv_bk(op, n)
-@inline _bk_chk2(op::Symbol, ipiv, k::Int, k2::Int, n::Int) =
-    (1 <= k2 <= n && (@inbounds -n <= ipiv[k] < 0 && ipiv[k2] == ipiv[k])) || _throw_ipiv_bk(op, n)
 
 # Reusable padded scratch (like Cholesky): a po2 / stride%512==0 leading dim aliases cache sets, slowing
 # the panel + laswp at large n; factor in an ld=m+8 buffer and copy back.

@@ -1359,15 +1359,13 @@ end
     t = B[r1, j]; B[r1, j] = B[r2, j]; B[r2, j] = t
 end
 
-# The first pass of each solver checks the pivots block by block; the second pass meets the same blocks.
-function _sytrs_lower!(op::Symbol, A, ipiv, B, herm::Bool)
+function _sytrs_lower!(A, ipiv, B, herm::Bool)
     n = size(A, 1); nrhs = size(B, 2)
     @inbounds begin
         # First solve L·D·X = B (forward, k = 1..n)
         k = 1
         while k <= n
             if ipiv[k] > 0                               # 1×1
-                _bk_chk1(op, ipiv, k, n)
                 kp = ipiv[k]
                 kp != k && _bk_swap_rows!(B, k, kp)
                 # `bkj` is HOISTED out of the i-loop deliberately. Written as `B[i,j] -= A[i,k]*B[k,j]`
@@ -1387,7 +1385,6 @@ function _sytrs_lower!(op::Symbol, A, ipiv, B, herm::Bool)
                 end
                 k += 1
             else                                         # 2×2, rows (k,k+1)
-                _bk_chk2(op, ipiv, k, k + 1, n)
                 kp = -ipiv[k]
                 kp != k + 1 && _bk_swap_rows!(B, k + 1, kp)
                 for j in 1:nrhs                          # same store-to-load hoist as the 1×1 case
@@ -1457,14 +1454,13 @@ function _sytrs_lower!(op::Symbol, A, ipiv, B, herm::Bool)
     return B
 end
 
-function _sytrs_upper!(op::Symbol, A, ipiv, B, herm::Bool)
+function _sytrs_upper!(A, ipiv, B, herm::Bool)
     n = size(A, 1); nrhs = size(B, 2)
     @inbounds begin
         # First solve U·D·X = B (backward, k = n..1)
         k = n
         while k >= 1
             if ipiv[k] > 0                               # 1×1
-                _bk_chk1(op, ipiv, k, n)
                 kp = ipiv[k]
                 kp != k && _bk_swap_rows!(B, k, kp)
                 for j in 1:nrhs                        # bkj hoisted: see the lower path's note
@@ -1479,7 +1475,6 @@ function _sytrs_upper!(op::Symbol, A, ipiv, B, herm::Bool)
                 end
                 k -= 1
             else                                         # 2×2, rows (k-1,k)
-                _bk_chk2(op, ipiv, k, k - 1, n)
                 kp = -ipiv[k]
                 kp != k - 1 && _bk_swap_rows!(B, k - 1, kp)
                 for j in 1:nrhs
@@ -1550,7 +1545,6 @@ end
     sytrs!(A, ipiv, B; uplo='L') -> B
 
 Solve A·X = B in place (B overwritten by X) using the symmetric Bunch-Kaufman factors from `sytrf!`.
-Throws `ArgumentError`, with B partly overwritten, if `ipiv` is not a valid list of pivots.
 """
 function sytrs!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer}, B::AbstractVecOrMat; uplo::Char = 'L')
     Base.require_one_based_indexing(A, ipiv, B)
@@ -1559,12 +1553,13 @@ function sytrs!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer}, B::AbstractV
     size(B, 1) == n || throw(DimensionMismatch("sytrs!: size(B,1) must equal size(A,1)"))
     length(ipiv) == n || throw(DimensionMismatch("sytrs!: length(ipiv) must equal size(A,1)"))
     (uplo == 'L' || uplo == 'U') || throw(ArgumentError("sytrs!: uplo must be 'L' or 'U'"))
+    _check_ipiv_bk(:sytrs!, ipiv, n)
     # B goes to the kernels AS GIVEN — no `reshape(B, n, 1)` for a vector RHS. The kernels touch B only
     # through `size(B,2)` (== 1 for a vector), `axes(B,2)` and `B[i,j]`, all legal on an AbstractVector
     # with a trailing index of 1. The reshape cost 48 B (the Array header) on every vector-RHS call, and
     # on a `view(B,:,1)` RHS it produced a `Base.ReshapedArray`, i.e. the `Base._throw_dmrs` path that
     # fails `juliac --trim=safe` (same hazard as trsen.jl:552).
-    uplo == 'L' ? _sytrs_lower!(:sytrs!, A, ipiv, B, false) : _sytrs_upper!(:sytrs!, A, ipiv, B, false)
+    uplo == 'L' ? _sytrs_lower!(A, ipiv, B, false) : _sytrs_upper!(A, ipiv, B, false)
     return B
 end
 
@@ -1572,7 +1567,6 @@ end
     hetrs!(A, ipiv, B; uplo='L') -> B
 
 Solve A·X = B in place using the Hermitian Bunch-Kaufman factors from `hetrf!` (real ⇒ same as `sytrs!`).
-Throws `ArgumentError`, with B partly overwritten, if `ipiv` is not a valid list of pivots.
 """
 function hetrs!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer}, B::AbstractVecOrMat; uplo::Char = 'L')
     Base.require_one_based_indexing(A, ipiv, B)
@@ -1581,7 +1575,8 @@ function hetrs!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer}, B::AbstractV
     size(B, 1) == n || throw(DimensionMismatch("hetrs!: size(B,1) must equal size(A,1)"))
     length(ipiv) == n || throw(DimensionMismatch("hetrs!: length(ipiv) must equal size(A,1)"))
     (uplo == 'L' || uplo == 'U') || throw(ArgumentError("hetrs!: uplo must be 'L' or 'U'"))
+    _check_ipiv_bk(:hetrs!, ipiv, n)
     herm = eltype(A) <: Complex
-    uplo == 'L' ? _sytrs_lower!(:hetrs!, A, ipiv, B, herm) : _sytrs_upper!(:hetrs!, A, ipiv, B, herm)   # see sytrs!
+    uplo == 'L' ? _sytrs_lower!(A, ipiv, B, herm) : _sytrs_upper!(A, ipiv, B, herm)   # see sytrs!
     return B
 end

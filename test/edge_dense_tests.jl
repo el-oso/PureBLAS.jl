@@ -427,3 +427,41 @@ end
         @test S * PureBLAS.sytrs!(FS, is, copy(B); uplo = 'L') ≈ B
     end
 end
+
+@testitem "edge dense: the Bunch-Kaufman pivot check decides every short list as the block walk does" begin
+    using PureBLAS, Random
+    # The definition: walk the blocks; a positive entry is one row, a negative one needs an equal partner.
+    function walk(ip)
+        n = length(ip); k = 1
+        while k <= n
+            p = ip[k]
+            1 <= abs(p) <= n || return false
+            p > 0 && (k += 1; continue)
+            (k < n && ip[k + 1] == p) || return false
+            k += 2
+        end
+        return true
+    end
+    accepts(ip) = try
+        PureBLAS._check_ipiv_bk(:sytrs!, ip, length(ip)); true
+    catch err
+        err isa ArgumentError || rethrow(); false
+    end
+    differ = 0; valid = Ref(0); total = Ref(0)
+    differs(ip) = (total[] += 1; w = walk(ip); valid[] += w; w != accepts(ip))
+    for n in 0:5
+        differ += count(t -> differs(collect(Int, t)), Iterators.product(ntuple(_ -> (-n - 1):(n + 1), n)...))
+    end
+    rng = MersenneTwister(53)
+    lists = map(1:20_000) do _
+        ip = Int[]; n = rand(rng, 6:40)
+        while length(ip) < n
+            p = rand(rng, 1:4); rand(rng, Bool) ? push!(ip, p) : append!(ip, (-p, -p))
+        end
+        rand(rng, Bool) && (ip[rand(rng, eachindex(ip))] = rand(rng, -4:4))
+        ip
+    end
+    differ += count(differs, lists)
+    @test differ == 0
+    @test 1000 < valid[] < total[] - 1000                       # both verdicts occur
+end
