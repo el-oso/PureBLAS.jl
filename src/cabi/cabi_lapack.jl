@@ -198,8 +198,8 @@ end
     end
     M = Int(unsafe_load(m)); N = Int(unsafe_load(n)); ld = Int(unsafe_load(lda)); k = min(M, N)
     Am = PtrMatrix(A, M, N, ld)
-    Af = Matrix{Float64}(undef, M, N); _f32_to_f64!(Af, Am, M, N)
-    tf = Vector{Float64}(undef, k)
+    Af = borrow!(arn, Float64, M, N); _f32_to_f64!(Af, Am, M, N)
+    tf = borrow!(arn, Float64, k)
     geqrf!(Af, tf)
     _f64_to_f32!(Am, Af, M, N)
     tv = PtrVector(tau, k)
@@ -229,10 +229,12 @@ end
     )
     nr = size(C, 1); ib = size(Vp, 2)
     (nr == 0 || ib == 0) && return C
-    W = Matrix{Float64}(undef, nr, ib)
-    gemm!(W, C, Vp; alpha = true, beta = false)                       # W = C·V
-    trmm!(W, Tblk; side = 'R', uplo = 'U', transA = trans)            # W := W·(T or Tᵀ)
-    gemm!(C, W, Vp; transB = 'T', alpha = -1.0, beta = 1.0)           # C -= W·Vᵀ
+    @scope arn begin
+        W = borrow!(arn, Float64, nr, ib)
+        gemm!(W, C, Vp; alpha = true, beta = false)                   # W = C·V
+        trmm!(W, Tblk; side = 'R', uplo = 'U', transA = trans)        # W := W·(T or Tᵀ)
+        gemm!(C, W, Vp; transB = 'T', alpha = -1.0, beta = 1.0)       # C -= W·Vᵀ
+    end
     return C
 end
 
@@ -244,21 +246,26 @@ end
     M = Int(unsafe_load(m)); N = Int(unsafe_load(n)); NB = Int(unsafe_load(nb)); k = min(M, N)
     Av = PtrMatrix(A, M, N, Int(unsafe_load(lda)))
     Tm = PtrMatrix(T, NB, k, Int(unsafe_load(ldt)))
-    τ = Vector{Float64}(undef, k)
-    GC.@preserve τ begin
-        geqrf!(Av, PtrVector(pointer(τ), k))
-        @inbounds for i in 1:k
-            t = τ[i]; τ[i] = (isfinite(t) && t != 0.0) ? 1.0 / t : 0.0
-        end
-        ws = WYApplyWorkspace{Float64}(M, NB, N)
-        for i in 1:NB:k
-            ib = min(NB, k - i + 1); mp = M - i + 1
-            Vp = view(ws.V, 1:mp, 1:ib)
-            _qr_vpanel!(Vp, Av, i, ib, mp)
-            wy_t!(view(Tm, 1:ib, i:(i + ib - 1)), Vp, view(τ, i:(i + ib - 1)), view(ws.G, 1:ib, 1:ib))
-        end
-    end
+    τ = borrow!(arn, Float64, k); V = borrow!(arn, Float64, M, NB); G = borrow!(arn, Float64, NB, NB)
+    geqrf!(Av, τ)
+    _geqrt_t!(Tm, Av, τ, V, G)
     unsafe_store!(info, Int64(0)); return
+end
+# dgeqrt's T from what `geqrf!` left in A and τ. `V` (m×nb) and `G` (nb×nb) are scratch, and τ is
+# converted to LAPACK's convention in place.
+function _geqrt_t!(
+        Tm::AbstractMatrix{Float64}, A::AbstractMatrix{Float64}, τ::AbstractVector{Float64},
+        V::AbstractMatrix{Float64}, G::AbstractMatrix{Float64}
+    )
+    M = size(A, 1); NB = size(V, 2); k = length(τ)
+    geqrf_tau_lapack!(τ)
+    for i in 1:NB:k
+        ib = min(NB, k - i + 1); mp = M - i + 1
+        Vp = view(V, 1:mp, 1:ib)
+        _qr_vpanel!(Vp, A, i, ib, mp)
+        wy_t!(view(Tm, 1:ib, i:(i + ib - 1)), Vp, view(τ, i:(i + ib - 1)), view(G, 1:ib, 1:ib))
+    end
+    return
 end
 
 @_cabi_lapack function dgemqrt_64_(
@@ -279,22 +286,36 @@ end
     Vm = PtrMatrix(V, vrows, K, Int(unsafe_load(ldv)))
     Tm = PtrMatrix(T, NB, K, Int(unsafe_load(ldt)))
     Cm = PtrMatrix(C, M, N, Int(unsafe_load(ldc)))
+    _gemqrt_f64!(sd, tr, Vm, Tm, Cm)
+    unsafe_store!(info, Int64(0)); return
+end
+# First column of the `b`-th block visited by a gemqrt sweep over columns 1:K in blocks of NB, from the
+# first block to the last or in reverse.
+@inline _gemqrt_start(b::Int, K::Int, NB::Int, forward::Bool) = 1 + NB * ((forward ? b : cld(K, NB) + 1 - b) - 1)
+function _gemqrt_f64!(
+        sd::Char, tr::Char, Vm::AbstractMatrix{Float64}, Tm::AbstractMatrix{Float64}, Cm::AbstractMatrix{Float64}
+    )
+    M, N = size(Cm); vrows, K = size(Vm); NB = size(Tm, 1)
     # Block sweep order (LAPACK dgemqrt): L+T / R+N forward; L+N / R+T reverse.
     forward = (sd == 'L' && tr != 'N') || (sd == 'R' && tr == 'N')
-    starts = collect(1:NB:K); forward || reverse!(starts)
-    ws = WYApplyWorkspace{Float64}(vrows, NB, max(M, N))
-    for i in starts
-        ib = min(NB, K - i + 1); mp = vrows - i + 1
-        Vp = view(ws.V, 1:mp, 1:ib)
-        _qr_vpanel!(Vp, Vm, i, ib, mp)
-        Tblk = view(Tm, 1:ib, i:(i + ib - 1))
-        if sd == 'L'
-            wy_apply!(tr, view(Cm, i:M, 1:N), Vp, Tblk, ws)      # C[i:M, :]
-        else
-            _qr_apply_right!(tr, view(Cm, 1:M, i:N), Vp, Tblk)   # C[:, i:N]
+    @scope arn begin
+        ws = WYApplyWorkspace(
+            borrow!(arn, Float64, vrows, NB), borrow!(arn, Float64, NB, NB), borrow!(arn, Float64, NB, max(M, N))
+        )
+        for b in 1:cld(K, NB)
+            i = _gemqrt_start(b, K, NB, forward)
+            ib = min(NB, K - i + 1); mp = vrows - i + 1
+            Vp = view(ws.V, 1:mp, 1:ib)
+            _qr_vpanel!(Vp, Vm, i, ib, mp)
+            Tblk = view(Tm, 1:ib, i:(i + ib - 1))
+            if sd == 'L'
+                wy_apply!(tr, view(Cm, i:M, 1:N), Vp, Tblk, ws)      # C[i:M, :]
+            else
+                _qr_apply_right!(tr, view(Cm, 1:M, i:N), Vp, Tblk)   # C[:, i:N]
+            end
         end
     end
-    unsafe_store!(info, Int64(0)); return
+    return
 end
 
 # ── gesvd: SVD ──────────────────────────────────────────────────────────────────────────────────────
@@ -545,30 +566,68 @@ end
 # All three LAPACK drivers share ONE engine (_syev! = sytrd → steqr → ormtr): the driver contract is
 # identical (eigenpairs to O(eps·‖A‖), orthonormal vectors, ascending). Julia's DEFAULT eigen(Symmetric)/
 # eigvals(Symmetric) routes through dsyevr_ (RobustRepresentations); DivideAndConquer→dsyevd_, QRIteration→
-# dsyev_. We compute the FULL spectrum and (for jobz='V') vectors from a COPY of the caller's A (cheap O(n²)
-# vs the O(n³) solve; sidesteps PtrMatrix-view aliasing), then write back per each driver's ABI.
-# Dispatch the right native engine by element type (const-folds per instantiation — trim-safe).
-_ev_engine!(jobz::Char, uplo::Char, A::AbstractMatrix{<:Real}) = _syev!(jobz, uplo, A)
-_ev_engine!(jobz::Char, uplo::Char, A::AbstractMatrix{<:Complex}) = _heev!(jobz, uplo, A)
-
-# Copy the caller's A into a fresh Matrix{T} (unused triangle is garbage but unread) and solve. For the
-# real drivers T is the ABI type; for the complex drivers _heev_solve promotes to ComplexF64 (native for
-# z, MIXED precision for c — mirrors sgetrf/sgesvd). Returns (w::Vector, Z::Matrix, info::Int).
-@inline function _syev_compute(jobz::Char, uplo::Char, N::Int, A::Ptr{T}, ld::Int) where {T}
-    Aw = Matrix{T}(undef, N, N)
-    Am = PtrMatrix(A, N, N, ld)
-    @inbounds for j in 1:N, i in 1:N
-        Aw[i, j] = Am[i, j]
+# dsyev_. We compute the FULL spectrum and (for jobz='V') vectors from a COPY of the caller's A in arena scratch
+# (O(n²) against the O(n³) solve), then write the selected part back per each driver's ABI.
+#
+# Eigenvalues d[lo:hi] go to w and, for jobz='V', the matching columns of Z to z. The range is all of
+# 1:N for 'A', IL:IU for 'I' and the eigenvalues in the half-open interval (vl, vu] for 'V'. Returns the count.
+@inline function _ev_out!(
+        wantz::Bool, rg::Char, N::Int, vl, vu, IL::Int, IU::Int, d::PtrVector, Z::PtrMatrix,
+        w::Ptr{R}, z::Ptr{T}, ldz::Int
+    ) where {R <: Real, T}
+    lo = 1; hi = N
+    if rg == 'I'
+        lo = IL; hi = IU
+    elseif rg == 'V'
+        lo = N + 1; hi = 0
+        @inbounds for i in 1:N
+            if vl < d[i] <= vu
+                lo = min(lo, i); hi = max(hi, i)
+            end
+        end
     end
-    return _ev_engine!(jobz, uplo, Aw)
+    M = max(hi - lo + 1, 0)
+    wm = PtrVector(w, M)
+    @inbounds for k in 1:M
+        wm[k] = R(d[lo + k - 1])
+    end
+    if wantz && M > 0
+        Zm = PtrMatrix(z, N, M, ldz)
+        @inbounds for k in 1:M, i in 1:N
+            Zm[i, k] = T(Z[i, lo + k - 1])
+        end
+    end
+    return M
 end
-@inline function _heev_solve(jobz::Char, uplo::Char, N::Int, A::Ptr{Tc}, ld::Int) where {Tc <: Complex}
-    Aw = Matrix{ComplexF64}(undef, N, N)             # compute in ComplexF64 (z native, c mixed-precision)
-    Am = PtrMatrix(A, N, N, ld)
-    @inbounds for j in 1:N, i in 1:N
-        Aw[i, j] = ComplexF64(Am[i, j])
+
+# The real drivers solve in the ABI type. Returns (count, info).
+function _syev_cabi!(
+        jz::Char, rg::Char, ul::Char, N::Int, A::Ptr{T}, ld::Int, vl::T, vu::T, IL::Int, IU::Int,
+        w::Ptr{T}, z::Ptr{T}, ldz::Int
+    ) where {T <: Real}
+    wantz = jz == 'V'
+    @scope arn begin
+        Aw = borrow!(arn, T, N, N); Z = borrow!(arn, T, N, wantz ? N : 0); d = borrow!(arn, T, N)
+        e = borrow!(arn, T, max(N - 1, 1)); tau = borrow!(arn, T, max(N - 1, 1))
+        copyto!(Aw, PtrMatrix(A, N, N, ld))
+        inf = _syev_core!(jz, ul, Aw, d, e, tau, Z)
+        return _ev_out!(wantz, rg, N, vl, vu, IL, IU, d, Z, w, z, ldz), inf
     end
-    return _heev!(jobz, uplo, Aw)                    # (w::Vector{Float64}, Z::Matrix{ComplexF64}, info)
+end
+# The complex drivers solve in ComplexF64: native for z, mixed precision for c.
+function _heev_cabi!(
+        jz::Char, rg::Char, ul::Char, N::Int, A::Ptr{T}, ld::Int, vl::R, vu::R, IL::Int, IU::Int,
+        w::Ptr{R}, z::Ptr{T}, ldz::Int
+    ) where {T <: Complex, R <: Real}
+    wantz = jz == 'V'; nz = wantz ? N : 0
+    @scope arn begin
+        Aw = borrow!(arn, ComplexF64, N, N); Z = borrow!(arn, ComplexF64, N, nz); Zr = borrow!(arn, Float64, N, nz)
+        d = borrow!(arn, Float64, N); e = borrow!(arn, Float64, max(N - 1, 1))
+        tau = borrow!(arn, ComplexF64, max(N - 1, 1))
+        copyto!(Aw, PtrMatrix(A, N, N, ld))
+        inf = _heev_core!(jz, ul, Aw, d, e, tau, Zr, Z)
+        return _ev_out!(wantz, rg, N, vl, vu, IL, IU, d, Z, w, z, ldz), inf
+    end
 end
 
 # dsyevr/zheevr's argument checks and info numbering (both share the argument order up to ldz). il:iu
@@ -607,17 +666,7 @@ for (p, T) in (("s", Float32), ("d", Float64))
             N = Int(unsafe_load(n)); ld = Int(unsafe_load(lda))
             bad = (jz != 'N' && jz != 'V') ? -1 : (ul != 'U' && ul != 'L') ? -2 : (N < 0) ? -3 : ld < max(1, N) ? -5 : 0
             !iszero(bad) && (unsafe_store!(info, Int64(bad)); return)
-            wv, Z, inf = _syev_compute(jz, ul, N, A, ld)
-            wm = PtrVector(w, N)
-            @inbounds for i in eachindex(wm)
-                wm[i] = wv[i]
-            end
-            if jz == 'V'
-                Am = PtrMatrix(A, N, N, ld)
-                @inbounds for j in 1:N, i in 1:N
-                    Am[i, j] = Z[i, j]
-                end
-            end
+            _, inf = _syev_cabi!(jz, 'A', ul, N, A, ld, zero($T), zero($T), 1, N, w, A, ld)
             unsafe_store!(info, Int64(inf)); return
         end
 
@@ -634,17 +683,7 @@ for (p, T) in (("s", Float32), ("d", Float64))
             N = Int(unsafe_load(n)); ld = Int(unsafe_load(lda))
             bad = (jz != 'N' && jz != 'V') ? -1 : (ul != 'U' && ul != 'L') ? -2 : (N < 0) ? -3 : ld < max(1, N) ? -5 : 0
             !iszero(bad) && (unsafe_store!(info, Int64(bad)); return)
-            wv, Z, inf = _syev_compute(jz, ul, N, A, ld)
-            wm = PtrVector(w, N)
-            @inbounds for i in eachindex(wm)
-                wm[i] = wv[i]
-            end
-            if jz == 'V'
-                Am = PtrMatrix(A, N, N, ld)
-                @inbounds for j in 1:N, i in 1:N
-                    Am[i, j] = Z[i, j]
-                end
-            end
+            _, inf = _syev_cabi!(jz, 'A', ul, N, A, ld, zero($T), zero($T), 1, N, w, A, ld)
             unsafe_store!(info, Int64(inf)); return
         end
 
@@ -669,31 +708,10 @@ for (p, T) in (("s", Float32), ("d", Float64))
             if _cabi_query(lwork, liwork)                      # workspace query
                 unsafe_store!(work, one($T)); unsafe_store!(iwork, Int64(1)); unsafe_store!(info, Int64(0)); return
             end
-            wv, Z, inf = _syev_compute(jz, ul, N, A, ld)       # full spectrum (ascending) + vectors if wantz
-            lo = 1; hi = N
-            if rg == 'I'
-                lo = IL; hi = IU
-            elseif rg == 'V'
-                vlo = unsafe_load(vl); vhi = unsafe_load(vu)
-                lo = N + 1; hi = 0
-                @inbounds for i in 1:N
-                    if vlo < wv[i] <= vhi
-                        lo = min(lo, i); hi = max(hi, i)
-                    end
-                end
-            end
-            M = max(hi - lo + 1, 0)
+            M, inf = _syev_cabi!(          # full spectrum (ascending) + vectors if wantz, then the range
+                jz, rg, ul, N, A, ld, unsafe_load(vl), unsafe_load(vu), IL, IU, w, z, ldzz
+            )
             unsafe_store!(m, Int64(M))
-            wm = PtrVector(w, max(M, 0))
-            @inbounds for k in 1:M
-                wm[k] = wv[lo + k - 1]
-            end
-            if wantz && M > 0
-                Zm = PtrMatrix(z, N, M, ldzz)
-                @inbounds for k in 1:M, i in 1:N
-                    Zm[i, k] = Z[i, lo + k - 1]
-                end
-            end
             if wantz                                           # isuppz is not referenced for jobz = 'N'
                 ipz = PtrVector(isuppz, 2 * max(M, 0))
                 @inbounds for k in 1:M
@@ -724,17 +742,7 @@ for (p, Tc, Tr) in (("z", ComplexF64, Float64), ("c", ComplexF32, Float32))
             N = Int(unsafe_load(n)); ld = Int(unsafe_load(lda))
             bad = (jz != 'N' && jz != 'V') ? -1 : (ul != 'U' && ul != 'L') ? -2 : (N < 0) ? -3 : ld < max(1, N) ? -5 : 0
             !iszero(bad) && (unsafe_store!(info, Int64(bad)); return)
-            wv, Z, inf = _heev_solve(jz, ul, N, A, ld)
-            wm = PtrVector(w, N)
-            @inbounds for i in eachindex(wm)
-                wm[i] = $Tr(wv[i])
-            end
-            if jz == 'V'
-                Am = PtrMatrix(A, N, N, ld)
-                @inbounds for j in 1:N, i in 1:N
-                    Am[i, j] = $Tc(Z[i, j])
-                end
-            end
+            _, inf = _heev_cabi!(jz, 'A', ul, N, A, ld, zero($Tr), zero($Tr), 1, N, w, A, ld)
             unsafe_store!(info, Int64(inf)); return
         end
 
@@ -753,17 +761,7 @@ for (p, Tc, Tr) in (("z", ComplexF64, Float64), ("c", ComplexF32, Float32))
             N = Int(unsafe_load(n)); ld = Int(unsafe_load(lda))
             bad = (jz != 'N' && jz != 'V') ? -1 : (ul != 'U' && ul != 'L') ? -2 : (N < 0) ? -3 : ld < max(1, N) ? -5 : 0
             !iszero(bad) && (unsafe_store!(info, Int64(bad)); return)
-            wv, Z, inf = _heev_solve(jz, ul, N, A, ld)
-            wm = PtrVector(w, N)
-            @inbounds for i in eachindex(wm)
-                wm[i] = $Tr(wv[i])
-            end
-            if jz == 'V'
-                Am = PtrMatrix(A, N, N, ld)
-                @inbounds for j in 1:N, i in 1:N
-                    Am[i, j] = $Tc(Z[i, j])
-                end
-            end
+            _, inf = _heev_cabi!(jz, 'A', ul, N, A, ld, zero($Tr), zero($Tr), 1, N, w, A, ld)
             unsafe_store!(info, Int64(inf)); return
         end
 
@@ -789,31 +787,10 @@ for (p, Tc, Tr) in (("z", ComplexF64, Float64), ("c", ComplexF32, Float32))
                 unsafe_store!(work, one($Tc)); unsafe_store!(rwork, one($Tr))
                 unsafe_store!(iwork, Int64(1)); unsafe_store!(info, Int64(0)); return
             end
-            wv, Z, inf = _heev_solve(jz, ul, N, A, ld)         # full spectrum (ascending) + vectors if wantz
-            lo = 1; hi = N
-            if rg == 'I'
-                lo = IL; hi = IU
-            elseif rg == 'V'
-                vlo = unsafe_load(vl); vhi = unsafe_load(vu)
-                lo = N + 1; hi = 0
-                @inbounds for i in 1:N
-                    if vlo < wv[i] <= vhi
-                        lo = min(lo, i); hi = max(hi, i)
-                    end
-                end
-            end
-            M = max(hi - lo + 1, 0)
+            M, inf = _heev_cabi!(          # full spectrum (ascending) + vectors if wantz, then the range
+                jz, rg, ul, N, A, ld, unsafe_load(vl), unsafe_load(vu), IL, IU, w, z, ldzz
+            )
             unsafe_store!(m, Int64(M))
-            wm = PtrVector(w, max(M, 0))
-            @inbounds for k in 1:M
-                wm[k] = $Tr(wv[lo + k - 1])
-            end
-            if wantz && M > 0
-                Zm = PtrMatrix(z, N, M, ldzz)
-                @inbounds for k in 1:M, i in 1:N
-                    Zm[i, k] = $Tc(Z[i, lo + k - 1])
-                end
-            end
             if wantz                                           # isuppz is not referenced for jobz = 'N'
                 ipz = PtrVector(isuppz, 2 * max(M, 0))
                 @inbounds for k in 1:M
@@ -1024,10 +1001,12 @@ end
     ) where {T <: Complex}
     mp = size(C, 1); ib = size(Vp, 2); nc = size(C, 2)
     (ib == 0 || nc == 0 || mp == 0) && return C
-    W = Matrix{T}(undef, ib, nc)
-    gemm!(W, Vp, C; transA = 'C', alpha = true, beta = false)            # W = Vᴴ·C
-    trmm!(W, Tblk; side = 'L', uplo = 'U', transA = trans)               # W := op(T)·W  (trans 'N'/'C')
-    gemm!(C, Vp, W; alpha = -one(T), beta = one(T))                      # C -= V·W
+    @scope arn begin
+        W = borrow!(arn, T, ib, nc)
+        gemm!(W, Vp, C; transA = 'C', alpha = true, beta = false)        # W = Vᴴ·C
+        trmm!(W, Tblk; side = 'L', uplo = 'U', transA = trans)           # W := op(T)·W  (trans 'N'/'C')
+        gemm!(C, Vp, W; alpha = -one(T), beta = one(T))                  # C -= V·W
+    end
     return C
 end
 # Right apply: C := C·op(Q).
@@ -1037,10 +1016,12 @@ end
     ) where {T <: Complex}
     nr = size(C, 1); ib = size(Vp, 2)
     (nr == 0 || ib == 0) && return C
-    W = Matrix{T}(undef, nr, ib)
-    gemm!(W, C, Vp; alpha = true, beta = false)                         # W = C·V
-    trmm!(W, Tblk; side = 'R', uplo = 'U', transA = trans)              # W := W·op(T)
-    gemm!(C, W, Vp; transB = 'C', alpha = -one(T), beta = one(T))       # C -= W·Vᴴ
+    @scope arn begin
+        W = borrow!(arn, T, nr, ib)
+        gemm!(W, C, Vp; alpha = true, beta = false)                     # W = C·V
+        trmm!(W, Tblk; side = 'R', uplo = 'U', transA = trans)          # W := W·op(T)
+        gemm!(C, W, Vp; transB = 'C', alpha = -one(T), beta = one(T))   # C -= W·Vᴴ
+    end
     return C
 end
 
@@ -1055,16 +1036,14 @@ for (p, T) in (("z", ComplexF64), ("c", ComplexF32))
         M = Int(unsafe_load(m)); N = Int(unsafe_load(n)); NB = Int(unsafe_load(nb)); k = min(M, N)
         Av = PtrMatrix(A, M, N, Int(unsafe_load(lda)))
         Tm = PtrMatrix(T, NB, k, Int(unsafe_load(ldt)))
-        τ = Vector{$T}(undef, k)
-        GC.@preserve τ begin
-            geqrf!(Av, PtrVector(pointer(τ), k))            # complex τ already LAPACK-convention
-            Vpan = Matrix{$T}(undef, M, NB); Gs = Matrix{$T}(undef, NB, NB)
-            for i in 1:NB:k
-                ib = min(NB, k - i + 1); mp = M - i + 1
-                Vp = view(Vpan, 1:mp, 1:ib)
-                _qr_vpanel!(Vp, Av, i, ib, mp)
-                _qr_t_cmplx!(view(Tm, 1:ib, i:(i + ib - 1)), Vp, view(τ, i:(i + ib - 1)), Gs)
-            end
+        τ = borrow!(arn, $T, k)
+        geqrf!(Av, τ)                                       # complex τ already LAPACK-convention
+        Vpan = borrow!(arn, $T, M, NB); Gs = borrow!(arn, $T, NB, NB)
+        for i in 1:NB:k
+            ib = min(NB, k - i + 1); mp = M - i + 1
+            Vp = view(Vpan, 1:mp, 1:ib)
+            _qr_vpanel!(Vp, Av, i, ib, mp)
+            _qr_t_cmplx!(view(Tm, 1:ib, i:(i + ib - 1)), Vp, view(τ, i:(i + ib - 1)), Gs)
         end
         unsafe_store!(info, Int64(0)); return
     end
@@ -1088,9 +1067,9 @@ for (p, T) in (("z", ComplexF64), ("c", ComplexF32))
         Tm = PtrMatrix(T, NB, K, Int(unsafe_load(ldt)))
         Cm = PtrMatrix(C, M, N, Int(unsafe_load(ldc)))
         forward = (sd == 'L' && tr != 'N') || (sd == 'R' && tr == 'N') # L+C/R+N forward; L+N/R+C reverse
-        starts = collect(1:NB:K); forward || reverse!(starts)
-        Vpan = Matrix{$T}(undef, vrows, NB)
-        for i in starts
+        Vpan = borrow!(arn, $T, vrows, NB)
+        for b in 1:cld(K, NB)
+            i = _gemqrt_start(b, K, NB, forward)
             ib = min(NB, K - i + 1); mp = vrows - i + 1
             Vp = view(Vpan, 1:mp, 1:ib)
             _qr_vpanel!(Vp, Vm, i, ib, mp)
@@ -1110,12 +1089,12 @@ end
 # sgesdd/sgesvd to PureBLAS anyway, we compute in Float64 and round back to Float32 — correct to F32
 # precision (actually a touch more accurate), reusing the tuned F64 kernels. Native F32 SIMD kernels (~2×)
 # are a perf follow-up. `spotrf`/`strtrs`/`spotrs`/`sgetrs`/`s{tri}` already route via the generic F32 paths.
-@inline function _f32_to_f64!(dst::Matrix{Float64}, src::PtrMatrix{Float32}, M::Int, N::Int)
+@inline function _f32_to_f64!(dst::PtrMatrix{Float64}, src::PtrMatrix{Float32}, M::Int, N::Int)
     return @inbounds for j in 1:N, i in 1:M
         dst[i, j] = Float64(src[i, j])
     end
 end
-@inline function _f64_to_f32!(dst::PtrMatrix{Float32}, src::Matrix{Float64}, M::Int, N::Int)
+@inline function _f64_to_f32!(dst::PtrMatrix{Float32}, src::PtrMatrix{Float64}, M::Int, N::Int)
     return @inbounds for j in 1:N, i in 1:M
         dst[i, j] = Float32(src[i, j])
     end
@@ -1127,12 +1106,9 @@ end
     )::Cvoid
     _cabi_bad!(info, _cabi_mnld(_ival(m), _ival(n), _ival(lda))) && return
     M = Int(unsafe_load(m)); N = Int(unsafe_load(n)); Am = PtrMatrix(A, M, N, Int(unsafe_load(lda)))
-    Af = Matrix{Float64}(undef, M, N); _f32_to_f64!(Af, Am, M, N)
-    ip = PtrVector(ipiv, min(M, N))
-    GC.@preserve Af begin
-        _, _, inf = getrf!(PtrMatrix(pointer(Af), M, N, M), ip)
-        _f64_to_f32!(Am, Af, M, N); unsafe_store!(info, Int64(inf))
-    end
+    Af = borrow!(arn, Float64, M, N); _f32_to_f64!(Af, Am, M, N)
+    _, _, inf = getrf!(Af, PtrVector(ipiv, min(M, N)))
+    _f64_to_f32!(Am, Af, M, N); unsafe_store!(info, Int64(inf))
     return
 end
 
@@ -1143,25 +1119,14 @@ end
     _cabi_bad!(info, _cabi_geqrt_chk(_ival(m), _ival(n), _ival(nb), _ival(lda), _ival(ldt))) && return
     M = Int(unsafe_load(m)); N = Int(unsafe_load(n)); NB = Int(unsafe_load(nb)); k = min(M, N)
     Am = PtrMatrix(A, M, N, Int(unsafe_load(lda))); Tm = PtrMatrix(T, NB, k, Int(unsafe_load(ldt)))
-    Af = Matrix{Float64}(undef, M, N); _f32_to_f64!(Af, Am, M, N)
-    Tf = Matrix{Float64}(undef, NB, k)
-    GC.@preserve Af Tf begin
-        Avf = PtrMatrix(pointer(Af), M, N, M); τ = Vector{Float64}(undef, k)
-        GC.@preserve τ begin
-            geqrf!(Avf, PtrVector(pointer(τ), k))
-            @inbounds for i in 1:k
-                t = τ[i]; τ[i] = (isfinite(t) && t != 0.0) ? 1.0 / t : 0.0
-            end
-            ws = WYApplyWorkspace{Float64}(M, NB, N)
-            Tvf = PtrMatrix(pointer(Tf), NB, k, NB)
-            for i in 1:NB:k
-                ib = min(NB, k - i + 1); mp = M - i + 1
-                Vp = view(ws.V, 1:mp, 1:ib); _qr_vpanel!(Vp, Avf, i, ib, mp)
-                wy_t!(view(Tvf, 1:ib, i:(i + ib - 1)), Vp, view(τ, i:(i + ib - 1)), view(ws.G, 1:ib, 1:ib))
-            end
-        end
-        _f64_to_f32!(Am, Af, M, N); _f64_to_f32!(Tm, Tf, NB, k)
-    end
+    Af = borrow!(arn, Float64, M, N); _f32_to_f64!(Af, Am, M, N)
+    Tf = borrow!(arn, Float64, NB, k); τ = borrow!(arn, Float64, k)
+    V = borrow!(arn, Float64, M, NB); G = borrow!(arn, Float64, NB, NB)
+    geqrf!(Af, τ)
+    # `wy_t!` writes only the leading rows of the last block, and all of Tf is copied to the caller.
+    _f32_to_f64!(Tf, Tm, NB, k)
+    _geqrt_t!(Tf, Af, τ, V, G)
+    _f64_to_f32!(Am, Af, M, N); _f64_to_f32!(Tm, Tf, NB, k)
     unsafe_store!(info, Int64(0)); return
 end
 
@@ -1182,24 +1147,11 @@ end
     vrows = sd == 'L' ? M : N
     Vm = PtrMatrix(V, vrows, K, Int(unsafe_load(ldv))); Tm = PtrMatrix(T, NB, K, Int(unsafe_load(ldt)))
     Cm = PtrMatrix(C, M, N, Int(unsafe_load(ldc)))
-    Vf = Matrix{Float64}(undef, vrows, K); _f32_to_f64!(Vf, Vm, vrows, K)
-    Tf = Matrix{Float64}(undef, NB, K); _f32_to_f64!(Tf, Tm, NB, K)
-    Cf = Matrix{Float64}(undef, M, N); _f32_to_f64!(Cf, Cm, M, N)
-    GC.@preserve Vf Tf Cf begin
-        Vmf = PtrMatrix(pointer(Vf), vrows, K, vrows); Tmf = PtrMatrix(pointer(Tf), NB, K, NB)
-        Cmf = PtrMatrix(pointer(Cf), M, N, M)
-        forward = (sd == 'L' && tr != 'N') || (sd == 'R' && tr == 'N')
-        starts = collect(1:NB:K); forward || reverse!(starts)
-        ws = WYApplyWorkspace{Float64}(vrows, NB, max(M, N))
-        for i in starts
-            ib = min(NB, K - i + 1); mp = vrows - i + 1
-            Vp = view(ws.V, 1:mp, 1:ib); _qr_vpanel!(Vp, Vmf, i, ib, mp)
-            Tblk = view(Tmf, 1:ib, i:(i + ib - 1))
-            sd == 'L' ? wy_apply!(tr, view(Cmf, i:M, 1:N), Vp, Tblk, ws) :
-                _qr_apply_right!(tr, view(Cmf, 1:M, i:N), Vp, Tblk)
-        end
-        _f64_to_f32!(Cm, Cf, M, N)
-    end
+    Vf = borrow!(arn, Float64, vrows, K); _f32_to_f64!(Vf, Vm, vrows, K)
+    Tf = borrow!(arn, Float64, NB, K); _f32_to_f64!(Tf, Tm, NB, K)
+    Cf = borrow!(arn, Float64, M, N); _f32_to_f64!(Cf, Cm, M, N)
+    _gemqrt_f64!(sd, tr, Vf, Tf, Cf)
+    _f64_to_f32!(Cm, Cf, M, N)
     unsafe_store!(info, Int64(0)); return
 end
 
@@ -1212,14 +1164,14 @@ end
     bad = _svd_cabi_argcheck(dd, ju, jvt, M, N, ld, ldu, ldvt)
     iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
     mn = min(M, N)
-    Af = Matrix{Float64}(undef, M, N); _f32_to_f64!(Af, PtrMatrix(A, M, N, ld), M, N)
-    Sf = Vector{Float64}(undef, mn)
     # 'O' puts the vectors in A, and LAPACK does not reference U/VT then (ldu/ldvt may be 1).
     needU = ju == 'S' || ju == 'A'; needV = jvt == 'S' || jvt == 'A'
     ncu = ju == 'A' ? M : mn; ncv = jvt == 'A' ? N : mn
-    Uf = Matrix{Float64}(undef, M, needU ? ncu : 1)
-    Vf = Matrix{Float64}(undef, needV ? ncv : 1, N)
-    GC.@preserve Af Sf Uf Vf begin
+    @scope arn begin
+        Af = borrow!(arn, Float64, M, N); _f32_to_f64!(Af, PtrMatrix(A, M, N, ld), M, N)
+        Sf = borrow!(arn, Float64, mn)
+        Uf = borrow!(arn, Float64, M, needU ? ncu : 1)
+        Vf = borrow!(arn, Float64, needV ? ncv : 1, N)
         _svd_cabi!(
             dd, ju, jvt, M, N, pointer(Af), max(M, 1), pointer(Sf), pointer(Uf), max(M, 1),
             pointer(Vf), needV ? ncv : 1, info
@@ -1500,7 +1452,7 @@ for (p, T, Tr, IW) in (
             unsafe_load(anorm) < 0 ? -5 : 0
         iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         Am = PtrMatrix(A, N, N, Int(unsafe_load(lda)))
-        idp = Vector{Int64}(undef, N)
+        idp = borrow!(arn, Int64, N)
         @inbounds for i in 1:N
             idp[i] = i
         end
@@ -1563,15 +1515,11 @@ for (p, T, Tr) in (
         ) && return
         N = Int(unsafe_load(n))
         Am = PtrMatrix(A, N, N, Int(unsafe_load(lda)))
-        k, l, scl = try
-            gebal!(Am; job = _cabi_char(job))
+        k, l = try
+            gebal!(Am, PtrVector(scale, N); job = _cabi_char(job))
         catch e
             e isa ArgumentError || rethrow()
             unsafe_store!(info, Int64(-3)); return             # dgebal: NaN in A
-        end
-        sm = PtrVector(scale, N)
-        @inbounds for i in 1:N
-            sm[i] = scl[i]
         end
         unsafe_store!(ilo, Int64(k)); unsafe_store!(ihi, Int64(l)); unsafe_store!(info, Int64(0)); return
     end
@@ -1618,9 +1566,19 @@ end
 # ── geev / geevx: general eigensolver (eigenvalues + right eigenvectors) ───────────────────────────────
 # Routes eigen(A)/eigvals(A) (Julia's default is geevx! with sense='N', balanc='B'/'N'; geev is the plain
 # driver + non-Julia hosts). jobvl='V' (left vectors) is unsupported by our trevc — reported via info<0.
-# _geev_run! composes gebal→gehrd→orghr→hseqr→trevc→gebak→normalize and mutates A (→ Schur form) in place,
-# returning freshly-allocated VR (real-packed for real A) copied into the caller's buffer; wr/wi (real) or
-# w (complex) into their buffers. Honors the lwork==-1 query. Everything is a PtrMatrix ⇒ trim-safe.
+# _geev_info! composes gebal→gehrd→orghr→hseqr→trevc→gebak→normalize, mutates A (→ Schur form) in place and
+# writes wr/wi (real) or w (complex) and scale straight into the caller's buffers. VR (real-packed for real A)
+# is formed in scratch and copied out on success, so a failed call leaves the caller's vr as it was. Honors
+# the lwork==-1 query. Everything is a PtrMatrix ⇒ trim-safe.
+
+# Copies `src` to the caller's column-major array at `dst`.
+@inline function _copy_out!(dst::Ptr{T}, ld::Int, src::PtrMatrix{T}) where {T}
+    D = PtrMatrix(dst, size(src, 1), size(src, 2), ld)
+    @inbounds for j in axes(src, 2), i in axes(src, 1)
+        D[i, j] = src[i, j]
+    end
+    return
+end
 
 # REAL {s,d}geev_(jobvl, jobvr, n, A, lda, wr, wi, vl, ldvl, vr, ldvr, work, lwork, info, +2 lens).
 for (p, T) in (("s", Float32), ("d", Float64))
@@ -1645,17 +1603,9 @@ for (p, T) in (("s", Float32), ("d", Float64))
         end
         N = Int(unsafe_load(n)); ld = Int(unsafe_load(lda))
         Am = PtrMatrix(A, N, N, ld)
-        wra, wia, _, VRm, _, _, _, _, inf = _geev_info!('B', jl, jr, Am)
-        wrp = PtrVector(wr, N); wip = PtrVector(wi, N)
-        @inbounds for i in 1:N
-            wrp[i] = wra[i]; wip[i] = wia[i]
-        end
-        if jr == 'V' && iszero(inf)                        # no eigenvectors when the iteration failed
-            VRp = PtrMatrix(vr, N, N, Int(unsafe_load(ldvr)))
-            @inbounds for j in 1:N, i in 1:N
-                VRp[i, j] = VRm[i, j]
-            end
-        end
+        VRm = borrow!(arn, $T, N, jr == 'V' ? N : 0)
+        _, _, _, inf = _geev_info!('B', jl, jr, Am, PtrVector(wr, N), PtrVector(wi, N), VRm, VRm, borrow!(arn, $T, N))
+        jr == 'V' && iszero(inf) && _copy_out!(vr, _ival(ldvr), VRm)   # no eigenvectors when the iteration failed
         unsafe_store!(info, Int64(inf)); return
     end
 end
@@ -1684,24 +1634,16 @@ for (p, T, R) in (("c", ComplexF32, Float32), ("z", ComplexF64, Float64))
         end
         N = Int(unsafe_load(n)); ld = Int(unsafe_load(lda))
         Am = PtrMatrix(A, N, N, ld)
-        wa, _, VRm, _, _, _, _, inf = _geev_info!('B', jl, jr, Am)
-        wp = PtrVector(w, N)
-        @inbounds for i in 1:N
-            wp[i] = wa[i]
-        end
-        if jr == 'V' && iszero(inf)                        # no eigenvectors when the iteration failed
-            VRp = PtrMatrix(vr, N, N, Int(unsafe_load(ldvr)))
-            @inbounds for j in 1:N, i in 1:N
-                VRp[i, j] = VRm[i, j]
-            end
-        end
+        VRm = borrow!(arn, $T, N, jr == 'V' ? N : 0)
+        _, _, _, inf = _geev_info!('B', jl, jr, Am, PtrVector(w, N), VRm, VRm, borrow!(arn, $R, N))
+        jr == 'V' && iszero(inf) && _copy_out!(vr, _ival(ldvr), VRm)   # no eigenvectors when the iteration failed
         unsafe_store!(info, Int64(inf)); return
     end
 end
 
 # REAL {s,d}geevx_ — expert driver Julia's eigen!/eigvals! actually call (sense='N'). Adds balanc/sense
 # chars + ilo/ihi/scale/abnrm outputs; rconde/rcondv (condition numbers) are only computed for sense∈
-# {E,V,B} which Julia never requests — left untouched here. Same _geev_run! core, balanc passed through.
+# {E,V,B} which Julia never requests — left untouched here. Same _geev_info! core, balanc passed through.
 # (balanc, jobvl, jobvr, sense, n, A, lda, wr, wi, vl, ldvl, vr, ldvr, ilo, ihi, scale, abnrm, rconde,
 #  rcondv, work, lwork, iwork, info, +4 lens)
 for (p, T) in (("s", Float32), ("d", Float64))
@@ -1728,21 +1670,10 @@ for (p, T) in (("s", Float32), ("d", Float64))
         end
         N = Int(unsafe_load(n)); ld = Int(unsafe_load(lda))
         Am = PtrMatrix(A, N, N, ld)
-        wra, wia, _, VRm, il, ih, scl, anr, inf = _geev_info!(bl, jl, jr, Am)
-        wrp = PtrVector(wr, N); wip = PtrVector(wi, N)
-        @inbounds for i in 1:N
-            wrp[i] = wra[i]; wip[i] = wia[i]
-        end
-        if jr == 'V' && iszero(inf)                        # no eigenvectors when the iteration failed
-            VRp = PtrMatrix(vr, N, N, Int(unsafe_load(ldvr)))
-            @inbounds for j in 1:N, i in 1:N
-                VRp[i, j] = VRm[i, j]
-            end
-        end
+        VRm = borrow!(arn, $T, N, jr == 'V' ? N : 0)
+        il, ih, anr, inf = _geev_info!(bl, jl, jr, Am, PtrVector(wr, N), PtrVector(wi, N), VRm, VRm, PtrVector(scale, N))
+        jr == 'V' && iszero(inf) && _copy_out!(vr, _ival(ldvr), VRm)   # no eigenvectors when the iteration failed
         unsafe_store!(ilo, Int64(il)); unsafe_store!(ihi, Int64(ih))
-        scp = PtrVector(scale, N); @inbounds for i in 1:N
-            scp[i] = scl[i]
-        end
         unsafe_store!(abnrm, $T(anr)); unsafe_store!(info, Int64(inf)); return
     end
 end
@@ -1774,27 +1705,17 @@ for (p, T, R) in (("c", ComplexF32, Float32), ("z", ComplexF64, Float64))
         end
         N = Int(unsafe_load(n)); ld = Int(unsafe_load(lda))
         Am = PtrMatrix(A, N, N, ld)
-        wa, _, VRm, il, ih, scl, anr, inf = _geev_info!(bl, jl, jr, Am)
-        wp = PtrVector(w, N); @inbounds for i in 1:N
-            wp[i] = wa[i]
-        end
-        if jr == 'V' && iszero(inf)                        # no eigenvectors when the iteration failed
-            VRp = PtrMatrix(vr, N, N, Int(unsafe_load(ldvr)))
-            @inbounds for j in 1:N, i in 1:N
-                VRp[i, j] = VRm[i, j]
-            end
-        end
+        VRm = borrow!(arn, $T, N, jr == 'V' ? N : 0)
+        il, ih, anr, inf = _geev_info!(bl, jl, jr, Am, PtrVector(w, N), VRm, VRm, PtrVector(scale, N))
+        jr == 'V' && iszero(inf) && _copy_out!(vr, _ival(ldvr), VRm)   # no eigenvectors when the iteration failed
         unsafe_store!(ilo, Int64(il)); unsafe_store!(ihi, Int64(ih))
-        scp = PtrVector(scale, N); @inbounds for i in 1:N
-            scp[i] = scl[i]
-        end
         unsafe_store!(abnrm, $R(anr)); unsafe_store!(info, Int64(inf)); return
     end
 end
 
 # ── gees: Schur decomposition (Schur form + Schur vectors). Routes schur(A) (Julia calls gees!('V',A)). ──
 # `sort`/`select`/`bwork` (eigenvalue sorting) are not supported — sort is always 'N' from Julia, so
-# select/bwork are ignored (Ptr{Cvoid}) and sdim=0. _gees_run! uses permute-only balance so Z stays
+# select/bwork are ignored (Ptr{Cvoid}) and sdim=0. _gees_info! uses permute-only balance so Z stays
 # orthogonal. REAL {s,d}gees_(jobvs, sort, select, n, A, lda, sdim, wr, wi, vs, ldvs, work, lwork, bwork,
 # info, +2 lens).
 for (p, T) in (("s", Float32), ("d", Float64))
@@ -1814,16 +1735,11 @@ for (p, T) in (("s", Float32), ("d", Float64))
             ld < max(1, N) ? -6 : (_ival(ldvs) < 1 || (jvs == 'V' && _ival(ldvs) < N)) ? -11 : 0
         iszero(bad) || (unsafe_store!(sdim, Int64(0)); unsafe_store!(info, Int64(bad)); return)
         Am = PtrMatrix(A, N, N, ld)
-        wra, wia, VSm, inf = _gees_info!(jvs, Am)
+        VSp = PtrMatrix(vs, N, jvs == 'V' ? N : 0, _ival(ldvs)); wc = borrow!(arn, Complex{$T}, N)
+        inf = _gees_info!(jvs, Am, wc, VSp, borrow!(arn, $T, N))
         wrp = PtrVector(wr, N); wip = PtrVector(wi, N)
         @inbounds for i in 1:N
-            wrp[i] = wra[i]; wip[i] = wia[i]
-        end
-        if jvs == 'V'
-            VSp = PtrMatrix(vs, N, N, Int(unsafe_load(ldvs)))
-            @inbounds for j in 1:N, i in 1:N
-                VSp[i, j] = VSm[i, j]
-            end
+            wrp[i] = real(wc[i]); wip[i] = imag(wc[i])
         end
         unsafe_store!(sdim, Int64(0)); unsafe_store!(info, Int64(inf)); return
     end
@@ -1848,16 +1764,8 @@ for (p, T, R) in (("c", ComplexF32, Float32), ("z", ComplexF64, Float64))
             ld < max(1, N) ? -6 : (_ival(ldvs) < 1 || (jvs == 'V' && _ival(ldvs) < N)) ? -10 : 0
         iszero(bad) || (unsafe_store!(sdim, Int64(0)); unsafe_store!(info, Int64(bad)); return)
         Am = PtrMatrix(A, N, N, ld)
-        wa, VSm, inf = _gees_info!(jvs, Am)
-        wp = PtrVector(w, N); @inbounds for i in 1:N
-            wp[i] = wa[i]
-        end
-        if jvs == 'V'
-            VSp = PtrMatrix(vs, N, N, Int(unsafe_load(ldvs)))
-            @inbounds for j in 1:N, i in 1:N
-                VSp[i, j] = VSm[i, j]
-            end
-        end
+        VSp = PtrMatrix(vs, N, jvs == 'V' ? N : 0, _ival(ldvs))
+        inf = _gees_info!(jvs, Am, PtrVector(w, N), VSp, borrow!(arn, $R, N))
         unsafe_store!(sdim, Int64(0)); unsafe_store!(info, Int64(inf)); return
     end
 end
@@ -1886,12 +1794,8 @@ for (p, T) in (("s", Float32), ("d", Float64))
             _ival(lda) < max(1, N) ? -6 : _ival(ldb) < max(1, N) ? -8 : 0
         iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         Am = PtrMatrix(A, N, N, Int(unsafe_load(lda))); Bm = PtrMatrix(B, N, N, Int(unsafe_load(ldb)))
-        wm = PtrVector(w, N)
         try
-            wv = sygvd!(it, jz, ul, Am, Bm)[1]
-            @inbounds for i in 1:N
-                wm[i] = wv[i]
-            end
+            sygvd!(it, jz, ul, Am, Bm, PtrVector(w, N))
             unsafe_store!(info, Int64(0))
         catch e
             # LAPACK: info > n is the failed minor of B's Cholesky; 1..n is the eigensolver's.
@@ -1919,12 +1823,8 @@ for (p, Tc, Tr) in (("c", ComplexF32, Float32), ("z", ComplexF64, Float64))
             _ival(lda) < max(1, N) ? -6 : _ival(ldb) < max(1, N) ? -8 : 0
         iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         Am = PtrMatrix(A, N, N, Int(unsafe_load(lda))); Bm = PtrMatrix(B, N, N, Int(unsafe_load(ldb)))
-        wm = PtrVector(w, N)
         try
-            wv = hegvd!(it, jz, ul, Am, Bm)[1]
-            @inbounds for i in 1:N
-                wm[i] = $Tr(wv[i])
-            end
+            hegvd!(it, jz, ul, Am, Bm, PtrVector(w, N))
             unsafe_store!(info, Int64(0))
         catch e
             e isa LAPACKException ? unsafe_store!(info, Int64(e.info)) :
@@ -1995,8 +1895,8 @@ end
 
 # ── stev / stegr: symmetric-tridiagonal eigensolver (real s/d only) — routes eigen/eigvals(SymTridiagonal).
 # stev_(job, n, dv, ev, Z, ldz, work, info, l_job) — 1 char. job='N' values (dv←w); 'V' + vectors→Z.
-# Wraps _sterf! (values) / _steqr!('I') (values+vectors); operates on COPIES so the kernels' destruction
-# stays internal (dv is overwritten with eigenvalues, matching LAPACK).
+# Wraps _sterf! (values) / _steqr!('I') (values+vectors); d and e are COPIES, so ev is left as it is
+# (dv is overwritten with eigenvalues, matching LAPACK).
 for (p, T) in (("s", Float32), ("d", Float64))
     @eval @_cabi_lapack function $(Symbol(p, "stev_64_"))(
             job::Ptr{UInt8}, n::Ptr{Int64}, dv::Ptr{$T},
@@ -2008,7 +1908,7 @@ for (p, T) in (("s", Float32), ("d", Float64))
         ) && return
         jb = _cabi_char(job); N = Int(unsafe_load(n))
         dvv = PtrVector(dv, N); evv = PtrVector(ev, max(N - 1, 0))
-        d = Vector{$T}(undef, N); e = Vector{$T}(undef, max(N - 1, 0))
+        d = borrow!(arn, $T, N); e = borrow!(arn, $T, max(N - 1, 0))
         @inbounds for i in 1:N
             d[i] = dvv[i]
         end
@@ -2017,13 +1917,10 @@ for (p, T) in (("s", Float32), ("d", Float64))
         end
         if jb == 'V'
             Zm = PtrMatrix(Z, N, N, Int(unsafe_load(ldz)))
-            Zw = zeros($T, N, N); @inbounds for i in 1:N
-                Zw[i, i] = one($T)
+            fill!(Zm, zero($T)); @inbounds for i in 1:N
+                Zm[i, i] = one($T)
             end   # I (steqr('I') skips init at n=1)
-            inf = _steqr!('I', d, e, Zw)
-            @inbounds for j in 1:N, i in 1:N
-                Zm[i, j] = Zw[i, j]
-            end
+            inf = _steqr!('I', d, e, Zm)
         else
             inf = _sterf!(d, e)
         end
@@ -2058,21 +1955,21 @@ for (p, T) in (("s", Float32), ("d", Float64))
             unsafe_store!(work, one($T)); unsafe_store!(iwork, Int64(1)); unsafe_store!(info, Int64(0)); return
         end
         dvv = PtrVector(dv, N); evv = PtrVector(ev, max(N - 1, 0))
-        d = Vector{$T}(undef, N); e = Vector{$T}(undef, max(N - 1, 0))
+        d = borrow!(arn, $T, N); e = borrow!(arn, $T, max(N - 1, 0))
         @inbounds for i in 1:N
             d[i] = dvv[i]
         end
         @inbounds for i in 1:(N - 1)
             e[i] = evv[i]
         end
-        local Zw::Matrix{$T}
+        Zw = borrow!(arn, $T, N, wantz ? N : 0)
         if wantz
-            Zw = zeros($T, N, N); @inbounds for i in 1:N
+            fill!(Zw, zero($T)); @inbounds for i in 1:N
                 Zw[i, i] = one($T)
             end   # I (steqr('I') skips init at n=1)
             inf = _steqr!('I', d, e, Zw)
         else
-            inf = _sterf!(d, e); Zw = Matrix{$T}(undef, 0, 0)
+            inf = _sterf!(d, e)
         end
         # Not converged: d is not sorted, so no range can be selected from it.
         iszero(inf) || (unsafe_store!(m, Int64(0)); unsafe_store!(info, Int64(inf)); return)
@@ -2181,7 +2078,7 @@ end
 # ── ggev / ggev3: generalized eigensolver — routes eigen(A,B)/eigvals(A,B). ggev3 (blocked Hessenberg-
 # triangular) has the IDENTICAL reference ABI to ggev; Julia (LAPACK≥3.6) calls ggev3, so both names are
 # generated from one shared core. jobvl='V' unsupported (info<0). REAL: alphar/alphai/beta; COMPLEX: alpha
-# + a REAL rwork block. _ggev_run! mutates A,B (→ Schur form), returns freshly-allocated VR.
+# + a REAL rwork block. _ggev_core! mutates A,B (→ Schur form); VR is formed in scratch and copied out on success only.
 @inline function _ggev_cabi_real!(
         ::Type{T}, jl::Char, jr::Char, N::Int, A::Ptr{T}, lda::Int,
         B::Ptr{T}, ldb::Int, alphar::Ptr{T}, alphai::Ptr{T}, beta::Ptr{T}, vr::Ptr{T}, ldvr::Int,
@@ -2191,18 +2088,13 @@ end
         unsafe_store!(info, Int64(-1)); return
     end
     Am = PtrMatrix(A, N, N, lda); Bm = PtrMatrix(B, N, N, ldb)
-    arr, aii, bee, VR, inf = _ggev_run!(jl, jr, Am, Bm)
-    arp = PtrVector(alphar, N); aip = PtrVector(alphai, N); bep = PtrVector(beta, N)
-    @inbounds for i in 1:N
-        arp[i] = arr[i]; aip[i] = aii[i]; bep[i] = bee[i]
+    @scope arn begin
+        VR = borrow!(arn, T, N, jr == 'V' ? N : 0)
+        inf = _ggev_core!(jl, jr, Am, Bm, PtrVector(alphar, N), PtrVector(alphai, N), PtrVector(beta, N), VR, VR)
+        jr == 'V' && iszero(inf) && _copy_out!(vr, ldvr, VR)   # VR holds no eigenvectors when QZ failed
+        unsafe_store!(info, Int64(inf))
     end
-    if jr == 'V' && iszero(inf)                            # VR holds no eigenvectors when QZ failed
-        vrp = PtrMatrix(vr, N, N, ldvr)
-        @inbounds for j in 1:N, i in 1:N
-            vrp[i, j] = VR[i, j]
-        end
-    end
-    unsafe_store!(info, Int64(inf)); return
+    return
 end
 @inline function _ggev_cabi_cmplx!(
         ::Type{T}, ::Type{R}, jl::Char, jr::Char, N::Int, A::Ptr{T}, lda::Int,
@@ -2212,18 +2104,13 @@ end
         unsafe_store!(info, Int64(-1)); return
     end
     Am = PtrMatrix(A, N, N, lda); Bm = PtrMatrix(B, N, N, ldb)
-    al, bee, VR, inf = _ggev_run!(jl, jr, Am, Bm)
-    alp = PtrVector(alpha, N); bep = PtrVector(beta, N)
-    @inbounds for i in 1:N
-        alp[i] = al[i]; bep[i] = bee[i]
+    @scope arn begin
+        VR = borrow!(arn, T, N, jr == 'V' ? N : 0)
+        inf = _ggev_core!(jl, jr, Am, Bm, PtrVector(alpha, N), PtrVector(beta, N), VR, VR)
+        jr == 'V' && iszero(inf) && _copy_out!(vr, ldvr, VR)   # VR holds no eigenvectors when QZ failed
+        unsafe_store!(info, Int64(inf))
     end
-    if jr == 'V' && iszero(inf)                            # VR holds no eigenvectors when QZ failed
-        vrp = PtrMatrix(vr, N, N, ldvr)
-        @inbounds for j in 1:N, i in 1:N
-            vrp[i, j] = VR[i, j]
-        end
-    end
-    unsafe_store!(info, Int64(inf)); return
+    return
 end
 for (p, T) in (("s", Float32), ("d", Float64)), nm in ("ggev", "ggev3")
     @eval @_cabi_lapack function $(Symbol(p, nm, "_64_"))(
@@ -2289,22 +2176,21 @@ end
     bad = _gges_cabi_argcheck(jvsl, jvsr, N, lda, ldb, ldvsl, ldvsr, 15)
     iszero(bad) || (unsafe_store!(sdim, Int64(0)); unsafe_store!(info, Int64(bad)); return)
     Am = PtrMatrix(A, N, N, lda); Bm = PtrMatrix(B, N, N, ldb)
-    _, _, alC, bee, VSL, VSR, inf = _gges_run!(Am, Bm)
-    arp = PtrVector(alphar, N); aip = PtrVector(alphai, N); bep = PtrVector(beta, N)
-    @inbounds for i in 1:N
-        arp[i] = real(alC[i]); aip[i] = imag(alC[i]); bep[i] = bee[i]
-    end
-    if jvsl == 'V'
-        m = PtrMatrix(vsl, N, N, ldvsl); @inbounds for j in 1:N, i in 1:N
-            m[i, j] = VSL[i, j]
+    @scope arn begin
+        # The QZ pipeline forms both sets of vectors; the set that was not asked for goes to scratch.
+        nl = jvsl == 'V' ? 0 : N; nr = jvsr == 'V' ? 0 : N
+        sl = borrow!(arn, T, nl, nl); sr = borrow!(arn, T, nr, nr)
+        VSL = jvsl == 'V' ? PtrMatrix(vsl, N, N, ldvsl) : sl
+        VSR = jvsr == 'V' ? PtrMatrix(vsr, N, N, ldvsr) : sr
+        alC = borrow!(arn, Complex{T}, N)
+        inf = _gges_core!(Am, Bm, alC, PtrVector(beta, N), VSL, VSR)
+        arp = PtrVector(alphar, N); aip = PtrVector(alphai, N)
+        @inbounds for i in 1:N
+            arp[i] = real(alC[i]); aip[i] = imag(alC[i])
         end
+        unsafe_store!(sdim, Int64(0)); unsafe_store!(info, Int64(inf))
     end
-    if jvsr == 'V'
-        m = PtrMatrix(vsr, N, N, ldvsr); @inbounds for j in 1:N, i in 1:N
-            m[i, j] = VSR[i, j]
-        end
-    end
-    unsafe_store!(sdim, Int64(0)); unsafe_store!(info, Int64(inf)); return
+    return
 end
 @inline function _gges_cabi_cmplx!(
         ::Type{T}, jvsl::Char, jvsr::Char, N::Int, A::Ptr{T}, lda::Int,
@@ -2314,22 +2200,16 @@ end
     bad = _gges_cabi_argcheck(jvsl, jvsr, N, lda, ldb, ldvsl, ldvsr, 14)
     iszero(bad) || (unsafe_store!(sdim, Int64(0)); unsafe_store!(info, Int64(bad)); return)
     Am = PtrMatrix(A, N, N, lda); Bm = PtrMatrix(B, N, N, ldb)
-    _, _, al, bee, VSL, VSR, inf = _gges_run!(Am, Bm)
-    alp = PtrVector(alpha, N); bep = PtrVector(beta, N)
-    @inbounds for i in 1:N
-        alp[i] = al[i]; bep[i] = bee[i]
+    @scope arn begin
+        # The QZ pipeline forms both sets of vectors; the set that was not asked for goes to scratch.
+        nl = jvsl == 'V' ? 0 : N; nr = jvsr == 'V' ? 0 : N
+        sl = borrow!(arn, T, nl, nl); sr = borrow!(arn, T, nr, nr)
+        VSL = jvsl == 'V' ? PtrMatrix(vsl, N, N, ldvsl) : sl
+        VSR = jvsr == 'V' ? PtrMatrix(vsr, N, N, ldvsr) : sr
+        inf = _gges_core!(Am, Bm, PtrVector(alpha, N), PtrVector(beta, N), VSL, VSR)
+        unsafe_store!(sdim, Int64(0)); unsafe_store!(info, Int64(inf))
     end
-    if jvsl == 'V'
-        m = PtrMatrix(vsl, N, N, ldvsl); @inbounds for j in 1:N, i in 1:N
-            m[i, j] = VSL[i, j]
-        end
-    end
-    if jvsr == 'V'
-        m = PtrMatrix(vsr, N, N, ldvsr); @inbounds for j in 1:N, i in 1:N
-            m[i, j] = VSR[i, j]
-        end
-    end
-    unsafe_store!(sdim, Int64(0)); unsafe_store!(info, Int64(inf)); return
+    return
 end
 for (p, T) in (("s", Float32), ("d", Float64)), nm in ("gges", "gges3")
     @eval @_cabi_lapack function $(Symbol(p, nm, "_64_"))(
@@ -2518,20 +2398,11 @@ for (p, T) in (("s", Float32), ("d", Float64))
         ) && return
         N = Int(unsafe_load(n))
         dv_ = PtrVector(dv, N); ev_ = PtrVector(ev, max(N - 1, 0))
-        wv, ibv, isv, inf = stebz!(
+        M, NS, inf = stebz!(
             _cabi_char(range), _cabi_char(order), unsafe_load(vl), unsafe_load(vu),
-            Int(unsafe_load(il)), Int(unsafe_load(iu)), unsafe_load(abstol), dv_, ev_
+            Int(unsafe_load(il)), Int(unsafe_load(iu)), unsafe_load(abstol), dv_, ev_,
+            PtrVector(w, N), PtrVector(iblock, N), PtrVector(isplit, N)
         )
-        M = length(wv)
-        wm = PtrVector(w, N); ibm = PtrVector(iblock, N)
-        @inbounds for i in 1:M
-            wm[i] = wv[i]; ibm[i] = Int64(ibv[i])
-        end
-        NS = length(isv)
-        ism = PtrVector(isplit, N)
-        @inbounds for i in 1:NS
-            ism[i] = Int64(isv[i])
-        end
         unsafe_store!(m, Int64(M)); unsafe_store!(nsplit, Int64(NS)); unsafe_store!(info, Int64(inf))
         return
     end
@@ -2550,17 +2421,7 @@ for (p, T) in (("s", Float32), ("d", Float64))
         bad = N < 0 ? -1 : !(0 <= M <= N) ? -4 : Int(unsafe_load(ldz)) < max(1, N) ? -9 : 0
         iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         dv_ = PtrVector(dv, N); ev_ = PtrVector(ev, max(N - 1, 0))
-        wv = Vector{$T}(undef, M); @inbounds for i in 1:M
-            wv[i] = unsafe_load(w, i)
-        end
-        ibp = PtrVector(iblock, M); ibv = Vector{Int}(undef, M)
-        @inbounds for i in 1:M
-            ibv[i] = Int(ibp[i])
-        end
-        isp = PtrVector(isplit, N); isv = Vector{Int}(undef, N)
-        @inbounds for i in 1:N
-            isv[i] = Int(isp[i])
-        end
+        wv = PtrVector(w, M); ibv = PtrVector(iblock, M); isv = PtrVector(isplit, N)
         # dstein's two order checks: iblock non-decreasing (-6), w ascending within a block (-5). An
         # iblock entry that names no block of isplit is reported at iblock's position as well.
         for j in 1:M
@@ -2571,19 +2432,11 @@ for (p, T) in (("s", Float32), ("d", Float64))
                 unsafe_store!(info, Int64(-5)); return
             end
         end
-        Z = Matrix{$T}(undef, N, M); ifv = zeros(Int, M)
         inf = try
-            _stein_info!(dv_, ev_, wv, ibv, isv, Z, ifv)
+            _stein_info!(dv_, ev_, wv, ibv, isv, PtrMatrix(z, N, M, Int(unsafe_load(ldz))), PtrVector(ifail, M))
         catch e
             e isa ArgumentError || rethrow()
             unsafe_store!(info, Int64(-7)); return          # isplit: block ends not increasing within 1:n
-        end
-        Zm = PtrMatrix(z, N, M, Int(unsafe_load(ldz)))
-        @inbounds for j in 1:M, i in 1:N
-            Zm[i, j] = Z[i, j]
-        end
-        ifp = PtrVector(ifail, max(M, 1)); @inbounds for i in 1:M
-            ifp[i] = Int64(ifv[i])
         end
         unsafe_store!(info, Int64(inf)); return
     end
@@ -2833,11 +2686,7 @@ for (p, T) in (("s", Float32), ("d", Float64))
         M = _ival(m); N = _ival(n); Rh = _ival(nrhs); mn = min(M, N)
         Am = PtrMatrix(A, M, N, _ival(lda))
         Bm = PtrMatrix(B, max(M, N), Rh, _ival(ldb))
-        sv = Vector{real($T)}(undef, mn)
-        rk, inf = _gelsd_info!(Am, Bm, unsafe_load(rcond), sv)      # inf > 0: the SVD did not converge
-        Sm = PtrVector(S, mn); @inbounds for i in 1:mn
-            Sm[i] = sv[i]
-        end
+        rk, inf = _gelsd_info!(Am, Bm, unsafe_load(rcond), PtrVector(S, mn))   # inf > 0: the SVD did not converge
         unsafe_store!(rank, Int64(rk)); unsafe_store!(info, Int64(inf)); return
     end
 end
@@ -2858,11 +2707,7 @@ for (p, T, R) in (("c", ComplexF32, Float32), ("z", ComplexF64, Float64))
         M = _ival(m); N = _ival(n); Rh = _ival(nrhs); mn = min(M, N)
         Am = PtrMatrix(A, M, N, _ival(lda))
         Bm = PtrMatrix(B, max(M, N), Rh, _ival(ldb))
-        sv = Vector{real($T)}(undef, mn)
-        rk, inf = _gelsd_info!(Am, Bm, unsafe_load(rcond), sv)      # inf > 0: the SVD did not converge
-        Sm = PtrVector(S, mn); @inbounds for i in 1:mn
-            Sm[i] = sv[i]
-        end
+        rk, inf = _gelsd_info!(Am, Bm, unsafe_load(rcond), PtrVector(S, mn))   # inf > 0: the SVD did not converge
         unsafe_store!(rank, Int64(rk)); unsafe_store!(info, Int64(inf)); return
     end
 end
@@ -3041,9 +2886,8 @@ for (p, T) in (("s", Float32), ("d", Float64))
         N = Int(unsafe_load(n)); jb = _cabi_char(job); wantq = _cabi_char(compq) == 'V'
         Tm = PtrMatrix(Tm_, N, N, Int(unsafe_load(ldt)))
         Qm = PtrMatrix(Q, N, N, Int(unsafe_load(ldq)))
-        selp = PtrVector(select, N)
-        sel = Bool[selp[i] != 0 for i in 1:N]
-        _, _, w, sv, sepv, inf = _trsen_dispatch!(jb, wantq, sel, Tm, Qm)
+        sel = PtrVector(select, N); w = borrow!(arn, Complex{$T}, N)
+        _, _, sv, sepv, inf = _trsen_dispatch!(jb, wantq, sel, Tm, Qm, w)
         wrp = PtrVector(wr, N); wip = PtrVector(wi, N)
         @inbounds for i in 1:N
             wrp[i] = real(w[i]); wip[i] = imag(w[i])
@@ -3070,12 +2914,8 @@ for (p, T, R) in (("c", ComplexF32, Float32), ("z", ComplexF64, Float64))
         N = Int(unsafe_load(n)); jb = _cabi_char(job); wantq = _cabi_char(compq) == 'V'
         Tm = PtrMatrix(Tm_, N, N, Int(unsafe_load(ldt)))
         Qm = PtrMatrix(Q, N, N, Int(unsafe_load(ldq)))
-        selp = PtrVector(select, N)
-        sel = Bool[selp[i] != 0 for i in 1:N]
-        _, _, wv, sv, sepv, inf = _trsen_dispatch!(jb, wantq, sel, Tm, Qm)
-        wp = PtrVector(w, N); @inbounds for i in 1:N
-            wp[i] = wv[i]
-        end
+        sel = PtrVector(select, N)
+        _, _, sv, sepv, inf = _trsen_dispatch!(jb, wantq, sel, Tm, Qm, PtrVector(w, N))
         unsafe_store!(s, $R(sv)); unsafe_store!(sep, $R(sepv))
         unsafe_store!(m, Int64(count(!iszero, sel))); unsafe_store!(info, Int64(inf)); return
     end
@@ -3098,10 +2938,7 @@ for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF
         Bm = PtrMatrix(B, P, N, Int(unsafe_load(ldb)))
         cv = PtrVector(cc, M); dv = PtrVector(dd, P)
         try
-            x, _ = gglse!(Am, cv, Bm, dv)
-            Xv = PtrVector(X, N); @inbounds for i in 1:N
-                Xv[i] = x[i]
-            end
+            gglse!(Am, cv, Bm, dv, PtrVector(X, N))
             unsafe_store!(info, Int64(0))
         catch e
             e isa LAPACKException || rethrow()
@@ -3114,7 +2951,7 @@ end
 # ── ggsvd / ggsvd3: generalized SVD of the pair (A,B) — RANK-DEFICIENT-capable, ALL FOUR types (the
 # ggsvd.jl kernel now does dggsvp rank-revealing preprocessing + dtgsja/ztgsja). The kernel mutates A/B
 # IN PLACE to the LAPACK on-exit layout (R lives in A, or A+B for m<n) — the C caller reads R from there
-# — so this helper only copies U/V/Q/alpha/beta/k/l out. alpha/beta are REAL. 'N' jobs skip that output.
+# — and writes U/V/Q/alpha/beta into the caller's buffers. alpha/beta are REAL. 'N' jobs skip that output.
 @inline function _ggsvd_cabi!(
         ::Type{T}, ::Type{Tr}, ju::Char, jv::Char, jq::Char, M::Int, N::Int, P::Int,
         A::Ptr{T}, lda::Int, B::Ptr{T}, ldb::Int, alpha::Ptr{Tr}, beta::Ptr{Tr},
@@ -3128,29 +2965,16 @@ end
         (ldq < 1 || (jq == 'Q' && ldq < N)) ? -20 : 0
     iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
     Am = PtrMatrix(A, M, N, lda); Bm = PtrMatrix(B, P, N, ldb)
-    Uo = Matrix{T}(undef, M, M); Vo = Matrix{T}(undef, P, P); Qo = Matrix{T}(undef, N, N)
-    ao = Vector{Tr}(undef, N); bo = Vector{Tr}(undef, N)
-    ko, lo, inf = _ggsvd_info!(ju, jv, jq, Am, Bm, Uo, Vo, Qo, ao, bo)   # R is left in A (and B when m < n)
-    ap = PtrVector(alpha, N); bp = PtrVector(beta, N)
-    @inbounds for i in 1:N
-        ap[i] = ao[i]; bp[i] = bo[i]
+    @scope arn begin
+        # A factor that was not asked for goes to scratch.
+        nu = ju == 'U' ? 0 : M; nv = jv == 'V' ? 0 : P; nq = jq == 'Q' ? 0 : N
+        su = borrow!(arn, T, nu, nu); sv = borrow!(arn, T, nv, nv); sq = borrow!(arn, T, nq, nq)
+        ko, lo, inf = _ggsvd_info!(              # R is left in A (and B when m < n)
+            ju, jv, jq, Am, Bm, ju == 'U' ? PtrMatrix(U, M, M, ldu) : su, jv == 'V' ? PtrMatrix(V, P, P, ldv) : sv,
+            jq == 'Q' ? PtrMatrix(Q, N, N, ldq) : sq, PtrVector(alpha, N), PtrVector(beta, N)
+        )
+        unsafe_store!(k, Int64(ko)); unsafe_store!(l, Int64(lo)); unsafe_store!(info, Int64(inf))
     end
-    if ju == 'U'
-        Um = PtrMatrix(U, M, M, ldu); @inbounds for j in 1:M, i in 1:M
-            Um[i, j] = Uo[i, j]
-        end
-    end
-    if jv == 'V'
-        Vm = PtrMatrix(V, P, P, ldv); @inbounds for j in 1:P, i in 1:P
-            Vm[i, j] = Vo[i, j]
-        end
-    end
-    if jq == 'Q'
-        Qm = PtrMatrix(Q, N, N, ldq); @inbounds for j in 1:N, i in 1:N
-            Qm[i, j] = Qo[i, j]
-        end
-    end
-    unsafe_store!(k, Int64(ko)); unsafe_store!(l, Int64(lo)); unsafe_store!(info, Int64(inf))
     return
 end
 

@@ -46,25 +46,16 @@ end
     ) && return
     N = Int(unsafe_load(n)); R = Int(unsafe_load(nrhs))
     Am = PtrMatrix(A, N, N, Int(unsafe_load(lda))); Bm = PtrMatrix(B, N, R, Int(unsafe_load(ldb)))
-    Af = Matrix{Float64}(undef, N, N); _f32_to_f64!(Af, Am, N, N)
-    Bf = Matrix{Float64}(undef, N, R)
-    @inbounds for j in 1:R, i in 1:N
-        Bf[i, j] = Float64(Bm[i, j])
-    end
-    ip = Vector{Int64}(undef, N)
+    Af = borrow!(arn, Float64, N, N); _f32_to_f64!(Af, Am, N, N)
+    Bf = borrow!(arn, Float64, N, R); _f32_to_f64!(Bf, Bm, N, R)
+    ip = PtrVector(ipiv, N)
     _, _, inf = getrf!(Af, ip)
     if inf == 0
         _laswp!(Bf, ip, 1, N, 1, R)
         trsm!(Bf, Af; side = 'L', uplo = 'L', transA = 'N', diag = 'U', alpha = 1.0)
         trsm!(Bf, Af; side = 'L', uplo = 'U', transA = 'N', diag = 'N', alpha = 1.0)
     end
-    _f64_to_f32!(Am, Af, N, N)
-    @inbounds for j in 1:R, i in 1:N
-        Bm[i, j] = Float32(Bf[i, j])
-    end
-    ipv = PtrVector(ipiv, N); @inbounds for i in 1:N
-        ipv[i] = ip[i]
-    end
+    _f64_to_f32!(Am, Af, N, N); _f64_to_f32!(Bm, Bf, N, R)
     unsafe_store!(info, Int64(inf)); return
 end
 
@@ -146,17 +137,19 @@ for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF
             unsafe_store!(tau, zero($T)); return
         end
         ix = Int(unsafe_load(incx))
-        v = Vector{$T}(undef, N)
-        v[1] = unsafe_load(alpha)
-        @inbounds for j in 2:N
-            v[j] = unsafe_load(x, 1 + (j - 2) * ix)
+        @scope arn begin
+            v = borrow!(arn, $T, N)
+            v[1] = unsafe_load(alpha)
+            @inbounds for j in 2:N
+                v[j] = unsafe_load(x, 1 + (j - 2) * ix)
+            end
+            β, τ = _larfg!(v)
+            unsafe_store!(alpha, $T(β))
+            @inbounds for j in 2:N
+                unsafe_store!(x, v[j], 1 + (j - 2) * ix)
+            end
+            unsafe_store!(tau, τ)
         end
-        β, τ = _larfg!(v)
-        unsafe_store!(alpha, $T(β))
-        @inbounds for j in 2:N
-            unsafe_store!(x, v[j], 1 + (j - 2) * ix)
-        end
-        unsafe_store!(tau, τ)
         return
     end
 end
@@ -176,15 +169,17 @@ for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF
         Cm = PtrMatrix(C, M, N, Int(unsafe_load(ldc)))
         τ = unsafe_load(tau)
         l = sd == 'L' ? M : N
-        vv = Vector{$T}(undef, max(l, 1))
         v1 = iv < 0 ? 1 - (l - 1) * iv : 1               # Fortran stride: v(1) is last when incv < 0
-        @inbounds for j in 1:l
-            vv[j] = unsafe_load(v, v1 + (j - 1) * iv)
-        end
-        if sd == 'L'
-            _house_left!(Cm, vv, τ)
-        else
-            _larf_right!(Cm, vv, τ)
+        @scope arn begin
+            vv = borrow!(arn, $T, max(l, 1))
+            @inbounds for j in 1:l
+                vv[j] = unsafe_load(v, v1 + (j - 1) * iv)
+            end
+            if sd == 'L'
+                _house_left!(Cm, vv, τ)
+            else
+                _larf_right!(Cm, vv, τ)
+            end
         end
         return
     end
@@ -225,8 +220,8 @@ end
 
 # ── hseqr: Schur factorization of an upper-Hessenberg matrix (LAPACK dhseqr/zhseqr) — direct wrap of ───
 # `hseqr!` (hseqr.jl), already the engine behind geev/gees in cabi_lapack.jl. REAL ABI has separate wr/wi
-# outputs (PureBLAS's real `hseqr!` wants one Complex-valued `w`, so we round-trip through a small owned
-# buffer); COMPLEX ABI has one `w` output directly (`hseqr!`'s complex method writes into it in place).
+# outputs (PureBLAS's real `hseqr!` wants one Complex-valued `w`, so we round-trip through an arena
+# borrow); COMPLEX ABI has one `w` output directly (`hseqr!`'s complex method writes into it in place).
 for (p, T) in (("s", Float32), ("d", Float64))
     @eval @_cabi_lapack function $(Symbol(p, "hseqr_64_"))(
             job::Ptr{UInt8}, compz::Ptr{UInt8},
@@ -246,7 +241,7 @@ for (p, T) in (("s", Float32), ("d", Float64))
         iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         Hm = PtrMatrix(H, N, N, Int(unsafe_load(ldh)))
         Zm = PtrMatrix(Z, N, N, Int(unsafe_load(ldz)))
-        wtmp = Vector{Complex{$T}}(undef, N)
+        wtmp = borrow!(arn, Complex{$T}, N)
         inf = hseqr!(
             _cabi_char(job), _cabi_char(compz), Hm, Int(unsafe_load(ilo)), Int(unsafe_load(ihi)),
             wtmp, Zm
@@ -344,8 +339,8 @@ end
 # The 'U' and 'R' paths copy into scratch matrices. SPEED UNMEASURED.
 @inline _trd_lower!(A::AbstractMatrix{<:Real}, d, e, tau) = _sytrd_lower!(A, d, e, tau)
 @inline _trd_lower!(A::AbstractMatrix{<:Complex}, d, e, tau) = _hetrd!(A, d, e, tau)
-@inline _gtr_lower(A::AbstractMatrix{<:Real}, tau) = orgtr!('L', A, tau)
-@inline _gtr_lower(A::AbstractMatrix{<:Complex}, tau) = ungtr!('L', A, tau)
+@inline _gtr_lower!(A::AbstractMatrix{<:Real}, tau, Q) = orgtr!('L', A, tau, Q)
+@inline _gtr_lower!(A::AbstractMatrix{<:Complex}, tau, Q) = ungtr!('L', A, tau, Q)
 @inline _mtr_lower!(A::AbstractMatrix{<:Real}, tau, C, tr::Char) = _ormtr!(A, tau, C; side = 'L', trans = tr)
 @inline _mtr_lower!(A::AbstractMatrix{<:Complex}, tau, C, tr::Char) = _unmtr!(A, tau, C; side = 'L', trans = tr)
 
@@ -360,21 +355,24 @@ function _trd_cabi!(
     if ul == 'L'
         _trd_lower!(Am, dm, em, tm)
     else
-        W = Matrix{T}(undef, N, N)
-        @inbounds for j in 1:N, i in j:N
-            v = Am[N + 1 - i, N + 1 - j]
-            W[j, i] = conj(v); W[i, j] = v
-        end
-        dW = Vector{R}(undef, N); eW = Vector{R}(undef, max(N - 1, 0)); tW = zeros(T, max(N - 1, 0))
-        _trd_lower!(W, dW, eW, tW)
-        @inbounds for c in 2:N, r in 1:(c - 2)
-            Am[r, c] = W[N + 1 - r, N + 1 - c]
-        end
-        @inbounds for i in 1:N
-            dm[i] = dW[N + 1 - i]; Am[i, i] = dm[i]
-        end
-        @inbounds for i in 1:(N - 1)
-            em[i] = eW[N - i]; tm[i] = tW[N - i]; Am[i, i + 1] = em[i]
+        @scope arn begin
+            W = borrow!(arn, T, N, N)
+            @inbounds for j in 1:N, i in j:N
+                v = Am[N + 1 - i, N + 1 - j]
+                W[j, i] = conj(v); W[i, j] = v
+            end
+            dW = borrow!(arn, R, N); eW = borrow!(arn, R, max(N - 1, 0)); tW = borrow!(arn, T, max(N - 1, 0))
+            fill!(tW, zero(T))
+            _trd_lower!(W, dW, eW, tW)
+            @inbounds for c in 2:N, r in 1:(c - 2)
+                Am[r, c] = W[N + 1 - r, N + 1 - c]
+            end
+            @inbounds for i in 1:N
+                dm[i] = dW[N + 1 - i]; Am[i, i] = dm[i]
+            end
+            @inbounds for i in 1:(N - 1)
+                em[i] = eW[N - i]; tm[i] = tW[N - i]; Am[i, i + 1] = em[i]
+            end
         end
     end
     unsafe_store!(info, Int64(0)); return
@@ -384,22 +382,25 @@ function _gtr_cabi!(::Type{T}, ul::Char, N::Int, A::Ptr{T}, ld::Int, tau::Ptr{T}
     bad = !_cabi_uplo_ok(ul) ? -1 : N < 0 ? -2 : ld < max(1, N) ? -4 : 0
     iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
     Am = PtrMatrix(A, N, N, ld); tm = PtrVector(tau, max(N - 1, 0))
-    if ul == 'L'
-        Q = _gtr_lower(Am, tm)
-        @inbounds for j in 1:N, i in 1:N
-            Am[i, j] = Q[i, j]
-        end
-    else
-        W = zeros(T, N, N); tW = Vector{T}(undef, max(N - 1, 0))
-        @inbounds for j in 1:N, i in (j + 1):N
-            W[i, j] = Am[N + 1 - i, N + 1 - j]
-        end
-        @inbounds for k in 1:(N - 1)
-            tW[k] = tm[N - k]
-        end
-        Q = _gtr_lower(W, tW)
-        @inbounds for j in 1:N, i in 1:N
-            Am[i, j] = Q[N + 1 - i, N + 1 - j]
+    @scope arn begin
+        Q = borrow!(arn, T, N, N)
+        if ul == 'L'
+            _gtr_lower!(Am, tm, Q)
+            @inbounds for j in 1:N, i in 1:N
+                Am[i, j] = Q[i, j]
+            end
+        else
+            W = borrow!(arn, T, N, N); tW = borrow!(arn, T, max(N - 1, 0)); fill!(W, zero(T))
+            @inbounds for j in 1:N, i in (j + 1):N
+                W[i, j] = Am[N + 1 - i, N + 1 - j]
+            end
+            @inbounds for k in 1:(N - 1)
+                tW[k] = tm[N - k]
+            end
+            _gtr_lower!(W, tW, Q)
+            @inbounds for j in 1:N, i in 1:N
+                Am[i, j] = Q[N + 1 - i, N + 1 - j]
+            end
         end
     end
     unsafe_store!(info, Int64(0)); return
@@ -420,30 +421,32 @@ function _mtr_cabi!(
         unsafe_store!(info, Int64(0)); return
     end
     flip = ul == 'U'
-    W = zeros(T, nq, nq); tW = Vector{T}(undef, max(nq - 1, 0))
-    @inbounds for j in 1:nq, i in (j + 1):nq
-        W[i, j] = flip ? Am[nq + 1 - i, nq + 1 - j] : Am[i, j]
-    end
-    @inbounds for k in 1:(nq - 1)
-        tW[k] = flip ? tm[nq - k] : tm[k]
-    end
-    if sd == 'L'
-        D = Matrix{T}(undef, M, Nc)
-        @inbounds for j in 1:Nc, i in 1:M
-            D[i, j] = Cm[flip ? M + 1 - i : i, j]
+    @scope arn begin
+        W = borrow!(arn, T, nq, nq); tW = borrow!(arn, T, max(nq - 1, 0)); fill!(W, zero(T))
+        @inbounds for j in 1:nq, i in (j + 1):nq
+            W[i, j] = flip ? Am[nq + 1 - i, nq + 1 - j] : Am[i, j]
         end
-        _mtr_lower!(W, tW, D, tr)
-        @inbounds for j in 1:Nc, i in 1:M
-            Cm[flip ? M + 1 - i : i, j] = D[i, j]
+        @inbounds for k in 1:(nq - 1)
+            tW[k] = flip ? tm[nq - k] : tm[k]
         end
-    else
-        D = Matrix{T}(undef, Nc, M)
-        @inbounds for j in 1:M, i in 1:Nc
-            D[i, j] = conj(Cm[j, flip ? Nc + 1 - i : i])
-        end
-        _mtr_lower!(W, tW, D, tr == 'N' ? ct : 'N')
-        @inbounds for j in 1:M, i in 1:Nc
-            Cm[j, flip ? Nc + 1 - i : i] = conj(D[i, j])
+        if sd == 'L'
+            D = borrow!(arn, T, M, Nc)
+            @inbounds for j in 1:Nc, i in 1:M
+                D[i, j] = Cm[flip ? M + 1 - i : i, j]
+            end
+            _mtr_lower!(W, tW, D, tr)
+            @inbounds for j in 1:Nc, i in 1:M
+                Cm[flip ? M + 1 - i : i, j] = D[i, j]
+            end
+        else
+            D = borrow!(arn, T, Nc, M)
+            @inbounds for j in 1:M, i in 1:Nc
+                D[i, j] = conj(Cm[j, flip ? Nc + 1 - i : i])
+            end
+            _mtr_lower!(W, tW, D, tr == 'N' ? ct : 'N')
+            @inbounds for j in 1:M, i in 1:Nc
+                Cm[j, flip ? Nc + 1 - i : i] = conj(D[i, j])
+            end
         end
     end
     unsafe_store!(info, Int64(0)); return
@@ -740,9 +743,9 @@ end
     end
     k = min(M, N)
     Am = PtrMatrix(A, M, N, Int(unsafe_load(lda)))
-    Af = Matrix{Float64}(undef, M, N); _f32_to_f64!(Af, Am, M, N)
-    df = Vector{Float64}(undef, k); ef = Vector{Float64}(undef, k)
-    tqf = Vector{Float64}(undef, k); tpf = Vector{Float64}(undef, k)
+    Af = borrow!(arn, Float64, M, N); _f32_to_f64!(Af, Am, M, N)
+    df = borrow!(arn, Float64, k); ef = borrow!(arn, Float64, k)
+    tqf = borrow!(arn, Float64, k); tpf = borrow!(arn, Float64, k)
     ws = _svdws()
     _svd_grow_bidiag!(ws, M, N)
     gebrd!(Af, df, ef, tqf, tpf, ws)
@@ -794,19 +797,18 @@ end
 # nru×n) needs no transpose (`U:=U·Q` is already a natural column-rotation, matching `bdsqr!` directly).
 @inline function _bdsqr_wrap!(uplo::Char, d::AbstractVector{Float64}, e::AbstractVector{Float64}, Uacc, Vtacc)
     n = length(d)
-    Vscr = isnothing(Vtacc) ? nothing : Matrix{Float64}(undef, size(Vtacc, 2), n)
-    if !isnothing(Vscr)
+    isnothing(Vtacc) && return uplo == 'U' ? _bdsqr_info!(d, e, Uacc, nothing) : _bdsqr_info!(d, e, nothing, Uacc)
+    @scope arn begin
+        Vscr = borrow!(arn, Float64, size(Vtacc, 2), n)
         @inbounds for i in 1:n, j in 1:size(Vtacc, 2)
             Vscr[j, i] = Vtacc[i, j]
         end
-    end
-    inf = uplo == 'U' ? _bdsqr_info!(d, e, Uacc, Vscr) : _bdsqr_info!(d, e, Vscr, Uacc)
-    if !isnothing(Vscr)
+        inf = uplo == 'U' ? _bdsqr_info!(d, e, Uacc, Vscr) : _bdsqr_info!(d, e, Vscr, Uacc)
         @inbounds for i in 1:n, j in 1:size(Vtacc, 2)
             Vtacc[i, j] = Vscr[j, i]
         end
+        return inf                                         # dbdsqr's INFO: 0, or > 0 when not converged
     end
-    return inf                                             # dbdsqr's INFO: 0, or > 0 when not converged
 end
 for (p, T) in (("s", Float32), ("d", Float64))
     @eval @_cabi_lapack function $(Symbol(p, "bdsqr_64_"))(
@@ -823,15 +825,15 @@ for (p, T) in (("s", Float32), ("d", Float64))
             _ival(ldu) < max(1, NRU) ? -11 : _ival(ldc) < 1 ? -13 : 0
         iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         dm = PtrVector(d, N); em = PtrVector(e, max(N - 1, 0))
-        df = Vector{Float64}(undef, N); ef = Vector{Float64}(undef, max(N - 1, 0))
+        df = borrow!(arn, Float64, N); ef = borrow!(arn, Float64, max(N - 1, 0))
         @inbounds for i in 1:N
             df[i] = Float64(dm[i])
         end
         @inbounds for i in 1:max(N - 1, 0)
             ef[i] = Float64(em[i])
         end
-        Uacc = NRU > 0 ? Matrix{Float64}(undef, NRU, N) : nothing
-        Vtf = NCVT > 0 ? Matrix{Float64}(undef, N, NCVT) : nothing
+        Uacc = NRU > 0 ? borrow!(arn, Float64, NRU, N) : nothing
+        Vtf = NCVT > 0 ? borrow!(arn, Float64, N, NCVT) : nothing
         Um0 = NRU > 0 ? PtrMatrix(U, NRU, N, Int(unsafe_load(ldu))) : nothing
         Vtm0 = NCVT > 0 ? PtrMatrix(Vt, N, NCVT, Int(unsafe_load(ldvt))) : nothing
         NRU > 0 && (
@@ -882,7 +884,7 @@ for (p, T) in (("s", Float32), ("d", Float64))
             (_ival(ldvt) < 1 || (cq == 'I' && _ival(ldvt) < N)) ? -9 : 0
         iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         dm = PtrVector(d, N); em = PtrVector(e, max(N - 1, 0))
-        df = Vector{Float64}(undef, N); ef = Vector{Float64}(undef, max(N - 1, 0))
+        df = borrow!(arn, Float64, N); ef = borrow!(arn, Float64, max(N - 1, 0))
         @inbounds for i in 1:N
             df[i] = Float64(dm[i])
         end
@@ -893,7 +895,8 @@ for (p, T) in (("s", Float32), ("d", Float64))
         if cq == 'N'
             inf = _bdsqr_wrap!(ul, df, ef, nothing, nothing)
         else
-            Uacc = zeros(Float64, N, N); Vtacc = zeros(Float64, N, N)
+            Uacc = borrow!(arn, Float64, N, N); Vtacc = borrow!(arn, Float64, N, N)
+            fill!(Uacc, 0.0); fill!(Vtacc, 0.0)
             @inbounds for i in 1:N
                 Uacc[i, i] = 1.0; Vtacc[i, i] = 1.0
             end

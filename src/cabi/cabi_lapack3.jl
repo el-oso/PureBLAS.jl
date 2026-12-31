@@ -4,7 +4,7 @@
 # complex bdsqr.
 
 # ── syconv: convert a Bunch-Kaufman factorization's 2×2 D off-diagonals into `work` (LAPACK d/z/csyconv,
-# WAY='C' — the only mode Julia's wrapper drives). `syconv!(uplo, A, ipiv) -> (A, work)`. All 4 types
+# WAY='C' — the only mode Julia's wrapper drives). `syconv!(uplo, A, ipiv, work) -> (A, work)`. All 4 types
 # (the factorization is symmetric — sytrf — for real AND complex; no Hermitian syconv exists).
 # `{s,d,c,z}syconv_64_(uplo, way, n, A, lda, ipiv, work, info, len_uplo, len_way)` — 2 chars.
 for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF64))
@@ -20,11 +20,7 @@ for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF
         N = Int(unsafe_load(n))
         Am = PtrMatrix(A, N, N, Int(unsafe_load(lda)))
         ip = PtrVector(ipiv, N)
-        _, wk = syconv!(_cabi_char(uplo), Am, ip)          # kernel does WAY='C'; `way` arg is always 'C' here
-        wv = PtrVector(work, N)
-        @inbounds for i in 1:N
-            wv[i] = wk[i]
-        end          # copy the extracted off-diagonals to the C buffer
+        syconv!(_cabi_char(uplo), Am, ip, PtrVector(work, N))   # kernel does WAY='C'; `way` arg is always 'C' here
         unsafe_store!(info, Int64(0)); return
     end
 end
@@ -80,28 +76,26 @@ for (p, T, Tr) in (("c", ComplexF32, Float32), ("z", ComplexF64, Float64))
 end
 
 # ── tgsen: reorder a generalized Schur pair so selected eigenvalues lead. ijob/wantq/wantz are INTEGER
-# args (no chars → no Clong). Julia calls twice (lwork=-1 query then real); the kernel allocates its own
-# scratch, so the query reports minimal sizes. Only ijob = 0 is implemented, so pl/pr/dif are not
+# args (no chars → no Clong). Julia calls twice (lwork=-1 query then real); the scratch comes from
+# the arena, so the query reports minimal sizes. Only ijob = 0 is implemented, so pl/pr/dif are not
 # referenced (Ptr{Cvoid}). `info` is 0, or 1 when a swap was rejected, and `m` is the dimension of the
 # selected cluster; both come from `_tgsen_info!`, which updates A/B/Q/Z in place.
 # `ztgsen_64_(ijob,wantq,wantz,select,n,A,lda,B,ldb,alpha,beta,Q,ldq,Z,ldz,m,pl,pr,dif,work,lwork,iwork,liwork,info)`.
 #
 # tgsen! always updates Q and Z. When wantq/wantz is 0, LAPACK does not reference Q/Z (ldq/ldz may be
-# 1), so the update goes to an owned N×N scratch instead of the caller's buffer.
+# 1), so the update goes to an N×N arena scratch instead of the caller's buffer.
 function _tgsen_cabi!(
         sel, S::PtrMatrix{T}, Tm::PtrMatrix{T}, Q::Ptr{T}, ldq::Ptr{Int64}, wantq::Ptr{Int64},
-        Z::Ptr{T}, ldz::Ptr{Int64}, wantz::Ptr{Int64}, N::Int
+        Z::Ptr{T}, ldz::Ptr{Int64}, wantz::Ptr{Int64}, N::Int, al::PtrVector, be::PtrVector
     ) where {T}
     wq = !iszero(unsafe_load(wantq)); wz = !iszero(unsafe_load(wantz))
-    qs = wq ? Matrix{T}(undef, 0, 0) : zeros(T, N, N)
-    zs = wz ? Matrix{T}(undef, 0, 0) : zeros(T, N, N)
-    GC.@preserve qs zs begin
-        Qm = wq ? PtrMatrix(Q, N, N, Int(unsafe_load(ldq))) : PtrMatrix(pointer(qs), N, N, max(N, 1))
-        Zm = wz ? PtrMatrix(Z, N, N, Int(unsafe_load(ldz))) : PtrMatrix(pointer(zs), N, N, max(N, 1))
-        # Real pairs have complex alpha and real beta; complex pairs have both complex.
-        al = Vector{complex(T)}(undef, N); be = Vector{T}(undef, N)
-        inf, mm = _tgsen_info!(sel, S, Tm, Qm, Zm, al, be)
-        return al, be, inf, mm
+    nq = wq ? 0 : N; nz = wz ? 0 : N
+    @scope arn begin
+        qs = borrow!(arn, T, nq, nq); zs = borrow!(arn, T, nz, nz)
+        fill!(qs, zero(T)); fill!(zs, zero(T))
+        Qm = wq ? PtrMatrix(Q, N, N, Int(unsafe_load(ldq))) : qs
+        Zm = wz ? PtrMatrix(Z, N, N, Int(unsafe_load(ldz))) : zs
+        return _tgsen_info!(sel, S, Tm, Qm, Zm, al, be)
     end
 end
 # dtgsen's checks on ijob, n, lda, ldb, in its numbering. Only ijob = 0 (no condition estimates) is
@@ -120,7 +114,7 @@ for (p, T) in (("c", ComplexF32), ("z", ComplexF64))
             info::Ptr{Int64}
         )::Cvoid
         N = Int(unsafe_load(n))
-        if _cabi_query(lwork, liwork)                        # workspace query — kernel self-allocates
+        if _cabi_query(lwork, liwork)                        # workspace query — the arena holds the scratch
             unsafe_store!(work, $T(1)); unsafe_store!(iwork, Int64(1))
             unsafe_store!(info, Int64(0)); return
         end
@@ -132,11 +126,7 @@ for (p, T) in (("c", ComplexF32), ("z", ComplexF64))
         S = PtrMatrix(A, N, N, Int(unsafe_load(lda)))
         Tm = PtrMatrix(B, N, N, Int(unsafe_load(ldb)))
         sel = PtrVector(select, N)
-        al, be, inf, mm = _tgsen_cabi!(sel, S, Tm, Q, ldq, wantq, Z, ldz, wantz, N)
-        av = PtrVector(alpha, N); bv = PtrVector(beta, N)
-        @inbounds for i in 1:N
-            av[i] = al[i]; bv[i] = be[i]
-        end
+        inf, mm = _tgsen_cabi!(sel, S, Tm, Q, ldq, wantq, Z, ldz, wantz, N, PtrVector(alpha, N), PtrVector(beta, N))
         unsafe_store!(m, Int64(mm)); unsafe_store!(info, Int64(inf)); return
     end
 end
@@ -164,10 +154,11 @@ for (p, T) in (("s", Float32), ("d", Float64))
         S = PtrMatrix(A, N, N, Int(unsafe_load(lda)))
         Tm = PtrMatrix(B, N, N, Int(unsafe_load(ldb)))
         sel = PtrVector(select, N)
-        al, be, inf, mm = _tgsen_cabi!(sel, S, Tm, Q, ldq, wantq, Z, ldz, wantz, N)
-        ar = PtrVector(alphar, N); ai = PtrVector(alphai, N); bv = PtrVector(beta, N)
+        al = borrow!(arn, Complex{$T}, N)
+        inf, mm = _tgsen_cabi!(sel, S, Tm, Q, ldq, wantq, Z, ldz, wantz, N, al, PtrVector(beta, N))
+        ar = PtrVector(alphar, N); ai = PtrVector(alphai, N)
         @inbounds for i in 1:N
-            ar[i] = real(al[i]); ai[i] = imag(al[i]); bv[i] = be[i]
+            ar[i] = real(al[i]); ai[i] = imag(al[i])
         end
         unsafe_store!(m, Int64(mm)); unsafe_store!(info, Int64(inf)); return
     end
@@ -251,18 +242,10 @@ end
     Am = PtrMatrix(A, N, N, Int(unsafe_load(lda))); AFm = PtrMatrix(AF, N, N, Int(unsafe_load(ldaf)))
     Bm = PtrMatrix(B, N, RH, Int(unsafe_load(ldb))); Xm = PtrMatrix(X, N, RH, Int(unsafe_load(ldx)))
     ip = PtrVector(ipiv, N); Rv = PtrVector(R, N); Cv = PtrVector(C, N)
-    Xo, eq, rc, fe, be, rpgf, inf = _gesvx_info!(
+    _, eq, rc, _, _, rpgf, inf = _gesvx_info!(          # X, ferr and berr are left as they are when inf > 0
         _cabi_char(fact), _cabi_char(trans), Am, AFm, ip,
-        _cabi_char(equed), Rv, Cv, Bm, Matrix{T}(undef, N, RH), Vector{Tr}(undef, RH), Vector{Tr}(undef, RH)
+        _cabi_char(equed), Rv, Cv, Bm, Xm, PtrVector(ferr, RH), PtrVector(berr, RH)
     )
-    if iszero(inf)
-        @inbounds for j in 1:RH, i in 1:N
-            Xm[i, j] = Xo[i, j]
-        end
-        @inbounds for j in 1:RH
-            PtrVector(ferr, RH)[j] = fe[j]; PtrVector(berr, RH)[j] = be[j]
-        end
-    end
     unsafe_store!(equed, UInt8(eq)); unsafe_store!(rcond, Tr(rc))
     return rpgf, _gesvx_cabi_info(inf, rc, N, Tr)
 end
@@ -323,52 +306,35 @@ function _gesvx_f32_mixed!(
     )
     N = Int(unsafe_load(n)); RH = Int(unsafe_load(nrhs))
     Am = PtrMatrix(A, N, N, Int(unsafe_load(lda))); Bm = PtrMatrix(B, N, RH, Int(unsafe_load(ldb)))
-    Ad = Matrix{Float64}(undef, N, N); Bd = Matrix{Float64}(undef, N, RH)
-    @inbounds for j in 1:N, i in 1:N
-        Ad[i, j] = Float64(Am[i, j])
-    end
-    @inbounds for j in 1:RH, i in 1:N
-        Bd[i, j] = Float64(Bm[i, j])
-    end
-    # AF/ipiv/R/C are inputs for fact='F' and outputs otherwise, and A/B are rescaled when equilibrated:
-    # every one of them goes through the Float64 copies in both directions.
-    AFm = PtrMatrix(AF, N, N, Int(unsafe_load(ldaf)))
-    ipv = PtrVector(ipiv, N); Rv = PtrVector(R, N); Cv = PtrVector(C, N)
-    AFd = Matrix{Float64}(undef, N, N); ipd = Vector{Int}(undef, N)
-    Rd = Vector{Float64}(undef, N); Cd = Vector{Float64}(undef, N)
-    @inbounds for j in 1:N
-        for i in 1:N
-            AFd[i, j] = Float64(AFm[i, j])
+    @scope arn begin
+        Ad = borrow!(arn, Float64, N, N); _f32_to_f64!(Ad, Am, N, N)
+        Bd = borrow!(arn, Float64, N, RH); _f32_to_f64!(Bd, Bm, N, RH)
+        # AF/ipiv/R/C are inputs for fact='F' and outputs otherwise, and A/B are rescaled when equilibrated:
+        # every one of them goes through the Float64 copies in both directions.
+        AFm = PtrMatrix(AF, N, N, Int(unsafe_load(ldaf)))
+        ipv = PtrVector(ipiv, N); Rv = PtrVector(R, N); Cv = PtrVector(C, N)
+        AFd = borrow!(arn, Float64, N, N); _f32_to_f64!(AFd, AFm, N, N)
+        Rd = borrow!(arn, Float64, N); Cd = borrow!(arn, Float64, N)
+        @inbounds for j in 1:N
+            Rd[j] = Float64(Rv[j]); Cd[j] = Float64(Cv[j])
         end
-        ipd[j] = Int(ipv[j]); Rd[j] = Float64(Rv[j]); Cd[j] = Float64(Cv[j])
-    end
-    Xo, eq, rc, fe, be, rpgf, inf = _gesvx_info!(
-        _cabi_char(fact), _cabi_char(trans), Ad, AFd, ipd,
-        _cabi_char(equed), Rd, Cd, Bd, Matrix{Float64}(undef, N, RH), Vector{Float64}(undef, RH),
-        Vector{Float64}(undef, RH)
-    )
-    @inbounds for j in 1:N
-        for i in 1:N
-            AFm[i, j] = Float32(AFd[i, j]); Am[i, j] = Float32(Ad[i, j])
+        Xd = borrow!(arn, Float64, N, RH); fd = borrow!(arn, Float64, RH); bd = borrow!(arn, Float64, RH)
+        _, eq, rc, _, _, rpgf, inf = _gesvx_info!(
+            _cabi_char(fact), _cabi_char(trans), Ad, AFd, ipv, _cabi_char(equed), Rd, Cd, Bd, Xd, fd, bd
+        )
+        _f64_to_f32!(AFm, AFd, N, N); _f64_to_f32!(Am, Ad, N, N); _f64_to_f32!(Bm, Bd, N, RH)
+        @inbounds for j in 1:N
+            Rv[j] = Float32(Rd[j]); Cv[j] = Float32(Cd[j])
         end
-        Rv[j] = Float32(Rd[j]); Cv[j] = Float32(Cd[j])
-    end
-    @inbounds for j in 1:RH, i in 1:N
-        Bm[i, j] = Float32(Bd[i, j])
-    end
-    if iszero(inf)
-        Xm = PtrMatrix(X, N, RH, Int(unsafe_load(ldx)))
-        @inbounds for j in 1:RH, i in 1:N
-            Xm[i, j] = Float32(Xo[i, j])
+        if iszero(inf)
+            _f64_to_f32!(PtrMatrix(X, N, RH, Int(unsafe_load(ldx))), Xd, N, RH)
+            @inbounds for j in 1:RH
+                PtrVector(ferr, RH)[j] = Float32(fd[j]); PtrVector(berr, RH)[j] = Float32(bd[j])
+            end
         end
-        @inbounds for j in 1:RH
-            PtrVector(ferr, RH)[j] = Float32(fe[j]); PtrVector(berr, RH)[j] = Float32(be[j])
-        end
+        unsafe_store!(equed, UInt8(eq)); unsafe_store!(rcond, Float32(rc))
+        # n+1 is judged against single-precision epsilon: that is the precision the caller asked for.
+        unsafe_store!(work, Float32(rpgf)); unsafe_store!(info, _gesvx_cabi_info(inf, rc, N, Float32))
     end
-    ipv = PtrVector(ipiv, N); @inbounds for i in 1:N
-        ipv[i] = Int64(ipd[i])
-    end
-    unsafe_store!(equed, UInt8(eq)); unsafe_store!(rcond, Float32(rc))
-    # n+1 is judged against single-precision epsilon: that is the precision the caller asked for.
-    unsafe_store!(work, Float32(rpgf)); unsafe_store!(info, _gesvx_cabi_info(inf, rc, N, Float32)); return
+    return
 end
