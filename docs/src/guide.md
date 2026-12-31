@@ -83,19 +83,20 @@ before and after — a changed pointer means PureBLAS is handling it.
 
 ## Installing on a machine with little memory
 
-Precompiling PureBLAS peaks at about 16 GB of memory, in its last step, when Julia compiles the saved
-code to machine code on several threads at once. Two environment variables lower the peak to about 7 GB,
-at the cost of a precompilation about twice as long (12 minutes instead of 6):
+Precompiling PureBLAS peaks at about 7 GB of memory, measured with Julia 1.13 on an x86-64 machine with
+AVX-512. The peak comes in the last step, when Julia compiles the saved code to machine code. PureBLAS
+asks for one thread in that step, because every further thread holds its own part of the code in memory.
+
+On a machine with enough memory, more threads make the precompilation faster. Set the number before the
+first `using PureBLAS` after an install or an update:
 
 ```bash
-export JULIA_IMAGE_THREADS=1      # compile the saved code on one thread
-export JULIA_HEAP_SIZE_HINT=2G    # collect garbage earlier
+export JULIA_IMAGE_THREADS=8      # about 16 GB instead of 7 GB
 julia -e 'using PureBLAS'
 ```
 
-Set them before the first `using PureBLAS` after an install or an update; later sessions load the saved
-result and do not need them. These figures were measured with Julia 1.13 on an x86-64 machine with
-AVX-512.
+A value that is already set is kept. Later sessions load the saved result and need neither the memory
+nor the setting.
 
 ## Building the shared library
 
