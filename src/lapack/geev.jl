@@ -845,7 +845,7 @@ are obtained from it to first order. `LAPACKException` is then also thrown when 
 has no derivative (its partials couple the repeated blocks beyond rounding error), and the eigenvalue
 buffers are all zero after either failure.
 """
-function geev!(jobvl::AbstractChar, jobvr::AbstractChar, A::AbstractMatrix{T}) where {T <: Real}
+@gated function geev!(jobvl::AbstractChar, jobvr::AbstractChar, A::AbstractMatrix{T}) where {T <: Real}
     Base.require_one_based_indexing(A)
     n = size(A, 1); wr = zeros(T, n); wi = zeros(T, n)
     VL = Matrix{T}(undef, n, 0); VR = Matrix{T}(undef, n, jobvr == 'V' ? n : 0)
@@ -854,7 +854,7 @@ function geev!(jobvl::AbstractChar, jobvr::AbstractChar, A::AbstractMatrix{T}) w
     end
     return wr, wi, VL, VR
 end
-function geev!(jobvl::AbstractChar, jobvr::AbstractChar, A::AbstractMatrix{T}) where {T <: Complex}
+@gated function geev!(jobvl::AbstractChar, jobvr::AbstractChar, A::AbstractMatrix{T}) where {T <: Complex}
     Base.require_one_based_indexing(A)
     n = size(A, 1); w = zeros(T, n)
     VL = Matrix{T}(undef, n, 0); VR = Matrix{T}(undef, n, jobvr == 'V' ? n : 0)
@@ -863,7 +863,7 @@ function geev!(jobvl::AbstractChar, jobvr::AbstractChar, A::AbstractMatrix{T}) w
     end
     return w, VL, VR
 end
-function geev!(
+@gated function geev!(
         jobvl::AbstractChar, jobvr::AbstractChar, A::AbstractMatrix{T},
         wr::AbstractVector{T}, wi::AbstractVector{T}, VL::AbstractMatrix{T},
         VR::AbstractMatrix{T}, scale::AbstractVector{<:Real}
@@ -872,7 +872,7 @@ function geev!(
     _geev_run!('B', Char(jobvl), Char(jobvr), A, wr, wi, VL, VR, scale)
     return wr, wi, VL, VR
 end
-function geev!(
+@gated function geev!(
         jobvl::AbstractChar, jobvr::AbstractChar, A::AbstractMatrix{T},
         w::AbstractVector{T}, VL::AbstractMatrix{T}, VR::AbstractMatrix{T},
         scale::AbstractVector{<:Real}
@@ -899,7 +899,7 @@ not a Schur form. For a real dual element type it is also thrown when a repeated
 derivative, and `w` is all zero after either failure. The 2×2 blocks of a dual `T` have equal diagonal
 entries in value, not in the partials.
 """
-function gees!(jobvs::AbstractChar, A::AbstractMatrix{T}) where {T <: Real}
+@gated function gees!(jobvs::AbstractChar, A::AbstractMatrix{T}) where {T <: Real}
     Base.require_one_based_indexing(A)
     n = size(A, 1); w = Vector{Complex{T}}(undef, n); VS = Matrix{T}(undef, n, jobvs == 'V' ? n : 0)
     @scope arn begin
@@ -907,7 +907,7 @@ function gees!(jobvs::AbstractChar, A::AbstractMatrix{T}) where {T <: Real}
     end
     return A, VS, w
 end
-function gees!(jobvs::AbstractChar, A::AbstractMatrix{T}) where {T <: Complex}
+@gated function gees!(jobvs::AbstractChar, A::AbstractMatrix{T}) where {T <: Complex}
     Base.require_one_based_indexing(A)
     n = size(A, 1); w = zeros(T, n); VS = Matrix{T}(undef, n, jobvs == 'V' ? n : 0)
     @scope arn begin
@@ -915,7 +915,7 @@ function gees!(jobvs::AbstractChar, A::AbstractMatrix{T}) where {T <: Complex}
     end
     return A, VS, w
 end
-function gees!(
+@gated function gees!(
         jobvs::AbstractChar, A::AbstractMatrix{T}, w::AbstractVector{<:Complex},
         VS::AbstractMatrix{T}, scale::AbstractVector{<:Real}
     ) where {T <: Number}

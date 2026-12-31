@@ -322,7 +322,7 @@ Overwrite A with the inverse of the symmetric (or complex-symmetric) matrix whos
 A⁻¹ is written (the inverse is symmetric). Generic over T<:Number. Mirrors LAPACK `dsytri`/`zsytri`.
 Throws `SingularException(k)`, with A untouched, if a 1×1 block D(k,k) is exactly zero.
 """
-function sytri!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer}; uplo::Char = 'L')
+@gated function sytri!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer}; uplo::Char = 'L')
     Base.require_one_based_indexing(A, ipiv)
     n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("sytri!: A must be square"))
@@ -346,7 +346,7 @@ the `uplo` triangle with pivots `ipiv`. For real `eltype(A)` this is identical t
 `uplo` triangle of A⁻¹ is written. Mirrors LAPACK `zhetri` (real diagonal, conjugated off-diagonals).
 Throws `SingularException(k)`, with A untouched, if a 1×1 block D(k,k) is exactly zero.
 """
-function hetri!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer}; uplo::Char = 'L')
+@gated function hetri!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer}; uplo::Char = 'L')
     Base.require_one_based_indexing(A, ipiv)
     n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("hetri!: A must be square"))
@@ -383,7 +383,7 @@ The 4-argument form writes the pivots into the caller's `ipiv` (length `size(A,1
 and allocates nothing. Throws `SingularException(k)` if D(k,k) is exactly zero; A then holds the factors
 and B is untouched.
 """
-function sysv!(uplo::Char, A::AbstractMatrix, B::AbstractVecOrMat, ipiv::AbstractVector{<:Integer})
+@gated function sysv!(uplo::Char, A::AbstractMatrix, B::AbstractVecOrMat, ipiv::AbstractVector{<:Integer})
     Base.require_one_based_indexing(A, B, ipiv)
     # Checked before the factorization overwrites A.
     size(B, 1) == size(A, 1) ||
@@ -393,7 +393,7 @@ function sysv!(uplo::Char, A::AbstractMatrix, B::AbstractVecOrMat, ipiv::Abstrac
     sytrs!(A, ipiv, B; uplo = uplo)
     return A, ipiv, B
 end
-sysv!(uplo::Char, A::AbstractMatrix, B::AbstractVecOrMat) =
+@gated sysv!(uplo::Char, A::AbstractMatrix, B::AbstractVecOrMat) =
     sysv!(uplo, A, B, Vector{Int}(undef, size(A, 1)))
 
 """
@@ -405,7 +405,7 @@ Solve the Hermitian system A·X = B in place via the Hermitian Bunch-Kaufman fac
 caller's `ipiv` and allocates nothing. Throws `SingularException(k)` if D(k,k) is exactly zero; A then
 holds the factors and B is untouched.
 """
-function hesv!(uplo::Char, A::AbstractMatrix, B::AbstractVecOrMat, ipiv::AbstractVector{<:Integer})
+@gated function hesv!(uplo::Char, A::AbstractMatrix, B::AbstractVecOrMat, ipiv::AbstractVector{<:Integer})
     Base.require_one_based_indexing(A, B, ipiv)
     # Checked before the factorization overwrites A.
     size(B, 1) == size(A, 1) ||
@@ -415,5 +415,5 @@ function hesv!(uplo::Char, A::AbstractMatrix, B::AbstractVecOrMat, ipiv::Abstrac
     hetrs!(A, ipiv, B; uplo = uplo)
     return A, ipiv, B
 end
-hesv!(uplo::Char, A::AbstractMatrix, B::AbstractVecOrMat) =
+@gated hesv!(uplo::Char, A::AbstractMatrix, B::AbstractVecOrMat) =
     hesv!(uplo, A, B, Vector{Int}(undef, size(A, 1)))

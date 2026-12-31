@@ -39,7 +39,7 @@ trapezoid holds L (m×min), the strict upper part of each row holds the essentia
 `tau[i]` (standard LAPACK convention) the coefficients. `A = L·Q`, Q = H(k)…H(1) (real) /
 H(k)ᴴ…H(1)ᴴ (complex), k = min(m,n).
 """
-function gelqf!(A::AbstractMatrix{T}, tau::AbstractVector{T}) where {T}
+@gated function gelqf!(A::AbstractMatrix{T}, tau::AbstractVector{T}) where {T}
     Base.require_one_based_indexing(A, tau)
     m, n = size(A); k = min(m, n)
     length(tau) >= k || throw(DimensionMismatch("gelqf!: length(tau) < min(size(A))"))
@@ -63,7 +63,7 @@ function gelqf!(A::AbstractMatrix{T}, tau::AbstractVector{T}) where {T}
 end
 
 # Convenience: allocate tau, return (A overwritten, tau).
-function gelqf!(A::AbstractMatrix{T}) where {T}
+@gated function gelqf!(A::AbstractMatrix{T}) where {T}
     Base.require_one_based_indexing(A)
     tau = Vector{T}(undef, min(size(A)...))
     gelqf!(A, tau)
@@ -78,7 +78,7 @@ Form Q (LAPACK dorglq/zunglq, unblocked dorgl2/zungl2). On entry A (mq×n, mq �
 reflectors in its rows; on exit A holds the mq×n matrix Q with orthonormal rows. `k = length(tau)`
 reflectors are used (mq ≥ k).
 """
-function orglq!(A::AbstractMatrix{T}, tau::AbstractVector{T}) where {T}
+@gated function orglq!(A::AbstractMatrix{T}, tau::AbstractVector{T}) where {T}
     Base.require_one_based_indexing(A, tau)
     mq, n = size(A); k = length(tau)
     mq <= n || throw(DimensionMismatch("orglq!: rows(A) > cols(A)"))
@@ -124,7 +124,7 @@ Apply Q from the reflectors in `A` (gelqf output, k×nq with reflectors in rows)
 the LEFT (`side='L'`, C := op(Q)·C, Q order nq=m) or RIGHT (`side='R'`, C := C·op(Q), Q order nq=n).
 LAPACK dormlq/zunmlq (unblocked dorml2/zunml2). op = Q (`trans='N'`) or Qᴴ (`trans='T'`/`'C'`).
 """
-function ormlq!(
+@gated function ormlq!(
         side::Char, trans::Char, A::AbstractMatrix{T}, tau::AbstractVector{T},
         C::AbstractMatrix{T}
     ) where {T}

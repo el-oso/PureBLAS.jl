@@ -58,7 +58,7 @@ bs×bs scratch (`VᵀV`, upper triangle only is read back). `Tm` is written in F
 explicit-zero strict lower triangle, so `wy_apply!`/any `gemm!`-based consumer may read the
 whole matrix safely.
 """
-function wy_t!(
+@gated function wy_t!(
         Tm::AbstractMatrix{T}, Apanel::AbstractMatrix{T}, tau::AbstractVector{T},
         G::AbstractMatrix{T}
     ) where {T}
@@ -95,7 +95,7 @@ sweeps are the CALLER'S responsibility (loop panels forward for `'T'`, reverse f
 mirrors of `Qᵀ = H_k⋯H_1` / `Q = H_1⋯H_k`); this kernel is single-block by design (dissolves the
 "reversed block order" concern into caller-side looping rather than an internal direction flag).
 """
-function wy_apply!(
+@gated function wy_apply!(
         trans::Char, C::AbstractMatrix{T}, Apanel::AbstractMatrix{T},
         Tm::AbstractMatrix{T}, ws::WYApplyWorkspace{T}
     ) where {T}

@@ -1325,7 +1325,7 @@ Bunch-Kaufman factorization of a symmetric (or complex-symmetric) matrix A = L·
 in place in the `uplo` triangle. `ipiv` (length n) receives the LAPACK pivot encoding. Returns
 `info` (0, or the index of the first zero pivot block). Generic over T<:Number.
 """
-function sytrf!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer}; uplo::Char = 'L')
+@gated function sytrf!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer}; uplo::Char = 'L')
     Base.require_one_based_indexing(A, ipiv)
     n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("sytrf!: A must be square"))
@@ -1341,7 +1341,7 @@ Bunch-Kaufman factorization of a Hermitian matrix A = L·D·Lᴴ / U·D·Uᴴ. F
 identical to `sytrf!` (real symmetric). Otherwise the Hermitian variant (real diagonal, conjugated
 off-diagonals) is used, mirroring LAPACK `zhetf2`.
 """
-function hetrf!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer}; uplo::Char = 'L')
+@gated function hetrf!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer}; uplo::Char = 'L')
     Base.require_one_based_indexing(A, ipiv)
     n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("hetrf!: A must be square"))

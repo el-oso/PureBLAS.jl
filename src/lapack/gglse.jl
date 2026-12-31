@@ -113,7 +113,7 @@ does not have full row rank, `LAPACKException(2)` if `[A; B]` does not have full
 The five-argument form writes the solution into the caller-provided `x` (length ≥ n) and allocates
 nothing. `x` must not alias `A` or `c`.
 """
-function gglse!(
+@gated function gglse!(
         A::AbstractMatrix{T}, c::AbstractVector{T}, B::AbstractMatrix{T},
         d::AbstractVector{T}, x::AbstractVector{T}
     ) where {T <: BlasFloat}
@@ -206,7 +206,7 @@ function gglse!(
 end
 
 # Allocating convenience form — identical behaviour and return value to the pre-workspace gglse!.
-function gglse!(
+@gated function gglse!(
         A::AbstractMatrix{T}, c::AbstractVector{T}, B::AbstractMatrix{T},
         d::AbstractVector{T}
     ) where {T <: BlasFloat}

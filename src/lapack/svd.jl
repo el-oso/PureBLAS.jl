@@ -177,7 +177,7 @@ end
 # --- Stage 1: unblocked bidiagonalization (LAPACK dgebd2), m ≥ n → upper bidiagonal -------------
 # Overwrites A: below-diag holds the left reflectors (Q), above-superdiag the right reflectors (Pᵀ).
 # d[1:n] = diagonal, e[1:n-1] = superdiagonal of B. tauq/taup the reflector coefficients.
-function gebd2!(
+@gated function gebd2!(
         A::AbstractMatrix{Float64}, d::AbstractVector{Float64}, e::AbstractVector{Float64},
         tauq::AbstractVector{Float64}, taup::AbstractVector{Float64}
     )
@@ -293,7 +293,7 @@ end
     end
     return C
 end
-function gebd2!(
+@gated function gebd2!(
         A::AbstractMatrix{T}, d::AbstractVector{R}, e::AbstractVector{R},
         tauq::AbstractVector{T}, taup::AbstractVector{T}
     ) where {T <: Complex, R <: Real}
@@ -912,7 +912,7 @@ end
 # GKH-owned workspace for `T` instead, so the public signature is (A, d, e, tauq, taup) — exactly what
 # the C-ABI shim already does inline at cabi_lapack2.jl. Still 0-alloc: the owner is a compile-time const
 # and `_svd_grow_bidiag!` only reallocates when a buffer is too small for this shape.
-function gebrd!(
+@gated function gebrd!(
         A::AbstractMatrix{T}, d::AbstractVector, e::AbstractVector,
         tauq::AbstractVector, taup::AbstractVector; nb::Int = _brd_nb()
     ) where {T <: Number}
@@ -1014,7 +1014,7 @@ end
 
 # Blocked bidiagonalization driver (LAPACK dgebrd): blocked panels via _labrd! + two gemm! trailing
 # updates, finishing the tail with the unblocked gebd2!. Requires m ≥ n.
-function gebrd!(
+@gated function gebrd!(
         A::AbstractMatrix{Float64}, d::AbstractVector{Float64}, e::AbstractVector{Float64},
         tauq::AbstractVector{Float64}, taup::AbstractVector{Float64}, ws::SVDWorkspace{Float64};
         nb::Int = _brd_nb()
@@ -1120,7 +1120,7 @@ end
 
 # Complex blocked bidiagonalization driver (LAPACK zgebrd): zlabrd panels + two gemm trailing updates
 # (the first with transB='C' — the block update is A −= V·Yᴴ − X·Uᴴ), unblocked zgebd2! tail. m ≥ n.
-function gebrd!(
+@gated function gebrd!(
         A::AbstractMatrix{T}, d::AbstractVector{R}, e::AbstractVector{R}, tauq::AbstractVector{T},
         taup::AbstractVector{T}, ws::SVDWorkspace{T}; nb::Int = _brd_nb()
     ) where {T <: Complex, R <: Real}
@@ -1974,7 +1974,7 @@ function _gesvd_info!(
     end
     return _gesvd_core!(A, U, S, Vt, ws; full_u)
 end
-function gesvd!(
+@gated function gesvd!(
         A::AbstractMatrix{Float64}, U::AbstractMatrix{Float64}, S::AbstractVector{Float64},
         Vt::AbstractMatrix{Float64}; full_u::Bool = false, full_v::Bool = false
     )
@@ -2090,14 +2090,14 @@ state for isbits element types.
 Throws `DimensionMismatch` if `S` is shorter than `min(m,n)` and `LAPACKException(info)` if the
 bidiagonal iteration does not converge.
 """
-function gesvd_vals!(A::AbstractMatrix{T}, S::AbstractVector{T}) where {T <: Real}
+@gated function gesvd_vals!(A::AbstractMatrix{T}, S::AbstractVector{T}) where {T <: Real}
     Base.require_one_based_indexing(A, S)
     info = _gesvd_vals_info!(A, S)
     iszero(info) || throw(LAPACKException(info))
     return S
 end
 
-function gesvd!(A::AbstractMatrix{T}; want_vectors::Bool = true) where {T <: Real}
+@gated function gesvd!(A::AbstractMatrix{T}; want_vectors::Bool = true) where {T <: Real}
     Base.require_one_based_indexing(A)
     # Singular VECTORS for the generic path would need a generic orgbr (accumulate the bidiagonalisation
     # reflectors into U and Vᵀ) plus vector-carrying bdsqr rotations. Not implemented — and an explicit
@@ -2127,7 +2127,7 @@ function _gesvd_vals_info!(A::AbstractMatrix{Float64}, S::AbstractVector{Float64
     end
     return _svals_core!(A, S, ws)
 end
-function gesvd_vals!(A::AbstractMatrix{Float64}, S::AbstractVector{Float64})
+@gated function gesvd_vals!(A::AbstractMatrix{Float64}, S::AbstractVector{Float64})
     Base.require_one_based_indexing(A, S)
     info = _gesvd_vals_info!(A, S)
     iszero(info) || throw(LAPACKException(info))
@@ -2136,7 +2136,7 @@ end
 
 # Full SVD of A (Float64), convenience allocating form. want_vectors=false → (S,); true → (U, S, Vᵀ),
 # economy (U m×min, Vᵀ min×n). Allocates the outputs, then calls the 0-alloc in-place entry.
-function gesvd!(A::AbstractMatrix{Float64}; want_vectors::Bool = true)
+@gated function gesvd!(A::AbstractMatrix{Float64}; want_vectors::Bool = true)
     Base.require_one_based_indexing(A)
     m, n = size(A); mn = min(m, n)
     if !want_vectors
@@ -2191,7 +2191,7 @@ function _gesvd_vals_info!(A::AbstractMatrix{T}, S::AbstractVector{<:Real}) wher
         return _zsvals_tall!(A, S, db, eb, tq, tp, ws)
     end
 end
-function gesvd_vals!(A::AbstractMatrix{T}, S::AbstractVector{<:Real}) where {T <: BlasComplex}
+@gated function gesvd_vals!(A::AbstractMatrix{T}, S::AbstractVector{<:Real}) where {T <: BlasComplex}
     Base.require_one_based_indexing(A, S)
     info = _gesvd_vals_info!(A, S)
     iszero(info) || throw(LAPACKException(info))
@@ -2320,7 +2320,7 @@ function _gesvd_info!(
         return 0
     end
 end
-function gesvd!(
+@gated function gesvd!(
         A::AbstractMatrix{T}, U::AbstractMatrix{T}, S::AbstractVector{<:Real},
         Vt::AbstractMatrix{T}; full_u::Bool = false, full_v::Bool = false
     ) where {T <: Complex}
@@ -2332,7 +2332,7 @@ end
 
 # Complex full SVD (zgesvd), convenience allocating form. want_vectors=false → (S,); true → (U, S, Vᴴ),
 # economy (U m×min, Vᴴ min×n). Mirrors the Float64 convenience entry.
-function gesvd!(A::AbstractMatrix{T}; want_vectors::Bool = true) where {T <: BlasComplex}
+@gated function gesvd!(A::AbstractMatrix{T}; want_vectors::Bool = true) where {T <: BlasComplex}
     Base.require_one_based_indexing(A)
     m, n = size(A); mn = min(m, n)
     if !want_vectors

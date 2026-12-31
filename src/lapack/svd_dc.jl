@@ -1014,7 +1014,7 @@ The method with a workspace argument, `bdsdc!(d, e, Lvec, Rvec, ws)`, uses the s
 Throws `LAPACKException(info)` if a singular value does not converge, or if `d` or `e` holds a `NaN`
 or an infinity. Throws `DimensionMismatch` for arguments of the wrong size.
 """
-function bdsdc!(
+@gated function bdsdc!(
         d::AbstractVector{Float64}, e::AbstractVector{Float64},
         Lvec::AbstractMatrix{Float64}, Rvec::AbstractMatrix{Float64}
     )
@@ -1025,7 +1025,7 @@ function bdsdc!(
     return d
 end
 
-function bdsdc!(
+@gated function bdsdc!(
         d::AbstractVector{Float64}, e::AbstractVector{Float64},
         Lvec::AbstractMatrix{Float64}, Rvec::AbstractMatrix{Float64}, ws::SVDWorkspace{Float64}
     )
