@@ -157,7 +157,7 @@ end
 end
 
 function _sytri_lower!(
-        A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}, herm::Bool,
+        op::Symbol, A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}, herm::Bool,
         work::AbstractVector{T}
     ) where {T}
     n = size(A, 1)
@@ -166,6 +166,7 @@ function _sytri_lower!(
         k = n
         while k >= 1
             if ipiv[k] > 0                                   # 1×1 diagonal block
+                _bk_chk1(op, ipiv, k, n)
                 A[k, k] = herm ? (one(Tr) / real(A[k, k])) : (one(T) / A[k, k])
                 if k < n                                     # compute column k of the inverse
                     d = _sytri_col!(A, k, k + 1, n, work, herm, false)
@@ -173,6 +174,7 @@ function _sytri_lower!(
                 end
                 kstep = 1
             else                                             # 2×2 diagonal block (columns k-1, k)
+                _bk_chk2(op, ipiv, k, k - 1, n)
                 t = herm ? Tr(abs(A[k, k - 1])) : A[k, k - 1]
                 ak = herm ? (real(A[k - 1, k - 1]) / t) : (A[k - 1, k - 1] / t)
                 akp1 = herm ? (real(A[k, k]) / t) : (A[k, k] / t)
@@ -214,7 +216,7 @@ end
 # uplo='U': invert in place from A = U·D·Uᵀ / U·D·Uᴴ. Mirror of the lower path (loop k=1..n ascending,
 # trailing block is the LEADING submatrix A[1:k-1,1:k-1], 2×2 block is columns k, k+1).
 function _sytri_upper!(
-        A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}, herm::Bool,
+        op::Symbol, A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}, herm::Bool,
         work::AbstractVector{T}
     ) where {T}
     n = size(A, 1)
@@ -223,6 +225,7 @@ function _sytri_upper!(
         k = 1
         while k <= n
             if ipiv[k] > 0                                   # 1×1 diagonal block
+                _bk_chk1(op, ipiv, k, n)
                 A[k, k] = herm ? (one(Tr) / real(A[k, k])) : (one(T) / A[k, k])
                 if k > 1                                     # compute column k of the inverse
                     d = _sytri_col!(A, k, 1, k - 1, work, herm, true)
@@ -230,6 +233,7 @@ function _sytri_upper!(
                 end
                 kstep = 1
             else                                             # 2×2 diagonal block (columns k, k+1)
+                _bk_chk2(op, ipiv, k, k + 1, n)
                 t = herm ? Tr(abs(A[k, k + 1])) : A[k, k + 1]
                 ak = herm ? (real(A[k, k]) / t) : (A[k, k] / t)
                 akp1 = herm ? (real(A[k + 1, k + 1]) / t) : (A[k + 1, k + 1] / t)
@@ -283,7 +287,8 @@ end
 Overwrite A with the inverse of the symmetric (or complex-symmetric) matrix whose Bunch-Kaufman factors
 (`sytrf!` output) are stored in the `uplo` triangle of A with pivots `ipiv`. Only the `uplo` triangle of
 A⁻¹ is written (the inverse is symmetric). Generic over T<:Number. Mirrors LAPACK `dsytri`/`zsytri`.
-Throws `SingularException(k)`, with A untouched, if a 1×1 block D(k,k) is exactly zero.
+Throws `SingularException(k)`, with A untouched, if a 1×1 block D(k,k) is exactly zero, and `ArgumentError`,
+with A partly overwritten, if `ipiv` is not a valid list of pivots.
 """
 function sytri!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer}; uplo::Char = 'L')
     Base.require_one_based_indexing(A, ipiv)
@@ -291,13 +296,12 @@ function sytri!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer}; uplo::Char =
     size(A, 2) == n || throw(DimensionMismatch("sytri!: A must be square"))
     length(ipiv) == n || throw(DimensionMismatch("sytri!: length(ipiv) must equal size(A,1)"))
     (uplo == 'L' || uplo == 'U') || throw(ArgumentError("sytri!: uplo must be 'L' or 'U'"))
-    _check_ipiv_bk(:sytri!, ipiv, n)
     _sytri_check_singular(A, ipiv, uplo == 'L')
     # One arena borrow of length n, threaded down as an explicit argument (both engines take `work`),
     # so the only handle that leaves this scope is `A` — the matrix the caller owns.
     @scope arn begin
         work = borrow!(arn, eltype(A), n)
-        return uplo == 'L' ? _sytri_lower!(A, ipiv, false, work) : _sytri_upper!(A, ipiv, false, work)
+        return uplo == 'L' ? _sytri_lower!(:sytri!, A, ipiv, false, work) : _sytri_upper!(:sytri!, A, ipiv, false, work)
     end
 end
 
@@ -307,7 +311,8 @@ end
 Overwrite A with the inverse of the Hermitian matrix whose Bunch-Kaufman factors (`hetrf!` output) are in
 the `uplo` triangle with pivots `ipiv`. For real `eltype(A)` this is identical to `sytri!`. Only the
 `uplo` triangle of A⁻¹ is written. Mirrors LAPACK `zhetri` (real diagonal, conjugated off-diagonals).
-Throws `SingularException(k)`, with A untouched, if a 1×1 block D(k,k) is exactly zero.
+Throws `SingularException(k)`, with A untouched, if a 1×1 block D(k,k) is exactly zero, and `ArgumentError`,
+with A partly overwritten, if `ipiv` is not a valid list of pivots.
 """
 function hetri!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer}; uplo::Char = 'L')
     Base.require_one_based_indexing(A, ipiv)
@@ -315,12 +320,11 @@ function hetri!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer}; uplo::Char =
     size(A, 2) == n || throw(DimensionMismatch("hetri!: A must be square"))
     length(ipiv) == n || throw(DimensionMismatch("hetri!: length(ipiv) must equal size(A,1)"))
     (uplo == 'L' || uplo == 'U') || throw(ArgumentError("hetri!: uplo must be 'L' or 'U'"))
-    _check_ipiv_bk(:hetri!, ipiv, n)
     _sytri_check_singular(A, ipiv, uplo == 'L')
     herm = eltype(A) <: Complex
     @scope arn begin                       # same single borrow as sytri! — one field, one role, two entries
         work = borrow!(arn, eltype(A), n)
-        return uplo == 'L' ? _sytri_lower!(A, ipiv, herm, work) : _sytri_upper!(A, ipiv, herm, work)
+        return uplo == 'L' ? _sytri_lower!(:hetri!, A, ipiv, herm, work) : _sytri_upper!(:hetri!, A, ipiv, herm, work)
     end
 end
 

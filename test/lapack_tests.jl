@@ -497,14 +497,14 @@ end
         @test isinf(tau[13]) && isinf(t1[13])
         @test maximum(abs, abs.(triu(F)[1:60, :]) - abs.(triu(F1)[1:60, :])) < 1.0e-11
     end
-    # The derived settings: the plain loop up to twice the last cache, an outer width that is a
+    # The derived settings: the plain loop up to `_QR_DELAY_BYTES`, an outer width that is a
     # positive multiple of the inner one beyond it, a chunk of at least one inner width, and nothing
     # but the plain loop for an element type without the SIMD panel.
     let n0 = isqrt(PureBLAS._L3_BYTES ÷ sizeof(Float64))
         nbf(m, n) = PureBLAS._qr_nbo(Float64, m, n, PureBLAS._qr_nb(m, n))
         @test nbf(64, 64) == 0
         @test nbf(n0 ÷ 2, n0 ÷ 2) == 0
-        @test nbf(n0, n0) == 0
+        @test nbf(n0 - 1, n0 - 1) == 0
         for (m, n) in ((2n0, 2n0), (4n0, 4n0), (16n0, n0), (n0, 16n0), (64n0, 64n0))
             nb = PureBLAS._qr_nb(m, n); nbo = nbf(m, n)
             @test nbo == 0 || (nbo >= nb && nbo % nb == 0)
@@ -513,7 +513,7 @@ end
         @test nbf(2n0, 2n0) > 0
         @test PureBLAS._qr_nbo(Float32, 2n0, 2n0, 32) == 0
         if n0 <= 2048                                       # larger L3: these sizes are too big for a unit test
-            n1 = isqrt(2 * PureBLAS._L3_BYTES ÷ sizeof(Float64))     # the delayed update starts here
+            n1 = isqrt(PureBLAS._QR_DELAY_BYTES ÷ sizeof(Float64))     # the delayed update starts here
             for n in (n1 - 1, n1 + 2, n1 + 130)
                 A0 = randn(n, n); F = copy(A0); tau = zeros(n); PureBLAS.geqrf!(F, tau)
                 rec, orth = resid(F, tau, A0)

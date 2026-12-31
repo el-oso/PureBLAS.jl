@@ -464,8 +464,8 @@ end
 # matrix comes from memory once per outer panel.
 #
 # `_qr_nbo` returns 0, which selects the plain loop,
-#   - when the matrix is at most twice L3: the trailing matrix spends most of the reduction inside L3 then,
-#     and the plain loop makes fewer calls (between one and two L3: equal on one thread, 4 % ahead on six);
+#   - when the matrix is not larger than `_QR_DELAY_BYTES`, below: little comes from memory then, and the
+#     plain loop makes fewer calls;
 #   - when the quarter is narrower than three inner widths: every block packs its V twice per chunk,
 #     and a chunk under nine inner widths does not pay that back;
 #   - for every element type but Float64, the only one measured.
@@ -482,8 +482,15 @@ end
 # The gain goes when panel and chunk together exceed L3 (128:1024 at 4096² is 36 MiB) and is flat in
 # the split between the two. The factor three in the second condition is the one number here that
 # comes from this table (96 columns gain at 5000², 64 lose at 8192×1024) and not from a cache size.
+#
+# The start is L3. Where no L3 size is reported, `_L3_BYTES` is the size of L2 and a larger system cache sits
+# behind it (Apple silicon, see cpuinfo.jl); the start is twice that value there. Delayed against plain:
+#     Zen4 (16 MiB L3)      1500² 1.012 | 1700² 1.020 | 1900² 1.030 | 2048² 1.048 | 2100² 1.035
+#     Apple (L2 of 20 MiB)  1700² 0.985 | 2048² 0.994, on six threads 0.956 | 0.963; 3000² 1.42
+# PDM: Derived — L3 residency of the matrix. | tune: n/a
+const _QR_DELAY_BYTES = _L3_BYTES > _L2_BYTES ? _L3_BYTES : 2 * _L3_BYTES
 @inline function _qr_nbo(::Type{T}, m::Int, n::Int, nb::Int) where {T}
-    (T === Float64 && m * n * sizeof(T) > 2 * _L3_BYTES) || return 0
+    (T === Float64 && m * n * sizeof(T) > _QR_DELAY_BYTES) || return 0
     nbo = ((_L3_BYTES ÷ (m * sizeof(T))) ÷ (4 * nb)) * nb   # req8-ok: the quarter; flat in the table above
     return nbo >= 3 * nb ? nbo : 0                          # req8-ok: measured crossover, table above
 end
