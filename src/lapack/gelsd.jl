@@ -125,6 +125,7 @@ end
 # `gelsd!` throws `LAPACKException(info)` when the SVD does not converge. `_gelsd_info!` returns
 # `(rank, info)` instead, with LAPACK's `info` (0, or > 0 for that failure; B is then not a solution).
 function gelsd!(A::AbstractMatrix{T}, B::AbstractMatrix{T}, rcond::Real, s::AbstractVector{<:Real}) where {T <: BlasFloat}
+    Base.require_one_based_indexing(A, B, s)
     rank, info = _gelsd_info!(A, B, rcond, s)
     iszero(info) || throw(LAPACKException(info))
     return B, rank, s
@@ -211,6 +212,7 @@ end
 # then narrowed to its own m×n leading block. The nested Float64 `gelsd!` below opens its OWN scope
 # inside this one — perfectly nested, so its borrows sit above these and rewind first.
 function gelsd!(A::AbstractMatrix{Float32}, B::AbstractMatrix{Float32}, rcond::Real, s::AbstractVector{<:Real})
+    Base.require_one_based_indexing(A, B, s)
     rank, info = _gelsd_info!(A, B, rcond, s)
     iszero(info) || throw(LAPACKException(info))
     return B, rank, s

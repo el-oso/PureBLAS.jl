@@ -291,6 +291,7 @@ function _getri!(A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}, nb::Int)
     n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("getri!: A must be square"))
     length(ipiv) >= n || throw(DimensionMismatch("getri!: ipiv shorter than n"))
+    _check_ipiv(:getri!, ipiv, n, n)
     n == 0 && return A
     trtri!(A; uplo = 'U', diag = 'N')                       # 1. inv(U), in place
     # `nb` is a parameter ONLY so a probe can A/B the block width against the real routine in one

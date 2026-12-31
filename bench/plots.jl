@@ -1187,7 +1187,7 @@ function sweep_heavy(mk, ob1, pb1, sizes; samples = 64, seconds = 4.0, repsof = 
                 _ctx_restore!(works[i], masters[i])
             end; works
         )
-        rounds = _rounds_heavy(s); t0 = time_ns()
+        rounds = _rounds_heavy(s); spent = 0.0
         secs = s >= 1024 ? 2.0 : seconds   # large-n windows are seconds-bound; 2.0 is plenty and ~halves cost
         acc = ArmData(); rmeds = Float64[]
         for r in 1:rounds
@@ -1210,6 +1210,7 @@ function sweep_heavy(mk, ob1, pb1, sizes; samples = 64, seconds = 4.0, repsof = 
                     )
                 ) evals = 1 samples = samples seconds = secs
                 _khz_sample!(a)
+                spent += sum(x -> x.time, b.samples)
                 qs[a] = _qvec(b)
             end
             for (a, q) in qs
@@ -1218,7 +1219,7 @@ function sweep_heavy(mk, ob1, pb1, sizes; samples = 64, seconds = 4.0, repsof = 
             push!(rmeds, _round_med(qs))
             # A cell with 5 s of measurement per arm is not repeated: a call of 5 s or more is timed in
             # one window only.
-            time_ns() - t0 >= 5.0e9 * length(qs) && break
+            spent >= 5 * length(qs) && break
         end
         rounds > 1 && (println(stderr, "    n=$s $_ROUNDLBL: ", join((@sprintf("%.3f", m) for m in rmeds), " ")); flush(stderr))
         push!(out, (s, _stamp(acc)))

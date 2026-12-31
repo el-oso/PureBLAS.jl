@@ -93,6 +93,7 @@ function getrs!(
     n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("getrs!: A must be square"))
     length(ipiv) >= n || throw(DimensionMismatch("getrs!: length(ipiv) < n"))
+    _check_ipiv(:getrs!, ipiv, n, n)
     Bm = _gt_asmat(B)
     size(Bm, 1) == n || throw(DimensionMismatch("getrs!: size(B,1) must equal n"))
     nrhs = size(Bm, 2)
