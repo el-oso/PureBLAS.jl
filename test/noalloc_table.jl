@@ -112,6 +112,9 @@ function lay(x::AbstractArray)
     return v
 end
 
+# Runs a call that only prepares operands. The dry run needs their types alone.
+prep(f, args...; kw...) = (DRY[] || f(args...; kw...); nothing)
+
 # ── The measured call ───────────────────────────────────────────────────────────────────────────────
 # A pool increments its job counter for every job it runs, so this changes exactly when a call used one.
 jobs() = sum((isempty(v) ? 0 : Int(@atomic v[1].gen)) for v in map(P._gemm_poolvec, (Float64, Float32, ComplexF64, ComplexF32)))
@@ -304,7 +307,7 @@ reals(T, n) = zeros(real(T), n)
 function chol!(T, n, nrhs)
     A = spd(T, n); Bm = rnd(T, n, nrhs); b = rnd(T, n)
     for u in "UL"
-        F = copy(A); P.potrf!(F; uplo = u)
+        F = copy(A); prep(P.potrf!, F; uplo = u)
         case!(P.potrf!, A; uplo = u)
         case!(P.potrs!, F, Bm; uplo = u); case!(P.potrs!, F, b; uplo = u)
         case!(P.potri!, F; uplo = u)
@@ -314,7 +317,7 @@ function chol!(T, n, nrhs)
         case!(P.pptrf!, AP; uplo = u)
         case!(P.pptrs!, FP, Bm; uplo = u); case!(P.pptrs!, FP, b; uplo = u)
         for kd in unique((min(3, n - 1), min(n - 1, n ÷ 2)))
-            AB = bandsym(A + n * I, kd, u); FB = copy(AB); P.pbtrf!(FB; uplo = u)
+            AB = bandsym(A + n * I, kd, u); FB = copy(AB); prep(P.pbtrf!, FB; uplo = u)
             case!(P.pbtrf!, AB; uplo = u)
             case!(P.pbtrs!, FB, Bm; uplo = u); case!(P.pbtrs!, FB, b; uplo = u)
         end
@@ -328,7 +331,7 @@ function lu!(T, n, nrhs)
     for (p, q) in ((n, n), (n + n ÷ 2, n), (n, n + n ÷ 2))
         case!(P.getrf!, gen(T, p, q), ints(min(p, q)))
     end
-    F = copy(A); ip = ints(n); P.getrf!(F, ip)
+    F = copy(A); ip = ints(n); prep(P.getrf!, F, ip)
     for t in "NTC"
         case!(P.getrs!, F, ip, Bm; trans = t); case!(P.getrs!, F, ip, b; trans = t)
     end
@@ -336,8 +339,9 @@ function lu!(T, n, nrhs)
     for nm in "1I"
         case!(P.gecon!, opnorm1(A), F, ip; norm = nm)
     end
+    Bs = Bm[:, 1:min(nrhs, 3)]                         # each column is refined and gets its own error bounds
     for t in "NTC", fact in "NEF"
-        case!(P.gesvx!, fact, t, A, fact == 'F' ? F : zero(A), ip, 'N', reals(T, n), reals(T, n), Bm, zero(Bm), reals(T, nrhs), reals(T, nrhs))
+        case!(P.gesvx!, fact, t, A, fact == 'F' ? F : zero(A), ip, 'N', reals(T, n), reals(T, n), Bs, zero(Bs), reals(T, size(Bs, 2)), reals(T, size(Bs, 2)))
     end
     return
 end
@@ -359,7 +363,7 @@ function banded!(T, n, nrhs)
     Bm = rnd(T, n, nrhs); b = rnd(T, n)
     for (kl, ku) in unique(((min(2, n - 1), min(1, n - 1)), (min(n - 1, 48), min(n - 1, 40))))
         AB = rnd(T, 2kl + ku + 1, n); AB[kl + ku + 1, :] .+= T(8)
-        F = copy(AB); ip = ints(n); P.gbtrf!(kl, ku, n, F, ip)
+        F = copy(AB); ip = ints(n); prep(P.gbtrf!, kl, ku, n, F, ip)
         case!(P.gbtrf!, kl, ku, n, AB, ip)
         for t in "NTC"
             case!(P.gbtrs!, t, kl, ku, n, F, ip, Bm); case!(P.gbtrs!, t, kl, ku, n, F, ip, b)
@@ -368,13 +372,13 @@ function banded!(T, n, nrhs)
     dl = rnd(T, n - 1); d = rnd(T, n) .+ T(4); du = rnd(T, n - 1)
     case!(P.gtsv!, dl, d, du, Bm); case!(P.gtsv!, dl, d, du, b)
     case!(P.gttrf!, dl, d, du, zeros(T, n - 2), ints(n))
-    fl, fd, fu, f2, ip = copy(dl), copy(d), copy(du), zeros(T, n - 2), ints(n); P.gttrf!(fl, fd, fu, f2, ip)
+    fl, fd, fu, f2, ip = copy(dl), copy(d), copy(du), zeros(T, n - 2), ints(n); prep(P.gttrf!, fl, fd, fu, f2, ip)
     for t in "NTC"
         case!(P.gttrs!, t, fl, fd, fu, f2, ip, Bm); case!(P.gttrs!, t, fl, fd, fu, f2, ip, b)
     end
     D = reals(T, n) .+ 8; E = du
     case!(P.pttrf!, D, E)
-    fD, fE = copy(D), copy(E); P.pttrf!(fD, fE)
+    fD, fE = copy(D), copy(E); prep(P.pttrf!, fD, fE)
     for u in "UL"
         case!(P.pttrs!, fD, fE, Bm; uplo = u); case!(P.pttrs!, fD, fE, b; uplo = u)
         case!(P.ptsv!, D, E, Bm; uplo = u)
@@ -385,13 +389,13 @@ end
 function indefinite!(T, n, nrhs)
     Bm = rnd(T, n, nrhs); b = rnd(T, n)
     for u in "UL"
-        A = symm(T, n); F = copy(A); ip = ints(n); P.sytrf!(F, ip; uplo = u)
+        A = symm(T, n); F = copy(A); ip = ints(n); prep(P.sytrf!, F, ip; uplo = u)
         case!(P.sytrf!, A, ip; uplo = u)
         case!(P.sytrs!, F, ip, Bm; uplo = u); case!(P.sytrs!, F, ip, b; uplo = u)
         case!(P.sytri!, F, ip; uplo = u)
         case!(P.sysv!, u, A, Bm, ip)
         case!(P.syconv!, u, F, ip, zeros(T, n))
-        A = herm(T, n); F = copy(A); P.hetrf!(F, ip; uplo = u)
+        A = herm(T, n); F = copy(A); prep(P.hetrf!, F, ip; uplo = u)
         case!(P.hetrf!, A, ip; uplo = u)
         case!(P.hetrs!, F, ip, Bm; uplo = u); case!(P.hetrs!, F, ip, b; uplo = u)
         case!(P.hetri!, F, ip; uplo = u)
@@ -404,9 +408,9 @@ end
 function qr!(T, m, n, nrhs)
     k = min(m, n); A = gen(T, m, n); tau = zeros(T, k)
     case!(P.geqrf!, A, tau)
-    fact(f!) = (F = copy(A); t = zeros(T, k); f!(F, t); (F, t))
+    fact(f!) = (F = copy(A); t = zeros(T, k); prep(f!, F, t); (F, t))
     F, t = fact(P.geqrf!)
-    case!(P.geqrf_tau_lapack!, t); P.geqrf_tau_lapack!(t)
+    case!(P.geqrf_tau_lapack!, t); prep(P.geqrf_tau_lapack!, t)
     m >= n && case!(P.qr_unblocked!, A, tau)
     Cl = rnd(T, m, nrhs); Cr = rnd(T, nrhs, m); Dl = rnd(T, n, nrhs); Dr = rnd(T, nrhs, n)
     ops = iscx(T) ? "NC" : "NT"
@@ -437,7 +441,7 @@ function qr!(T, m, n, nrhs)
         case!(P.tzrzf!, A, tau)
         F, t = copy(A), zeros(T, k)
         if T <: B.BlasFloat
-            P.tzrzf!(F, t)
+            prep(P.tzrzf!, F, t)
             for tr in ops
                 case!(P.ormrz!, 'L', tr, F, t, Dl); case!(P.ormrz!, 'R', tr, F, t, Dr)
             end
@@ -534,7 +538,7 @@ function symeig!(T, n)
         case!(P.stebz!, r, o, T(-1), T(1), il, iu, zero(T), d, e, zeros(T, n), ints(n), ints(n))
     end
     if T <: AbstractFloat
-        w, ib, is, _ = P.stebz!('A', 'B', zero(T), zero(T), 0, 0, zero(T), copy(d), copy(e))
+        w, ib, is, _ = DRY[] ? (zeros(T, n), ints(n), [n], 0) : P.stebz!('A', 'B', zero(T), zero(T), 0, 0, zero(T), copy(d), copy(e))
         isp = ints(n); isp[1:length(is)] .= is
         case!(P.stein!, d, e, w, ib, isp, zeros(T, n, length(w)))
     end
@@ -547,18 +551,18 @@ function eig!(T, n)
     for j in "BNPS"
         case!(P.gebal!, A, zeros(R, n); job = j)
     end
-    H = copy(A); sc = zeros(R, n); ilo, ihi = P.gebal!(H, sc; job = 'B')
+    H = copy(A); sc = zeros(R, n); ilo, ihi = DRY[] ? (1, n) : P.gebal!(H, sc; job = 'B')
     for s in "LR"
         case!(P.gebak!, 'B', s, ilo, ihi, sc, Z0)
     end
     tau = zeros(T, n - 1)
     case!(P.gehrd!, A, 1, n, tau)
-    H = copy(A); P.gehrd!(H, 1, n, tau)
+    H = copy(A); prep(P.gehrd!, H, 1, n, tau)
     case!(P.orghr!, H, 1, n, tau); case!(P.unghr!, H, 1, n, tau)
     for s in "LR", t in (iscx(T) ? "NC" : "NT")
         case!(P.ormhr!, s, t, 1, n, H, tau, A)
     end
-    Hu = triu(H, -1); Q = copy(H); P.orghr!(Q, 1, n, tau)
+    Hu = triu(H, -1); Q = copy(H); prep(P.orghr!, Q, 1, n, tau)
     wh = iscx(T) ? zeros(T, n) : zeros(C, n)
     for (j, c) in (('E', 'N'), ('S', 'N'), ('S', 'I'), ('S', 'V'))
         case!(P.hseqr!, j, c, Hu, 1, n, wh, Q)
@@ -572,7 +576,7 @@ function eig!(T, n)
         case!(P.gees!, v, A, zeros(C, n), Z0, zeros(R, n))
     end
     T <: Dual && return                                # the rest starts from a Schur form of the element type
-    S = copy(A); VS = zeros(T, n, n); P.gees!('V', S, zeros(C, n), VS, zeros(R, n))
+    S = copy(A); VS = zeros(T, n, n); prep(P.gees!, 'V', S, zeros(C, n), VS, zeros(R, n))
     for h in "AB"
         case!(P.trevc!, 'R', h, S, none, VS)
     end
@@ -595,7 +599,7 @@ function geneig!(T, n)
     for (q, z) in (('N', 'N'), ('I', 'I'), ('V', 'V'))
         case!(P.gghrd!, q, z, A, Bt, Id, Id)
     end
-    H, Tm, Q, Z = copy(A), copy(Bt), copy(Id), copy(Id); P.gghrd!('I', 'I', H, Tm, Q, Z)
+    H, Tm, Q, Z = copy(A), copy(Bt), copy(Id), copy(Id); prep(P.gghrd!, 'I', 'I', H, Tm, Q, Z)
     for (j, q, z) in (('E', 'N', 'N'), ('S', 'V', 'V'), ('S', 'I', 'I'))
         case!(P.hgeqz!, j, q, z, H, Tm, al_(), zeros(T, n), Q, Z)
     end
@@ -607,7 +611,7 @@ function geneig!(T, n)
         end
     end
     case!(P.gges!, 'V', 'V', A, Bm, al_(), zeros(T, n), Id, Id)
-    S, Pm, _, _, Ql, Zr = P.gges!('V', 'V', copy(A), copy(Bm))
+    S, Pm, _, _, Ql, Zr = DRY[] ? (A, Bm, 0, 0, Id, Id) : P.gges!('V', 'V', copy(A), copy(Bm))
     for h in "AB"
         case!(P.tgevc!, 'R', h, S, Pm, none, Zr)
     end
@@ -657,7 +661,7 @@ function returns_new!(T, n)
     fresh!(P.gglse!, A, rnd(T, n), gen(T, 3, n), rnd(T, 3))
     fresh!(P.gbtrf!, 2, 1, n, rnd(T, 6, n))
     fresh!(P.sysv!, 'L', symm(T, n), X); fresh!(P.hesv!, 'L', herm(T, n), X)
-    F = symm(T, n); P.sytrf!(F, ip); fresh!(P.syconv!, 'L', F, ip)
+    F = symm(T, n); prep(P.sytrf!, F, ip); fresh!(P.syconv!, 'L', F, ip)
     fresh!(P.gesvx!, 'N', 'N', A, zero(A), ip, 'N', reals(T, n), reals(T, n), X)
     fresh!(P.trrfs!, 'U', 'N', 'N', tri(T, n), X, X); fresh!(P.trrfs!, 'U', 'N', 'N', tri(T, n), X, X, reals(T, 2))
     fresh!(P.geev!, 'N', 'V', A); fresh!(P.gees!, 'V', A)
@@ -667,14 +671,14 @@ function returns_new!(T, n)
     fresh!(P.ggev!, 'N', 'V', A, Bm); fresh!(P.gges!, 'V', 'V', A, Bm)
     if T <: Real
         fresh!(P.stebz!, 'A', 'B', zero(T), zero(T), 0, 0, zero(T), rnd(T, n), rnd(T, n - 1))
-        d, e = rnd(T, n), rnd(T, n - 1); w, ib, is, _ = P.stebz!('A', 'B', zero(T), zero(T), 0, 0, zero(T), copy(d), copy(e))
+        d, e = rnd(T, n), rnd(T, n - 1); w, ib, is, _ = DRY[] ? (zeros(T, n), ints(n), [n], 0) : P.stebz!('A', 'B', zero(T), zero(T), 0, 0, zero(T), copy(d), copy(e))
         fresh!(P.stein!, d, e, w, ib, is)
     end
     T <: Dual && return
     sel = [i > n ÷ 2 for i in 1:n]
-    Sc = copy(A); VS = zeros(T, n, n); P.gees!('V', Sc, zeros(Complex{R}, n), VS, zeros(R, n))
+    Sc = copy(A); VS = zeros(T, n, n); prep(P.gees!, 'V', Sc, zeros(Complex{R}, n), VS, zeros(R, n))
     fresh!(P.trsen!, 'B', 'V', sel, Sc, VS)
-    Sg, Pg, _, _, Q, Z = P.gges!('V', 'V', copy(A), copy(Bm))
+    Sg, Pg, _, _, Q, Z = DRY[] ? (A, Bm, 0, 0, VS, VS) : P.gges!('V', 'V', copy(A), copy(Bm))
     fresh!(P.tgsen!, sel, Sg, Pg, Q, Z)
     return
 end
@@ -984,8 +988,10 @@ end
 const GROUPS = (
     "blas" => ("blas1!", "blas2!", "blas2sq!", "gbmv!", "gemm!", "trxm!", "rankk!", "promote!"),
     "solve" => ("chol!", "lu!", "trisolve!", "banded!", "indefinite!"),
-    "orthogonal" => ("qr!", "svd!", "wy!", "bidiag!", "gsvd!"),
-    "eigen" => ("symeig!", "eig!", "geneig!"),
+    "qr" => ("qr!", "wy!"),
+    "svd" => ("svd!", "bidiag!", "gsvd!"),
+    "eigen" => ("symeig!", "eig!"),
+    "pencil" => ("geneig!",),
     "forms" => ("alternating!", "returns_new!"),
     "C" => ("c_blas!", "c_lapack!"),
 )
@@ -1042,7 +1048,7 @@ end
 # A part is an element type or layout and a group, and runs in a process of its own: a process that has
 # compiled every entry for every element type is large, and the parts can run side by side.
 const PARTS = (
-    ("$T $g" for T in ("Float64", "ComplexF64", "Float32", "ComplexF32", "Dual", "views") for g in ("blas", "solve", "orthogonal", "eigen"))...,
+    ("$T $g" for T in ("Float64", "ComplexF64", "Float32", "ComplexF32", "Dual", "views") for g in ("blas", "solve", "qr", "svd", "eigen", "pencil"))...,
     ("$T forms" for T in ("Float64", "ComplexF64", "Float32", "ComplexF32", "Dual"))..., ("$T C" for T in BLAS_TYPES)...,
 )
 

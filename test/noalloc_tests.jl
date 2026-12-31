@@ -37,12 +37,20 @@ end
     Noalloc.N.test_part("Float64 solve")
 end
 
-@testitem "No allocation: Float64 orthogonal" setup = [Noalloc] begin
-    Noalloc.N.test_part("Float64 orthogonal")
+@testitem "No allocation: Float64 qr" setup = [Noalloc] begin
+    Noalloc.N.test_part("Float64 qr")
+end
+
+@testitem "No allocation: Float64 svd" setup = [Noalloc] begin
+    Noalloc.N.test_part("Float64 svd")
 end
 
 @testitem "No allocation: Float64 eigen" setup = [Noalloc] begin
     Noalloc.N.test_part("Float64 eigen")
+end
+
+@testitem "No allocation: Float64 pencil" setup = [Noalloc] begin
+    Noalloc.N.test_part("Float64 pencil")
 end
 
 @testitem "No allocation: ComplexF64 blas" setup = [Noalloc] begin
@@ -53,12 +61,20 @@ end
     Noalloc.N.test_part("ComplexF64 solve")
 end
 
-@testitem "No allocation: ComplexF64 orthogonal" setup = [Noalloc] begin
-    Noalloc.N.test_part("ComplexF64 orthogonal")
+@testitem "No allocation: ComplexF64 qr" setup = [Noalloc] begin
+    Noalloc.N.test_part("ComplexF64 qr")
+end
+
+@testitem "No allocation: ComplexF64 svd" setup = [Noalloc] begin
+    Noalloc.N.test_part("ComplexF64 svd")
 end
 
 @testitem "No allocation: ComplexF64 eigen" setup = [Noalloc] begin
     Noalloc.N.test_part("ComplexF64 eigen")
+end
+
+@testitem "No allocation: ComplexF64 pencil" setup = [Noalloc] begin
+    Noalloc.N.test_part("ComplexF64 pencil")
 end
 
 @testitem "No allocation: Float32 blas" setup = [Noalloc] begin
@@ -69,12 +85,20 @@ end
     Noalloc.N.test_part("Float32 solve")
 end
 
-@testitem "No allocation: Float32 orthogonal" setup = [Noalloc] begin
-    Noalloc.N.test_part("Float32 orthogonal")
+@testitem "No allocation: Float32 qr" setup = [Noalloc] begin
+    Noalloc.N.test_part("Float32 qr")
+end
+
+@testitem "No allocation: Float32 svd" setup = [Noalloc] begin
+    Noalloc.N.test_part("Float32 svd")
 end
 
 @testitem "No allocation: Float32 eigen" setup = [Noalloc] begin
     Noalloc.N.test_part("Float32 eigen")
+end
+
+@testitem "No allocation: Float32 pencil" setup = [Noalloc] begin
+    Noalloc.N.test_part("Float32 pencil")
 end
 
 @testitem "No allocation: ComplexF32 blas" setup = [Noalloc] begin
@@ -85,12 +109,20 @@ end
     Noalloc.N.test_part("ComplexF32 solve")
 end
 
-@testitem "No allocation: ComplexF32 orthogonal" setup = [Noalloc] begin
-    Noalloc.N.test_part("ComplexF32 orthogonal")
+@testitem "No allocation: ComplexF32 qr" setup = [Noalloc] begin
+    Noalloc.N.test_part("ComplexF32 qr")
+end
+
+@testitem "No allocation: ComplexF32 svd" setup = [Noalloc] begin
+    Noalloc.N.test_part("ComplexF32 svd")
 end
 
 @testitem "No allocation: ComplexF32 eigen" setup = [Noalloc] begin
     Noalloc.N.test_part("ComplexF32 eigen")
+end
+
+@testitem "No allocation: ComplexF32 pencil" setup = [Noalloc] begin
+    Noalloc.N.test_part("ComplexF32 pencil")
 end
 
 @testitem "No allocation: Dual blas" setup = [Noalloc] begin
@@ -101,12 +133,20 @@ end
     Noalloc.N.test_part("Dual solve")
 end
 
-@testitem "No allocation: Dual orthogonal" setup = [Noalloc] begin
-    Noalloc.N.test_part("Dual orthogonal")
+@testitem "No allocation: Dual qr" setup = [Noalloc] begin
+    Noalloc.N.test_part("Dual qr")
+end
+
+@testitem "No allocation: Dual svd" setup = [Noalloc] begin
+    Noalloc.N.test_part("Dual svd")
 end
 
 @testitem "No allocation: Dual eigen" setup = [Noalloc] begin
     Noalloc.N.test_part("Dual eigen")
+end
+
+@testitem "No allocation: Dual pencil" setup = [Noalloc] begin
+    Noalloc.N.test_part("Dual pencil")
 end
 
 @testitem "No allocation: views blas" setup = [Noalloc] begin
@@ -117,12 +157,20 @@ end
     Noalloc.N.test_part("views solve")
 end
 
-@testitem "No allocation: views orthogonal" setup = [Noalloc] begin
-    Noalloc.N.test_part("views orthogonal")
+@testitem "No allocation: views qr" setup = [Noalloc] begin
+    Noalloc.N.test_part("views qr")
+end
+
+@testitem "No allocation: views svd" setup = [Noalloc] begin
+    Noalloc.N.test_part("views svd")
 end
 
 @testitem "No allocation: views eigen" setup = [Noalloc] begin
     Noalloc.N.test_part("views eigen")
+end
+
+@testitem "No allocation: views pencil" setup = [Noalloc] begin
+    Noalloc.N.test_part("views pencil")
 end
 
 @testitem "No allocation: Float64 forms" setup = [Noalloc] begin
