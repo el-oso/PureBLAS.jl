@@ -128,12 +128,13 @@ const _CPOTF2_MR = @load_preference("cpotf2_mr", _at_cpotf2_mr(_HW))::Int   # re
 # A[i,j] -= Σ_{k<j} L[i,k]·conj(L[j,k]) (i=j..n), then real diagonal d=A[j,j], scale below-diag by 1/√d.
 # Reads only the lower triangle. Throws PosDefException at the first non-positive pivot (LAPACK zpotf2).
 # The scalar `_potf2_lower!` above stays for Float32/Dual/other T (this method is BlasComplex-only).
-function _cpotf2_lower!(A::AbstractMatrix{Tc}, n::Int) where {Tc <: BlasComplex}
+# Columns before `j0` are taken as already factored.
+function _cpotf2_lower!(A::AbstractMatrix{Tc}, n::Int, j0::Int = 1) where {Tc <: BlasComplex}
     Tr = real(Tc); W = _vwidth(Tr); V = Vec{W, Tr}; V2 = Vec{2W, Tr}; sz = sizeof(Tr); ld = stride(A, 2)
     GC.@preserve A begin
         p = Ptr{Tr}(pointer(A))
         cx(i, k) = p + ((k - 1) * ld + (i - 1)) * 2 * sz                 # byte Ptr to the re-part of A[i,k]
-        @inbounds for j in 1:n
+        @inbounds for j in j0:n
             i = j
             if _CPOTF2_MR >= 2                                           # MR=2 (double-pump/AVX2): 2 W-blocks / step
                 while i + 2W - 1 <= n
@@ -238,6 +239,11 @@ end
     # SIMD Hermitian base (via contig buf if aliased). `_cpotf2_lower!` addresses rows through a raw
     # pointer at unit row stride, so any other complex layout takes the indexed `_potf2_lower!` below.
     if eltype(A) <: BlasComplex && _strided1(A)
+        Tr = real(eltype(A))
+        if 1 <= n <= _cchol_tiny_max(Tr)
+            f = GC.@preserve A _cchol_tiny!(Ptr{Tr}(pointer(A)), n, stride(A, 2), Val(_vwidth(Tr)), Val(_cchol_tiny_max(Tr)))
+            return f >= 0 ? f : _cpotf2_lower!(A, n, -f)
+        end
         if n >= 8 && _potf2_needs_buf(A, n)
             @scope arn begin
                 buf = borrow!(arn, eltype(A), n, n)                     # exact: ld = n, genuinely contiguous
@@ -965,6 +971,81 @@ end
                 $(x[j]) = acc
                 $(y[j]) = acc * $(r[j])
                 vstore(acc * inv(sqrt(d)), pj, mk)
+            end
+        )
+    end
+    push!(b.args, :(return 0))
+    return b
+end
+# Hermitian Cholesky of a matrix whose columns fit one vector of real parts and one of imaginary parts
+# (n ≤ `_cchol_tiny_max`), with the whole lower triangle held in registers: the complex form of
+# `_chol_tiny_f64!`, and the same A = L·D·Lᴴ arrangement. Column j is kept unscaled as x_j with the real
+# pivot d_j, later columns subtract x_k·conj(x_k[j])/d_k, and the pivots run on a scalar chain
+# d_{j+1} = t − |x_j[j+1]|²/d_j, so consecutive pivots are linked by one division and one multiply-add.
+# Every column is loaded before the first store and stored once, when it is final.
+# Returns 0, or the first j whose pivot is not positive (NaN included) with columns < j factored and
+# column j downdated but not scaled, or −j when 1/d_j or |x_j[j+1]|² is not a normal number: columns < j
+# are then factored, the others are untouched, and the caller continues at column j with
+# `_cpotf2_lower!`, which scales by √d_j before it squares.
+# PDM: Derived — one vector pair of `_vwidth(T)` rows per column; x_k (two vectors) and 1/d_k for every
+# column but the last, plus the accumulator pair and a broadcast, within `_NVREG`. | tune: n/a
+@inline _cchol_tiny_max(::Type{T}) where {T} = min(_vwidth(T), (_NVREG - 3) ÷ 3)
+@generated function _cchol_tiny!(p::Ptr{T}, n::Int, ld::Int, ::Val{W}, ::Val{N}) where {T, W, N}
+    V = Vec{W, T}; V2 = Vec{2W, T}
+    ar = [Symbol(:ar, j) for j in 1:N]; ai = [Symbol(:ai, j) for j in 1:N]
+    xr = [Symbol(:xr, j) for j in 1:N]; xi = [Symbol(:xi, j) for j in 1:N]; r = [Symbol(:r, j) for j in 1:N]
+    row(v, j) = :(shufflevector($v, Val($(ntuple(_ -> j - 1, W)))))            # v[j] in every lane
+    b = Expr(:block)
+    push!(
+        b.args, :(iota = Vec{$W, Int}($(ntuple(identity, W)))),
+        :(iota2 = Vec{$(2W), Int}($(ntuple(l -> (l + 1) >> 1, 2W)))),         # row of each interleaved lane
+        :(mn2 = iota2 <= n), :(cs = ld * $(2 * sizeof(T)))
+    )
+    for j in 1:N
+        # rows j:n of column j; other lanes load as zero, and a column past n loads nothing
+        push!(b.args, :(($(ar[j]), $(ai[j])) = _deint_cmplx(vload($V2, p + $(j - 1) * cs, mn2 & (iota2 >= $j)))))
+    end
+    # acc -= x_k · conj(x_k[j]) / d_k
+    upd(k, j) = quote
+        sr = $(row(xr[k], j)) * $(r[k]); si = $(row(xi[k], j)) * $(r[k])
+        accr = muladd(-$(xr[k]), sr, accr); accr = muladd(-$(xi[k]), si, accr)
+        acci = muladd(-$(xi[k]), sr, acci); acci = muladd($(xr[k]), si, acci)
+    end
+    for j in 1:N
+        push!(b.args, :(accr = $(ar[j])), :(acci = $(ai[j])))
+        for k in 1:(j - 2)
+            push!(b.args, upd(k, j))
+        end
+        if j == 1
+            push!(b.args, :(d = accr[1]))
+        else
+            push!(
+                b.args, quote
+                    gr = $(xr[j - 1])[$j]; gi = $(xi[j - 1])[$j]; gg = muladd(gr, gr, gi * gi)
+                    ($(floatmin(T)) <= gg <= $(floatmax(T))) || (iszero(gr) & iszero(gi)) || return $(-j)
+                    d = muladd(-gg, $(r[j - 1])[1], accr[$j])
+                    $(upd(j - 1, j))
+                end
+            )
+        end
+        push!(
+            b.args, quote
+                dj = iota == $j
+                accr = vifelse(dj, $V(d), accr); acci = vifelse(dj, zero($V), acci)   # the diagonal is real
+                mk = mn2 & (iota2 >= $j); pj = p + $(j - 1) * cs
+                if !(d > 0)
+                    vstore(_intlv_cmplx(accr, acci), pj, mk)
+                    return $j
+                end
+                sq = sqrt(d); isq = $V(inv(sq))
+                if n == $j
+                    vstore(_intlv_cmplx(vifelse(dj, $V(sq), accr * isq), acci * isq), pj, mk)
+                    return 0
+                end
+                $(floatmin(T)) <= d <= $(inv(floatmin(T))) || return $(-j)
+                $(r[j]) = $V(inv(d))
+                $(xr[j]) = accr; $(xi[j]) = acci
+                vstore(_intlv_cmplx(vifelse(dj, $V(sq), accr * isq), acci * isq), pj, mk)
             end
         )
     end

@@ -2646,6 +2646,29 @@ end
             end
         end
     end
+    # Hermitian Cholesky: every n the register kernel accepts, against the vector base kernel, with the
+    # same three checks. A column past the failing one keeps its input.
+    for T in (Float64, Float32)
+        Tc = Complex{T}; N = P._cchol_tiny_max(T)
+        for n in 1:N, bad in 0:n
+            G = randn(Tc, n, n); A0 = G * G' + n * I
+            bad > 0 && (A0[bad, bad] = isodd(bad) ? -one(T) : T(NaN))
+            ld = n + 3; Pa = randn(Tc, ld, n); Pb = copy(Pa)
+            Pa[1:n, :] .= A0; Pb[1:n, :] .= A0
+            fa = P._potf2b_lower!(view(Pa, 1:n, :), n); fb = P._cpotf2_lower!(view(Pb, 1:n, :), n)
+            @test fa == fb == bad
+            @test triu(Pa[1:n, :], 1) == triu(A0, 1) && Pa[(n + 1):ld, :] == Pb[(n + 1):ld, :]
+            c = bad == 0 ? n : bad - 1
+            La = tril(Pa[1:n, :])[:, 1:c]; Lb = tril(Pb[1:n, :])[:, 1:c]
+            @test norm(La - Lb) <= 100 * eps(T) * norm(Lb)
+            @test Pa[1:n, (bad + 1):n] == A0[:, (bad + 1):n] || bad == 0
+            if bad == 0
+                @test all(isreal, diag(La))
+                @test norm(La * La' - A0) <= 100 * eps(T) * norm(A0)
+                @test tril(P.potrf!(copy(A0))) == La                  # the entry reaches this kernel
+            end
+        end
+    end
     # getri: the two-vector kernel against the blocked form (explicit width), plus a strided view.
     for T in (Float64, Float32)
         for n in 1:(P._getri_small_max(T) + 2), piv in (false, true)
@@ -2738,6 +2761,17 @@ end
         end
     end
     @test P.potrf!([1.0e-300 1.0e-170; 1.0e-170 1.5e-40]; uplo = 'L')[2, 2] ≈ sqrt(0.5e-40) rtol = 1.0e-14
+    @testset "potrf $T" for T in (ComplexF32, ComplexF64)
+        R = real(T); fmin = floatmin(R); fmax = floatmax(R)
+        for s in (R(1.0e20), R(1.0e-25), sqrt(fmin), sqrt(fmin) / 8, sqrt(fmax) / 4, sqrt(fmax) * 4, fmin * 64, fmax / 64)
+            @test_throws PosDefException P.potrf!(s .* T[1 2im; -2im 1]; uplo = 'L')
+            for n in (2, 3, 4, 5, 7, 8, 9, 10)
+                G = randn(T, n, n); M = G * G' + n * I; M ./= maximum(abs, M)
+                L1 = tril(P.potrf!(copy(M); uplo = 'L')); Ls = tril(P.potrf!(s .* M; uplo = 'L'))
+                @test Ls ./ sqrt(s) ≈ L1 rtol = 64 * n * eps(R)
+            end
+        end
+    end
     # Complex QR: each column has its own scale. R[:, j] and Q do not depend on the scale of column j
     # beyond the factor itself, so the scaled matrix is compared with the unscaled one.
     @testset "geqrf $T" for T in (ComplexF32, ComplexF64)
