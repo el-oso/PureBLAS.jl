@@ -162,7 +162,7 @@ end
     @testset "n=$n" for n in (1, 2, 10, 26, 64, 200)
         @testset "$what at $pos" for what in (NaN, Inf, -Inf), pos in (:d1, :dmid, :dn, :e1, :en)
             (pos in (:e1, :en)) && n == 1 && continue
-            d = collect(range(1.0, 2.0; length = n)); e = fill(0.5, n - 1)
+            d = n == 1 ? [1.0] : collect(range(1.0, 2.0; length = n)); e = fill(0.5, n - 1)
             pos === :d1 && (d[1] = what)
             pos === :dmid && (d[(n + 1) ÷ 2] = what)
             pos === :dn && (d[n] = what)
@@ -225,10 +225,11 @@ end
     using PureBLAS, LinearAlgebra, Random
     const P = PureBLAS
     rng = Random.MersenneTwister(2307)
-    poles(kind, k) = kind === :uniform ? collect(range(0.0, 1.0; length = k)) :
+    lin(a, b, k) = k == 1 ? [a] : collect(range(a, b; length = k))      # `range` refuses length 1
+    poles(kind, k) = kind === :uniform ? lin(0.0, 1.0, k) :
         kind === :random ? sort!(rand(rng, k)) :
         kind === :clustered ? cumsum(vcat(0.0, Float64[isodd(i) ? 1.0e-12 : 0.2 for i in 1:(k - 1)])) :
-        vcat(0.0, 10.0 .^ range(-14, 0; length = k - 1))          # graded
+        vcat(0.0, 10.0 .^ lin(-14.0, 0.0, k - 1))                 # graded
     @testset "k=$k, $kind, $zkind" for k in (1, 2, 3, 4, 5, 10, 40, 200),
             kind in (:uniform, :random, :clustered, :graded), zkind in (:even, :random, :tiny)
         d = poles(kind, k)
@@ -244,8 +245,11 @@ end
                 i < k && @test sigma <= d[i + 1]
                 i == k && @test sigma <= sqrt(d[k]^2 + rho) * (1 + 8 * eps())
                 if k >= 2
-                    @test all(j -> abs(delta[j] - (d[j] - sigma)) <= 4 * eps() * max(d[j], sigma), 1:k)
-                    @test all(j -> abs(work[j] - (d[j] + sigma)) <= 4 * eps() * max(d[j], sigma), 1:k)
+                    # delta, work and sigma each accumulate the same steps with their own rounding,
+                    # one per iteration (as in dlasd4), so they agree to a few ulps and not to one:
+                    # the largest distance over these cases is 8.03 eps·max(d_j, sigma).
+                    @test all(j -> abs(delta[j] - (d[j] - sigma)) <= 16 * eps() * max(d[j], sigma), 1:k)
+                    @test all(j -> abs(work[j] - (d[j] + sigma)) <= 16 * eps() * max(d[j], sigma), 1:k)
                     terms = [z[j]^2 / (delta[j] * work[j]) for j in 1:k]
                     @test abs(1 / rho + sum(terms)) <= 64 * eps() * k * (1 / rho + sum(abs, terms))
                 end

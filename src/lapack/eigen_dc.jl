@@ -21,45 +21,41 @@ end
 # ── Secular equation of the symmetric rank-one update (LAPACK dlaed4, dlaed5; dlaed6 is `_laed6` in
 # svd_dc.jl): the roots λ of 1 + rho·Σ z_j²/(d_j − λ) = 0 for d[1] < … < d[n] and rho > 0.
 
-# dlaed4 kernels. With t_j = z_j²/delta_j:
-#   _laed4_sum  Σ t_j over lo:hi
-#   _laed4_lo   over 1:hi: (Σ t_j, Σ (z_j/delta_j)², Σ of the partial sums of t taken upward)
-#   _laed4_hi   over lo:n: the same with the partial sums taken downward from n
-# The sums of partial sums are dlaed4's rounding-error bound ERRETM, formed as weighted sums so that
-# the loops vectorize.
-@inline function _laed4_sum(z, delta, lo::Int, hi::Int)
+# dlaed4 kernels. With delta_j = d_j − λ and t_j = z_j²/delta_j:
+#   _laed4_sum    Σ t_j over lo:hi at λ = dorg + tau, nothing stored
+#   _laed4_pass!  moves delta over lo:hi to λ = dorg + tau, delta_j = (d_j − dorg) − tau, and returns
+#                 (Σ t_j, Σ (z_j/delta_j)², Σ of the partial sums of t_j)
+# dlaed4 fills DELTA in one loop and sums in a second; here each pole is visited once per step. The
+# sum of partial sums is dlaed4's rounding-error bound ERRETM, formed as a weighted sum so that the
+# loop vectorizes: `up` takes the partial sums upward from lo, otherwise downward from hi.
+@inline function _laed4_sum(z, d, lo::Int, hi::Int, dorg, tau)
     s = zero(eltype(z))
     @inbounds @simd for j in lo:hi
-        s += z[j] * z[j] / delta[j]
+        s += z[j] * z[j] / ((d[j] - dorg) - tau)
     end
     return s
 end
-@inline function _laed4_lo(z, delta, hi::Int)
+@inline function _laed4_pass!(z, d, delta, lo::Int, hi::Int, dorg, tau, up::Bool)
     T = eltype(z)
-    psi = zero(T); dpsi = zero(T); err = zero(T)
-    @inbounds @simd for j in 1:hi
-        t = z[j] / delta[j]
+    s = zero(T); ds = zero(T); err = zero(T)
+    @inbounds @simd for j in lo:hi
+        dl = (d[j] - dorg) - tau
+        delta[j] = dl
+        t = z[j] / dl
         zt = z[j] * t
-        psi += zt; dpsi += t * t; err += zt * (hi - j + 1)
+        s += zt; ds += t * t; err += zt * (up ? hi - j + 1 : j - lo + 1)
     end
-    return psi, dpsi, err
-end
-@inline function _laed4_hi(z, delta, lo::Int, n::Int)
-    T = eltype(z)
-    phi = zero(T); dphi = zero(T); err = zero(T)
-    @inbounds @simd for j in lo:n
-        t = z[j] / delta[j]
-        zt = z[j] * t
-        phi += zt; dphi += t * t; err += zt * (j - lo + 1)
-    end
-    return phi, dphi, err
+    return s, ds, err
 end
 
-# The secular function at d[n] + tau for the last root.
-@inline function _laed4_eval_last(z, delta, n::Int, rhoinv, tau)
-    psi, dpsi, erretm = _laed4_lo(z, delta, n - 1)
+# Moves delta to λ = d[n] + tau and returns the secular function there, for the last root.
+@inline function _laed4_eval_last!(z, d, delta, n::Int, rhoinv, tau)
+    @inbounds dn = d[n]
+    psi, dpsi, erretm = _laed4_pass!(z, d, delta, 1, n - 1, dn, tau, true)
     erretm = abs(erretm)
-    @inbounds temp = z[n] / delta[n]
+    @inbounds dl = (d[n] - dn) - tau
+    @inbounds delta[n] = dl
+    @inbounds temp = z[n] / dl
     @inbounds phi = z[n] * temp
     dphi = temp * temp
     erretm = 8 * (-phi - psi) + erretm - phi + rhoinv + abs(tau) * (dpsi + dphi)
@@ -67,14 +63,17 @@ end
     return w, dpsi, dphi, erretm
 end
 
-# The secular function at d[ii] + tau for an interior root. `w0` leaves the term of pole ii out.
-@inline function _laed4_eval(z, delta, ii::Int, n::Int, rhoinv, tau)
-    psi, dpsi, erretm = _laed4_lo(z, delta, ii - 1)
+# The same at λ = d[ii] + tau for an interior root. `w0` leaves the term of pole ii out.
+@inline function _laed4_eval!(z, d, delta, ii::Int, n::Int, rhoinv, tau)
+    @inbounds dii = d[ii]
+    psi, dpsi, erretm = _laed4_pass!(z, d, delta, 1, ii - 1, dii, tau, true)
     erretm = abs(erretm)
-    phi, dphi, e2 = _laed4_hi(z, delta, ii + 1, n)
+    @inbounds dl = (d[ii] - dii) - tau
+    @inbounds delta[ii] = dl
+    phi, dphi, e2 = _laed4_pass!(z, d, delta, ii + 1, n, dii, tau, false)
     erretm += e2
     w0 = rhoinv + phi + psi
-    @inbounds temp = z[ii] / delta[ii]
+    @inbounds temp = z[ii] / dl
     dw = dpsi + dphi + temp * temp
     @inbounds temp = z[ii] * temp
     w = w0 + temp
@@ -138,12 +137,9 @@ function _laed4!(
     if i == n
         dn = d[n]; zn = z[n]; zn1 = z[n - 1]
         midpt = rho / 2
-        @inbounds @simd for j in 1:n
-            delta[j] = (d[j] - dn) - midpt
-        end
-        psi = _laed4_sum(z, delta, 1, n - 2)
+        psi = _laed4_sum(z, d, 1, n - 2, dn, midpt)
         c = rhoinv + psi
-        w = c + zn1 * zn1 / delta[n - 1] + zn * zn / delta[n]
+        w = c + zn1 * zn1 / ((d[n - 1] - dn) - midpt) + zn * zn / -midpt
         del = dn - d[n - 1]
         tau = rho
         quad = true
@@ -159,10 +155,7 @@ function _laed4!(
             b = zn * zn * del
             tau = a < 0 ? 2 * b / (sqrt(a * a + 4 * b * c) - a) : (a + sqrt(a * a + 4 * b * c)) / (2 * c)
         end
-        @inbounds @simd for j in 1:n
-            delta[j] = (d[j] - dn) - tau
-        end
-        w, dpsi, dphi, erretm = _laed4_eval_last(z, delta, n, rhoinv, tau)
+        w, dpsi, dphi, erretm = _laed4_eval_last!(z, d, delta, n, rhoinv, tau)
         for niter in 2:maxit
             abs(w) <= epsv * erretm && return (dn + tau, 0)
             if w <= 0
@@ -197,10 +190,7 @@ function _laed4!(
                 end
             end
             tau += eta
-            @inbounds @simd for j in 1:n
-                delta[j] = (d[j] - dn) - tau
-            end
-            w, dpsi, dphi, erretm = _laed4_eval_last(z, delta, n, rhoinv, tau)
+            w, dpsi, dphi, erretm = _laed4_eval_last!(z, d, delta, n, rhoinv, tau)
         end
         return (dn + tau, 1)
     end
@@ -209,13 +199,10 @@ function _laed4!(
     di = d[i]; zi = z[i]; zip1 = z[ip1]
     del = d[ip1] - di
     midpt = del / 2
-    @inbounds @simd for j in 1:n
-        delta[j] = (d[j] - di) - midpt
-    end
-    psi = _laed4_sum(z, delta, 1, i - 1)
-    phi = _laed4_sum(z, delta, i + 2, n)
+    psi = _laed4_sum(z, d, 1, i - 1, di, midpt)
+    phi = _laed4_sum(z, d, i + 2, n, di, midpt)
     c = rhoinv + psi + phi
-    w = c + zi * zi / delta[i] + zip1 * zip1 / delta[ip1]
+    w = c + zi * zi / -midpt + zip1 * zip1 / ((d[ip1] - di) - midpt)
     if w > 0
         # the root is closer to d[i]: origin at i
         orgati = true
@@ -233,11 +220,8 @@ function _laed4!(
         dltlb = -midpt; dltub = zero(T)
     end
     dii = d[ii]
-    @inbounds @simd for j in 1:n
-        delta[j] = (d[j] - dii) - tau
-    end
     iim1 = ii - 1; iip1 = ii + 1
-    w, w0, dw, psi, dpsi, phi, dphi, erretm = _laed4_eval(z, delta, ii, n, rhoinv, tau)
+    w, w0, dw, psi, dpsi, phi, dphi, erretm = _laed4_eval!(z, d, delta, ii, n, rhoinv, tau)
     # Three poles (ii−1, ii, ii+1) when the two outer sums do not bracket the root on their own.
     swtch3 = (orgati ? w0 < 0 : w0 > 0) && ii != 1 && ii != n
     swtch = false
@@ -291,10 +275,7 @@ function _laed4!(
         end
         prew = w
         tau += eta
-        @inbounds @simd for j in 1:n
-            delta[j] = (d[j] - dii) - tau
-        end
-        w, w0, dw, psi, dpsi, phi, dphi, erretm = _laed4_eval(z, delta, ii, n, rhoinv, tau)
+        w, w0, dw, psi, dpsi, phi, dphi, erretm = _laed4_eval!(z, d, delta, ii, n, rhoinv, tau)
         if niter == 2
             swtch = orgati ? -w > abs(prew) / 10 : w > abs(prew) / 10
         elseif w * prew > 0 && abs(w) > abs(prew) / 10

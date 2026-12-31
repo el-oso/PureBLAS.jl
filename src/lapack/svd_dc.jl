@@ -229,45 +229,52 @@ function _lasd5!(
     return d[2] + tau
 end
 
-# ── dlasd4 kernels. With t_j = z_j² / (work_j·delta_j):
-#   _lasd4_sum  Σ t_j over lo:hi
-#   _lasd4_lo   over 1:hi: (Σ t_j, Σ (z_j/(work_j·delta_j))², Σ of the partial sums of t taken upward)
-#   _lasd4_hi   over lo:n: the same with the partial sums taken downward from n
-# The sums of partial sums are dlasd4's rounding-error bound ERRETM; they are formed as weighted sums,
-# which lets the loops vectorize.
-@inline function _lasd4_sum(z, delta, work, lo::Int, hi::Int)
+# ── dlasd4 kernels. With work_j = d_j + sigma, delta_j = d_j − sigma and t_j = z_j²/(work_j·delta_j):
+#   _lasd4_sum    Σ t_j over lo:hi at sigma = dorg + tau, nothing stored
+#   _lasd4_pass!  moves work and delta over lo:hi to a new sigma and returns
+#                 (Σ t_j, Σ (z_j/(work_j·delta_j))², Σ of the partial sums of t_j)
+# dlasd4 fills WORK and DELTA in one loop and sums in a second; here each pole is visited once per
+# step. The sum of partial sums is dlasd4's rounding-error bound ERRETM; it is formed as a weighted
+# sum, which lets the loop vectorize: `up` takes the partial sums upward from lo (weights hi − j + 1),
+# otherwise downward from hi (weights j − lo + 1).
+# `first` is the first pass at an origin, work_j = d_j + dorg + tau; later passes add the step,
+# work_j += eta. delta_j = (d_j − dorg) − tau in both, which keeps the small differences accurate.
+@inline function _lasd4_sum(z, d, lo::Int, hi::Int, dorg, tau)
     s = zero(eltype(z))
     @inbounds @simd for j in lo:hi
-        s += z[j] * z[j] / (work[j] * delta[j])
+        s += z[j] * z[j] / (((d[j] + dorg) + tau) * ((d[j] - dorg) - tau))
     end
     return s
 end
-@inline function _lasd4_lo(z, delta, work, hi::Int)
-    T = eltype(z)
-    psi = zero(T); dpsi = zero(T); err = zero(T)
-    @inbounds @simd for j in 1:hi
-        t = z[j] / (work[j] * delta[j])
-        zt = z[j] * t
-        psi += zt; dpsi += t * t; err += zt * (hi - j + 1)
+@inline function _lasd4_move!(delta, work, d, j::Int, dorg, tau, eta, first::Bool)
+    @inbounds begin
+        wk = first ? (d[j] + dorg) + tau : work[j] + eta
+        dl = (d[j] - dorg) - tau
+        work[j] = wk; delta[j] = dl
     end
-    return psi, dpsi, err
+    return wk * dl
 end
-@inline function _lasd4_hi(z, delta, work, lo::Int, n::Int)
+@inline function _lasd4_pass!(z, d, delta, work, lo::Int, hi::Int, dorg, tau, eta, first::Bool, up::Bool)
     T = eltype(z)
-    phi = zero(T); dphi = zero(T); err = zero(T)
-    @inbounds @simd for j in lo:n
-        t = z[j] / (work[j] * delta[j])
+    s = zero(T); ds = zero(T); err = zero(T)
+    @inbounds @simd for j in lo:hi
+        wk = first ? (d[j] + dorg) + tau : work[j] + eta
+        dl = (d[j] - dorg) - tau
+        work[j] = wk; delta[j] = dl
+        t = z[j] / (wk * dl)
         zt = z[j] * t
-        phi += zt; dphi += t * t; err += zt * (j - lo + 1)
+        s += zt; ds += t * t; err += zt * (up ? hi - j + 1 : j - lo + 1)
     end
-    return phi, dphi, err
+    return s, ds, err
 end
 
-# The secular function at the current sigma for the last root (i = n).
-@inline function _lasd4_eval_last(z, delta, work, n::Int, rhoinv)
-    psi, dpsi, erretm = _lasd4_lo(z, delta, work, n - 1)
+# Moves work and delta to sigma = d[n] + tau and returns the secular function there, for the last
+# root (i = n).
+@inline function _lasd4_eval_last!(z, d, delta, work, n::Int, rhoinv, tau, eta, first::Bool)
+    @inbounds dn = d[n]
+    psi, dpsi, erretm = _lasd4_pass!(z, d, delta, work, 1, n - 1, dn, tau, eta, first, true)
     erretm = abs(erretm)
-    @inbounds temp = z[n] / (work[n] * delta[n])
+    @inbounds temp = z[n] / _lasd4_move!(delta, work, d, n, dn, tau, eta, first)
     @inbounds phi = z[n] * temp
     dphi = temp * temp
     erretm = 8 * (-phi - psi) + erretm - phi + rhoinv
@@ -275,14 +282,16 @@ end
     return w, dpsi, dphi, erretm
 end
 
-# The secular function for an interior root with origin d[ii]. `w0` leaves the term of pole ii out.
-@inline function _lasd4_eval(z, delta, work, ii::Int, n::Int, rhoinv)
-    psi, dpsi, erretm = _lasd4_lo(z, delta, work, ii - 1)
+# The same for an interior root with origin d[ii]. `w0` leaves the term of pole ii out.
+@inline function _lasd4_eval!(z, d, delta, work, ii::Int, n::Int, rhoinv, tau, eta, first::Bool)
+    @inbounds dii = d[ii]
+    psi, dpsi, erretm = _lasd4_pass!(z, d, delta, work, 1, ii - 1, dii, tau, eta, first, true)
     erretm = abs(erretm)
-    phi, dphi, e2 = _lasd4_hi(z, delta, work, ii + 1, n)
+    dd = _lasd4_move!(delta, work, d, ii, dii, tau, eta, first)
+    phi, dphi, e2 = _lasd4_pass!(z, d, delta, work, ii + 1, n, dii, tau, eta, first, false)
     erretm += e2
     w0 = rhoinv + phi + psi
-    @inbounds temp = z[ii] / (work[ii] * delta[ii])
+    @inbounds temp = z[ii] / dd
     dw = dpsi + dphi + temp * temp
     @inbounds temp = z[ii] * temp
     w = w0 + temp
@@ -358,13 +367,10 @@ function _lasd4!(
         dn = d[n]; dn1 = d[n - 1]; zn = z[n]; zn1 = z[n - 1]
         temp = rho / 2
         temp1 = temp / (dn + sqrt(dn * dn + temp))
-        @inbounds @simd for j in 1:n
-            work[j] = d[j] + dn + temp1
-            delta[j] = (d[j] - dn) - temp1
-        end
-        psi = _lasd4_sum(z, delta, work, 1, n - 2)
+        psi = _lasd4_sum(z, d, 1, n - 2, dn, temp1)
         c = rhoinv + psi
-        w = c + zn1 * zn1 / (delta[n - 1] * work[n - 1]) + zn * zn / (delta[n] * work[n])
+        w = c + zn1 * zn1 / (((dn1 - dn) - temp1) * ((dn1 + dn) + temp1)) +
+            zn * zn / (-temp1 * ((dn + dn) + temp1))
         tau = rho
         quad = true
         if w <= 0
@@ -380,11 +386,7 @@ function _lasd4!(
             tau = tau2 / (dn + sqrt(dn * dn + tau2))
         end
         sigma = dn + tau
-        @inbounds @simd for j in 1:n
-            delta[j] = (d[j] - dn) - tau
-            work[j] = d[j] + dn + tau
-        end
-        w, dpsi, dphi, erretm = _lasd4_eval_last(z, delta, work, n, rhoinv)
+        w, dpsi, dphi, erretm = _lasd4_eval_last!(z, d, delta, work, n, rhoinv, tau, zero(T), true)
         for niter in 2:maxit
             abs(w) <= epsv * erretm && return (sigma, 0)
             dtnsq1 = work[n - 1] * delta[n - 1]
@@ -411,11 +413,7 @@ function _lasd4!(
             eta = eta / (sigma + sqrt(eta + sigma * sigma))
             tau += eta
             sigma += eta
-            @inbounds @simd for j in 1:n
-                delta[j] = (d[j] - dn) - tau
-                work[j] += eta
-            end
-            w, dpsi, dphi, erretm = _lasd4_eval_last(z, delta, work, n, rhoinv)
+            w, dpsi, dphi, erretm = _lasd4_eval_last!(z, d, delta, work, n, rhoinv, tau, eta, false)
         end
         return (sigma, 1)
     end
@@ -426,14 +424,11 @@ function _lasd4!(
     delsq2 = delsq / 2
     sq2 = sqrt((di * di + dip1 * dip1) / 2)
     temp = delsq2 / (di + sq2)
-    @inbounds @simd for j in 1:n
-        work[j] = d[j] + di + temp
-        delta[j] = (d[j] - di) - temp
-    end
-    psi = _lasd4_sum(z, delta, work, 1, i - 1)
-    phi = _lasd4_sum(z, delta, work, i + 2, n)
+    psi = _lasd4_sum(z, d, 1, i - 1, di, temp)
+    phi = _lasd4_sum(z, d, i + 2, n, di, temp)
     c = rhoinv + psi + phi
-    w = c + zi * zi / (work[i] * delta[i]) + zip1 * zip1 / (work[ip1] * delta[ip1])
+    w = c + zi * zi / (((di + di) + temp) * -temp) +
+        zip1 * zip1 / (((dip1 + di) + temp) * ((dip1 - di) - temp))
     geomavg = false
     if w > 0
         # the root is closer to d[i]: origin at i
@@ -462,12 +457,8 @@ function _lasd4!(
     end
     dii = d[ii]
     sigma = dii + tau
-    @inbounds @simd for j in 1:n
-        work[j] = d[j] + dii + tau
-        delta[j] = (d[j] - dii) - tau
-    end
     iim1 = ii - 1; iip1 = ii + 1
-    w, w0, dw, psi, dpsi, phi, dphi, erretm = _lasd4_eval(z, delta, work, ii, n, rhoinv)
+    w, w0, dw, psi, dpsi, phi, dphi, erretm = _lasd4_eval!(z, d, delta, work, ii, n, rhoinv, tau, zero(T), true)
     # Three poles (ii−1, ii, ii+1) when the two outer sums do not bracket the root on their own.
     swtch3 = (orgati ? w0 < 0 : w0 > 0) && ii != 1 && ii != n
     swtch = false
@@ -528,11 +519,7 @@ function _lasd4!(
         prew = w
         tau += eta
         sigma += eta
-        @inbounds @simd for j in 1:n
-            work[j] += eta
-            delta[j] = (d[j] - dii) - tau
-        end
-        w, w0, dw, psi, dpsi, phi, dphi, erretm = _lasd4_eval(z, delta, work, ii, n, rhoinv)
+        w, w0, dw, psi, dpsi, phi, dphi, erretm = _lasd4_eval!(z, d, delta, work, ii, n, rhoinv, tau, eta, false)
         if niter == 2
             swtch = orgati ? -w > abs(prew) / 10 : w > abs(prew) / 10
         elseif w * prew > 0 && abs(w) > abs(prew) / 10
@@ -759,9 +746,33 @@ function _lasd2!(
     return k, ctot1, ctot2, ctot3
 end
 
+# Column i of Q = column i of the secular vectors X[1:k, 1:k], normalized, with its rows in grouped
+# order: Q[1, i] = X[1, i]/‖x‖ and Q[j, i] = X[idxc[j], i]/‖x‖. The reciprocal of the norm is formed
+# once and multiplied in (dlasd3 divides each entry); the norm is at least 1 for the left vectors,
+# whose first entry is −1. The caller has checked that X and Q hold 1:k × 1:k and that
+# idxc[2:k] lies in 1:k (`_lasd3_chk`); the loop runs k² times per merge without bounds checks.
+@inline function _lasd3_gather!(
+        Q::AbstractMatrix{T}, X::AbstractMatrix{T}, idxc::AbstractVector{Int}, k::Int, i::Int
+    ) where {T <: Real}
+    rinv = one(T) / _dc_nrm(view(X, 1:k, i), k)
+    @inbounds Q[1, i] = X[1, i] * rinv
+    @inbounds for j in 2:k
+        Q[j, i] = X[idxc[j], i] * rinv
+    end
+    return
+end
+function _lasd3_chk(Q::AbstractMatrix, X::AbstractMatrix, idxc::AbstractVector{Int}, k::Int)
+    checkbounds(Q, 1:k, 1:k); checkbounds(X, 1:k, 1:k); checkbounds(idxc, 1:k)
+    for j in 2:k
+        (1 <= idxc[j] <= k) || _throw_dc_root(idxc[j], k)
+    end
+    return
+end
+
 # ── dlasd3: secular roots, vectors of the secular problem, and the update of U and V ─────────────
 # U[1:k, 1:k] and V[1:k, 1:k] are scratch for d_j − σ_i and d_j + σ_i until the products overwrite
-# the first k columns of U and V. `Q` is k×k.
+# the first k columns of U and V. `Q` is k×k. The work is in two parts: `_lasd3_secular!` (roots,
+# recomputed z, vectors of the secular problem) and `_lasd3_products!` (U2·Q and V2·Q).
 function _lasd3!(
         nl::Int, nr::Int, sqre::Int, k::Int, d::AbstractVector{T}, Q::AbstractMatrix{T},
         dsigma::AbstractVector{T}, U::AbstractMatrix{T}, U2::AbstractMatrix{T}, V::AbstractMatrix{T},
@@ -769,17 +780,29 @@ function _lasd3!(
         z::AbstractVector{T}, zw::AbstractVector{T}
     ) where {T <: Real}
     n = nl + nr + 1; m = n + sqre
-    nlp1 = nl + 1; nlp2 = nl + 2
     if k == 1
         d[1] = abs(z[1])
         _dc_copycol!(V, 1, V2, 1, 1, m)
         for i in 1:n
             U[i, 1] = zero(T)
         end
-        U[nlp1, 1] = z[1] > 0 ? one(T) : -one(T)
+        U[nl + 1, 1] = z[1] > 0 ? one(T) : -one(T)
         return 0
     end
+    info = _lasd3_secular!(k, d, Q, dsigma, U, V, idxc, z, zw)
+    iszero(info) || return info
+    _lasd3_products!(nl, nr, sqre, k, Q, U, U2, V, V2, idxc, ctot1, ctot2, ctot3)
+    return 0
+end
 
+# The k roots (into d[1:k]), the recomputed z, and the unnormalized vectors of the secular problem,
+# left in U[1:k, 1:k] (left) and V[1:k, 1:k] (right); Q receives the normalized left vectors with
+# rows in grouped order. Needs k ≥ 2.
+function _lasd3_secular!(
+        k::Int, d::AbstractVector{T}, Q::AbstractMatrix{T}, dsigma::AbstractVector{T},
+        U::AbstractMatrix{T}, V::AbstractMatrix{T}, idxc::AbstractVector{Int},
+        z::AbstractVector{T}, zw::AbstractVector{T}
+    ) where {T <: Real}
     # The secular equation wants ‖z‖ = 1; zw keeps the signs of z.
     for i in 1:k
         zw[i] = z[i]
@@ -802,6 +825,7 @@ function _lasd3!(
     length(dsigma) >= k || _throw_dc_len(:dsigma, k, length(dsigma))
     length(z) >= k || _throw_dc_len(:z, k, length(z))
     checkbounds(U, 1:k, 1:k); checkbounds(V, 1:k, 1:k)
+    _lasd3_chk(Q, U, idxc, k)
     @inbounds @simd for i in 1:k
         z[i] = U[i, k] * V[i, k]
     end
@@ -827,12 +851,20 @@ function _lasd3!(
             U[j, i] = dsigma[j] * v
         end
         U[1, i] = -one(T)
-        temp = _dc_nrm(view(U, 1:k, i), k)
-        Q[1, i] = U[1, i] / temp
-        for j in 2:k
-            Q[j, i] = U[idxc[j], i] / temp
-        end
+        _lasd3_gather!(Q, U, idxc, k, i)
     end
+    return 0
+end
+
+# U[:, 1:k] = U2[:, 1:k]·Q for the left vectors that `_lasd3_secular!` left in Q, then the same for
+# the right vectors, whose unnormalized form is in V[1:k, 1:k].
+function _lasd3_products!(
+        nl::Int, nr::Int, sqre::Int, k::Int, Q::AbstractMatrix{T}, U::AbstractMatrix{T},
+        U2::AbstractMatrix{T}, V::AbstractMatrix{T}, V2::AbstractMatrix{T}, idxc::AbstractVector{Int},
+        ctot1::Int, ctot2::Int, ctot3::Int
+    ) where {T <: Real}
+    n = nl + nr + 1; m = n + sqre
+    nlp1 = nl + 1; nlp2 = nl + 2
 
     # U[:, 1:k] = U2[:, 1:k]·Q, block by block. Column 1 of U2 is the unit vector e_{nl+1}; type-1
     # columns are zero below row nl and type-2 columns above row nl+2.
@@ -859,15 +891,12 @@ function _lasd3!(
         fill!(view(U, nlp2:n, 1:k), zero(T))
     end
 
+    _lasd3_chk(Q, V, idxc, k)
     # Q now receives the normalized right vectors, rows in grouped order, and V[:, 1:k] = V2[:, 1:k]·Q.
     # Column 1 of V2 is nonzero in both blocks; the lower block takes it as column `kt`, which
     # overwrites a type-1 column that the lower block does not read.
     for i in 1:k
-        temp = _dc_nrm(view(V, 1:k, i), k)
-        Q[1, i] = V[1, i] / temp
-        for j in 2:k
-            Q[j, i] = V[idxc[j], i] / temp
-        end
+        _lasd3_gather!(Q, V, idxc, k, i)
     end
     gemm!(view(V, 1:nlp1, 1:k), view(V2, 1:nlp1, 1:(1 + ctot1)), view(Q, 1:(1 + ctot1), 1:k))
     ctot3 > 0 && gemm!(
@@ -883,7 +912,7 @@ function _lasd3!(
     end
     ct = 1 + ctot2 + ctot3
     gemm!(view(V, nlp2:m, 1:k), view(V2, nlp2:m, kt:(kt + ct - 1)), view(Q, kt:(kt + ct - 1), 1:k))
-    return 0
+    return nothing
 end
 
 # Ascending order of d[1:n] from its two sorted runs, d[1:k] ascending and d[k+1:n] descending
@@ -1127,22 +1156,43 @@ function _bdsdc_core!(
         end
     end
 
-    # Unscale, and sort into descending order by selection, swapping the vector columns along.
+    # Unscale, and put the values in descending order: an index vector is sorted, and then every
+    # vector column moves once, cycle by cycle.
     for i in 1:n
         d[i] = dw[i] * orgnrm
+        idxq[i] = i
     end
-    for i in 1:(n - 1)
-        kk = i; p = d[i]
-        for j in (i + 1):n
-            if d[j] > p
-                kk = j; p = d[j]
-            end
-        end
-        if kk != i
-            d[kk] = d[i]; d[i] = p
-            _swap_cols!(Lvec, i, kk)
-            _swap_cols!(Rvec, i, kk)
-        end
-    end
+    sort!(idxq, QuickSort, Base.Order.Perm(Base.Order.Reverse, d))
+    _dc_permute!(d, Lvec, Rvec, idxq, view(ws.dc_z, 1:n), view(ws.dc_zw, 1:n))
     return 0
+end
+
+# In place: new d[i] = old d[p[i]], and the same for the columns of L and R. `p` must be a
+# permutation of 1:n and is left as the identity; `tl` and `tr` hold one column each.
+function _dc_permute!(
+        d::AbstractVector, L::AbstractMatrix, R::AbstractMatrix, p::AbstractVector{Int},
+        tl::AbstractVector, tr::AbstractVector
+    )
+    n = length(d)
+    for s in 1:n
+        p[s] == s && continue
+        ds = d[s]
+        for r in 1:n
+            tl[r] = L[r, s]; tr[r] = R[r, s]
+        end
+        i = s
+        while true
+            j = p[i]; p[i] = i
+            j == s && break
+            d[i] = d[j]
+            _dc_copycol!(L, i, L, j, 1, n)
+            _dc_copycol!(R, i, R, j, 1, n)
+            i = j
+        end
+        d[i] = ds
+        for r in 1:n
+            L[r, i] = tl[r]; R[r, i] = tr[r]
+        end
+    end
+    return
 end
