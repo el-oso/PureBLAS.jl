@@ -48,6 +48,24 @@ const _PtrBacked = Union{PtrMatrix, PtrVector}
     end
 end
 
+# `(p, w)`: the elements of a non-empty `A` lie in the `w` bytes that start at address `p`. Computed
+# without a branch for any strides; meaningless for an empty `A`.
+@inline function _hull(A)
+    es = Int(Base.elsize(A))
+    m, n, s1, s2 = _mns(A)
+    d1 = (m - 1) * s1 * es
+    d2 = (n - 1) * s2 * es
+    return UInt(pointer(A)) + (min(d1, 0) + min(d2, 0)) % UInt, (abs(d1) + abs(d2) + es) % UInt
+end
+
+# `false` only when `a` and `b` share no byte: one is empty or their address ranges are disjoint.
+# One branch-free test; `_overlap` runs its exact analysis only after it.
+@inline function _hulls_meet(a, b)
+    pa, wa = _hull(a)
+    pb, wb = _hull(b)
+    return ((pb - pa < wa) | (pa - pb < wb)) & !isempty(a) & !isempty(b)
+end
+
 # Exact part of `_overlap`, for two run sets whose address ranges intersect and whose spacings agree
 # (`L`; a single run takes the other operand's spacing). `d` is the address of b's first run minus
 # that of a's. Run j of a and run k of b intersect iff  d - wa < (j - k)*L < d + wb,  and j - k takes
@@ -69,7 +87,7 @@ allow an exact O(1) answer.
 """
 @inline function _overlap(a, b)
     (_addressable(a) && _addressable(b)) || return false
-    (isempty(a) || isempty(b)) && return false
+    _hulls_meet(a, b) || return false
     oka, pa, wa, na, La = _runs(a)
     okb, pb, wb, nb, Lb = _runs(b)
     (oka & okb) || return false

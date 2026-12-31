@@ -837,3 +837,12 @@ end
         @test all(isapprox(rf[i].v, rs[i].v; rtol = 100tol, atol = 100tol) && isapprox(rf[i].p, rs[i].p; rtol = 100tol, atol = 100tol) for i in eachindex(rf))
     end
 end
+
+@testitem "dual: laed6 scaling threshold is that of the value type" begin
+    using PureBLAS, ForwardDiff
+    for V in (Float32, Float64)
+        D = ForwardDiff.Dual{Nothing, V, 2}
+        @test ForwardDiff.value(PureBLAS._laed6_small(D)) === PureBLAS._laed6_small(V)
+        @test iszero(ForwardDiff.partials(PureBLAS._laed6_small(D)))
+    end
+end

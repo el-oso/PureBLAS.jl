@@ -68,7 +68,9 @@ end
 # `finit` is the value at x = 0. With `orgati` the root lies between d2 and d3, otherwise between d1
 # and d2. Returns (tau, info); info = 1 when the 40 iterations did not converge.
 @inline _laed6_small(::Type{T}) where {T <: AbstractFloat} = ldexp(one(T), exponent(floatmin(T)) ÷ 3)
-@inline _laed6_small(::Type{T}) where {T <: Real} = T(_laed6_small(Float64))
+# Any other real type (a dual number): the constant of its underlying float type, read from the
+# type's own `floatmin`. The power of two is exact in Float64 for every IEEE width up to it.
+@inline _laed6_small(::Type{T}) where {T <: Real} = T(ldexp(1.0, exponent(floatmin(T)) ÷ 3))
 
 @inline function _laed6_quad(a::T, b::T, c::T) where {T <: Real}
     temp = max(abs(a), abs(b), abs(c))

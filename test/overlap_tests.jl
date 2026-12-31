@@ -14,7 +14,7 @@ end
     using PureBLAS
     P = PureBLAS
     A = zeros(7, 6); B = zeros(7, 6); v = vec(A)
-    GC.@preserve A begin
+    GC.@preserve A let
         ops = Any[
             A, B, v,
             view(A, 1:3, 1:2), view(A, 4:7, 1:2), view(A, 3:5, 2:4), view(A, 1:7, 3:6), view(A, 2:2, 1:6),
