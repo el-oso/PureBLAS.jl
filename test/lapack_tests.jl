@@ -968,6 +968,29 @@ end
     end
 end
 
+@testitem "_unmtr!: Q·C and Qᴴ·C agree with the reflectors applied one by one, at every block width" begin
+    using PureBLAS, LinearAlgebra, Random
+    P = PureBLAS
+    Random.seed!(77)
+    @test all(nc -> P._unmtr_nb(nc) >= 8 && P._unmtr_nb(nc) % 8 == 0, 1:5000)
+    @test issorted(P._unmtr_nb.(1:5000))
+    @testset "$T n=$n nc=$nc" for T in (ComplexF64, ComplexF32), (n, nc) in ((2, 3), (9, 1), (23, 70), (70, 70), (150, 40), (150, 300))
+        R = real(T)
+        G = randn(T, n, n); A = G + G'
+        d = zeros(R, n); e = zeros(R, n - 1); tau = zeros(T, n - 1)
+        P._hetrd!(A, d, e, tau)
+        Q = Matrix{T}(I, n, n)
+        for i in (n - 1):-1:1                       # Q = H_1·…·H_{n-1}, H_i = I − τ_i·v·vᴴ
+            v = zeros(T, n); v[i + 1] = 1; v[(i + 2):n] .= A[(i + 2):n, i]
+            Q .-= tau[i] .* v .* (v' * Q)
+        end
+        @test opnorm(Q' * Q - I) <= 50 * n * eps(R)
+        C = randn(T, n, nc)
+        @test opnorm(P._unmtr!(A, tau, copy(C); side = 'L', trans = 'N') - Q * C) <= 50 * n * eps(R) * opnorm(C)
+        @test opnorm(P._unmtr!(A, tau, copy(C); side = 'L', trans = 'C') - Q' * C) <= 50 * n * eps(R) * opnorm(C)
+    end
+end
+
 @testitem "heev (Hermitian eigen) vs LAPACK — ComplexF64/F32, residual + orthonormality, both uplo" begin
     using PureBLAS, LinearAlgebra, Random
     Random.seed!(32)
