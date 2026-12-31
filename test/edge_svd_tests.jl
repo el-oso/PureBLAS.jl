@@ -561,7 +561,8 @@ end
         for (r, f) in zip((A, d, e, tq, tp), fused(A0))
             @test isapprox(r, f; rtol = tol, atol = tol * R(sc))
         end
-        m == 40 && @test iszero(tq[1]) && iszero(tp[1])
+        # A complex pivot needs a nonzero τ to become real even with a zero tail.
+        m == 40 && T <: Real && @test iszero(tq[1]) && iszero(tp[1])
     end
     # Float32 has no gebd2! method; the bidiagonal must carry the singular values.
     A0 = randn(Float32, 30, 20); _, d, e, _, _ = fused(A0)

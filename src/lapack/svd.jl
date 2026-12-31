@@ -729,14 +729,13 @@ function _gebd2_fused!(
     return A
 end
 
-# Which reduction runs on an mm×nn block: the one-sweep unblocked form while the block is cache
-# resident, the blocked panels beyond. The unblocked form writes the block once per column; the
-# blocked form only reads it per column and writes it once per panel, which is what pays once the
-# block has to come from L3 or memory. The bound is half of L2, the other half holding the four
-# vectors and whatever the caller keeps live. `PUREBLAS_FORCE_brd_unb` sets the bound in bytes
-# (0 turns the unblocked form off).
-# PDM: Derived — L2 residency of the block being reduced; `_L2_BYTES` is detected.
-@inline _brd_unb_bytes() = (f = _FKR_brd_unb[]; f >= 0 ? f : _L2_BYTES ÷ 2)
+# Which reduction runs on an mm×nn block: the one-sweep unblocked form while the block stays in L1, the
+# blocked panels beyond. The unblocked form writes the block once per column; the blocked form only reads
+# it per column and writes it once per panel, which pays as soon as those writes leave L1. The bound is
+# twice L1: the remaining block shrinks with every column and averages a third of the first one.
+# `PUREBLAS_FORCE_brd_unb` sets the bound in bytes (0 turns the unblocked form off).
+# PDM: Derived — L1 residency of the block over the whole reduction; `_L1_BYTES` is detected.
+@inline _brd_unb_bytes() = (f = _FKR_brd_unb[]; f >= 0 ? f : 2 * _L1_BYTES)
 @inline _brd_unb(mm::Int, nn::Int, ::Type{T}) where {T} = mm * nn * sizeof(T) <= _brd_unb_bytes()
 # Bidiagonalization panel width.
 #

@@ -379,7 +379,10 @@ function _getri!(A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}, nb::Int)
     n == 0 && return A
     # `nb == 0` is every caller but a probe: an explicit width keeps the blocked form reachable.
     if nb == 0 && T <: BlasReal && n <= _getri_small_max(T) && _strided1(A)
-        return _getri_small!(A, ipiv, n, Val(_vwidth(T)))
+        # A column of at most one vector goes as two halves on wide units: whole half vectors where the
+        # full one would be masked, and a masked store read back by the next column cannot be forwarded.
+        W = _vwidth(T)
+        return W >= 8 && n <= W ? _getri_small!(A, ipiv, n, Val(W ÷ 2)) : _getri_small!(A, ipiv, n, Val(W))
     end
     trtri!(A; uplo = 'U', diag = 'N')                       # 1. inv(U), in place
     # `nb` is a parameter ONLY so a probe can A/B the block width against the real routine in one
