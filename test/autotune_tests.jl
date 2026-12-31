@@ -229,7 +229,7 @@
     end
     # Live machine agrees with the formula applied to its own detected _HW.
     @test P._STRASSEN_MIN == P._at_strassen_min(P._HW)
-    @test P._TRMM_RPACK == P._at_trmm_rpack(P._HW)
+    @test P._TRMM_RPACK == (P._SME_F64 ? P._at_trmm_rpack(P._HW) : P._GEMM_UNPACK_MAX)
     # gemv-N m-inner: was an UNCONVERTED Measure-tier knob (a datapath-gated boolean the PDM ladder flags
     # as a violation) because the Zen5 negative justifying it had been measured at 4841 MHz against a
     # 2000 MHz base. Re-measured on all three boxes freq-locked and VERIFIED before/after, quiet: Zen3 and

@@ -11,8 +11,8 @@ Every `@load_preference` key in `src/` — 171 of them.
 | **Measured, orphaned** | A Measured knob that `bench/calibrate.jl` has no calibrator for; its `tune!()` cell reads `none`. |
 | **Literal** | The default is a fixed value. |
 
-**Tier:** 93 Derived · 25 Measured (16 calibrated · 9 orphaned) · 53 Literal.
-**Default form** (mechanical): 71 formula · 24 delegates · 8 sibling · 62 literal · 6 other.
+**Tier:** 94 Derived · 25 Measured (16 calibrated · 9 orphaned) · 52 Literal.
+**Default form** (mechanical): 71 formula · 24 delegates · 9 sibling · 62 literal · 5 other.
 
 
 ## BLAS-1 SIMD kernels
@@ -113,9 +113,9 @@ Every `@load_preference` key in `src/` — 171 of them.
 | `syrk_unified_max` | formula | Derived | formula over detected consts: `_vwidth(Float64) == 4 ? 48 : 0` | — |
 | `trmm_base_r` | literal | Literal | recursion-overhead floor, flat 32-48, the same floor `_POTRF_BASE` carries; SME-only, the x86 side measured and regressing. | candidate |
 | `trmm_ddirect` | literal | Literal | wide-SIMD-safe default for the direct path; per-box override without a code push. | candidate |
-| `trmm_pack_min` | other | Derived | 5/2 x _GEMM_UNPACK_MAX, i.e. it follows gemm's own unpack bound. | n/a, follows gemm |
+| `trmm_pack_min` | sibling | Derived | the base bound `_TRMM_BASE_R` (L2 residency of the triangle). | n/a, follows the base |
 | `trmm_rkc` | sibling | Literal | own k-block, borrows gemm's _KC; a triangular operand packs differently. | candidate |
-| `trmm_rpack` | formula | Literal | measured pack threshold; a box that disagrees pins it rather than editing. | candidate |
+| `trmm_rpack` | formula | Derived | gemm's unpacked/blocked crossover `_GEMM_UNPACK_MAX`. | n/a, follows gemm |
 | `trmm_rpanel` | literal | Literal | trmm side-R panel width. | flat over 64..1024 |
 | `trsm_base` | literal | Literal | trsm recursion base, on trtrs's real path (trtrs wraps trsm side-L). | flat over 16/32/48/64 |
 | `trsm_dbase` | literal | Literal | diagonal-block base. | flat over 16/32/48/64 |

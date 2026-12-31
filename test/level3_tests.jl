@@ -319,7 +319,7 @@ end
         _SENTINEL = 1.0e6
         nt = min(4, Threads.nthreads())
         P.set_num_threads(nt)
-        k = clamp(4 * P._TRMM_BASE_R, P._TRMM_BASE_R + 1, P._TRMM_PACK_MIN)
+        k = 4 * P._TRMM_BASE_R
         n = max(2 * P._NR, 2 * cld(P._gemm_mt_work(), k * k))
         Aref = tril(randn(k, k)) + k * I          # referenced half only; the other half is zero
         A = copy(Aref)
@@ -364,22 +364,16 @@ end
         bitsame(X, Y) = all(i -> reinterpret(UInt64, X[i]) === reinterpret(UInt64, Y[i]), eachindex(X))
         # Side L splits the COLUMNS of B, and the one thing that could make a band disagree with the
         # unsplit call is the off-diagonal `_gemm_acc!`, whose kernel choice reads `n`. The band
-        # carries the parent's width as a route token, so these must agree bit for bit. k is chosen
-        # inside the band the column route is armed for — above `_TRMM_BASE_R`, at or below
-        # `_TRMM_PACK_MIN` — because outside it a different driver owns the call.
+        # carries the parent's width as a route token, so these must agree bit for bit.
         #
         # liveness-ok: this route's admission is decided by `_trsm_workers` against `_gemm_mt_work()`,
         # not by `_L1_MT_MIN` (a BLAS-1 byte floor) and not by an SME predicate (side L has none).
         # The item asks the entry's OWN predicates below — `_trmm_left_owns` and `_trsm_workers` —
         # and skips when they decline, so the gate is consulted rather than guessed.
         #
-        # TWO k's, AND THE SECOND ONE IS THE POINT. `_trmm_left_owns` has no upper bound, so the
-        # column route serves every k above `_TRMM_BASE_R`. `_TRMM_PACK_MIN` still bounds the packed
-        # driver that F32 and non-strided operands take, and it varies by µarch
-        # (`(5 * _GEMM_UNPACK_MAX) ÷ 2`: 1120 where `_GEMM_UNPACK_MAX` is 448, 240 where it is 96),
-        # so a k derived from it is the only way to land ABOVE it on every host. A single small k
-        # would leave the whole large-k half of the route — the half where the recursion replaces the
-        # packed Strassen driver — covered by nothing.
+        # `_trmm_left_band!` picks the packed driver above `_TRMM_PACK_MIN` and the recursion at or
+        # below it, and the cut depends on the machine, so one k is derived from it to land above it on
+        # every host.
         lo = P._TRMM_BASE_R + 1
         # One k per region the route serves. Below `_TRMM_BASE_R` a band is a column slice of a BASE
         # kernel while the serial call takes `trmm!`'s tiny path — a different pair to hold equal.

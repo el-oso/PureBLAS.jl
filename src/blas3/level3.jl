@@ -65,19 +65,15 @@ const _TRMM_RPANEL = @load_preference("trmm_rpanel", 512)::Int
 # PDM: Literal — own k-block, borrows gemm's _KC; a triangular operand packs differently. | tune: candidate
 const _TRMM_RKC = @load_preference("trmm_rkc", _KC)::Int
 @inline _fh_trmm_rkc() = (f = _FKR_trmm_rkc[]; f >= 0 ? f : _TRMM_RKC)
-# side-R packed cut: n > this → packed single-pass side-R, else direct/unpacked. NOT
-# register-capacity-governed: the plausible "= gemm's _GEMM_UNPACK_MAX (=2·_acc_cap)" derivation was
-# FLEET-FALSIFIED. Measured direct-vs-packed (boost-locked, both boxes): the crossover is µarch-dependent
-# and SOFT — packed decisively wins only at large n (Zen3 n≥512 up to 17%; Zen4 n≥1536 ~3-6%), with a
-# wide tied band below and DIRECT winning the small/mid band on both (Zen4 n=256/384 direct gates 0.93/0.96
-# while packed MISSES at 1.00/1.01). So the AVX2 value 96 regresses BOTH boxes (it packs the direct-favoring
-# small/mid band) and gains nothing large-n (both pack there). 448 keeps small/mid on the winning direct
-# path and packs the large-n region → fleet-best of the tested values. (The crossover appears to scale UP
-# with cache — Zen3 L2=512K→~500, Zen4 L2=1M→~1200 — a candidate future SCALES derivation, but too soft/noisy
-# to pin without a dedicated 2-box crossover campaign; a guessed formula would be worse than this literal.)
-# Preferences "trmm_rpack" pins it if a future box measures otherwise.
-# PDM: Literal — measured pack threshold; a box that disagrees pins it rather than editing. | tune: candidate
-const _TRMM_RPACK = @load_preference("trmm_rpack", _at_trmm_rpack(_HW))::Int
+# Side-R packed cut: k above this takes the one-pass packed driver, below it the flat panel loop over
+# `gemm!`. The cut is gemm's own unpacked/blocked crossover: up to it the loop's products run unpacked
+# on the operands in place, which a driver that packs cannot beat; above it gemm packs as well, and
+# packing once for the whole product is cheaper than packing per panel. Zen4, one thread, packed time
+# against the loop: k = 128 1.05, 256 1.03, 448 1.00, 512 0.94, 1024 0.95, 2048 0.94.
+# With a matrix coprocessor the loop's products reach it and the packed driver does not (see
+# `_trmmr_sme_owns`), so the cut stays high there. Preferences "trmm_rpack" pins it.
+# PDM: Derived — gemm's unpacked/blocked crossover `_GEMM_UNPACK_MAX`. | tune: n/a, follows gemm
+const _TRMM_RPACK = @load_preference("trmm_rpack", _SME_F64 ? _at_trmm_rpack(_HW) : _GEMM_UNPACK_MAX)::Int
 @inline _fh_trmm_rpack() = (f = _FKR_trmm_rpack[]; f >= 0 ? f : _TRMM_RPACK)
 
 # Side-R above `_TRMM_RPACK` has two routes, and only one of them can reach the matrix coprocessor:
@@ -118,53 +114,15 @@ const _TRMM_RPACK = @load_preference("trmm_rpack", _at_trmm_rpack(_HW))::Int
 @inline _trmmr_sme_owns(::Type{T}, k::Int, m::Int, A, B) where {T} =
     _sme_eligible(T, m, min(_trmm_rpanel(), k), k, false, false, false, false, B, B, A)
 
-# trmm side-L real: k above this uses the single-pass K-trimmed PACKED routine; at or below it, the
-# recursion over `gemm!`. Its own constant as of task #134 — it used to read `_GEMM_UNPACK_MAX`, which is
-# gemm's UNPACKED-vs-BLOCKED crossover (2·(nvreg−4)·W = 448 on the AVX-512 boxes, 96 on AVX2). That is a
-# different kernel PAIR on a different shape family, and it had never been measured at THIS boundary: a
-# borrowed threshold, i.e. a routing predicate carrying no PDM discipline at all.
-#
-# PDM tier: MEASURE-CALIBRATED, not DERIVE — an earlier revision claimed DERIVE and that was overstated.
-# The falsification test below (one multiplier must land inside both boxes' located intervals) has no
-# real power: it only rejects bases whose Zen4:Zen3 constant ratio falls outside (4, 16), which is all
-# three rejections have in common. A second basis survives that the test does not reject —
-# `m·_NVREG·W²` gives m ∈ [0.5, 1) on BOTH boxes, a WIDER common window than the one chosen — so the
-# data cannot identify the basis and this is a two-point fit with a free parameter. Worse, Zen5's
-# detected consts equal Zen4's, so the third fleet box cannot discriminate them either; only a machine
-# with a different register file or width can (on M5 the two predict ~280 vs ~64-128). Compare
-# `_TRMM_RPACK` above, which records a FLEET-FALSIFIED derivation for the directly analogous side-R
-# crossover and concludes "a guessed formula would be worse than this literal" — no argument has been
-# given for why side-L's crossover is sharp where side-R's was not. Treat the formula as a calibrated
-# value with the regret condition stated at the end, and re-open as Measure tier if a third µarch misses.
-# The value: `5·_GEMM_UNPACK_MAX ÷ 2`, i.e. gemm's own crossover scaled by a single fleet-wide
-# coefficient. Zen3 → 240, Zen4/Zen5 → 1120. Scaling off `_GEMM_UNPACK_MAX` is not arbitrary: the route
-# this predicate chooses BETWEEN is recursion-over-`gemm!` versus packed trmm, so the competing path is
-# literally gemm and its unpacked/blocked crossover (itself derived from `_NVREG` and `W`) is the right
-# scale. A box we have never benchmarked therefore gets a crossover that tracks its register file and
-# vector width, which is the whole point of req#8.
-#
-# HOW THE COEFFICIENT WAS OBTAINED, including what would falsify it. Gate-shape A/B on both boxes (full
-# `plots.jl` trmm sweep, shipped cut vs cut pinned past every size, PB-vs-PB medians, same commit) LOCATES
-# the crossover on each — packed and recursion swap winner between two adjacent gate sizes:
-#     Zen4  512 0.961 · 1024 0.952 (recursion faster)  |  2048 1.007 · 4096 1.005 (null)  ⇒ C ∈ [1024, 2048)
-#     Zen3  128 0.997 (null)  |  256 1.043 · 512 1.037 · 1024 1.016 (packed faster)       ⇒ C ∈ [128, 256)
-# Requiring one multiplier `m` to land inside BOTH intervals is a falsifiable test, and it falsifies
-# three of the four candidate bases outright — `m·W²` needs [8,16) vs [16,32), `m·_NVREG·W` needs [2,4)
-# vs [4,8), `m·L2_KiB` needs [0.25,0.5) vs [1,2): all disjoint. Only `m·_GEMM_UNPACK_MAX` admits a common
-# window, m ∈ [2.286, 2.667); 5/2 sits near its middle, so both boxes keep margin to the edges.
-#
-# HONEST LIMITS, so this is not read as stronger than it is: `m` is FITTED to two boxes, not predicted,
-# and the third (Zen5) was offline and could not be checked — its ISA consts equal Zen4's, so it inherits
-# 1120 untested. The intervals are one gate size wide, so `m`'s window is coarse. If a future box's
-# located crossover falls outside `m·_GEMM_UNPACK_MAX`, this is the wrong basis and the knob is Measure
-# tier after all — pin `trmm_pack_min` on that box and re-open #134 rather than nudging the coefficient
-# to fit three points, which is how a derivation becomes a lookup table with extra steps.
-#
-# DO NOT re-derive this from the in-process probe: it put the crossover near 3072 and called n=2048 a
-# 2.5% win for recursion, where the gate says null. `_measure_gemvt_nc`'s lesson — a probe disagreeing
-# with the gate is evidence about the PROBE — and the reason its own duel is disabled.
-# PDM: Derived — 5/2 x _GEMM_UNPACK_MAX, i.e. it follows gemm's own unpack bound. | tune: n/a, follows gemm
-const _TRMM_PACK_MIN = @load_preference("trmm_pack_min", (5 * _GEMM_UNPACK_MAX) ÷ 2)::Int
+# trmm side-L real: k above this uses the one-pass packed driver; at or below it, a base kernel. The cut is
+# the largest triangle a base kernel takes without a recursion, so on a machine without a matrix
+# coprocessor the halving recursion serves no strided Float64 call: the packed driver is at least as fast
+# at every size above the base. Zen4, one thread, packed time against the recursion: k = 128 0.95,
+# 256 0.97, 448 1.00, 512 0.95, 1024 0.97, 2048 0.97, 4096 0.94.
+# With a matrix coprocessor the recursion's products reach it, and the cut stays at 5/2 of gemm's
+# unpacked/blocked crossover (Float32 uses it there).
+# PDM: Derived — the base bound `_TRMM_BASE_R` (L2 residency of the triangle). | tune: n/a, follows the base
+const _TRMM_PACK_MIN = @load_preference("trmm_pack_min", _SME_F64 ? (5 * _GEMM_UNPACK_MAX) ÷ 2 : _TRMM_BASE_R)::Int
 @inline _trsplit(k::Int) = (k ÷ 2)                 # 2×2 split point
 
 # The rank-k split, for `_syrk_rec!` and `_syr2k_acc!` ONLY. It rounds the halving DOWN to a whole
@@ -1842,17 +1800,8 @@ function trmm!(
         # straddling tile contracts only its nonzero p-band, not the full kc zero-band; that band was
         # the ~kc/k waste capping a naive packed trmm). Side R, complex and AD go to
         # recursion-over-gemm! below.
-        #
-        # `_TRMM_PACK_MIN` decides recursion-over-gemm vs single-pass packed, and it is
-        # `(5·_GEMM_UNPACK_MAX)/2` — a constant derived for gemm's UNPACKED-vs-BLOCKED crossover
-        # (2·(nvreg−4)·W: 448 on AVX-512, 96 on AVX2), i.e. a different kernel pair on a different
-        # shape family, never measured at its own boundary. The gate loses 9-13% in
-        # 448 < n <= 480 on exactly the two boxes where that const is 448 and nowhere on the box where
-        # it is 96; the side-R analog `_TRMM_RPACK` WAS measured directly and puts the packed win only
-        # from n >= 1536. A trmm-owned Measure-tier crossover is the fix if that is confirmed
-        # (candidates bounded to [_GEMM_UNPACK_MAX, 4·_GEMM_UNPACK_MAX]), NOT a change to gemm's
-        # constant. An owned Float64 call takes the same cut in `_trmm_left_band!` above, so this
-        # branch serves Float32.
+        # An owned Float64 call takes the same cut in `_trmm_left_band!` above, so this branch serves
+        # Float32.
     elseif sl && eltype(B) <: BlasReal && transA != 'C' && k > _TRMM_PACK_MIN + _EXPINT[2] &&
             !_trmm_left_owns(A, B, transA, sl, k) && !_EXPFLAG[_EXP9]
         # 8×8 tile (Val(1), unified W==_NR): finer K-trim staircase + smaller within-tile zero triangle;
