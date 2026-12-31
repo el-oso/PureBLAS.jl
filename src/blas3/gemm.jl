@@ -3372,8 +3372,25 @@ const _CUKER_NR6_MIN = @load_preference("cuker_nr6_min", _W64 == 4 ? 48 : typema
         b0::Bool, a1::Bool, ar::Bool
     ) where {NR, TB, SA, SB}
     jr = 0
+    # The kernel reads B one column block at a time, and a column of k entries is a run of a few cache
+    # lines: too short for the hardware prefetcher, so with B out of cache each block would open with
+    # misses that hold up every multiply-add. Each block therefore asks for the next block's columns.
+    # One request per line is W/(8m) of the block's multiply-adds; below m = 4W that share is above
+    # 1/32 and the requests are left out.
+    pfB = !TB && m >= 4W
+    cb = 2 * ldb * sizeof(eltype(Bp)); kb = 2 * k * sizeof(eltype(Bp))
     while jr < n
         nre = min(NR, n - jr)
+        if pfB
+            pb = Bp + (jr + NR) * cb; pe = Bp + min(jr + 2NR, n) * cb
+            while pb < pe
+                o = 0
+                while o < kb
+                    _prefetch(pb + o); o += 64
+                end
+                pb += cb
+            end
+        end
         ir = 0
         while ir < m
             mre = min(mr, m - ir)
