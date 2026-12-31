@@ -971,3 +971,32 @@ end
         PureBLAS.deactivate()
     end
 end
+
+# The extensions PureBLASLapack1Ext and PureBLASLapack2Ext hold only machine code: the entries they
+# compile are functions of PureBLAS. So `activate()` registers every symbol, never a part of them, and the
+# routines work, also when an extension is not loaded, as after an error in it. In the children,
+# `Base.loadable_extensions` is the list Julia loads extensions from; `nothing` means all.
+@testitem "activate(): complete with every LAPACK extension, with one, and with none" tags = [:lbt] begin
+    using PureBLAS
+    parts = (:PureBLASLapack1Ext, :PureBLASLapack2Ext)
+    @test all(e -> !isnothing(Base.get_extension(PureBLAS, e)), parts)
+    @test 1 < PureBLAS._CABI_LAPACK_PART < length(PureBLAS._CABI_LAPACK)
+    @test allunique(first.(PureBLAS._CABI_LAPACK))
+    first_id = "Base.PkgId(Base.UUID(\"$(Base.uuid5(Base.PkgId(PureBLAS).uuid, String(parts[1])))\"), \"$(parts[1])\")"
+    child(loadable) = """
+    Base.loadable_extensions = $loadable
+    using PureBLAS, LinearAlgebra
+    PureBLAS.activate()
+    n = count(e -> !isnothing(Base.get_extension(PureBLAS, e)), $parts)
+    PureBLAS._live_count() == length(PureBLAS._LBT_REGISTRARS) || error("not every symbol is routed")
+    A = [sin(i * j + 0.3i) + (i == j) * 9.0 for i in 1:12, j in 1:12]
+    F = lu(A); U, s, V = svd(A); w, X = eigen(A)
+    ok = F.L * F.U ≈ A[F.p, :] && U * Diagonal(s) * V' ≈ A && A * X ≈ X * Diagonal(w)
+    PureBLAS.deactivate()
+    println("RESULT ", n, " ", ok, " ", PureBLAS.is_active(), " ", lu(A).factors ≈ F.factors)
+    """
+    for (loadable, n) in (("nothing", 2), ("[$first_id]", 1), ("Base.PkgId[]", 0))
+        out = read(`$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -e $(child(loadable))`, String)
+        @test occursin("RESULT $n true false true", out)
+    end
+end
