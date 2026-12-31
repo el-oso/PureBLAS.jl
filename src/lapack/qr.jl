@@ -349,6 +349,36 @@ end
     clamp(fl * cld(m * n * sizeof(T), _L2_BYTES), fl, 32)
 )
 @inline _qr_nb(m::Int, n::Int) = _qr_nb(Float64, m, n)
+# Delayed trailing update (`_geqrf_wyd!`): outer panel width `nbo` and chunk width `cw`.
+# PDM: Derived — L3 residency. `_L3_BYTES ÷ (m·sizeof(T))` columns of full height fit L3. The V of
+# an outer panel takes a quarter of them and a chunk of the trailing matrix the rest, so a chunk and
+# V are in L3 together while every block of the panel is applied to the chunk, and the trailing
+# matrix comes from memory once per outer panel.
+#
+# `_qr_nbo` returns 0, which selects the plain loop,
+#   - when the matrix fits L3: nothing comes from memory then, and the plain loop makes fewer calls;
+#   - when the quarter is narrower than three inner widths: every block packs its V twice per chunk,
+#     and a chunk under nine inner widths does not pay that back;
+#   - for every element type but Float64, the only one measured.
+#
+# Measured on Zen5 (256-bit datapath, 16 MiB L3, clock locked at 1.99 GHz), one thread, speed of
+# `_geqrf_wyd!` relative to the plain loop at nb = 32, as nbo:cw (bench/probes/qr_large_ab.jl):
+#     4096²  (quarter = 128 columns)   64:192 1.033 | 128:128 1.025 | 128:256 1.035 | 128:384 1.039
+#                                      192:384 1.039 | 256:512 1.035 | 128:512 1.032 | 128:1024 1.004
+#     2100²  (249)   64:192 1.005 | 128:384 1.014 | 192:384 1.019 | 128:512 1.019 | 128:1024 1.013
+#     3000²  (174)   160:539 1.020         5000²  (104)   96:323 1.009
+#     4096×1024 128:384 1.018 | 4096×2048 128:384 1.030 | 2048×8192 256:768 1.059
+#     8192×1024  (64)  32:96 0.994 | 64:192 0.994      16384×1024  (32)  32:96 0.966 | 64:192 0.980
+#     1000² (fits L3) 128:512 0.997
+# The gain goes when panel and chunk together exceed L3 (128:1024 at 4096² is 36 MiB) and is flat in
+# the split between the two. The factor three in the second condition is the one number here that
+# comes from this table (96 columns gain at 5000², 64 lose at 8192×1024) and not from a cache size.
+@inline function _qr_nbo(::Type{T}, m::Int, n::Int, nb::Int) where {T}
+    (T === Float64 && m * n * sizeof(T) > _L3_BYTES) || return 0
+    nbo = ((_L3_BYTES ÷ (m * sizeof(T))) ÷ (4 * nb)) * nb   # req8-ok: the quarter; flat in the table above
+    return nbo >= 3 * nb ? nbo : 0                          # req8-ok: measured crossover, table above
+end
+@inline _qr_cw(::Type{T}, m::Int, nbo::Int, nb::Int) where {T} = max(nb, _L3_BYTES ÷ (m * sizeof(T)) - nbo)
 # Unblocked→blocked crossover (real): the SIMD rank-2 unblocked panel beats the blocked WY path only while
 # the matrix is TINY (measured n≤32 on Zen4) — blocked-nb is efficient enough to win from n≈48 up. Pinned
 # at 32 = the old flat _QR_NB, PRESERVING master's n≤32 unblocked crossover on every µarch (decoupled from
@@ -570,7 +600,7 @@ end
 # any other real gets the generic panel above and a per-call workspace, and its
 # trailing update goes through `syrk!`/`trmm!`/`gemm!` — which on a `Dual` are the planar real-kernel
 # compositions of dual_l3.md, so a dual QR rides the same BLAS-3 amortisation as potrf/getrf.
-function geqrf!(A::AbstractMatrix{T}, tau::AbstractVector{T}; nb::Int = 0) where {T <: Real}
+function geqrf!(A::AbstractMatrix{T}, tau::AbstractVector{T}; nb::Int = 0, nbo::Int = -1) where {T <: Real}
     Base.require_one_based_indexing(A, tau)
     m, n = size(A); k = min(m, n)
     k == 0 && return A
@@ -583,18 +613,33 @@ function geqrf!(A::AbstractMatrix{T}, tau::AbstractVector{T}; nb::Int = 0) where
         return A
     end
     nb = clamp(nb > 0 ? nb : _qr_nb(T, m, n), 1, k)  # nb>0 = caller override (tuning); else derive
-    if T === Float64                                  # the owned GKH pool — the shipped route, untouched
+    # Outer panel width of the delayed update; 0 selects the plain loop. nbo ≥ 0 = caller override.
+    nbo = nbo >= 0 ? nbo : _qr_nbo(T, m, n, nb)
+    nbo > 0 && return _geqrf_delayed!(A, tau, m, n, k, nb, clamp(nbo, nb, k))
+    if T === Float64                                  # the owned GKH pool
         V, Tm, G, Wb = _qr_ws(m, n, nb)
         _geqrf_wy!(A, tau, m, n, k, nb, V, Tm, G, Wb)
     else
-        # Every other T BORROWS from the arena (arena.jl): a `!` routine must not allocate, and the per-call
-        # `Matrix{T}` workspace this used to build measured 18 736 B per dual `geqrf!` at n=64
-        # (bench/probes/lapack_entry_alloc.jl) — the one LAPACK bang entry that was not clean.
+        # Every other T borrows from the arena (arena.jl): a `!` routine must not allocate.
         @scope arn begin
             V = borrow!(arn, T, m, nb); Tm = borrow!(arn, T, nb, nb); G = borrow!(arn, T, nb, nb)
             Wb = borrow!(arn, T, nb, n)
             _geqrf_wy!(A, tau, m, n, k, nb, V, Tm, G, Wb)
         end
+    end
+    return A
+end
+
+# Workspace and call of the delayed update. `@noinline`: with this arena scope inside `geqrf!` the
+# plain loop measured 1 % slower at n ≤ 128 (bench/probes/qr_small_ab.jl).
+@noinline function _geqrf_delayed!(
+        A::AbstractMatrix{T}, tau::AbstractVector{T}, m::Int, n::Int, k::Int, nb::Int, nbo::Int
+    ) where {T <: Real}
+    cw = _qr_cw(T, m, nbo, nb)
+    @scope arn begin
+        V = borrow!(arn, T, m, nbo, _offway_ld(m, T)); Tm = borrow!(arn, T, nb, nbo)
+        G = borrow!(arn, T, nb, nb); Wb = borrow!(arn, T, nb, max(nbo, cw))
+        _geqrf_wyd!(A, tau, m, n, k, nbo, nb, cw, V, Tm, G, Wb)
     end
     return A
 end
@@ -657,6 +702,114 @@ end
         end
         pc += pb
     end
+    return nothing
+end
+
+# Blocked loop with a delayed trailing update, for a matrix that does not fit the cache.
+#
+# The columns are taken in outer panels of `nbo`. Inside a panel every `nb`-block is factored and
+# applied to the rest of the panel at once, and its V and T are kept. The columns
+# right of the panel are then updated in chunks of `cw` columns: each chunk receives all blocks of
+# the panel, one after the other, before the next chunk is touched. A chunk and the panel's V fit
+# the cache together, so the trailing matrix comes from memory once per `nbo` columns; applied block
+# by block over its whole width it would come three times per `nb` columns.
+#
+# Every element still receives the same block reflectors in the same order. `cw` and `nbo` are
+# functions of the shape alone, so the result does not depend on the thread count.
+#
+# Workspace: `V` m×nbo (block `i` of a panel occupies its own columns, from its first row down),
+# `Tm` nb×nbo (one T per block, side by side), `G` nb×nb, `Wb` nb×max(nbo, cw).
+#
+# Factoring a wide panel by narrow blocks before one sweep of the trailing matrix follows faer
+# 0.24.4's `qr_in_place_blocked`, which does it by recursion. The update here is this file's own
+# compact-WY step, applied chunk by chunk.
+function _geqrf_wyd!(
+        A::AbstractMatrix{T}, tau::AbstractVector{T}, m::Int, n::Int, k::Int, nbo::Int, nb::Int,
+        cw::Int, V, Tm, G, Wb
+    ) where {T <: Real}
+    pc = 1
+    while pc <= k
+        je = pc + min(nbo, k - pc + 1) - 1                 # last column of this outer panel
+        q = pc
+        while q <= je
+            pb = min(nb, je - q + 1); o = q - pc
+            qr_unblocked!(view(A, q:m, q:(q + pb - 1)), view(tau, q:(q + pb - 1)))
+            if q + pb <= n
+                Vv = view(V, (o + 1):(m - pc + 1), (o + 1):(o + pb)); Tv = view(Tm, 1:pb, (o + 1):(o + pb))
+                _qr_wy_vt!(A, tau, m, q, pb, Vv, Tv, view(G, 1:pb, 1:pb))
+                q + pb <= je && _qr_wy_apply!(A, m, q, q + pb, je, Vv, Tv, Wb)
+            end
+            q += pb
+        end
+        j = je + 1
+        while j <= n
+            j2 = min(n, j + cw - 1)
+            q = pc
+            while q <= je
+                pb = min(nb, je - q + 1); o = q - pc
+                _qr_wy_apply!(
+                    A, m, q, j, j2, view(V, (o + 1):(m - pc + 1), (o + 1):(o + pb)),
+                    view(Tm, 1:pb, (o + 1):(o + pb)), Wb
+                )
+                q += pb
+            end
+            j = j2 + 1
+        end
+        pc = je + 1
+    end
+    return nothing
+end
+
+# V and T of the factored panel A[pc:m, pc:pc+pb-1]: `Vv` (m-pc+1 × pb) becomes the unit lower
+# trapezoid copy of the panel, `Tv` (pb×pb) the compact-WY T (dlarft, λ = 1/τ). `Gv` is pb×pb scratch.
+@inline function _qr_wy_vt!(
+        A::AbstractMatrix{T}, tau::AbstractVector{T}, m::Int, pc::Int, pb::Int, Vv, Tv, Gv
+    ) where {T <: Real}
+    mp = m - pc + 1
+    @inbounds for c in 1:pb
+        for i in 1:(c - 1)
+            Vv[i, c] = zero(T)
+        end
+        Vv[c, c] = one(T)
+        for i in (c + 1):mp
+            Vv[i, c] = A[pc + i - 1, pc + c - 1]
+        end
+    end
+    syrk!(Gv, Vv; uplo = 'U', trans = 'T', alpha = true, beta = false)  # G = Vᵀ V; only the upper triangle is read
+    # T[1:c-1, c] = −λ_c · T[1:c-1, 1:c-1] · G[1:c-1, c], accumulated one column of T at a time so the
+    # inner loop runs down contiguous memory.
+    @inbounds for c in 1:pb
+        tc = tau[pc + c - 1]; λ = isfinite(tc) ? one(T) / tc : zero(T)
+        for r in 1:(c - 1)
+            Tv[r, c] = zero(T)
+        end
+        for kk in 1:(c - 1)
+            g = Gv[kk, c]
+            @simd for r in 1:kk
+                Tv[r, c] = muladd(Tv[r, kk], g, Tv[r, c])
+            end
+        end
+        for r in 1:(c - 1)
+            Tv[r, c] *= -λ
+        end
+        Tv[c, c] = λ
+    end
+    return nothing
+end
+
+# C −= V·(Tᵀ·(Vᵀ·C)) for C = A[pc:m, j1:j2], with `Vv` and `Tv` from `_qr_wy_vt!` for the panel that
+# starts at (pc, pc). `Wb` is scratch with at least size(Tv, 1) rows and j2-j1+1 columns.
+@inline function _qr_wy_apply!(
+        A::AbstractMatrix{T}, m::Int, pc::Int, j1::Int, j2::Int, Vv, Tv, Wb
+    ) where {T <: Real}
+    C = view(A, pc:m, j1:j2)
+    Wv = view(Wb, 1:size(Tv, 1), 1:(j2 - j1 + 1))
+    # W = Vᵀ·C goes through `gemm!` for every shape and thread count: a route chosen by thread count
+    # would make a one-thread call and a six-thread call take different kernels, which do not agree
+    # bit for bit.
+    gemm!(Wv, Vv, C; transA = 'T', alpha = true, beta = false)
+    trmm!(Wv, Tv; side = 'L', uplo = 'U', transA = 'T')            # W := Tᵀ W
+    gemm!(C, Vv, Wv; alpha = -1, beta = true)                     # C −= V·(Tᵀ W)
     return nothing
 end
 
