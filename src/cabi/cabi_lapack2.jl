@@ -154,6 +154,17 @@ for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF
     end
 end
 
+# Out of line: the kernels are inlined here, and the exception handler of the entry's `@scope` would cost
+# them vector registers.
+@noinline function _larf_apply!(sd::Char, C::PtrMatrix{T}, v::PtrVector{T}, τ::T) where {T}
+    if sd == 'L'
+        _house_left!(C, v, τ)
+    else
+        _larf_right!(C, v, τ)
+    end
+    return
+end
+
 # ── larf: apply a Householder reflector H=I−τ·v·vᴴ to C (LAPACK dlarf/zlarf) ────────────────────────────
 # `{s,d,c,z}larf_64_(side, m, n, v, incv, tau, C, ldc, work, len_side)` — 1 char. side='L': `_house_left!`
 # (svd.jl); side='R': `_larf_right!` (hessenberg.jl, generic T<:Number). Both ignore v[1] (implicit 1),
@@ -175,11 +186,7 @@ for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF
             @inbounds for j in 1:l
                 vv[j] = unsafe_load(v, v1 + (j - 1) * iv)
             end
-            if sd == 'L'
-                _house_left!(Cm, vv, τ)
-            else
-                _larf_right!(Cm, vv, τ)
-            end
+            _larf_apply!(sd, Cm, vv, τ)
         end
         return
     end

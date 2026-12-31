@@ -520,7 +520,9 @@ function _dlahqr!(
                         H[j, k + 2] -= sum * t3
                     end
                     if wantz
-                        for j in iloz:ihiz
+                        # The iterations are independent. `ivdep` says so for a `PtrMatrix`, whose loads and
+                        # stores the compiler cannot tell apart from those of another array.
+                        @simd ivdep for j in iloz:ihiz
                             sum = Z[j, k] + v2 * Z[j, k + 1] + v3 * Z[j, k + 2]
                             Z[j, k] -= sum * t1
                             Z[j, k + 1] -= sum * t2
@@ -539,7 +541,7 @@ function _dlahqr!(
                         H[j, k + 1] -= sum * t2
                     end
                     if wantz
-                        for j in iloz:ihiz
+                        @simd ivdep for j in iloz:ihiz
                             sum = Z[j, k] + v2 * Z[j, k + 1]
                             Z[j, k] -= sum * t1
                             Z[j, k + 1] -= sum * t2
@@ -750,7 +752,7 @@ function _zlahqr!(
                     H[j, k + 1] -= sum * conj(v2)
                 end
                 if wantz
-                    for j in iloz:ihiz
+                    @simd ivdep for j in iloz:ihiz
                         sum = t1 * Z[j, k] + t2 * Z[j, k + 1]
                         Z[j, k] -= sum
                         Z[j, k + 1] -= sum * conj(v2)
