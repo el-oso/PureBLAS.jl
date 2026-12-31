@@ -7107,11 +7107,10 @@ end
             # the claim would then get a WRONG ANSWER rather than a slow one, and only concurrency
             # reaches it — with one caller the claim always succeeds.
             #
-            # `_trmm_left!` routes on `size(A, 1)`, which a COLUMN split leaves alone, so the default
-            # `nroute = -1` — this loser's own `n`, the whole of B — reaches the arm the winner's
-            # bands reach. α after the product, as `trmm!` applies it.
-            _trmm_left!(up, tA, cA, unit, A, C)
-            isone(alpha) || _scal_all!(C, alpha)
+            # `_trmm_left_band!` routes on `size(A, 1)`, which a COLUMN split leaves alone, so the
+            # default `nroute = -1` — this loser's own `n`, the whole of B — reaches the arm the
+            # winner's bands reach, with `wi = 0`: a loser is not one of the job's workers.
+            _trmm_left_band!(up, tA, unit, alpha, A, C, -1, 0)
         elseif T <: BlasReal && kind == _MT_KIND_ROWSPLIT
             # The whole split, serially: the same blocks the bands run.
             _rows_split_serial!(C, A, B, alpha, beta, false, lup.m, A.n, lup.nb, 2)
@@ -7244,10 +7243,10 @@ end
         # job, and the driver and idle workers are then in spin/wait loops with nowhere for a GC to
         # progress from. That failed as a swallowed worker exception or a silent hang, by interleaving.
         kind == _MT_KIND_TRMMR && _trmmr_prefit!(T, A.n, nw)
+        # Side-L trmm above `_TRMM_PACK_MIN` packs per worker too; below it each band runs the
+        # `_trmm_left!` recursion, whose bases borrow from the arena, and nothing is sized here.
+        kind == _MT_KIND_TRMM && _trmml_prefit!(T, C.m, C.n, nw)
         T <: BlasReal && kind == _MT_KIND_ROWSPLIT && _rowsplit_prefit!(T, lup.m * A.n, nw)
-        # NOTE no prefit for `_MT_KIND_TRMM`. Side L splits COLUMNS and each band runs the same
-        # `_trmm_left!` recursion the unsplit call runs, whose bases borrow from the arena rather
-        # than from a pre-sized pool — the shape `_MT_KIND_TRSM` already has.
         p.Cp = C.ptr; p.ldc = C.ld
         p.Ap = A.ptr; p.lda = A.ld
         p.Bp = B.ptr; p.ldb = B.ld

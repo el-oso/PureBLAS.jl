@@ -913,6 +913,42 @@ end
     sl && eltype(B) === Float64 && transA != 'C' &&
     _strided1(A) && _strided1(B) && size(B, 1) == k
 
+# Which of the two side-L routes a call `_trmm_left_owns` accepts takes: the one-pass packed driver
+# above `_TRMM_PACK_MIN`, the halving recursion at or below it. Keyed on `k` alone, which a column
+# split leaves whole, so a band and the unsplit call take the same route.
+# Never with a matrix coprocessor: the packed driver runs the SIMD micro-kernel, while the
+# recursion's off-diagonal products can reach the SME kernel (see the side-R table at
+# `_trmmr_sme_owns`: 63 GFLOP/s packed against 234-284 through gemm on an M6).
+@inline _trmm_lpacked(k::Int) = !_SME_F64 && k > _TRMM_PACK_MIN + (@inbounds _EXPINT[2])
+@inline _trmml_mrv(::Type{T}) where {T} = _unified_ok(T) ? Val(1) : Val(_MR)
+
+# B := α·op(A)·B for a side-L call `_trmm_left_owns` accepts, on the whole of B or on one column
+# band of it. The serial entry, a pool worker and a caller that lost the pool claim all come through
+# here, which is what makes the result the same bits at every thread count: the packed driver's
+# blocking is a function of `k` and its tiles start on the same columns in a band as in the whole,
+# and the recursion routes its products from `nroute`. `nroute` is B's undivided column count (-1
+# when B is the whole problem) and `wi` the worker index (0 when serial).
+function _trmm_left_band!(up::Bool, tr::Bool, unit::Bool, α::T, A, B, nroute::Int, wi::Int) where {T}
+    k = size(A, 1)
+    if _trmm_lpacked(k)
+        _trmm_packed!(up, tr, unit, α, A, B, _trmml_mrv(T), wi)
+    else
+        _trmm_left!(up, tr, false, unit, A, B, nroute)
+        isone(α) || _scal_all!(B, α)
+    end
+    return B
+end
+# Grow every worker's pack slot before a side-L job is published; a chunk body must not allocate.
+@inline function _trmml_prefit!(::Type{T}, m::Int, n::Int, nw::Int) where {T <: BlasReal}
+    _trmm_lpacked(m) || return nothing
+    len = _trmml_len(T, m, n, (_unified_ok(T) ? 1 : _MR) * _vwidth(T))
+    for wi in 1:nw
+        _trmmr_pack(T, wi, len)
+    end
+    return nothing
+end
+_trmml_prefit!(::Type{T}, ::Int, ::Int, ::Int) where {T} = nothing
+
 # `nroute` is the UNDIVIDED column count of B, or -1 for an unsplit call. Every predicate in this
 # function and in its bases keys on `k`, the triangular dimension, which a COLUMN split leaves whole
 # — so the token is needed for one thing only: the off-diagonal `_gemm_acc!`, whose kernel choice
@@ -1016,7 +1052,7 @@ end
 # O(mk) ≪ O(mk²/2)); op(A) packs per pc-block into nr-panels with zeros outside the triangle and only
 # the rows each column-tile actually contracts (per-tile K-trim at nr granularity — the trim that kept
 # the flat/recursion versions from gemm efficiency lived at panel granularity). Real non-conj.
-function _pack_B_triR!(
+function _pack_B_triR_old!(
         Bp::Vector{T}, A, pc::Int, kce::Int, k::Int, upM::Bool, tr::Bool,
         unit::Bool, nr::Int
     ) where {T}
@@ -1042,23 +1078,136 @@ function _pack_B_triR!(
     end
     return
 end
+# Elements of pack scratch this driver needs: one k-block of op(A) in `_NR`-column panels, then one
+# row block of B. A function of `k` alone — `kc` is capped by `k`, the panel count divides `k`, and
+# the row block is bounded by its cache share whatever the row count — so a row band needs exactly
+# what the whole problem does, which is what lets the pool size every worker's slot from the unsplit
+# dimensions.
+@inline _trmmr_kc(k::Int) = (kc = min(_fh_trmm_rkc(), k); kc < k ? max(_NR, (kc ÷ _NR) * _NR) : kc)
+@inline _trmmr_tri(k::Int) = cld(k, _NR) * _NR * _trmmr_kc(k)
+@inline function _trmmr_blk(::Type{T}, k::Int) where {T}
+    kc = _trmmr_kc(k); mr = _MR * _vwidth(T)
+    return _trmmr_tri(k) + _at_mc_kc(_HW, T, kc, mr, typemax(Int)) * kc
+end
+
+# `wi` is this call's worker index, or 0 for a serial call. A worker takes its own pre-sized slot; a
+# serial call keeps the per-task buffer. See `_trmmr_pack`.
+#
+# B is both the left operand and the result, and no copy of it is kept: each k-block of B's columns
+# is packed one row block at a time, immediately before the tiles that overwrite it. That is safe
+# because the k-blocks are taken in the order in which a column's own block is its first contribution
+# — descending for an upper op(A), where column j reads columns p <= j, ascending for a lower one —
+# so a block of columns is still the input when it is packed and is only accumulated into afterwards.
+# `kc` is a whole number of `_NR`-column tiles whenever there is more than one block, so no tile
+# spans two blocks and none overwrites a column a later block still has to read.
+function _trmm_packedR!(
+        up::Bool, tr::Bool, unit::Bool, A, B, ::Type{T}, wi::Int = 0
+    ) where {T <: BlasReal}
+    m, k = size(B); W = _vwidth(T); mr = _MR * W; nr = _NR
+    upM = (up != tr)
+    kc = _trmmr_kc(k); mc = _at_mc_kc(_HW, T, kc, mr, cld(m, mr) * mr)
+    tri = _trmmr_tri(k); blk = _trmmr_blk(T, k)
+    Bp = if wi > 0
+        _trmmr_pack(T, wi, blk)
+    else
+        _, b = _gemm_scratch(T, 0, blk); b
+    end
+    Apv = view(Bp, (tri + 1):blk)
+    npc = cld(k, kc)
+    ldb = stride(B, 2); sz = sizeof(T)
+    GC.@preserve B Bp begin
+        pB = pointer(B)
+        Bpp = pointer(Bp); App = Bpp + tri * sz
+        for t in 0:(npc - 1)
+            pb = upM ? npc - 1 - t : t
+            pc = pb * kc
+            kce = min(kc, k - pc)
+            _pack_B_triR!(Bp, A, pc, kce, k, upM, tr, unit, nr)
+            # Column tiles this block reaches: an upper op(A) feeds columns from the block onward, a
+            # lower one columns up to the block's end.
+            jlo = upM ? pc : 0
+            jhi = upM ? k : pc + kce
+            ic = 0
+            while ic < m
+                mce = min(mc, m - ic)
+                _pack_A!(Apv, B, ic, pc, mce, kce, false, one(T), mr)
+                jr = jlo
+                while jr < jhi
+                    nre = min(nr, k - jr)
+                    plo = upM ? 0 : max(0, jr - pc)                  # per-tile K-trim
+                    phi = upM ? min(kce, jr + nre - pc) : kce
+                    cnt = phi - plo
+                    ow = pb == div(jr, kc)                           # the tile's own block comes first → β=0
+                    ir = 0
+                    while ir < mce
+                        mre = min(mr, mce - ir)
+                        Apanel = App + (div(ir, mr) * mr * kce + plo * mr) * sz
+                        Bpanel = Bpp + (div(jr, nr) * nr * kce + plo * nr) * sz
+                        Cblk = pB + ((ic + ir) + jr * ldb) * sz
+                        if mre == mr && nre == nr
+                            ow ? _microkernel!(Ptr{T}(Cblk), ldb, Ptr{T}(Apanel), Ptr{T}(Bpanel), cnt, Val(_MR), Val(_NR), Val(true)) :
+                                _microkernel!(Ptr{T}(Cblk), ldb, Ptr{T}(Apanel), Ptr{T}(Bpanel), cnt, Val(_MR), Val(_NR), Val(false))
+                        else
+                            ow ? _microkernel_masked!(Ptr{T}(Cblk), ldb, Ptr{T}(Apanel), Ptr{T}(Bpanel), cnt, mre, nre, Val(_MR), Val(_NR), Val(true)) :
+                                _microkernel_masked!(Ptr{T}(Cblk), ldb, Ptr{T}(Apanel), Ptr{T}(Bpanel), cnt, mre, nre, Val(_MR), Val(_NR), Val(false))
+                        end
+                        ir += mr
+                    end
+                    jr += nr
+                end
+                ic += mc
+            end
+        end
+    end
+    return B
+end
+# Pack rows [pc, pc+kce) of the triangular op(A) into `nr`-column panels for `_trmm_packedR!`: the
+# columns that block reaches, as a dense pack, then the panels that cross the diagonal get zeros
+# where the dense pack copied the other triangle and ones on a unit diagonal. Only the `nr` rows of
+# such a panel that lie inside its own tile need that: the driver's per-tile k-range stops at the
+# tile, so the rows of the other triangle beyond it are never read. `pc` is a multiple of `nr`.
+function _pack_B_triR!(
+        Bp::Vector{T}, A, pc::Int, kce::Int, k::Int, upM::Bool, tr::Bool,
+        unit::Bool, nr::Int
+    ) where {T}
+    jlo = upM ? pc : 0
+    jhi = upM ? k : pc + kce
+    _pack_B!(Bp, A, pc, jlo, kce, jhi - jlo, tr, nr, (jlo ÷ nr) * nr * kce)
+    @inbounds for j0 in pc:nr:(pc + kce - 1)
+        base = (j0 ÷ nr) * nr * kce
+        for r in 0:(min(nr, pc + kce - j0) - 1)
+            gp = j0 + r; row = base + (gp - pc) * nr
+            for c in 0:(nr - 1)
+                gj = j0 + c
+                gj < k || break
+                if upM ? (gp > gj) : (gp < gj)
+                    Bp[row + c + 1] = zero(T)
+                elseif unit && gp == gj
+                    Bp[row + c + 1] = one(T)
+                end
+            end
+        end
+    end
+    return
+end
+# TEMP-AB: the previous driver, kept only while the two are timed against each other.
 # Elements of op(A) pack scratch this driver needs. A function of `k` alone — `kc` is capped by `k`
 # and the panel count divides `k` — so a row band needs exactly what the whole problem does, which is
 # what lets the pool size every worker's slot from the unsplit dimensions.
-@inline _trmmr_blk(::Type{T}, k::Int) where {T} = cld(k, _NR) * _NR * min(_fh_trmm_rkc(), k)
+@inline _trmmr_blk_old(::Type{T}, k::Int) where {T} = cld(k, _NR) * _NR * min(_fh_trmm_rkc(), k)
 
 # `wi` is this call's worker index, or 0 for a serial call. A worker takes its own pre-sized slot; a
 # serial call keeps the per-task buffer, so the serial path is unchanged. See `_trmmr_pack`.
-function _trmm_packedR!(
+function _trmm_packedR_old!(
         up::Bool, tr::Bool, unit::Bool, A, B, ::Type{T}, wi::Int = 0
     ) where {T <: BlasReal}
     m, k = size(B); W = _vwidth(T); mr = _MR * W; nr = _NR
     upM = (up != tr)
     kc = min(_fh_trmm_rkc(), k); mc = _at_mc_kc(_HW, T, kc, mr, cld(m, mr) * mr)
     Bp = if wi > 0
-        _trmmr_pack(T, wi, _trmmr_blk(T, k))
+        _trmmr_pack(T, wi, _trmmr_blk_old(T, k))
     else
-        _, b = _gemm_scratch(T, 0, _trmmr_blk(T, k)); b
+        _, b = _gemm_scratch(T, 0, _trmmr_blk_old(T, k)); b
     end
     # Pre-pack ALL of B (the gemm A-operand) up front, before any C write — B IS C here, so packing it
     # once both captures the input (no separate copy pass; ~2% of runtime at 1024) and feeds the whole
@@ -1087,7 +1236,7 @@ function _trmm_packedR!(
         pc = 0; pb = 0
         while pc < k
             kce = min(kc, k - pc)
-            _pack_B_triR!(Bp, A, pc, kce, k, upM, tr, unit, nr)
+            _pack_B_triR_old!(Bp, A, pc, kce, k, upM, tr, unit, nr)
             ic = 0; icx = 0
             while ic < m
                 mce = min(mc, m - ic)
@@ -1359,6 +1508,103 @@ end
     return
 end
 
+# The k-block of the side-L packed driver: gemm's, cut to a whole number of row tiles when the
+# triangle spans more than one block (see `_trmm_packed!`). `_EXPINT[5]` (0 = off) overrides it for
+# measurements.
+@inline function _trmml_kc(::Type{T}, m::Int, mr::Int) where {T}
+    kc = min(_KC, m)
+    ov = @inbounds _EXPINT[5]
+    ov > 0 && (kc = min(max(ov, _vwidth(T)), m))
+    return kc < m ? max(mr, (kc ÷ mr) * mr) : kc
+end
+# Elements of pack scratch `_trmm_packed!` needs for an m×m triangle and any column band of an
+# n-column B: one row block of op(A), then one k-block of the widest column block a band can form.
+@inline function _trmml_len(::Type{T}, m::Int, n::Int, mr::Int) where {T}
+    kc = _trmml_kc(T, m, mr)
+    ncmax = min(max(_NR, (_NC ÷ _NR) * _NR), cld(n, _NR) * _NR)
+    return (_at_mc_kc(_HW, T, kc, mr, cld(m, mr) * mr) + ncmax) * kc
+end
+# Single-pass packed trmm, side 'L': B := α·op(A)·B, A triangular m×m. = gemm(op(A_triangle), B) with
+# A's non-stored half packed as zero (correct flops with the gemm microkernel). Per A-panel: skip
+# fully-zero, plain _pack_A! fully-stored, _pack_A_tri! diagonal-straddling. Real only; α into the pack.
+#
+# B is both the right operand and the result, and no copy of it is kept: each k-block of B's rows is
+# packed immediately before the tiles that overwrite it. That is safe because the k-blocks are taken
+# in the order in which a row's own block is its first contribution — ascending for an upper op(A),
+# where row i reads rows p >= i, descending for a lower one — so a block of rows is still the input
+# when it is packed and is only accumulated into afterwards. `kc` is a whole number of row tiles
+# whenever there is more than one block, so no tile spans two blocks and none overwrites a row a
+# later block still has to read.
+# `wi` is this call's worker index, or 0 for a serial call. A worker takes its own slot, which the driver
+# sized with `_trmml_len` before publishing the job; a serial call takes the per-task buffer.
+function _trmm_packed!(
+        up::Bool, tr::Bool, unit::Bool, α::T, A, B, ::Val{MRV} = Val(_MR), wi::Int = 0
+    ) where {T <: BlasReal, MRV}
+    m = size(B, 1); n = size(B, 2); W = _vwidth(T); mr = MRV * W; nr = _NR
+    packed_upper = (up != tr)
+    kc = _trmml_kc(T, m, mr)
+    mc = _at_mc_kc(_HW, T, kc, mr, cld(m, mr) * mr)
+    nc = _gemm_nc(n, nr)
+    nblk = cld(m, kc)
+    lenA = mc * kc; len = lenA + cld(nc, nr) * nr * kc
+    Ap = if wi > 0
+        _trmmr_pack(T, wi, len)
+    else
+        a, _ = _gemm_scratch(T, len, 0); a
+    end
+    ldc = stride(B, 2); sz = sizeof(T)
+    GC.@preserve B Ap begin
+        Cp0 = pointer(B); App = pointer(Ap); Bfp = App + lenA * sz
+        jc = 0
+        while jc < n
+            nce = min(nc, n - jc)
+            for t in 0:(nblk - 1)
+                pb = packed_upper ? t : nblk - 1 - t
+                pc = pb * kc
+                kce = min(kc, m - pc)
+                _pack_B!(Ap, B, pc, jc, kce, nce, false, nr, lenA)
+                ic = 0
+                while ic < m
+                    mce = min(mc, m - ic); a_hi = ic + mce - 1; p_hi = pc + kce - 1
+                    zpanel = packed_upper ? (ic > p_hi) : (a_hi < pc)
+                    if !zpanel
+                        stored = packed_upper ? (a_hi < pc) : (ic > p_hi)
+                        stored ? _pack_A!(Ap, A, ic, pc, mce, kce, tr, α, mr) :
+                            _pack_A_tri!(Ap, A, ic, pc, mce, kce, tr, unit, packed_upper, α, mr)
+                        jr = 0
+                        while jr < nce
+                            nre = min(nr, nce - jr); ir = 0
+                            while ir < mce
+                                mre = min(mr, mce - ir); r0 = ic + ir
+                                plo = stored ? 0 : (packed_upper ? max(0, r0 - pc) : 0)
+                                cnt = stored ? kce : (packed_upper ? kce - plo : min(kce, r0 + mre - pc))
+                                if cnt > 0
+                                    ow = pb == div(r0, kc)           # the tile's own block comes first → β=0
+                                    Apanel = App + (div(ir, mr) * mr * kce + plo * mr) * sz
+                                    Bpanel = Bfp + (div(jr, nr) * nr * kce + plo * nr) * sz
+                                    Cblk = Ptr{T}(Cp0 + ((ic + ir) + (jc + jr) * ldc) * sz)
+                                    if mre == mr && nre == nr
+                                        ow ? _microkernel!(Cblk, ldc, Ptr{T}(Apanel), Ptr{T}(Bpanel), cnt, Val(MRV), Val(_NR), Val(true)) :
+                                            _microkernel!(Cblk, ldc, Ptr{T}(Apanel), Ptr{T}(Bpanel), cnt, Val(MRV), Val(_NR), Val(false))
+                                    else
+                                        ow ? _microkernel_masked!(Cblk, ldc, Ptr{T}(Apanel), Ptr{T}(Bpanel), cnt, mre, nre, Val(MRV), Val(_NR), Val(true)) :
+                                            _microkernel_masked!(Cblk, ldc, Ptr{T}(Apanel), Ptr{T}(Bpanel), cnt, mre, nre, Val(MRV), Val(_NR), Val(false))
+                                    end
+                                end
+                                ir += mr
+                            end
+                            jr += nr
+                        end
+                    end
+                    ic += mc
+                end
+            end
+            jc += nc
+        end
+    end
+    return B
+end
+# TEMP-AB: the previous driver, kept only while the two are timed against each other.
 # Single-pass packed trmm, side 'L': B := α·op(A)·B, A triangular m×m. = gemm(op(A_triangle), B) with
 # A's non-stored half packed as zero (correct flops with the gemm microkernel). Per A-panel: skip
 # fully-zero, plain _pack_A! fully-stored, _pack_A_tri! diagonal-straddling. Real only; α into the pack.
@@ -1378,7 +1624,7 @@ function _trmm_bpf(::Type{T}, len::Int) where {T}
     v = get!(() -> T[], _TRMM_BPF(), T)::Vector{T}
     return _ws_grow!(v, len)
 end
-function _trmm_packed!(up::Bool, tr::Bool, unit::Bool, α::T, A, B, ::Val{MRV} = Val(_MR)) where {T <: BlasReal, MRV}
+function _trmm_packed_old!(up::Bool, tr::Bool, unit::Bool, α::T, A, B, ::Val{MRV} = Val(_MR)) where {T <: BlasReal, MRV}
     m = size(B, 1); n = size(B, 2); W = _vwidth(T); mr = MRV * W; nr = _NR
     packed_upper = (up != tr)
     kc = min(_KC, m)
@@ -1725,16 +1971,13 @@ function trmm!(
     # every `k` above `_TRMM_BASE_R`, where the base kernels run without a recursion and there is
     # nothing to amortise a join with.
     #
-    # THE RECURSION, NOT THE PACKED DRIVER, IS THE THREADED SIDE-L ROUTE, and the reason is scaling
-    # rather than serial speed. `_trmm_split_L!` cannot be column-split at all: it asks for Strassen,
-    # whose quadrant boundary moves with `n`, so a band would compute `C[i,j]` by a different formula
-    # than the unsplit call. It therefore has to thread from the inside, through its off-diagonal
-    # updates, and that caps it — the updates' own products reach 5.5x of six workers but the
-    # Winograd combine passes between them are at the streaming roof (measured 65 GB/s against an
-    # `axpy` roof of 57), so the driver tops out near 2.8x. `_trmm_left!` column-splits to 5.2-5.5x
-    # across every uplo/trans at k = 1200..4096. Serially the two are within a few percent of each
-    # other and the recursion is AHEAD below 2048, so the threaded margin is not bought with a
-    # serial loss except at the top of the range (+4.7% at 4096).
+    # TWO ROUTES SERVE AN OWNED CALL, AND BOTH COLUMN-SPLIT: the one-pass packed driver above
+    # `_TRMM_PACK_MIN` and the `_trmm_left!` recursion at or below it (`_trmm_left_band!`). The
+    # Strassen driver `_trmm_split_L!` serves neither. Its quadrant boundary moves with `n`, so a
+    # band would compute `C[i,j]` by a different formula than the unsplit call; it can only thread
+    # from the inside, through its off-diagonal updates, and the Winograd combine passes between
+    # them are at the streaming roof (measured 65 GB/s against an `axpy` roof of 57), which holds
+    # it near 2.8x of six workers where a column split reaches 5.2-5.5x.
     #
     # THE FLOOR DOES NOT TRANSFER FROM trsm, THOUGH THE FLOP COUNT DOES. Both are `k²·n` on the same
     # operand shape, which is why this site used `_trsm_workers`, but a solve and a product amortise the
@@ -1776,6 +2019,9 @@ function trmm!(
             return B
         end
     end
+    if _trmm_left_owns(A, B, transA, sl, k) && _trmm_lpacked(k)
+        return _trmm_left_band!(uplo == 'U', transA != 'N', diag == 'U', convert(eltype(B), alpha), A, B, -1, 0)
+    end
     # TINY real trmm: go straight to the base kernel, skipping the `_trmm!`→`_trmm_left!/_trmm_right!`
     # wrapper chain (ROADMAP: adds ~16% on a ~50 ns 8×8 op — trmm@8 0.84 via chain vs 0.999 direct). The
     # dispatch below MIRRORS the k≤_TRMM_BASE branches of `_trmm_left!`/`_trmm_right!` exactly.
@@ -1813,8 +2059,8 @@ function trmm!(
         # it is 96; the side-R analog `_TRMM_RPACK` WAS measured directly and puts the packed win only
         # from n >= 1536. A trmm-owned Measure-tier crossover is the fix if that is confirmed
         # (candidates bounded to [_GEMM_UNPACK_MAX, 4·_GEMM_UNPACK_MAX]), NOT a change to gemm's
-        # constant. Float64 no longer reaches this cut at all, so what remains exposed is F32 and the
-        # non-strided shapes.
+        # constant. An owned Float64 call takes the same cut in `_trmm_left_band!` above, so this
+        # branch serves Float32.
     elseif sl && eltype(B) <: BlasReal && transA != 'C' && k > _TRMM_PACK_MIN + _EXPINT[2] &&
             !_trmm_left_owns(A, B, transA, sl, k) && !_EXPFLAG[_EXP9]
         # 8×8 tile (Val(1), unified W==_NR): finer K-trim staircase + smaller within-tile zero triangle;
@@ -5561,23 +5807,20 @@ end
 # ── THREADED trmm, side 'L' ────────────────────────────────────────────────────────────────────────
 # A column band of B, the whole of A. For side L the columns of B are independent — column j of
 # `op(A)·B` reads column j of B and all of A, and nothing is reduced across columns — so the bands
-# share nothing and need no barrier. `_trmm_left!`'s bases borrow from the arena, the same shape
-# `_trsm_run_chunk` below already relies on, so there is no pre-sized pool to fit.
+# share nothing and need no barrier. `_trmm_left_band!` picks the route from `k` and is the same
+# function the serial entry calls, so a band and the unsplit call agree on the route and on where α
+# is applied.
 #
-# `p.n` is the UNDIVIDED column count and it is what makes this reproducible: `_trmm_left!` routes on
-# `k` alone, but its off-diagonal `_gemm_acc!` keys on `n`, and a band passing its own width could
-# take a different gemm arm than the unsplit call. The token carries the parent's width past that one
-# decision (req #11).
-#
-# UNSCALED, then α once per band. The serial entry runs `_trmm_left!` through `_trmm!` and applies α
-# afterwards, so a band must do the same or the two differ by where the scale lands.
+# `p.n` is the UNDIVIDED column count: the recursion's off-diagonal `_gemm_acc!` keys on `n`, and a
+# band passing its own width could take a different gemm arm than the unsplit call (req #11). `i`
+# selects this worker's pack slot for the packed route, which `_trmml_prefit!` sized in the driver;
+# the recursion's bases borrow from the arena.
 @noinline function _trmm_run_chunk(p::GemmPool{T}, nw::Int, i::Int)::Nothing where {T}
     j0, len = _gemm_chunk(p.n, nw, i)
     len > 0 || return nothing
     Ac = PtrMatrix{T}(p.Ap, p.m, p.m, p.lda)                       # A is m×m for side L
     Bc = PtrMatrix{T}(p.Bp + j0 * p.ldb * sizeof(T), p.m, len, p.ldb)
-    _trmm_left!(p.up, p.tA, p.cA, p.unit, Ac, Bc, p.n)
-    isone(p.alpha) || _scal_all!(Bc, p.alpha)
+    _trmm_left_band!(p.up, p.tA, p.unit, p.alpha, Ac, Bc, p.n, i)
     return nothing
 end
 
