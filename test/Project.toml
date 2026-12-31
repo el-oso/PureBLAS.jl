@@ -12,6 +12,8 @@ ForwardDiff = "f6369f11-7733-5829-9624-2563aa707210"
 # does not put unlisted stdlibs on the load path. UUID from `Base.PkgId(InteractiveUtils)`.
 InteractiveUtils = "b77e0a4c-d291-57a0-90e8-8db25a27a240"
 LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+# stdlib; bench/quick_tune.jl prints with it, and tuner_tests.jl includes that file for its pick rules.
+Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 StrictMode = "0e98b4f4-d0e6-42ac-af0a-707c24852f32"
 # StrictMode 0.4 split the PROVING half out into this package: AllocCheck, JET and TrimCheck are

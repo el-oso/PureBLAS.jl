@@ -1,12 +1,31 @@
-# Pkg runs this after installing, updating or building PureBLAS. It measures, once per machine, how
-# long a core stays idle before it enters the idle state that slows the next threaded call (see the
-# record above `_MT_KEEPAWAKE_HOST` in src/blas3/gemm.jl), and stores that onset in PureBLAS's
-# scratch space, where `set_num_threads` reads it when it creates the worker pool. The measurement
-# runs in a child process, because this one is single-threaded, and takes a few seconds.
+# Pkg runs this after installing, updating or building PureBLAS. It does two things, once per machine.
 #
-# Set PUREBLAS_SKIP_BUILD_TUNE=1 to skip it (CI does). It never fails the build. When the probe's
-# gaps show neither an onset nor a clear absence of one, the store is removed, so the host keeps
-# PureBLAS's default window; on an error or a timeout nothing is written and an earlier store stays.
+# 1. THE KEEP-AWAKE PROBE measures how long a core stays idle before it enters the idle state that
+# slows the next threaded call (see the record above `_MT_KEEPAWAKE_HOST` in src/blas3/gemm.jl), and
+# stores that onset in PureBLAS's scratch space, where `set_num_threads` reads it when it creates the
+# worker pool. The measurement runs in a child process, because this one is single-threaded, and takes
+# a few seconds.
+#
+# When the probe's gaps show neither an onset nor a clear absence of one, the store is removed, so the
+# host keeps PureBLAS's default window; on an error or a timeout nothing is written and an earlier
+# store stays.
+#
+# 2. THE TUNING measures the knobs that have no acceptable untuned value (the pbtrf kernel switches
+# and geqp3's blocked-entry area) by running `PureBLAS.tune!` in a child process, which stores them
+# in PureBLAS's scratch space. A machine that is busy, or a run that fails or times out, stores
+# nothing: PureBLAS then uses its untuned values and says so at load.
+#
+# PUREBLAS_BUILD_TUNE chooses the tuning level: `quick` (the default, about two minutes), `common`,
+# `full`, or `skip`, which also skips the probe (CI sets it). See `PureBLAS.tune!` for the levels.
+# Neither step fails the build; a value of PUREBLAS_BUILD_TUNE outside that list does.
+
+const TUNE_MODE = get(ENV, "PUREBLAS_BUILD_TUNE", "quick")
+TUNE_MODE in ("quick", "common", "full", "skip") ||
+    error("PUREBLAS_BUILD_TUNE must be quick, common, full or skip; got $(repr(TUNE_MODE))")
+if TUNE_MODE == "skip"
+    println("PUREBLAS_BUILD_TUNE=skip: keep-awake probe and tuning skipped")
+    exit()
+end
 
 using Scratch: get_scratch!, scratch_path
 
@@ -78,15 +97,36 @@ function store_keepawake_onset(onset::String)
     return nothing
 end
 
-if get(ENV, "PUREBLAS_SKIP_BUILD_TUNE", "") == "1"
-    println("PUREBLAS_SKIP_BUILD_TUNE=1: keep-awake probe skipped")
-else
-    try
-        onset = measure_keepawake_onset()
-        isnothing(onset) || store_keepawake_onset(onset)
-    catch e
-        println("keep-awake probe failed; nothing stored.")
-        showerror(stdout, e, catch_backtrace())
-        println()
+# A limit on a one-off set-up cost per level, not a tuning value. Each covers the first precompilation
+# of PureBLAS, the waits for an idle machine and the measurement.
+const TUNE_TIMEOUT_S = (quick = 1800, common = 3600, full = 7200)
+
+function tune(level::Symbol)
+    # `-O2` as for the probe; it is also the level PureBLAS is precompiled at for ordinary sessions,
+    # so this compiles the package once for both.
+    cmd = `$(Base.julia_cmd()) -O2 --startup-file=no --project=$(Base.active_project()) -e "using PureBLAS; PureBLAS._tune_build(Symbol(ARGS[1]))" $level`
+    p = run(pipeline(cmd; stdout, stderr); wait = false)
+    if timedwait(() -> process_exited(p), TUNE_TIMEOUT_S[level]) !== :ok
+        kill(p)
+        println("tuning: no result within $(TUNE_TIMEOUT_S[level]) s; nothing stored, PureBLAS uses its untuned values")
+    elseif !success(p)
+        println("tuning: exited with code $(p.exitcode); nothing stored, PureBLAS uses its untuned values")
     end
+    return nothing
+end
+
+try
+    onset = measure_keepawake_onset()
+    isnothing(onset) || store_keepawake_onset(onset)
+catch e
+    println("keep-awake probe failed; nothing stored.")
+    showerror(stdout, e, catch_backtrace())
+    println()
+end
+try
+    tune(Symbol(TUNE_MODE))
+catch e
+    println("tuning failed; nothing stored, PureBLAS uses its untuned values.")
+    showerror(stdout, e, catch_backtrace())
+    println()
 end

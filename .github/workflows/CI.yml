@@ -14,7 +14,7 @@ concurrency:
 # emitted on 2 or more threads, and near 10 GB on one (Zen4, --check-bounds=yes), against the hosted
 # runner's 16 GB. One image thread and one precompile task keep every job under that.
 env:
-  PUREBLAS_SKIP_BUILD_TUNE: '1'
+  PUREBLAS_BUILD_TUNE: skip
   JULIA_IMAGE_THREADS: '1'
   JULIA_NUM_PRECOMPILE_TASKS: '1'
 jobs:

@@ -4,7 +4,7 @@
 #   julia --project=bench bench/calibrate.jl                 # measure + WRITE the preferences
 #   julia --project=bench bench/calibrate.jl dryrun          # measure + PRINT only
 #   julia --project=bench bench/calibrate.jl emit=/tmp/x.toml  # measure, write RESULT ONLY to that file
-#   julia --project=bench bench/calibrate.jl only=ger_panel_np # one knob (debugging the harness)
+#   julia --project=bench bench/calibrate.jl only=ger_panel_np,gemv_mr  # these knobs only
 #
 # `emit=` exists so tune!() can run this in several INDEPENDENT PROCESSES and pin only what they agree
 # on. That is not belt-and-braces: the retired OncePerProcess tier failed precisely because a per-process
@@ -33,7 +33,7 @@ const EMIT = let i = findfirst(a -> startswith(a, "emit="), ARGS)
     isnothing(i) ? nothing : ARGS[i][6:end]
 end
 const ONLY = let i = findfirst(a -> startswith(a, "only="), ARGS)
-    isnothing(i) ? nothing : ARGS[i][6:end]
+    isnothing(i) ? nothing : split(ARGS[i][6:end], ',')
 end
 # ── UNLOCKED MODE ─────────────────────────────────────────────────────────────────────────────────
 # `PureBLAS.tune!()` is a USER-FACING entry point — `_GER_NP`'s comment literally tells users to run
@@ -786,81 +786,10 @@ function calibrate_sme_axpy_min(::Type{T} = Float64) where {T}
     return isnothing(v) ? Pair{String, Any}[] : Pair{String, Any}["sme_axpy_min" => v]
 end
 
-# ── geqp3 unblocked ↔ panels crossover area ─────────────────────────────────────────────────────────
-# DECOMPOSITION ROUTE. The area only decides, per shape, between two paths that `geqp3!` can be forced
-# onto through the force Ref (0 takes the panels wherever the layout has one; `typemax` keeps the
-# unblocked loop). So each shape is timed both ways, and the area is chosen from those per-shape ratios.
-# A duel between candidate areas cannot settle it: the cost is flat near the crossover, so neighbouring
-# candidates never separate and `decide` reports them unresolved.
-# Shapes: both sides from 2·nbmin to 16·nbmin, each a fixed seeded operand on a 64-byte boundary. The
-# boundary is what makes the answer the same in every process: on Zen4 the panel ÷ unblocked ratio of
-# one shape moves by up to 10% with the operand's offset from a 64-byte boundary, and a small Julia
-# array lands at a different offset in each process. Candidates: 0 and nbmin² times the powers of two
-# up to the largest area the shapes produce. The pick minimises the summed per-shape cost, each shape
-# normalised to its unblocked time so a small shape weighs as much as a large one. It is pinned only
-# when the shapes it routes differently from the incumbent gain more than DELTA on average.
-#
-# An m×n matrix whose first element sits on a page boundary, with the buffer that owns it.
-function _aligned_matrix(::Type{T}, m::Int, n::Int) where {T}
-    buf = Vector{T}(undef, m * n + 4096 ÷ sizeof(T))
-    k0 = (cld(Int(pointer(buf)), 4096) * 4096 - Int(pointer(buf))) ÷ sizeof(T) + 1
-    return unsafe_wrap(Matrix{T}, pointer(buf, k0), (m, n)), buf
-end
-function calibrate_geqp3_blk_area(::Type{T} = Float64) where {T}
-    nbmin = PureBLAS._geqp3_nbmin()
-    inc = PureBLAS._GEQP3_BLK_AREA
-    sides = nbmin .* (2, 3, 4, 6, 8, 12, 16)
-    area(m, n) = m * (n - 2nbmin)                      # the term `_geqp3_blocked` compares
-    shapes = [(m, n) for m in sides for n in sides]
-    blocks(s, a) = iszero(a) || area(s...) >= a
-    @printf("  geqp3_blk_area: incumbent %d, %d shapes (sides %s)\n", inc, length(shapes), sides)
-    gains, ok, drift = with_anchor(; tol = TOL) do
-        map(shapes) do (m, n)
-            A0, A0buf = _aligned_matrix(T, m, n)
-            copyto!(A0, randn(Xoshiro(m * 4099 + n), T, m, n))
-            setup() = (A0, _aligned_matrix(T, m, n)..., zeros(Int, n), zeros(T, min(m, n)), A0buf)
-            run(v) = (
-                c -> (
-                    PureBLAS._FKR_geqp3_blk_area[] = v; copyto!(c[2], c[1]);
-                    PureBLAS.geqp3!(c[2], c[4], c[5]); c[2][1]
-                )
-            )
-            res = Measure.ab(
-                ["unblocked" => run(typemax(Int)), "panels" => run(0)];
-                rounds = ROUNDS, setup, seconds = 0.05
-            )
-            res[2].ratio                                  # > 1: the panels are faster on this shape
-        end
-    end
-    PureBLAS._FKR_geqp3_blk_area[] = -1
-    if !ok
-        @printf(
-            "    ⇒ REFUSED: machine state moved %.1f%% across the measurement — not adjudicable\n",
-            100 * drift
-        )
-        return Pair{String, Any}[]
-    end
-    cost(a) = sum(i -> blocks(shapes[i], a) ? 1 / gains[i] : 1.0, eachindex(shapes))
-    amax = maximum(s -> area(s...), shapes)
-    cands = vcat(0, [nbmin^2 << k for k in 0:62 if nbmin^2 << k <= amax])
-    best = cands[argmin(cost.(cands))]
-    for (s, g) in zip(shapes, gains)
-        @printf("    %4d×%-4d area %6d  panels/unblocked %.3f\n", s..., area(s...), 1 / g)
-    end
-    moved = [i for i in eachindex(shapes) if blocks(shapes[i], best) != blocks(shapes[i], inc)]
-    gain = isempty(moved) ? 1.0 :
-        sum(i -> blocks(shapes[i], inc) ? 1 / gains[i] : 1.0, moved) /
-        sum(i -> blocks(shapes[i], best) ? 1 / gains[i] : 1.0, moved)
-    @printf(
-        "    best area %d: %d shapes routed differently from %d, %.3f× faster on them\n",
-        best, length(moved), inc, gain
-    )
-    if best == inc || gain <= 1 + DELTA
-        println("    ⇒ no pin: the in-code default is within the margin on this machine.")
-        return Pair{String, Any}[]
-    end
-    return Pair{String, Any}["geqp3_blk_area" => best]
-end
+# ── The knobs with no acceptable untuned value ──────────────────────────────────────────────────────
+# Their calibrators live in quick_tune.jl, which `tune!()` also runs on its own at the :quick and
+# :common levels.
+include(joinpath(@__DIR__, "quick_tune.jl"))
 
 const KNOBS = (
     (name = "gemm_mt_work", fn = calibrate_gemm_mt_work),
@@ -872,7 +801,12 @@ const KNOBS = (
     (name = "gemvt_pf", fn = calibrate_gemvt_pf),
     (name = "trmv_fused_min", fn = calibrate_trmv_fused_min),
     (name = "gbtrf_cmult", fn = calibrate_gbtrf_cmult),
-    (name = "geqp3_blk_area", fn = calibrate_geqp3_blk_area),
+    (name = "pbtrf_cross_kd", fn = () -> calibrate_pbtrf_cross(; tol = TOL)),
+    (name = "pbtrf_u_native_kd", fn = () -> calibrate_pbtrf_u_native(; tol = TOL)),
+    (
+        name = "geqp3_blk_area",
+        fn = () -> calibrate_geqp3_blk_area(; tol = TOL, delta = DELTA, rounds = ROUNDS),
+    ),
     (name = "sme_inplace_njp", fn = calibrate_sme_inplace_njp),
     (name = "sme_dot_min", fn = calibrate_sme_dot_min),
     (name = "sme_asum_min", fn = calibrate_sme_asum_min),
@@ -952,7 +886,7 @@ end
 # if it were not, the pin outranks whatever the calibration decided. Re-tuning a pinned knob means
 # clearing its pin first — a deployment decision, i.e. the user's.
 for k in KNOBS
-    isnothing(ONLY) || k.name == ONLY || continue
+    isnothing(ONLY) || k.name in ONLY || continue
     if haskey(_ACTIVE_PREFS, k.name)
         println(
             "\n── $(k.name) ── SKIPPED: already pinned in LocalPreferences.toml " *
@@ -967,13 +901,13 @@ end
 
 if !isnothing(EMIT)
     # RESULT ONLY. tune!() aggregates several of these and pins what they agree on.
-    # plain `key=value` — src/tune.jl parses this without a TOML dependency
-    open(io -> foreach(p -> println(io, p.first, "=", p.second), prefs), EMIT, "w")
+    # plain `key=value` lines (`emit_results`, quick_tune.jl), which src/tune.jl parses
+    open(io -> emit_results(io, prefs), EMIT, "w")
     println("\n[emit] wrote $(length(prefs)) result(s) → $EMIT")
 elseif DRYRUN
     println("\n[dryrun] would write under [PureBLAS]:")
     isempty(prefs) && println("  (nothing — every knob's in-code default is adequate on this machine)")
-    foreach(p -> println("  $(p.first) = $(p.second)"), prefs)
+    emit_results(stdout, prefs)
 else
     LP = joinpath(dirname(Base.active_project()), "LocalPreferences.toml")
     d = isfile(LP) ? TOML.parsefile(LP) : Dict{String, Any}()

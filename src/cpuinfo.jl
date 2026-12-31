@@ -784,7 +784,7 @@ const _GEMM_SPLIT_S = 2
 # route. They are recorded so the tuner has a derived candidate set to search rather than a blind one.
 @inline _at_gemvt_percol_amin(hw) = hw.l2
 @inline _at_gemvt_percol_xmax(hw) = hw.l1 ÷ 2
-# (c6) Banded-Cholesky panel widths and crossovers. THE FLEET SPLITS BY VECTOR WIDTH, not by µarch:
+# (c6) Banded-Cholesky panel widths. THE FLEET SPLITS BY VECTOR WIDTH, not by µarch:
 # resolved 6 fresh processes on each of three boxes (2026-08-19), Zen4 and Zen5
 # agree on every row below and Zen3 differs on every one — and what Zen4/Zen5 share
 # is simd=64, while `_double_pumped` SEPARATES them. Width is also the physically right unit here: a
@@ -795,7 +795,6 @@ const _GEMM_SPLIT_S = 2
 #   pbtrf_nb      C32/C64      32         32            24
 #   pbtrf_nb_small F32         16         16             8      (= exactly _lanes(hw, Float32))
 #   pbtrf_nb_small F64          8          8            16
-#   pbtrf_ucross  F32/C32     256        256           128      (= exactly hw.l2 ÷ 4096)
 # Only rows stable in ALL SIX processes on ALL THREE boxes are here; the rest keep their duel.
 @inline _wide_simd(hw) = hw.simd >= 64
 @inline _at_pbtrf_nb(hw, ::Type{Float32}) = _wide_simd(hw) ? 8 : 16
@@ -804,31 +803,19 @@ const _GEMM_SPLIT_S = 2
 # F32 is a real formula, not a table: one vector of lanes per panel step, reproduced on all three boxes.
 @inline _at_pbtrf_nbs(hw, ::Type{Float32}) = _lanes(hw, Float32)
 @inline _at_pbtrf_nbs(hw, ::Type{Float64}) = _wide_simd(hw) ? 8 : 16
-# Likewise a formula: the native-upper kernel wins once the band no longer fits this L2 fraction.
-@inline _at_pbtrf_ucross(hw) = hw.l2 ÷ 4096
-# (c7) Banded-LU / banded-Cholesky crossovers and the bidiagonalisation panel — same vector-width
+# (c7) Banded-LU crossovers and the bidiagonalisation panel — same vector-width
 # criterion as (c6), same three-box evidence. Rows marked MODAL had one box flip; its 5-of-6 value is
 # used and named, so nobody has to re-derive where the number came from.
 #          knob                   Zen4      Zen5         Zen3
 #   gbtrf_cross  F32               48         48          64
 #   gbtrf_cross  F64               32         32          64  MODAL (64,64,48,64,64,64)
 #   gbtrf_cross  C64                8          8          16
-#   pbtrf_cross  F32               32         32          40  MODAL (40,40,32,40,40,40)
-#   pbtrf_cross  C32               24 MODAL   24          16      (24,24,24,24,24,16)
-#   pbtrf_ucross F64              256        256         192  MODAL (192x4, 256, 192)
 #   brd_nb                          4          4           8      (= exactly 32 ÷ _lanes(hw, Float64))
 # NOT converted, deliberately: gbtrf_cross C32 is a true 3-3 TIE on Zen4 (16,16,8,16,8,8) — not a
-# modal; pbtrf_cross F64 flips on ALL THREE boxes; pbtrf_ucross C64 flips on two. Those need the
-# offline tuner, not a scan.
+# modal.
 @inline _at_gbtrf_cross(hw, ::Type{Float32}) = _wide_simd(hw) ? 48 : 64
 @inline _at_gbtrf_cross(hw, ::Type{Float64}) = _wide_simd(hw) ? 32 : 64
 @inline _at_gbtrf_cross(hw, ::Type{ComplexF64}) = _wide_simd(hw) ? 8 : 16
-@inline _at_pbtrf_cross(hw, ::Type{Float32}) = _wide_simd(hw) ? 32 : 40
-@inline _at_pbtrf_cross(hw, ::Type{ComplexF32}) = _wide_simd(hw) ? 24 : 16
-# F64 does NOT follow the `l2 ÷ 4096` formula the F32/C32 siblings obey — Zen3 measures 192 where the
-# formula says 128 — so it is an explicit table row, not folded in. Papering over that would make the
-# formula look more general than it is.
-@inline _at_pbtrf_ucross(hw, ::Type{Float64}) = _wide_simd(hw) ? 256 : 192
 
 # (c8) The last two convertible rows. WEAKER EVIDENCE THAN EVERYTHING ABOVE — labelled, not hidden.
 # gbtrf_cross C32: Zen4 is a true 3-3 TIE across 6 processes (16,16,8,16,8,8) while Zen5
@@ -837,12 +824,6 @@ const _GEMM_SPLIT_S = 2
 # itself returns. Note this row does NOT follow the width split its C64 sibling does (8 / 16); the
 # AVX-512 boxes disagree with each other here, which is exactly why it is a literal and not a formula.
 @inline _at_gbtrf_cross(hw, ::Type{ComplexF32}) = 16
-# pbtrf_cross F64: flips on ALL THREE boxes, so this is a MODAL-of-modals — the weakest thing shipped
-# in this campaign. Zen4 32 (5/6), Zen5 32 (4/6), Zen3 36 (4/6). The modals do split by
-# width, which is the only reason it is here rather than left to the tuner. Zen3's candidates (36,40)
-# are not even in the same set as the other two boxes' (24,32), so do not read 32-vs-36 as one
-# crossover measured noisily — the ladders differ. Re-measure before trusting this on a new µarch.
-@inline _at_pbtrf_cross(hw, ::Type{Float64}) = _wide_simd(hw) ? 32 : 36
 # (d) Complex-Cholesky tuning. cpotf2 base row-unroll: line-rate match — unroll until one step consumes a
 # 64B cache line at datapath width (native-512 → 1 op, MR=1; double-pump/AVX2 32B → MR=2). base/nbmax:
 # implementation crossovers (fleet-measured cache-independent, width-dominant) → affine in W (width-
@@ -1069,6 +1050,42 @@ const _FK = Dict{String, Base.RefValue{Int}}(
 # Keyed reader — for __init__ and probes ONLY. Never call it from a kernel: it is the very lookup
 # the named Refs exist to avoid.
 @inline _fk(name::String) = _FK[name][]
+
+# ── Values measured on this host ────────────────────────────────────────────────────────────────────
+# A few switches have no acceptable untuned value: no formula over the detected consts places them,
+# and a wrong value costs a multiple of the run time. `tune!()` measures them and keeps the results in
+# a per-host store (tune.jl), which `__init__` reads into the Refs below; -1 means "not measured on
+# this host". Each knob holds one value per element type; a knob that is not per type keeps the same
+# value in all four slots.
+const _TUNE_ELTYPES = (Float32, Float64, ComplexF32, ComplexF64)
+const _TUNE_STORE = (
+    pbtrf_cross_kd = ntuple(_ -> Ref(-1), 4),
+    pbtrf_u_native_kd = ntuple(_ -> Ref(-1), 4),
+    geqp3_blk_area = ntuple(_ -> Ref(-1), 4),
+)
+
+"""
+    _tune_pin(pref, T, key) -> Union{Nothing, Int}
+
+The value a Preference pins for element type `T`. `pref` is what `@load_preference(key, nothing)`
+returned: `nothing` (not pinned), an integer (every type), or a table from element-type name to
+integer (`{Float32 = 32, ComplexF64 = 24}`), which pins only the types it names.
+"""
+function _tune_pin(pref, ::Type{T}, key::String) where {T}
+    isnothing(pref) && return nothing
+    pref isa Integer && return Int(pref)
+    names = string.(_TUNE_ELTYPES)
+    pref isa AbstractDict && all(in(names), keys(pref)) && all(v -> v isa Integer, values(pref)) ||
+        error("PureBLAS: preference `$key` must be an integer or a table of integers keyed by $(join(names, ',')); got $(repr(pref))")
+    v = get(pref, string(T), nothing)
+    return isnothing(v) ? nothing : Int(v)
+end
+
+# What a knob resolves to: the `PUREBLAS_FORCE_<knob>` instrument, then the Preference pin, then the
+# value measured on this host, then the fallback.
+@inline _tune_value(force::Int, pin::Int, stored::Int, fallback::Int) = force >= 0 ? force : pin
+@inline _tune_value(force::Int, ::Nothing, stored::Int, fallback::Int) =
+    force >= 0 ? force : stored >= 0 ? stored : fallback
 
 @inline function _force_knob(name::String)::Int
     v = get(ENV, "PUREBLAS_FORCE_" * name, "")

@@ -97,6 +97,26 @@ Set them before the first `using PureBLAS` after an install or an update; later 
 result and do not need them. These figures were measured with Julia 1.13 on an x86-64 machine with
 AVX-512.
 
+## Tuning at install
+
+Installing PureBLAS measures a few switch points on the machine, which takes about two minutes and
+needs the machine to be idle. `PUREBLAS_BUILD_TUNE` controls it:
+
+```bash
+export PUREBLAS_BUILD_TUNE=skip     # measure nothing (containers, CI)
+export PUREBLAS_BUILD_TUNE=common   # measure in three processes and keep what two agree on
+```
+
+If the step was skipped, or the machine was busy, PureBLAS still works: `pbtrf!` is slower for narrow
+bands and a warning at load says so. Measure later with
+
+```julia
+using PureBLAS
+PureBLAS.tune!()
+```
+
+[Tuning Constants](tuning.md) describes the levels, the `routines` filter and where the values are kept.
+
 ## Building the shared library
 
 ```bash
