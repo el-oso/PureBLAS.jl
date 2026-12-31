@@ -853,35 +853,25 @@ end
         _axpy_pair_wide!(alg, n, alr, ali, x, y)
 end
 
+# PDM: Derived — 4 cache lines of y per block at full vector width, at most the 8 groups whose x, cross
+# product and result fit 16 registers when the y loads fold into the multiply-adds. 4 groups on AVX-512,
+# 8 on AVX2.
+const _ZAXPY_COLD_U = min(8, 4 * _CACHELINE ÷ _SIMD_BYTES)
+
 """
     _axpy_cmplx_cold!(n, alr, ali, x, y)
 
-`_axpy_cmplx_simd!` for a buffer the CALLER knows is non-resident, skipping the residency test.
+`_axpy_cmplx_simd!` for a column of a sweep in which `x` is cache-resident and `y` is not (complex and
+dual `ger`: every column is a new `y`). The caller decides, because residency follows from the footprint
+of the whole sweep and not from the length of one column.
 
-⚠ RESIDENCY IS A PROPERTY OF THE CALLER'S FOOTPRINT, NOT THE CALLEE'S ARGUMENT. `_axpy_cmplx_simd!`
-sizes its decision from `n * 2 * sizeof(T)` — the length of the vector it was handed. That is right
-when the caller IS the whole operation, and wrong when the call is one column of a much larger sweep.
-Complex `ger` hit exactly that: at m=n=1024 each column is 16 KiB, so the callee measured 16 KiB,
-found it L1-resident (`2*bytes > _L1_BYTES` is FALSE at exactly 32 KiB = `_L1_BYTES`) and selected the
-interleaved `wide` arm — while the caller was sweeping a 16 MiB matrix in which every column is stone
-cold. The op's own axpy work established that past residency the phase-batched arm wins because it
-keeps more misses in flight; the ger path was dodging that arm precisely in the regime it exists for.
-
-Found by disassembling AOCL (2026-08-07): its `zgeru` is a per-column `bli_zaxpyv_zen_int_avx512` —
-ONE stream, no prefetch and no non-temporal stores anywhere in its complex L2 path (verified: 19
-`vpermilpd`, 16 `vfmadd132pd`, zero `prefetch*`/`movnt*`). So AOCL's advantage in the A≈L3 band is
-per-stream kernel SHAPE, not stream count or cache-policy tricks — and PB was running the wrong shape
-by its own rules.
-
-Same decision as the callee's non-resident branch, so nothing new is tuned here; and phase vs wide is
-a pure scheduling difference on an elementwise update, so results stay bit-identical.
+All misses are lines of `y`, so the arm keeps as many of them in flight as it can: full-width vectors
+need half the reorder-buffer and store-queue entries per line of 256-bit ones on a 512-bit machine. In
+an axpy whose `x` misses as well, the 256-bit arm of `_axpy_cmplx_simd!` is as fast or faster.
 """
 @inline _axpy_cmplx_cold!(n::Int, alr::T, ali::T, x, y) where {T <: BlasReal} = _axpy_pair_cold!(Val(:cplx), n, alr, ali, x, y)
-@inline function _axpy_pair_cold!(alg::Val, n::Int, alr::T, ali::T, x, y) where {T <: BlasReal}   # the dual ger takes it too
-    return _zaxpy_narrow() ?
-        _axpy_pair_phase!(alg, Val(_zaxpy_narrow_lanes(T)), _ZAXPY_PHASE_UV, n, alr, ali, x, y) :
-        _axpy_pair_wide!(alg, n, alr, ali, x, y)
-end
+@inline _axpy_pair_cold!(alg::Val, n::Int, alr::T, ali::T, x, y) where {T <: BlasReal} =   # the dual ger takes it too
+    _axpy_pair_phase!(alg, Val(_vwidth(T)), Val(_ZAXPY_COLD_U), n, alr, ali, x, y)
 
 @inline _axpy_cmplx_wide!(n::Int, alr::T, ali::T, x, y) where {T <: BlasReal} = _axpy_pair_wide!(Val(:cplx), n, alr, ali, x, y)
 @generated function _axpy_pair_wide!(::Val{ALG}, n::Int, alr::T, ali::T, x, y) where {ALG, T <: BlasReal}

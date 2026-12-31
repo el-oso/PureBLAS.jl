@@ -265,13 +265,28 @@ end
 # |α|² + ‖x‖² is outside [√floatmin, √floatmax/16], or is NaN, takes `_zqr_reflect!`/`_zqr_apply1!`,
 # which scale; inside that range β, 1/(β·(α−β)) and v are normal numbers. The range is tested before the
 # sum is compared with zero, because the squares of a small nonzero tail underflow to zero. The products
-# with a trailing column depend on that column's scale too: where uᴴ·c or the coefficient g leaves
-# [floatmin/eps, floatmax], the column is updated with the stored v (|v| ≤ 1) by `_zqr_apply1!`.
+# uᴴ·c and g·u depend on the scale of the trailing column too. `_zqr_tiny_range` admits a matrix only
+# when the largest entry of every column lies where neither can leave the normal numbers; reflectors keep
+# the norm of a column, so one look at the input is enough.
 # PDM: Derived — rows: one `Vec{2W}` per column; registers: eight live `Vec{2W}` (two registers each)
 # need `_NVREG` ≥ 32. | tune: n/a
 @inline _zqr_tiny_ok(::Type{R}, m::Int) where {R} = _NVREG >= 32 && m <= _vwidth(R)
 @inline _zq_ld(::Type{V}, q::Ptr, full::Bool, msk) where {V} = full ? vload(V, q) : vload(V, q, msk)
 @inline _zq_st!(v, q::Ptr, full::Bool, msk) = full ? vstore(v, q) : vstore(v, q, msk)
+# |u| lies in [floatmin^¼, floatmax^¼/2] for a reflector `_zqr_tiny!` forms itself, and |g| ~ |c|/|u|. So
+# with every |cᵢ| ≤ floatmax·floatmin^¼/64 no product overflows, and with one |cᵢ| ≥ floatmin^¾/eps in
+# each column none that matters underflows. False for a zero column and for NaN or Inf.
+@inline function _zqr_tiny_range(p::Ptr{Complex{R}}, m::Int, n::Int, ld::Int, ::Val{W}) where {R, W}
+    V2 = Vec{2W, R}; q = sqrt(sqrt(floatmin(R)))
+    lo = V2(floatmin(R) / q / eps(R)); hi = V2(floatmax(R) * q / 64)
+    mrow = Vec{2W, Int}(ntuple(identity, Val(2W))) <= 2m
+    pr = Ptr{R}(p); ok = true
+    for j in 0:(n - 1)
+        c = abs(vload(V2, pr + j * ld * 2 * sizeof(R), mrow))
+        ok &= any(c >= lo) & all(c <= hi)
+    end
+    return ok
+end
 @generated function _zqr_tiny!(p::Ptr{Complex{R}}, m::Int, n::Int, ld::Int, tau::AbstractVector{Complex{R}}, ::Val{W}) where {R, W}
     L = 2W; V2 = Vec{L, R}
     swp = Expr(:tuple, (isodd(l) ? l - 1 : l + 1 for l in 0:(L - 1))...)
@@ -279,7 +294,6 @@ end
     re_t = Expr(:tuple, (isodd(l) for l in 1:L)...)               # the real slot of each pair
     sg_t = Expr(:tuple, (isodd(l) ? -one(R) : one(R) for l in 1:L)...)
     lo = sqrt(floatmin(R)); hi = sqrt(floatmax(R)) / 16
-    wlo = floatmin(R) / eps(R); whi = floatmax(R)
     return quote
         k = min(m, n)
         k == 0 && return nothing
@@ -328,12 +342,6 @@ end
                 pf = _fold2_cmplx(u * ch); qf = _fold2_cmplx(u * shufflevector(ch, Val($swp)))
                 wr = pf[1] + pf[2]; wi = qf[1] - qf[2]             # uᴴ·c
                 gr = wr * cfr - wi * cfi; gi = wr * cfi + wi * cfr
-                aw = abs(wr) + abs(wi); ag = abs(gr) + abs(gi)
-                if !(($wlo <= aw <= $whi) & ($wlo <= ag <= $whi))
-                    _zqr_apply1!(p, m, col, j, ld, csz, conj(tau[col]))
-                    j == col + 1 && (nxt = _zq_ld($V2, pj, full, mrow))
-                    continue
-                end
                 cn = muladd(us, $V2(gi) * sg, muladd(u, $V2(gr), ch))
                 cn = vifelse(mh, cn, c)
                 _zq_st!(cn, pj, full, mrow)
@@ -359,7 +367,7 @@ function qr_unblocked!(A::AbstractMatrix{T}, tau::AbstractVector{T}) where {T <:
         return true
     end
     m, n = size(A); R = real(T); ld = stride(A, 2); csz = sizeof(T); k = min(m, n)
-    if _zqr_tiny_ok(R, m)
+    if _zqr_tiny_ok(R, m) && GC.@preserve A _zqr_tiny_range(pointer(A), m, n, ld, Val(_vwidth(R)))
         GC.@preserve A _zqr_tiny!(pointer(A), m, n, ld, tau, Val(_vwidth(R)))
         return true
     end

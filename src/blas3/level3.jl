@@ -3907,9 +3907,8 @@ end
 #               which is nearly free on one thread and 7-19% of runtime on six.
 #   _EXPINT[16] pool KEEP-AWAKE window override, in microseconds (0 = the host's window, negative =
 #               none): how long an idle worker keeps its core busy before it sleeps. See `_mt_keepawake_ns`.
-#   _EXPINT[17] A/B bits, 0 ships: bit 1 = `geev!` reduces A in place at an aliasing column stride (no
-#               alias-free copy for the whole pipeline); bit 2 = `_larf_right!` applies a reflector row
-#               by row (no gemv/ger).
+#   _EXPINT[17] A/B, 0 ships: 1 = `geev!` reduces A in place at an aliasing column stride (no
+#               alias-free copy for the whole pipeline).
 #   _EXPINT[18] 1 = LAPACK's `iparmq` shift/window set and nibble in `_dlaqr0!` (A/B arm; 0 ships
 #               `_laqr_ns`, `_laqr_nw`, `_LAQR_NIBBLE_REC`).
 #   _EXPINT[19] 1 = run the real QR iteration in place when the column stride would call for the
@@ -5122,6 +5121,160 @@ function _trsm_rl_fused_drv!(Ar, B, k::Int, revB::Bool, scratch::Bool)
     return B
 end
 
+# ── Side-R tile solve: X·U = B with U = op(A) upper triangular, B solved in place ───────────────────
+# Left-looking over columns. A tile is MR = 3 vectors of rows by NR columns. It is first updated with
+# every solved column to its left, then solved against its own NR×NR triangle, and stored once. So the
+# solved part of B is read where it lies and is never packed, and each element of B is loaded and
+# stored once; the recursion in `_trsm_right!` packs the solved half again at every level.
+#
+# Rows go in blocks of `mc` with `mc·k` elements in half of L2, so the solved columns a tile reads are
+# L2-resident. The coefficients of the whole triangle are packed once, NR columns side by side, and are
+# read as broadcasts from memory. The k % NR ragged columns come first: the update of a tile at column K
+# has length K, so there they cost at most NR steps instead of k.
+#
+# Every row goes through the same operations in the same order in every tile height and in the masked
+# last tile, so the result does not depend on how the rows are split.
+#
+# PDM: Derived — 3 vectors of rows leave (registers − 3 row vectors − 1 broadcast) ÷ 3 columns of
+# accumulators: 8 with 32 registers, 4 with 16. A power of two, so that packing uses square transposes.
+const _TRSMR_NR = prevpow(2, (_NVREG - 4) ÷ 3)
+# PDM: Derived — the largest triangle whose L2 row block still holds 4 tiles of rows.
+const _TRSMR_KMAX = (_L2_BYTES ÷ 2) ÷ (sizeof(Float64) * 4 * 3 * _vwidth(Float64))
+
+# One tile: VR vectors of rows (the last one masked to `mre` rows in total if MASK) by NR columns.
+# `pB` is the tile in B, `pX` row 1 of the tile in the solved columns (column stride `ldx`), `co` the
+# packed coefficients: K rows of NR, then the NR×NR triangle with negated off-diagonal elements and
+# inverted diagonal. With COPY the solution is also written behind the K solved columns of `pX`.
+# PF: how many columns ahead the solved columns are prefetched (0 = not at all).
+@generated function _trsmr_tile!(
+        ::Val{W}, ::Val{VR}, ::Val{NR}, ::Val{MASK}, ::Val{COPY}, ::Val{PF},
+        pB::Ptr{T}, ldb::Int, pX::Ptr{T}, ldx::Int, co::Ptr{T}, K::Int, mre::Int
+    ) where {W, VR, NR, MASK, COPY, PF, T}
+    V = Vec{W, T}; sz = sizeof(T)
+    a(v, c) = Symbol(:a, v, :_, c); x(v) = Symbol(:x, v)
+    ld(p, v) = MASK && v == VR ? :(vload($V, $p + $((v - 1) * W * sz), msk)) : :(vload($V, $p + $((v - 1) * W * sz)))
+    st(s, p, v) = MASK && v == VR ? :(vstore($s, $p + $((v - 1) * W * sz), msk)) : :(vstore($s, $p + $((v - 1) * W * sz)))
+    body = quote end
+    MASK && push!(body.args, :(msk = Vec{$W, Int}($(Expr(:tuple, (0:(W - 1))...))) < (mre - $((VR - 1) * W))))
+    for c in 1:NR
+        push!(body.args, :($(Symbol(:b, c)) = pB + $((c - 1) * sz) * ldb))
+        for o in 0:_CACHELINE:(VR * W * sz - 1)                  # B's lines arrive while the update runs
+            push!(body.args, :(_prefetch($(Symbol(:b, c)) + $o)))
+        end
+        for v in 1:VR
+            push!(body.args, :($(a(v, c)) = zero($V)))
+        end
+    end
+    step = quote end
+    for v in 1:VR
+        push!(step.args, :($(x(v)) = $(ld(:p, v))))
+    end
+    if PF > 0
+        for o in 0:_CACHELINE:(VR * W * sz - 1)
+            push!(step.args, :(_prefetch(p + $(PF * sz) * ldx + $o)))
+        end
+    end
+    for c in 1:NR
+        push!(step.args, :(u = $V(unsafe_load(q, $c))))
+        for v in 1:VR
+            push!(step.args, :($(a(v, c)) = muladd($(x(v)), u, $(a(v, c)))))
+        end
+    end
+    push!(
+        body.args, quote
+            p = pX; q = co
+            for _ in 1:K
+                $step
+                p += ldx * $sz; q += $(NR * sz)
+            end
+        end
+    )
+    for c in 1:NR
+        for v in 1:VR
+            push!(body.args, :($(a(v, c)) = $(ld(Symbol(:b, c), v)) - $(a(v, c))))
+        end
+        for l in 1:(c - 1)
+            push!(body.args, :(u = $V(unsafe_load(q, $((l - 1) * NR + c)))))
+            for v in 1:VR
+                push!(body.args, :($(a(v, c)) = muladd($(a(v, l)), u, $(a(v, c)))))
+            end
+        end
+        push!(body.args, :(u = $V(unsafe_load(q, $((c - 1) * NR + c)))))
+        for v in 1:VR
+            push!(body.args, :($(a(v, c)) = $(a(v, c)) * u))
+            push!(body.args, st(a(v, c), Symbol(:b, c), v))
+        end
+        if COPY
+            for v in 1:VR
+                push!(body.args, st(a(v, c), :(p + $((c - 1) * sz) * ldx), v))
+            end
+        end
+    end
+    push!(body.args, :(return nothing))
+    return body
+end
+
+# Coefficients of one tile of `w` columns after `K` solved ones, in the layout `_trsmr_tile!` reads.
+@inline function _trsmr_pack!(co, off::Int, A, tr::Bool, unit::Bool, K::Int, w::Int)
+    T = eltype(co)
+    K > 0 && _pack_B!(co, A, 0, K, K, w, tr, w, off)
+    o = off + K * w
+    @inbounds for l in 1:w, c in 1:w
+        co[o + (l - 1) * w + c] = l > c ? zero(T) : l < c ? -(tr ? A[K + c, K + l] : A[K + l, K + c]) :
+            unit ? one(T) : inv(A[K + c, K + c])
+    end
+    return nothing
+end
+
+function _trsmr_tiles!(
+        tr::Bool, unit::Bool, A, B, ::Val{W} = Val(_vwidth(eltype(B))), ::Val{NR} = Val(_TRSMR_NR),
+        ::Val{COPY} = Val(false), ::Val{PF} = Val(4)  # req8-ok: columns of prefetch distance, compared in bench/probes/trsm_right_tiles.jl
+    ) where {W, NR, COPY, PF}
+    T = eltype(B); sz = sizeof(T); m, k = size(B); MR = 3W
+    nb1 = k % NR; q = k ÷ NR
+    mc0 = _round_dn((_L2_BYTES ÷ 2) ÷ (k * sz), MR)
+    vw = Val(W); vc = Val(COPY); vp = Val(PF)
+    @scope arn begin
+        co = borrow!(arn, T, nb1 * (nb1 + 1) ÷ 2 + NR * (q * (nb1 + NR) + NR * (q * (q - 1) ÷ 2)))
+        X = borrow!(arn, T, COPY ? min(mc0, cld(m, MR) * MR) * k : 0)
+        K = 0; off = 0
+        while K < k
+            w = K < nb1 ? 1 : NR
+            _trsmr_pack!(co, off, A, tr, unit, K, w)
+            off += (K + w) * w; K += w
+        end
+        GC.@preserve A B co X begin
+            pB = pointer(B); ldb = stride(B, 2); pX = pointer(X); pc = pointer(co)
+            for i0 in 0:mc0:(m - 1)
+                mc = min(mc0, m - i0); K = 0; c = pc
+                while K < k
+                    w = K < nb1 ? 1 : NR
+                    for r in 0:MR:(mc - 1)
+                        bt = pB + (i0 + r + K * ldb) * sz
+                        xt = COPY ? pX + r * k * sz : pB + (i0 + r) * sz
+                        lx = COPY ? MR : ldb
+                        mre = min(MR, mc - r)
+                        if w == 1
+                            _trsmr_tile_rows!(vw, Val(1), vc, vp, bt, ldb, xt, lx, c, K, mre)
+                        else
+                            _trsmr_tile_rows!(vw, Val(NR), vc, vp, bt, ldb, xt, lx, c, K, mre)
+                        end
+                    end
+                    c += (K + w) * w * sz; K += w
+                end
+            end
+        end
+        nothing
+    end
+    return B
+end
+@inline function _trsmr_tile_rows!(vw::Val{W}, vn, vc, vp, bt, ldb, xt, lx, c, K, mre) where {W}
+    mre == 3W && return _trsmr_tile!(vw, Val(3), vn, Val(false), vc, vp, bt, ldb, xt, lx, c, K, mre)  # req8-ok: 1 to 3 vectors of the 3-vector tile
+    mre > 2W && return _trsmr_tile!(vw, Val(3), vn, Val(true), vc, vp, bt, ldb, xt, lx, c, K, mre)  # req8-ok: 1 to 3 vectors of the 3-vector tile
+    mre > W && return _trsmr_tile!(vw, Val(2), vn, Val(true), vc, vp, bt, ldb, xt, lx, c, K, mre)  # req8-ok: 1 to 3 vectors of the 3-vector tile
+    return _trsmr_tile!(vw, Val(1), vn, Val(true), vc, vp, bt, ldb, xt, lx, c, K, mre)
+end
+
 # side 'R': B := B·op(A)⁻¹, A k×k (k=size(B,2)), unscaled.
 # `nroute` IS THE WHOLE PROBLEM'S ROW COUNT — the side-R mirror of `_trsm_left!`'s column count.
 # A threaded caller hands each worker a ROW band of B, and the predicates below select an algorithm,
@@ -5185,6 +5338,15 @@ function _trsm_right!(up::Bool, tr::Bool, cj::Bool, unit::Bool, A, B, nroute::In
     sme_recur = _SME_F64 && _SME_ENTRY[] !== C_NULL && _strided1(A) &&
         k % (2 * _SME_MR) == 0 && mrt % _SME_MR == 0 &&
         _sme_tile_ok(mrt, _trsplit(k))
+    # Between the leaf below and `_TRSMR_KMAX` the forward solves (op(A) upper) go to the tile solver. Its
+    # packed triangle costs O(k²) against O(m·k²), hence the same tall-B test as for the leaf. A
+    # coprocessor machine keeps the recursion, whose products run on the coprocessor.
+    if !_SME_F64 && up != tr && eltype(B) === Float64 && _strided1(A) && _strided1(B) &&
+            mrt > _trsm_ncut_r() && _trsm_r_fuse() < k <= _TRSMR_KMAX
+        return _alias_ld(stride(B, 2)) ?
+            _trsmr_tiles!(tr, unit, A, B, Val(_vwidth(Float64)), Val(_TRSMR_NR), Val(true)) :
+            _trsmr_tiles!(tr, unit, A, B, Val(_vwidth(Float64)), Val(_TRSMR_NR), Val(false))
+    end
     if !unit && !cj && !sme_recur && k <= _trsm_r_fuse() && eltype(B) === Float64 && _strided1(B) &&
             (!needcopy || k * k * sizeof(Float64) <= _L1_BYTES || mrt > _trsm_ncut_r()) &&
             (mrt > _trsm_ncut_r() || (k > _trsm_dbase() && mrt >= _trsm_r_mfloor(k)))

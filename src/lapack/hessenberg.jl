@@ -11,12 +11,14 @@
 # Apply H = I − τ·v·vᴴ (v[1]≡1 implicit, essential v[2:] supplied) to C (nr×len) from the RIGHT: C := C·H,
 # as LAPACK's dlarf/zlarf 'Right' does: w = C·v (gemv), then C −= τ·w·vᴴ (gerc). Both walk C by columns.
 # v is often a row of a matrix (lq, gebd2), so it is copied to unit stride with v[1] = 1 written in.
-# conj is a no-op for T<:Real. Bit 2 of `_EXPINT[17]` selects the row-by-row form below (A/B arm).
+# conj is a no-op for T<:Real. A C whose columns fit one vector goes row by row instead: there the two
+# calls cost more than the products they vectorize (geev! n = 8: 3 %, complex gebd2! n = 8: 11 %).
+# PDM: Derived — one vector of `_vwidth(Float64)` rows. | tune: n/a
 function _larf_right!(C::AbstractMatrix{T}, v::AbstractVector{T}, τ::T) where {T <: Number}
     iszero(τ) && return C
     nr, len = size(C)
     (iszero(nr) || iszero(len)) && return C
-    if iszero(@inbounds(_EXPINT[17]) & 2)
+    if nr > _vwidth(Float64)
         @scope arn begin
             u = borrow!(arn, T, len); w = borrow!(arn, T, nr)
             u[1] = one(T)

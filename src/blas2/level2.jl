@@ -2687,7 +2687,7 @@ end
                 while jc < je
                     yj = CJ ? conj(unsafe_load(yp, jc + 1)) : unsafe_load(yp, jc + 1)
                     ayj = α * yj
-                    # `_cold!`, not `_simd!`: the driver only runs when A ≥ L3, so these columns are
+                    # `_cold!`, not `_simd!`: the driver only runs when A does not fit L3, so these columns are
                     # just as non-resident as a panel one. Sizing residency from the column's own
                     # bytes here would pick the cache-resident arm for a cold stream.
                     _exactzero(ayj) ||
@@ -2700,55 +2700,28 @@ end
     return A
 end
 
-# Complex rank-1: A[:,j] += (α·(cj ? conj(y[j]) : y[j]))·x — one complex axpy of x into each contiguous
-# column, reusing the L1 _axpy_cmplx_simd! kernel (like the real _ger_simd! reuses _axpy_simd!).
+# Complex rank-1: A[:,j] += (α·(cj ? conj(y[j]) : y[j]))·x, routed by the footprint of A.
+#
+# * A below `_L3_BYTES ÷ _cger_cold_den()`: one column per pass, the arm chosen by the column length.
+# * A from there on: every column misses the private caches however short it is, so one column per pass
+#   with the cold arm (`_axpy_pair_cold!`), which keeps the most lines of A in flight.
+# * A of at least L3: under cyclic reuse no line of A is left in L3, and several columns per pass keep
+#   more memory banks busy than one. The number of columns is `_cger_np()`, the measured stream count
+#   capped by the register budget of a complex column; 1 keeps the cold arm. Zen4 with a 16 MiB L3, 4
+#   columns against 1: 0.90 at A = 15.3 MiB, 1.04 at 16, 1.24 at 22, 1.35 at 64.
+#
+# The routes differ in speed only. The footprint is that of the call, not of a column.
 function _ger_cmplx!(m::Int, n::Int, α::P, x, y, A, cj::Bool) where {P}
-    csz = sizeof(P)
-    # ⚠ DRAM-BOUND A → PANEL, exactly as the real path does. This asymmetry was a measured gate failure:
-    # real `ger` has routed A ≥ L3 to `_ger_paneldrv_np` (NP concurrent write streams) since the stream
-    # count was calibrated per box, and the complex path never got it — it ran ONE read+write stream at
-    # every size. Measured 2026-08-07 on Zen4, freq-locked, ALL ARMS SAME-RUN (so this is not the
-    # cross-run drift that manufactured a phantom miss on Zen3 the same day), zgeru vs AOCL:
-    #     n=512  A=4.2 MB  < L3   1.056 PASS
-    #     n=1024 A=16.8 MB ≥ L3   0.885 MISS
-    #     n=2048 A=67 MB   ≥ L3   0.883 MISS
-    #     n=4096 A=268 MB  ≥ L3   0.915 MISS
-    # Every cell above L3 misses and every cell below it passes — the split is exactly the threshold the
-    # real path switches at. Once A is DRAM-resident the op is bound by memory-level parallelism, and one
-    # stream cannot keep enough misses in flight; that is the same physics `_ger_np`'s own comment
-    # records ("optimal number of concurrent wide-SIMD write-streams ... intrinsic per-core property").
-    #
-    # NP is the per-box Measure knob CAPPED BY A DERIVED REGISTER BUDGET, not inherited outright: a
-    # complex column holds two `Vec{2W}` coefficient vectors (the α·y broadcast and its sign-alternated
-    # partner) against the real kernel's one, and `Vec{2W,T}` is always exactly 2 native registers
-    # (2W·sizeof(T) = 2·_SIMD_BYTES by construction), so a column costs 4 registers here versus 1 there.
-    # Spending the real path's NP=8 would be 32 registers of coefficients alone and spill on every ISA.
-    # HEADROOM. A bare `A >= L3` calls A DRAM-resident only once it fills the WHOLE cache, but x, y and
-    # the write stream share L3 too, so an A that merely APPROACHES L3 is already non-resident — and the
-    # per-column warm arm it was routed to sizes residency from its own small argument. `_trmv_blk!` in
-    # this file makes the identical argument for L2 and takes the identical factor. The divisor and its
-    # fleet table live on `_CGER_COLD_DEN` above, including why 4 is measurably too aggressive.
-    cold = m * n * csz >= _L3_BYTES ÷ _cger_cold_den()   # the CALLER's footprint — see `_axpy_cmplx_cold!`
-    if cold
-        np = _cger_np()          # measured stream count, capped by the chosen layout's register budget
-        np >= 2 && return _ger_paneldrv_cmplx!(m, n, α, x, y, A, cj, np)
-        # np == 1 IS the per-column path below (one stream) — no separate arm needed.
-        # ⚠ This used to claim the np==1 arm was LIVE on Zen5 ("Zen5 resolves `_ger_np()` = 1"), making
-        # the cold-column fix below "that box's whole remedy". FALSE: that reading came from an
-        # untracked `bench/LocalPreferences.toml` on Zen5 pinning `ger_panel_np = 1`, which
-        # suppressed the auto-measure entirely. Unpinned it measures **8** (⇒ `_cger_np()` = 4), so the
-        # panel arm above is what actually runs there and this branch is currently dead on the fleet.
-    end
-    # Val, not Bool: `cold` is loop-invariant, so a runtime flag would put a branch inside the
-    # per-column hot loop and block specialization of the axpy arm it selects.
-    return cold ? _ger_cmplx_percol!(m, n, α, x, y, A, cj, Val(true)) :
-        _ger_cmplx_percol!(m, n, α, x, y, A, cj, Val(false))
+    bytes = m * n * sizeof(P)
+    # Val, not Bool: the arm is fixed for the whole sweep, so it must not be a branch in the column loop.
+    bytes >= _L3_BYTES ÷ _cger_cold_den() || return _ger_cmplx_percol!(m, n, α, x, y, A, cj, Val(false))
+    np = bytes >= _L3_BYTES ? _cger_np() : 1
+    return np >= 2 ? _ger_paneldrv_cmplx!(m, n, α, x, y, A, cj, np) :
+        _ger_cmplx_percol!(m, n, α, x, y, A, cj, Val(true))
 end
 
-# Per-column complex ger. `cold` says the CALLER is sweeping past L3, so each column is non-resident
-# however small the column itself is — without it the callee sizes residency from its own 16 KiB
-# argument and picks the L1-resident arm for a stone-cold stream (see `_axpy_cmplx_cold!` for the full
-# post-mortem and the AOCL disassembly that found it).
+# One column per pass. `COLD`: the caller sweeps a matrix that is not cache-resident, so every column
+# takes the cold arm, whatever its own length says.
 @inline function _ger_cmplx_percol!(
         m::Int, n::Int, α::P, x, y, A, cj::Bool, ::Val{COLD}
     ) where {P, COLD}

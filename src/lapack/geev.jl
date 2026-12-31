@@ -521,7 +521,7 @@ end
 # When A's column stride is a multiple of a quarter of an L1 way (`_gehrd_needs_pad`, hessenberg.jl),
 # gebal's row walks, gehrd and the QR iteration all miss L1 on it, so the whole pipeline runs on one copy
 # with the alias-free leading dimension `_offway_ld` and A receives the result: two n² copies against an
-# O(n³) pipeline. Bit 1 of `_EXPINT[17]` runs on A itself for an A/B.
+# O(n³) pipeline. `_EXPINT[17] = 1` runs on A itself for an A/B.
 # ESCAPE AUDIT (@scope arn): `b` reaches `_geev_core!`, whose callees read and write it elementwise or
 # pass it to BLAS kernels as an operand; none keeps it. The copy back is inside the block and the return
 # value is a tuple of scalars.

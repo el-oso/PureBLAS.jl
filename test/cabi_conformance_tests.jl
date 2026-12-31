@@ -783,7 +783,8 @@
     #   gemv  row-block vs panel (`_gemvn_rb()`), panel widths (`_GEMV_NP`, `_GEMVT_NC`,
     #         `_GEMVT_NC_DEEP`, `_CGEMVT_NC`, `_CGEMVN_NC`), row blocks (`_GEMV_MR * W`), and the
     #         working-set cuts at L1, L2, L3/2 and the pool floor `_L1_MT_MIN`;
-    #   ger   the panel route at m·n·sizeof ≥ L3 (real) or L3/`_CGER_COLD_DEN` (complex), and the
+    #   ger   the panel route at m·n·sizeof ≥ L3 (real), the cold column arm at L3/`_CGER_COLD_DEN` and
+    #         the panel route at 2·L3 when `_cger_np()` is above 1 (complex), and the
     #         per-column axpy arms at L1 and two streams against L3;
     #   symv  the column panel `min(_SYMV_NB, W)` and the block grid `_symv_nblk`, which changes
     #         at n²·sizeof/2 = `_L1_MT_MIN` and 2·L3; hemv's panel `_ZHEMV_NB`;
