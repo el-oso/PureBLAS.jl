@@ -180,10 +180,11 @@ const _TRI_SME_LEAF = min(4 * _SME_MR, _L3_NB)
 # of this one. Without the rule: left 50 0.82, right 50 0.58, 256 0.93. With it:
 #   left   64 1.03, 100 1.17, 128 1.45, 256 1.70, 512 1.67, 1000 1.48, 1024 1.51, 2048 1.27
 #   right  256 1.00, 512 1.05, 1000 1.64, 1024 1.13, 2048 1.13
-# The right side's factor lies between its losing 64 x 256 block and the 62 x 500 block of a
-# Cholesky factorization of order 1000, which is 1.25 times faster with this route.
+# The right side's factor keeps square solves below order 2048 on the fused leaf: with four
+# workers this route is 0.92 (order 512) and 0.97 (order 1024) of it at every worker count,
+# against 1.05 and 1.13 on one thread.
 @inline _tri_sme_work(k::Int, other::Int, left::Bool) =
-    k * k * other >= (left ? 1 : 12) * (_TRI_SME_LEAF^3 ÷ 2)   # req8-ok: measured crossover, table above
+    k * k * other >= (left ? 1 : 64) * (_TRI_SME_LEAF^3 ÷ 2)   # req8-ok: measured crossover, table above
 # Whether the k×k diagonal block of a real triangular solve takes that route. `other` is the
 # undivided extent of B across the triangle (columns for side L, rows for side R), so a band of a
 # threaded call decides as the whole call does. Always false without the coprocessor.
@@ -192,6 +193,11 @@ const _TRI_SME_LEAF = min(4 * _SME_MR, _L3_NB)
     left ? _sme_eligible(Float64, k, other, k, false, false, false, false, B, A, B) :
         _sme_eligible(Float64, other, k, k, false, false, false, false, B, B, A)
 )
+# Worker count of a threaded solve whose blocks take that route. Measured on an Apple part with
+# SME, time in microseconds at 1 | 2 | 3 | 4 workers: left 1024 3070 | 2959 | 2904 | 3016,
+# left 2048 24173 | 23609 | 25998 | 28275, right 2048 25044 | 22535 | 23084 | 24373.
+@inline _tri_sme_nw(nw::Int, k::Int, other::Int, A, B, left::Bool) =
+    (nw > 2 && k >= 32 * _TRI_SME_LEAF && _tri_sme_split(k, other, A, B, left)) ? 2 : nw   # req8-ok: measured, table above
 # Whether halving a k×k block ends in blocks `_tri_sme_leaf` accepts.
 @inline function _tri_sme_split(k::Int, other::Int, A, B, left::Bool)
     (_SME_F64 && k > _TRI_SME_LEAF) || return false
@@ -6223,6 +6229,7 @@ function trsm!(
             eltype(B), _trsm_workers_r(k, size(B, 1), eltype(B)), k,
             size(B, 1), A, B, transA == 'C'
         )
+        nwr = _tri_sme_nw(nwr, k, size(B, 1), A, B, false)
         if nwr > 1
             rA = _root(A); rB = _root(B)
             GC.@preserve rA rB _gemm_threaded!(
@@ -6243,7 +6250,7 @@ function trsm!(
     # Measured on Zen4: `ComplexF32`, m=n=k=1001, α=3.7-1.25i diverges bitwise at worker counts 2, 4, 5
     # and 6, while the same shape at α=1 and every `ComplexF64` shape tried are bit-identical.
     if sl && !iszero(alpha) && eltype(B) <: BlasReal && _strided1(A) && _strided1(B) && size(B, 1) == k
-        nw = _trsm_workers(k, size(B, 2))
+        nw = _tri_sme_nw(_trsm_workers(k, size(B, 2)), k, size(B, 2), A, B, true)
         if nw > 1
             rA = _root(A); rB = _root(B)
             GC.@preserve rA rB _gemm_threaded!(
