@@ -731,8 +731,8 @@ end
 
 @noinline @generated function _gemv_t_block!(
         yp::Ptr{T}, ps::NTuple{NC, Ptr{T}}, xp::Ptr{T}, m::Int,
-        α::T, β::T, ::Val{NC}, ::Val{B0}, ::Val{U}, ::Val{PFB}
-    ) where {T, NC, B0, U, PFB}
+        α::T, β::T, ::Val{NC}, ::Val{B0}, ::Val{U}, ::Val{PFB}, ::Val{HALF}
+    ) where {T, NC, B0, U, PFB, HALF}
     # PFB = software-prefetch distance in BYTES ahead of each A column stream; 0 = no prefetch.
     # WHY IT EXISTS (measured, not guessed — see the bandwidth decomposition in `_measure_gemvt_pf`):
     # on Zen5 this loop reads A out of L2 at a FLAT 32 B/cycle at both n=128 and n=256 while AOCL
@@ -749,7 +749,8 @@ end
     # this differs from AOCL: shared accumulators would make each iteration a U-deep dependent chain per
     # column, trading loop overhead for latency. Independent accumulators cost NC·U registers and give
     # NC·U independent chains; the caller's `_gemvt_u_max` keeps that inside `_NVREG`.
-    W = _vwidth(T); V = Vec{W, T}; sz = sizeof(T)
+    # HALF: vectors of half the register width — see `_gemvt_half` for when the caller asks for it.
+    W = HALF ? _vwidth(T) ÷ 2 : _vwidth(T); V = Vec{W, T}; sz = sizeof(T)
     # ACCUMULATOR FOLDING, derived — no knob. Independent (column, chunk) accumulators cost NC·U
     # registers and give NC·U independent chains; that is the right trade while it FITS. Past `_NVREG`
     # the spill costs more than the extra chains buy, so fold the U chunks of a column onto ONE
@@ -1227,6 +1228,19 @@ const _GEMVT_DEEP_PREF = @load_preference("gemvt_deep", nothing)
 else
     @inline _gemvt_deep_on() = _GEMVT_DEEP_PREF::Bool
 end
+# Half-width vectors for the deep shape, Derive tier. On a part that runs 512-bit operations as two
+# 256-bit halves (`_double_pumped`), halving the width costs no arithmetic throughput. What it changes
+# is line splits: when `lda·sizeof(T)` is not a multiple of the cache line, most columns start
+# mid-line, so every full-width load (one whole line) straddles two lines, where only one of each
+# pair of half-width loads does. That matters while A is cache-resident (load-port bound) and not
+# once it streams from memory (bandwidth bound), hence `A ≤ L3`.
+# Measured on Zen4, gemv 'T', ps per element: m = 480 / 496 (aligned) 80.9 / 81.6 full vs 80.6 / 81.1
+# half; m = 505 (misaligned) 99.7 full vs 86.6 half. Gate rows with 505-row A at n = 131…2880 all
+# gain; n = 2100 square (35 MB, misaligned, from memory) loses with half width, which `A ≤ L3`
+# excludes. `nroute`, not the band's own n, so every band of a column split makes the same choice.
+@inline _gemvt_half(::Type{T}, m::Int, n::Int, lda::Int) where {T} =
+    _double_pumped(_HW) && !iszero((lda * sizeof(T)) % _CACHELINE) && m * n * sizeof(T) <= _L3_BYTES
+
 @inline function _gemvt_deep(::Type{T}, m::Int, n::Int, lda::Int) where {T}
     (_GEMVT_NC_DEEP + _GEMVT_U_DEEP + 2) <= _NVREG || return false
     _gemvt_deep_on() || return false
@@ -1287,27 +1301,29 @@ const _GEMVT_U_DEEP = 4       # 4 lines per stream per body ⇒ NC·U = 32 lines
 # clean standalone probe ranks per-column ahead there (probe-regime-must-match-live).
 # The NC-column sweep of `_gemv_t_simd!`, lifted out so NC is a `Val` the caller picks at runtime.
 # Returns the first column index NOT covered (the caller's remainder loop starts there).
+# `half` selects half-width vectors for the U=4 arm only, the one the deep shape runs.
 @inline function _gemvt_cols!(
-        ::Val{NC}, ::Val{B0}, u::Int, pf::Int, yptr, Aptr, xptr, lda::Int, m::Int, n::Int,
+        ::Val{NC}, ::Val{B0}, u::Int, pf::Int, half::Bool, yptr, Aptr, xptr, lda::Int, m::Int, n::Int,
         α::T, β::T, sz::Int
     ) where {NC, B0, T <: BlasReal}
     j = 0
     while j + NC <= n
         p = yptr + j * sz; qs = _colbases(Aptr + j * lda * sz, lda, sz, Val(NC))
         if pf >= 8 * _CACHELINE                                                # req8-ok: candidate arm
-            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(1), Val(8 * _CACHELINE))
+            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(1), Val(8 * _CACHELINE), Val(false))
         elseif pf >= 4 * _CACHELINE                                            # req8-ok: candidate arm
-            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(1), Val(4 * _CACHELINE))
+            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(1), Val(4 * _CACHELINE), Val(false))
         elseif pf >= 2 * _CACHELINE                                            # req8-ok: candidate arm
-            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(1), Val(2 * _CACHELINE))
+            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(1), Val(2 * _CACHELINE), Val(false))
         elseif u == -1
-            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(-1), Val(0))  # req8-ok: candidate arm
+            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(-1), Val(0), Val(false))  # req8-ok: candidate arm
         elseif u >= 4
-            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(4), Val(0))  # req8-ok: candidate arm
+            half ? _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(4), Val(0), Val(true)) :  # req8-ok: candidate arm
+                _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(4), Val(0), Val(false))
         elseif u >= 2
-            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(2), Val(0))  # req8-ok: candidate arm
+            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(2), Val(0), Val(false))  # req8-ok: candidate arm
         else
-            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(1), Val(0))
+            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(1), Val(0), Val(false))
         end
         j += NC
     end
@@ -1410,7 +1426,7 @@ end
         # `nroute`, NOT `n`: the deep shape changes the accumulator count, hence the fold tree.
         if _gemvt_deep(T, m, nroute, lda) && nc0 == 4 && u0 == 1
             jd = !blk ? 0 : _gemvt_cols!(
-                    Val(_GEMVT_NC_DEEP), Val(B0), _GEMVT_U_DEEP, 0,
+                    Val(_GEMVT_NC_DEEP), Val(B0), _GEMVT_U_DEEP, 0, _gemvt_half(T, m, nroute, lda),
                     yptr, Aptr, xptr, lda, m, n, α, β, sz
                 )
             @inbounds while jd < n
@@ -1423,9 +1439,9 @@ end
         end
         u = u0; pf = pf0; nc = nc0
         j = !blk ? 0 :
-            nc >= 16 ? _gemvt_cols!(Val(16), Val(B0), u, pf, yptr, Aptr, xptr, lda, m, n, α, β, sz) :  # req8-ok: candidate arm
-            nc >= 8 ? _gemvt_cols!(Val(8), Val(B0), u, pf, yptr, Aptr, xptr, lda, m, n, α, β, sz) :  # req8-ok: candidate arm
-            _gemvt_cols!(Val(4), Val(B0), u, pf, yptr, Aptr, xptr, lda, m, n, α, β, sz)
+            nc >= 16 ? _gemvt_cols!(Val(16), Val(B0), u, pf, false, yptr, Aptr, xptr, lda, m, n, α, β, sz) :  # req8-ok: candidate arm
+            nc >= 8 ? _gemvt_cols!(Val(8), Val(B0), u, pf, false, yptr, Aptr, xptr, lda, m, n, α, β, sz) :  # req8-ok: candidate arm
+            _gemvt_cols!(Val(4), Val(B0), u, pf, false, yptr, Aptr, xptr, lda, m, n, α, β, sz)
         @inbounds while j < n           # remainder columns: per-column dot
             s = _dot_simd(m, Aptr + j * lda * sz, xptr, T)
             yj = unsafe_load(yptr, j + 1)
@@ -4574,33 +4590,44 @@ const _SCALAR_FPREGS = Sys.ARCH === :x86_64 ? 16 : 32
 const _TRSV_REG_MAX = @load_preference("trsv_reg_max", _SCALAR_FPREGS)::Int
 
 # Runtime n → `Val(n)` ladder, emitted from `_TRSV_REG_MAX` so the generated set tracks the bound and
-# no size is hand-listed. Falls through to `_trsv_simd!` above the unrolled set.
-@generated function _trsv_reg_val!(::Val{UP}, ::Val{TR}, ::Val{UNIT}, n::Int, A, x) where {UP, TR, UNIT}
-    body = :(_trsv_simd!($UP, $TR, $UNIT, n, A, x))
+# no size is hand-listed. Falls through to `_trsv_simd!` above the unrolled set. The operands arrive as
+# raw pointers and a stride (see `_trsv_reg_n!`) and are wrapped here, inside the inlined kernel.
+@generated function _trsv_reg_val!(::Val{UP}, ::Val{TR}, ::Val{UNIT}, n::Int, Ap::Ptr{T}, lda::Int, xp::Ptr{T}) where {UP, TR, UNIT, T}
+    body = :(_trsv_simd!($UP, $TR, $UNIT, n, PtrMatrix{$T}(Ap, n, n, lda), PtrVector{$T}(xp, n)))
     for N in _TRSV_REG_MAX:-1:1
-        body = Expr(:if, :(n == $N), :(_trsv_reg!(Val($N), Val($UP), Val($TR), Val($UNIT), A, x)), body)
+        body = Expr(
+            :if, :(n == $N),
+            :(_trsv_reg!(Val($N), Val($UP), Val($TR), Val($UNIT), PtrMatrix{$T}(Ap, $N, $N, lda), PtrVector{$T}(xp, $N))), body
+        )
     end
     return quote
         $(Expr(:meta, :inline))
         $body
+        return nothing
     end
 end
 
 # `up`/`tr`/`unit` reach the generated kernel as type parameters, so each is peeled by an explicit
 # branch: `Val(up)` on a runtime `Bool` would be a dynamic dispatch.
-@inline function _trsv_reg_n!(up::Bool, tr::Bool, unit::Bool, n::Int, A, x)
+# The operands are a raw pointer, a stride and a pointer, not arrays: the unrolled kernel set (8 shapes ×
+# `_TRSV_REG_MAX` sizes) is the largest body in the library, so it is compiled once per element type
+# rather than once per container type. Scalars, because a `PtrMatrix` argument is passed through memory
+# and measured 1-5 ns slower per call at n=4-16. The caller keeps A and x rooted. Each shape is its own
+# non-inlined body (`_trsv_reg_unit!`): one body holding all eight shapes measured 4-6 ns slower per
+# call at n=4-16 with the same instructions on the taken path.
+@inline function _trsv_reg_n!(up::Bool, tr::Bool, unit::Bool, n::Int, Ap::Ptr{T}, lda::Int, xp::Ptr{T}) where {T}
     return if up
-        tr ? _trsv_reg_unit!(Val(true), Val(true), unit, n, A, x) :
-            _trsv_reg_unit!(Val(true), Val(false), unit, n, A, x)
+        tr ? _trsv_reg_unit!(Val(true), Val(true), unit, n, Ap, lda, xp) :
+            _trsv_reg_unit!(Val(true), Val(false), unit, n, Ap, lda, xp)
     else
-        tr ? _trsv_reg_unit!(Val(false), Val(true), unit, n, A, x) :
-            _trsv_reg_unit!(Val(false), Val(false), unit, n, A, x)
+        tr ? _trsv_reg_unit!(Val(false), Val(true), unit, n, Ap, lda, xp) :
+            _trsv_reg_unit!(Val(false), Val(false), unit, n, Ap, lda, xp)
     end
 end
 
-@inline function _trsv_reg_unit!(::Val{UP}, ::Val{TR}, unit::Bool, n::Int, A, x) where {UP, TR}
-    return unit ? _trsv_reg_val!(Val(UP), Val(TR), Val(true), n, A, x) :
-        _trsv_reg_val!(Val(UP), Val(TR), Val(false), n, A, x)
+@inline function _trsv_reg_unit!(::Val{UP}, ::Val{TR}, unit::Bool, n::Int, Ap, lda::Int, xp) where {UP, TR}
+    return unit ? (@noinline _trsv_reg_val!(Val(UP), Val(TR), Val(true), n, Ap, lda, xp)) :
+        (@noinline _trsv_reg_val!(Val(UP), Val(TR), Val(false), n, Ap, lda, xp))
 end
 
 # ── FUSED F=8 PANEL SWEEP FOR THE **T** FORMS ────────────────────────────────────────────────────
@@ -5323,7 +5350,12 @@ end
 function _trsv!(up::Bool, tr::Bool, cj::Bool, unit::Bool, n::Integer, A, x, incx::Integer)
     if _l2v_simd_ok(A, x, incx) && eltype(A) <: BlasReal && _strided1(A) && _dense1(x)
         ni = Int(n)
-        ni <= _TRSV_REG_MAX && return @noinline _trsv_reg_n!(up, tr, unit, ni, A, x)
+        if ni <= _TRSV_REG_MAX
+            GC.@preserve A x begin
+                _trsv_reg_n!(up, tr, unit, ni, Ptr{eltype(A)}(pointer(A)), Int(stride(A, 2)), _ptr(x))
+            end
+            return x
+        end
         # T FORMS: the fused F=8 panel sweep (`_trsv_fused8_t!`) is the transpose of what the N forms
         # have had all along — 8 independent dot accumulators over the already-solved region instead of
         # 8 fused axpys. Per-pass measurement showed the T form running at ~half the N form's bandwidth

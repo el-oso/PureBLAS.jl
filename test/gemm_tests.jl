@@ -42,6 +42,22 @@ end
     end
 end
 
+# The direct-B edge kernel runs one loop per live column count, so every remainder of n modulo the tile
+# width needs a case, each with ragged rows. Direct B means op(B) = B, so only transB = 'N' reaches it.
+@testitem "GEMM direct-B edge tile: every column remainder" setup = [GemmOracle] begin
+    using PureBLAS, LinearAlgebra
+    import LinearAlgebra.BLAS as B
+    nr = PureBLAS._NR
+    @testset "$T $tA n=$n" for T in (Float32, Float64), tA in ('N', 'T'), n in (4nr + 1):(5nr)
+        m, k = 4 * PureBLAS._MR * PureBLAS._vwidth(T) + 3, PureBLAS._GEMM_UNPACK_MAX + 13
+        A = tA == 'N' ? randn(T, m, k) : randn(T, k, m)
+        Bm = randn(T, k, n); C0 = randn(T, m, n)
+        Cref = copy(C0); B.gemm!(tA, 'N', T(0.7), A, Bm, T(1.3), Cref)
+        Cp = copy(C0); PureBLAS.gemm!(Cp, A, Bm; alpha = T(0.7), beta = T(1.3), transA = tA)
+        @test gerr(Cp, Cref) < gtol(T)
+    end
+end
+
 # A one-row or one-column C is computed by `_gemv!`, not by packing the other operand. Bit equality
 # with the gemv is the witness: the gemm kernels sum k in a different order. Checked through
 # `activate()` as well, which reaches the same route from the `dgemm_64_` entry.

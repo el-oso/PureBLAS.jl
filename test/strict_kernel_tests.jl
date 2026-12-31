@@ -44,10 +44,10 @@
         add!("_microkernel_unpacked_mrows!", P._microkernel_unpacked_mrows!, Tuple{Pd, Int, Pd, Int, Int, Pd, Int, Int, Int, Float64, Float64, Int, V(MR), V(NR), V(false), V(false), V(P._vwidth(Float64))})
         add!("_microkernel_unpacked_split!", P._microkernel_unpacked_split!, Tuple{Pd, Int, Pd, Int, Int, Pd, Int, Int, Int, Float64, Float64, Int, V(MR), V(NR), V(2), V(false), V(false), V(false)})
         # complex
-        for (nm, full, tri) in (("full", true, false), ("masked", false, false), ("tri", false, true))
-            add!("_uker_cmplx! $nm", P._uker_cmplx!, Tuple{Pd, Int, Pd, Int, Int, Pd, Int, Int, Int, Float64, Float64, Int, Int, V((P._CMR, NR, false, false, false, false, false, false, full, tri)), Int, Bool})
+        for (nm, full) in (("full", true), ("masked", false))
+            add!("_uker_cmplx! $nm", P._uker_cmplx!, Tuple{Pd, Int, Pd, Int, Int, Pd, Int, Int, Int, Float64, Float64, Int, Int, V((P._CMR, NR, false, false, false, full)), Int, Bool, Bool, Bool, Bool, Bool})
         end
-        add!("_uker_cmplx! MR=1", P._uker_cmplx!, Tuple{Pd, Int, Pd, Int, Int, Pd, Int, Int, Int, Float64, Float64, Int, Int, V((1, NR, false, false, false, false, false, false, false, false)), Int, Bool})
+        add!("_uker_cmplx! MR=1", P._uker_cmplx!, Tuple{Pd, Int, Pd, Int, Int, Pd, Int, Int, Int, Float64, Float64, Int, Int, V((1, NR, false, false, false, false)), Int, Bool, Bool, Bool, Bool, Bool})
         add!("_microkernel_cmplx!", P._microkernel_cmplx!, Tuple{Pd, Int, Pd, Pd, Pd, Pd, Int, Float64, Float64, V(P._CMR), V(NR), V(false), V(false), V(false), V(false), V(false)})
         add!("_microkernel_cmplx_masked!", P._microkernel_cmplx_masked!, Tuple{Pd, Int, Pd, Pd, Pd, Pd, Int, Float64, Float64, Int, Int, V(P._CMR), V(NR), V(false), V(false), V(false), V(false), V(false)})
         add!("_microkernel_cmplx_tri!", P._microkernel_cmplx_tri!, Tuple{Pd, Int, Pd, Pd, Pd, Pd, Int, Float64, Float64, Int, Int, Int, Bool, V(P._CMR), V(NR), V(false), V(false), V(false), V(false), V(false)})
@@ -85,7 +85,8 @@
         add!("_gemv_n_panel_full!", P._gemv_n_panel_full!, Tuple{Pd, Pd, Int, Pd, Int, Int, Float64, V(4)})
         add!("_gemv_n_panel_minner!", P._gemv_n_panel_minner!, Tuple{Pd, Pd, Int, Pd, Int, Int, Float64, V(4), V(2)})
         for B0 in (false, true)
-            add!("_gemv_t_block! NC=4 B0=$B0", P._gemv_t_block!, Tuple{Pd, NTuple{4, Pd}, Pd, Int, Float64, Float64, V(4), V(B0), V(2), V(0)})
+            add!("_gemv_t_block! NC=4 B0=$B0", P._gemv_t_block!, Tuple{Pd, NTuple{4, Pd}, Pd, Int, Float64, Float64, V(4), V(B0), V(2), V(0), V(false)})
+            add!("_gemv_t_block! NC=8 U=4 half B0=$B0", P._gemv_t_block!, Tuple{Pd, NTuple{8, Pd}, Pd, Int, Float64, Float64, V(8), V(B0), V(4), V(0), V(true)})
         end
         add!("_ger_panel!", P._ger_panel!, Tuple{Pd, Int, Pd, Pd, Int, Int, Float64, Int, V(4), V(2)})
         add!("_symv_lowerpanel!", P._symv_lowerpanel!, Tuple{Int, Float64, Pd, Int, Pd, Pd, V(2), V(4)})
@@ -114,7 +115,7 @@
         [
             (4, "_microkernel_unpacked_mrows!"), (4, "_microkernel_unpacked_split!"),
             (8, "_microkernel_unpacked_split!"), (8, "_uker_cmplx! full"), (8, "_uker_cmplx! masked"),
-            (8, "_uker_cmplx! tri"), (8, "_microkernel_cmplx!"), (8, "_microkernel_cmplx_masked!"),
+            (8, "_microkernel_cmplx!"), (8, "_microkernel_cmplx_masked!"),
             (8, "_microkernel_cmplx_tri!"), (8, "_microkernel2_cmplx!"),
         ]
     )
@@ -123,7 +124,7 @@
         Set(
             [
                 (4, "_microkernel! alpha B0=false"), (4, "_microkernel! alpha B0=true"), (4, "_uker_cmplx! masked"),
-                (4, "_uker_cmplx! tri"), (4, "_uker_cmplx! MR=1"), (4, "_microkernel_tri!"), (4, "_microkernel_u!"),
+                (4, "_uker_cmplx! MR=1"), (4, "_microkernel_tri!"), (4, "_microkernel_u!"),
                 (4, "_gemmtrsm_u_slab!"), (8, "_gemmtrsm_u_slab!"),
             ]
         )
