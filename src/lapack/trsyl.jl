@@ -724,7 +724,7 @@ only `'N'` and `'C'` are accepted (`'T'` throws `ArgumentError`, as in `ztrsyl`)
 `sylvester`/`lyap`. Generic over `T<:Real` (dlaln2/dlasy2 1×1/2×2 block solves, real Schur form with
 conjugate-pair 2×2 blocks) and `T<:Complex` (scalar back-substitution, fully triangular factors).
 """
-function trsyl!(
+@gated function trsyl!(
         transa::AbstractChar, transb::AbstractChar, isgn::Integer,
         A::AbstractMatrix{T}, B::AbstractMatrix{T}, C::AbstractMatrix{T}
     ) where {T}

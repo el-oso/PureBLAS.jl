@@ -27,7 +27,7 @@
 #     AD-traceable).
 #
 # Both switches are measured on the host, per element type (`_pbtrf_cross`, `_pbtrf_ucross` below).
-function pbtrf!(AB::AbstractMatrix; uplo::AbstractChar = 'L', kd::Integer = size(AB, 1) - 1)
+@gated function pbtrf!(AB::AbstractMatrix; uplo::AbstractChar = 'L', kd::Integer = size(AB, 1) - 1)
     Base.require_one_based_indexing(AB)
     n = size(AB, 2)
     kd >= 0 || throw(ArgumentError(lazy"pbtrf!: kd = $kd must be ≥ 0"))

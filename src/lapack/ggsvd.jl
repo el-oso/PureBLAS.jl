@@ -1076,7 +1076,7 @@ the caller nothing, since `A` and `B` are destroyed by this routine either way.
 Throws `LAPACKException(1)`, as `LinearAlgebra.LAPACK.ggsvd!` does, when the Jacobi sweeps do not
 converge (LAPACK `info = 1`); `alpha`, `beta` and `R` then hold no result.
 """
-function ggsvd!(
+@gated function ggsvd!(
         jobu::AbstractChar, jobv::AbstractChar, jobq::AbstractChar,
         A::AbstractMatrix{T}, B::AbstractMatrix{T}, U::AbstractMatrix{T},
         V::AbstractMatrix{T}, Q::AbstractMatrix{T}, alpha::AbstractVector,
@@ -1130,7 +1130,7 @@ allocation is exactly the eight returned objects. `ggsvd!(jobu, jobv, jobq, A, B
 beta, R)` is the 0-alloc in-place form. `R` cannot be a caller buffer of the returned shape here,
 because `k+l` is only known after the factorization — hence the split.
 """
-function ggsvd!(
+@gated function ggsvd!(
         jobu::AbstractChar, jobv::AbstractChar, jobq::AbstractChar,
         A::AbstractMatrix{T}, B::AbstractMatrix{T}
     ) where {T}

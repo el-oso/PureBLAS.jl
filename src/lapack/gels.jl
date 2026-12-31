@@ -81,7 +81,7 @@ function _iszero_mat(M::AbstractMatrix)
     return true
 end
 
-function gels!(trans::Char, A::AbstractMatrix{T}, B::AbstractMatrix{T}) where {T <: BlasFloat}
+@gated function gels!(trans::Char, A::AbstractMatrix{T}, B::AbstractMatrix{T}) where {T <: BlasFloat}
     Base.require_one_based_indexing(A, B)
     trans = _upper_ascii(trans)
     trans === 'N' || trans === 'T' || trans === 'C' ||

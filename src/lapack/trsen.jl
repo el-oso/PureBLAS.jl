@@ -321,7 +321,7 @@ Move the diagonal block of the (quasi-)upper-triangular Schur form `T` at positi
 adjacent blocks are too close to swap (`dtrexc` `INFO = 1`); `T` is then a Schur form with the block
 moved only part of the way, and `Q` is consistent with it.
 """
-function trexc!(compq::AbstractChar, T::AbstractMatrix, Q::AbstractMatrix, ifst::Integer, ilst::Integer)
+@gated function trexc!(compq::AbstractChar, T::AbstractMatrix, Q::AbstractMatrix, ifst::Integer, ilst::Integer)
     Base.require_one_based_indexing(T, Q)
     (compq === 'V' || compq === 'N') || throw(ArgumentError("trexc!: compq must be 'V' or 'N'"))
     n = size(T, 1)
@@ -711,7 +711,7 @@ and allocates nothing. It must not overlap `T` — `w` is filled from `T`'s diag
 blocks are too close to swap (`dtrsen` `INFO = 1`): the reordering stops there, `T` is still a Schur
 form with `Q` consistent with it, and `w` holds its eigenvalues in their current order.
 """
-function trsen!(
+@gated function trsen!(
         job::AbstractChar, compq::AbstractChar, select::AbstractVector,
         T::AbstractMatrix, Q::AbstractMatrix, w::AbstractVector{<:Complex}
     )
@@ -734,7 +734,7 @@ function trsen!(
 end
 
 # Allocating convenience form.
-function trsen!(
+@gated function trsen!(
         job::AbstractChar, compq::AbstractChar, select::AbstractVector,
         T::AbstractMatrix, Q::AbstractMatrix
     )

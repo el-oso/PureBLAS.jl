@@ -222,7 +222,7 @@ The first form is the IN-PLACE one, mirroring `getrf!(A, ipiv)` / `gbtrf!(kl, ku
 caller supplies X (n×nrhs), ferr and berr — Netlib's `DGESVX` OUT arguments — so the driver honours
 its `!` and never allocates them. The second allocates the three and delegates.
 """
-function gesvx!(
+@gated function gesvx!(
         fact::Char, trans::Char, A::AbstractMatrix{T}, AF::AbstractMatrix{T},
         ipiv::AbstractVector{<:Integer}, equed::Char, R::AbstractVector{Tr},
         C::AbstractVector{Tr}, B::AbstractMatrix{T}, X::AbstractMatrix{T},
@@ -367,7 +367,7 @@ end
 
 # Convenience: allocate X/ferr/berr and delegate. The arity and the 6-tuple are load-bearing (the
 # C-ABI shims in cabi_lapack3.jl destructure them).
-function gesvx!(
+@gated function gesvx!(
         fact::Char, trans::Char, A::AbstractMatrix{T}, AF::AbstractMatrix{T},
         ipiv::AbstractVector{<:Integer}, equed::Char, R::AbstractVector{Tr},
         C::AbstractVector{Tr}, B::AbstractMatrix{T}

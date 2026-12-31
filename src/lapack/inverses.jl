@@ -95,7 +95,7 @@ end
 # Overwrites the `uplo` triangle of A with A⁻¹. `diag='U'` treats the diagonal as unit and leaves it.
 # Routes to `_trtri_ip!` — no scratch. See the table above it for why the out-of-place `_trtri!`, which
 # trsm needs for its own reasons, is the wrong kernel to reach for here.
-function trtri!(A::AbstractMatrix{T}; uplo::AbstractChar = 'L', diag::AbstractChar = 'N') where {T}
+@gated function trtri!(A::AbstractMatrix{T}; uplo::AbstractChar = 'L', diag::AbstractChar = 'N') where {T}
     Base.require_one_based_indexing(A)
     uplo = _upper_ascii(Char(uplo)); diag = _upper_ascii(Char(diag))
     n = size(A, 1)
@@ -225,7 +225,7 @@ end
 # n=1024 (0.59), because treating the triangular M as dense costs n³ instead of n³/3 and at large n the
 # flop ratio is the whole story. `_lauum!` above does the triangular product properly, which brings the
 # total to trtri + lauum = 2n³/3 — LAPACK's own count.
-function potri!(A::AbstractMatrix{T}; uplo::AbstractChar = 'L') where {T}
+@gated function potri!(A::AbstractMatrix{T}; uplo::AbstractChar = 'L') where {T}
     Base.require_one_based_indexing(A)
     uplo = _upper_ascii(Char(uplo))
     n = size(A, 1)
@@ -361,7 +361,7 @@ end
 # keyword on this method — at n=8 the whole call is ~400 ns, so a keyword-sorting frame on the public
 # path is a measurable fraction of it, and `getri@8` is already the routine's worst cell (0.68-0.81
 # across the fleet). A probe knob must not cost the shipped path anything.
-function getri!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer})
+@gated function getri!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer})
     Base.require_one_based_indexing(A, ipiv)
     return _getri!(A, ipiv, 0)
 end

@@ -138,7 +138,7 @@ end
 # takes the caller's pivot buffer so `gbtrf!` can honour its `!` and factor allocation-free. AB is
 # overwritten with L\U in band storage; ipiv receives the min(m,n) pivot rows; info = index of the
 # first exactly-zero pivot (0 if none). This is Netlib's dgbtrf(M,N,KL,KU,AB,LDAB,IPIV,INFO) shape.
-function gbtrf!(
+@gated function gbtrf!(
         kl::Integer, ku::Integer, m::Integer,
         AB::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}
     ) where {T}
@@ -163,7 +163,7 @@ end
 
 # Convenience: allocate ipiv, return (AB overwritten with L\U, ipiv, info). The arity and the 3-tuple
 # are load-bearing (the C-ABI wrapper destructures them).
-function gbtrf!(kl::Integer, ku::Integer, m::Integer, AB::AbstractMatrix{T}) where {T}
+@gated function gbtrf!(kl::Integer, ku::Integer, m::Integer, AB::AbstractMatrix{T}) where {T}
     Base.require_one_based_indexing(AB)
     _, n = size(AB)
     return gbtrf!(kl, ku, m, AB, Vector{Int}(undef, min(Int(m), n)))

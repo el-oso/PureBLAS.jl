@@ -879,7 +879,7 @@ Returns `info`, which the caller must check: 0 = success; `i>0` = the iteration 
 Generic over `T<:Real` (real Schur form, 2×2 blocks for complex-conjugate pairs) and `T<:Complex`
 (triangular T). For real `T`, `w::AbstractVector{<:Complex}`.
 """
-function hseqr!(
+@gated function hseqr!(
         job::AbstractChar, compz::AbstractChar, H::AbstractMatrix{T}, ilo::Integer,
         ihi::Integer, w::AbstractVector, Z::AbstractMatrix{T}
     ) where {T <: Real}
@@ -936,7 +936,7 @@ function hseqr!(
     end
 end
 
-function hseqr!(
+@gated function hseqr!(
         job::AbstractChar, compz::AbstractChar, H::AbstractMatrix{T}, ilo::Integer,
         ihi::Integer, w::AbstractVector{T}, Z::AbstractMatrix{T}
     ) where {T <: Complex}

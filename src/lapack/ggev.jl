@@ -361,20 +361,20 @@ Throws `LAPACKException(info)`, as `LinearAlgebra.LAPACK.ggev!` does, when the c
 `1 ≤ info ≤ n` if the QZ iteration did not converge, `n+1` or `n+2` for the other failures of dggev.
 The eigenvalue buffers and `vr` then hold no result.
 """
-function ggev!(jobvl::AbstractChar, jobvr::AbstractChar, A::AbstractMatrix{T}, B::AbstractMatrix{T}) where {T <: Real}
+@gated function ggev!(jobvl::AbstractChar, jobvr::AbstractChar, A::AbstractMatrix{T}, B::AbstractMatrix{T}) where {T <: Real}
     Base.require_one_based_indexing(A, B)
     alphar, alphai, beta, VR, info = _ggev_run!(Char(jobvl), Char(jobvr), A, B)
     iszero(info) || throw(LAPACKException(info))
     return alphar, alphai, beta, Matrix{T}(undef, size(A, 1), 0), VR
 end
-function ggev!(jobvl::AbstractChar, jobvr::AbstractChar, A::AbstractMatrix{T}, B::AbstractMatrix{T}) where {T <: Complex}
+@gated function ggev!(jobvl::AbstractChar, jobvr::AbstractChar, A::AbstractMatrix{T}, B::AbstractMatrix{T}) where {T <: Complex}
     Base.require_one_based_indexing(A, B)
     alpha, beta, VR, info = _ggev_run!(Char(jobvl), Char(jobvr), A, B)
     iszero(info) || throw(LAPACKException(info))
     return alpha, beta, Matrix{T}(undef, size(A, 1), 0), VR
 end
 
-function ggev!(
+@gated function ggev!(
         jobvl::AbstractChar, jobvr::AbstractChar, A::AbstractMatrix{T}, B::AbstractMatrix{T},
         alphar::AbstractVector{T}, alphai::AbstractVector{T}, beta::AbstractVector{T},
         vl::AbstractMatrix{T}, vr::AbstractMatrix{T}
@@ -390,7 +390,7 @@ function ggev!(
     iszero(info) || throw(LAPACKException(info))
     return alphar, alphai, beta, vl, vr
 end
-function ggev!(
+@gated function ggev!(
         jobvl::AbstractChar, jobvr::AbstractChar, A::AbstractMatrix{T}, B::AbstractMatrix{T},
         alpha::AbstractVector{T}, beta::AbstractVector{T},
         vl::AbstractMatrix{T}, vr::AbstractMatrix{T}
@@ -422,14 +422,14 @@ throws `DimensionMismatch` unless `alpha`/`beta` have length n and `vsl`/`vsr` a
 Throws `LAPACKException(info)`, as `LinearAlgebra.LAPACK.gges!` does, when the QZ iteration fails
 (`1 ≤ info ≤ n`: no convergence, `n+1`: other failure); `A`, `B` are then not in Schur form.
 """
-function gges!(jobvsl::AbstractChar, jobvsr::AbstractChar, A::AbstractMatrix{T}, B::AbstractMatrix{T}) where {T <: Real}
+@gated function gges!(jobvsl::AbstractChar, jobvsr::AbstractChar, A::AbstractMatrix{T}, B::AbstractMatrix{T}) where {T <: Real}
     Base.require_one_based_indexing(A, B)
     _gges_check_job(jobvsl, jobvsr)
     S, P, alphaC, beta, VSL, VSR, info = _gges_run!(A, B)
     iszero(info) || throw(LAPACKException(info))
     return S, P, alphaC, beta, VSL, VSR
 end
-function gges!(jobvsl::AbstractChar, jobvsr::AbstractChar, A::AbstractMatrix{T}, B::AbstractMatrix{T}) where {T <: Complex}
+@gated function gges!(jobvsl::AbstractChar, jobvsr::AbstractChar, A::AbstractMatrix{T}, B::AbstractMatrix{T}) where {T <: Complex}
     Base.require_one_based_indexing(A, B)
     _gges_check_job(jobvsl, jobvsr)
     S, P, alpha, beta, VSL, VSR, info = _gges_run!(A, B)
@@ -437,7 +437,7 @@ function gges!(jobvsl::AbstractChar, jobvsr::AbstractChar, A::AbstractMatrix{T},
     return S, P, alpha, beta, VSL, VSR
 end
 
-function gges!(
+@gated function gges!(
         jobvsl::AbstractChar, jobvsr::AbstractChar, A::AbstractMatrix{T}, B::AbstractMatrix{T},
         alpha::AbstractVector{<:Complex}, beta::AbstractVector{T},
         vsl::AbstractMatrix{T}, vsr::AbstractMatrix{T}
@@ -451,7 +451,7 @@ function gges!(
     iszero(info) || throw(LAPACKException(info))
     return A, B, alpha, beta, vsl, vsr
 end
-function gges!(
+@gated function gges!(
         jobvsl::AbstractChar, jobvsr::AbstractChar, A::AbstractMatrix{T}, B::AbstractMatrix{T},
         alpha::AbstractVector{T}, beta::AbstractVector{T},
         vsl::AbstractMatrix{T}, vsr::AbstractMatrix{T}

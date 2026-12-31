@@ -276,7 +276,7 @@ function _pptrf_upper_blocked!(AP::AbstractVector{T}, n::Int, nb::Int, R, V) whe
     return AP
 end
 
-function pptrf!(AP::AbstractVector; uplo::AbstractChar = 'L')
+@gated function pptrf!(AP::AbstractVector; uplo::AbstractChar = 'L')
     Base.require_one_based_indexing(AP)
     n = _pp_order(length(AP))
     if uplo == 'U'

@@ -35,3 +35,29 @@ end
     @test_throws DimensionMismatch PureBLAS.axpy!(zeros(3), 1.0, zeros(4))
     @test_throws DimensionMismatch PureBLAS.dot(zeros(3), zeros(4))
 end
+
+@testitem "Native API: a call with unknown argument types is not inferred" begin
+    using PureBLAS
+    # `_gate` hides its callee from inference until the argument types are concrete.
+    gate_any(a) = PureBLAS._gate(sin, a[1])
+    gate_known(x) = PureBLAS._gate(sin, x)
+    @test Base.return_types(gate_any, (Vector{Any},)) == [Any]
+    @test Base.return_types(gate_known, (Float64,)) == [Float64]
+    # So a caller that does not know its matrix type costs no inference of the kernels behind an entry ...
+    lu_any(a) = PureBLAS.getrf!(a[1])
+    solve_any(a) = PureBLAS.trsm!(a[1], a[2]; alpha = a[3])
+    mul_any(a) = PureBLAS.gemm!(a[1], a[2], a[3])
+    for f in (lu_any, solve_any, mul_any)
+        @test Base.return_types(f, (Vector{Any},)) == [Any]
+    end
+    # ... and still gets the right answer, through a dynamic call.
+    A = [4.0 1.0; 2.0 3.0]
+    @test mul_any(Any[zeros(2, 2), A, A]) == A * A
+    F, ipiv, info = lu_any(Any[copy(A)])
+    @test info == 0 && ipiv == [1, 2] && F ≈ [4.0 1.0; 0.5 2.5]
+    # A caller with concrete types sees the entry as before.
+    M = Matrix{Float64}
+    @test Base.return_types(PureBLAS.getrf!, (M,)) == [Tuple{M, Vector{Int}, Int}]
+    @test Base.return_types(PureBLAS.gemm!, (M, M, M)) == [M]
+    @test Base.return_types(PureBLAS.dot, (Vector{Float64}, Vector{Float64})) == [Float64]
+end

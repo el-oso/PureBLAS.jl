@@ -124,7 +124,7 @@ end
 #
 # `gelsd!` throws `LAPACKException(info)` when the SVD does not converge. `_gelsd_info!` returns
 # `(rank, info)` instead, with LAPACK's `info` (0, or > 0 for that failure; B is then not a solution).
-function gelsd!(A::AbstractMatrix{T}, B::AbstractMatrix{T}, rcond::Real, s::AbstractVector{<:Real}) where {T <: BlasFloat}
+@gated function gelsd!(A::AbstractMatrix{T}, B::AbstractMatrix{T}, rcond::Real, s::AbstractVector{<:Real}) where {T <: BlasFloat}
     Base.require_one_based_indexing(A, B, s)
     rank, info = _gelsd_info!(A, B, rcond, s)
     iszero(info) || throw(LAPACKException(info))
@@ -196,7 +196,7 @@ function _gelsd_info!(
 end
 
 # Allocating convenience form — identical behaviour and return value to the pre-workspace gelsd!.
-function gelsd!(A::AbstractMatrix{T}, B::AbstractMatrix{T}, rcond::Real) where {T <: BlasFloat}
+@gated function gelsd!(A::AbstractMatrix{T}, B::AbstractMatrix{T}, rcond::Real) where {T <: BlasFloat}
     Base.require_one_based_indexing(A, B)
     s = Vector{real(T)}(undef, min(size(A, 1), size(A, 2)))
     return gelsd!(A, B, rcond, s)
@@ -211,7 +211,7 @@ end
 # staging share a row count, so `mb = max(m,n)` (B's ldb-mandated rows) sizes both and the A staging is
 # then narrowed to its own m×n leading block. The nested Float64 `gelsd!` below opens its OWN scope
 # inside this one — perfectly nested, so its borrows sit above these and rewind first.
-function gelsd!(A::AbstractMatrix{Float32}, B::AbstractMatrix{Float32}, rcond::Real, s::AbstractVector{<:Real})
+@gated function gelsd!(A::AbstractMatrix{Float32}, B::AbstractMatrix{Float32}, rcond::Real, s::AbstractVector{<:Real})
     Base.require_one_based_indexing(A, B, s)
     rank, info = _gelsd_info!(A, B, rcond, s)
     iszero(info) || throw(LAPACKException(info))
@@ -251,7 +251,7 @@ function _gelsd_info!(A::AbstractMatrix{Float32}, B::AbstractMatrix{Float32}, rc
     end
 end
 
-function gelsd!(A::AbstractMatrix{Float32}, B::AbstractMatrix{Float32}, rcond::Real)
+@gated function gelsd!(A::AbstractMatrix{Float32}, B::AbstractMatrix{Float32}, rcond::Real)
     Base.require_one_based_indexing(A, B)
     s = Vector{Float32}(undef, min(size(A, 1), size(A, 2)))
     return gelsd!(A, B, rcond, s)

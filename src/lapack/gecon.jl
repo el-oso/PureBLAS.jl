@@ -194,7 +194,7 @@ factorization (`A_lu`, `ipiv` as returned by `getrf!`). `normA` is `‖A‖₁` 
 via getrs-style solves (Px → L⁻¹ → U⁻¹) through the stored factors. Generic over s/d/c/z.
 Only `ipiv[1:n]` is used. Returns 1 for an empty matrix and 0 when `normA` is 0, as `dgecon` does.
 """
-function gecon!(
+@gated function gecon!(
         normA::Real, A_lu::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer};
         norm::Char = '1'
     ) where {T <: BlasFloat}
@@ -259,7 +259,7 @@ Estimate the reciprocal condition number of the triangular matrix `A` (upper if 
 diagonal if `diag='U'`). `‖A‖` is computed directly; `‖A⁻¹‖` via the Higham–Hager estimator driving
 `trsv!` solves. Generic over s/d/c/z.
 """
-function trcon!(A::AbstractMatrix{T}; uplo::Char = 'U', diag::Char = 'N', norm::Char = '1') where {T <: BlasFloat}
+@gated function trcon!(A::AbstractMatrix{T}; uplo::Char = 'U', diag::Char = 'N', norm::Char = '1') where {T <: BlasFloat}
     Base.require_one_based_indexing(A)
     uplo = _upper_ascii(uplo); diag = _upper_ascii(diag)
     n = size(A, 1)
@@ -286,7 +286,7 @@ Estimate the reciprocal condition number of a Hermitian positive-definite `A` fr
 factor (`A_chol`: `A = L·Lᴴ` if `uplo='L'`, `A = Uᴴ·U` if `uplo='U'`). `normA` is `‖A‖₁ = ‖A‖_∞`
 (equal for Hermitian). `A⁻¹` is Hermitian, so op = opᴴ and norm='1'/'I' coincide. Generic s/d/c/z.
 """
-function pocon!(normA::Real, A_chol::AbstractMatrix{T}; uplo::Char = 'L', norm::Char = '1') where {T <: BlasFloat}
+@gated function pocon!(normA::Real, A_chol::AbstractMatrix{T}; uplo::Char = 'L', norm::Char = '1') where {T <: BlasFloat}
     Base.require_one_based_indexing(A_chol)
     uplo = _upper_ascii(uplo)
     n = size(A_chol, 1)
