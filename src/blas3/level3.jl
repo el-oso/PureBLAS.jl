@@ -1666,7 +1666,7 @@ function _l3_scale_full!(C, β)
 end
 
 # Public: B := α·op(A)·B (side 'L') or α·B·op(A) (side 'R'); A k×k triangular (uplo/transA/diag).
-function trmm!(
+@gated function trmm!(
         B::AbstractMatrix, A::AbstractMatrix; side::Char = 'L', uplo::Char = 'U',
         transA::Char = 'N', diag::Char = 'N', alpha::Number = true
     )
@@ -5938,7 +5938,7 @@ end
 #
 # NOT applied when B's eltype is outside BlasFloat: that is the generic/AD path (e.g. Float64 A with
 # ForwardDiff.Dual B), which is type-generic scalar code and handles the mixture itself.
-function trsm!(
+@gated function trsm!(
         B::AbstractMatrix, A::AbstractMatrix; side::Char = 'L', uplo::Char = 'U',
         transA::Char = 'N', diag::Char = 'N', alpha::Number = true
     )
@@ -7909,7 +7909,7 @@ _syrk_dims(C, A, trans) = (
     (trans == 'N' ? size(A, 1) : size(A, 2)) == n || throw(DimensionMismatch("syrk!: op(A) rows ≠ n")); (n, k)
 )
 
-function syrk!(
+@gated function syrk!(
         C::AbstractMatrix, A::AbstractMatrix; uplo::Char = 'U', trans::Char = 'N',
         alpha::Number = true, beta::Number = false
     )
@@ -7983,7 +7983,7 @@ end
 # NOTE `herk!` (the Hermitian, complex sibling) is NOT threaded and still calls `_syrk_blocked!`
 # directly. That is a gap, not an oversight: complex cannot reach a threaded kernel at all today
 # (`gemm!`'s guard is `Float64 || Float32`), so there is nothing for it to route to.
-function herk!(
+@gated function herk!(
         C::AbstractMatrix, A::AbstractMatrix; uplo::Char = 'U', trans::Char = 'N',
         alpha::Real = true, beta::Real = false
     )
@@ -8640,7 +8640,7 @@ function _symm_check(side_left, A, B, C)
     k = side_left ? size(B, 1) : size(B, 2)
     return (size(A, 1) == size(A, 2) == k) || _throw_square(:symm!, k)
 end
-function symm!(
+@gated function symm!(
         C::AbstractMatrix, A::AbstractMatrix, B::AbstractMatrix; side::Char = 'L',
         uplo::Char = 'U', alpha::Number = true, beta::Number = false
     )
@@ -8653,7 +8653,7 @@ function symm!(
     _symm!(side == 'L', uplo == 'U', false, alpha, beta, A, B, C)
     return C
 end
-function hemm!(
+@gated function hemm!(
         C::AbstractMatrix, A::AbstractMatrix, B::AbstractMatrix; side::Char = 'L',
         uplo::Char = 'U', alpha::Number = true, beta::Number = false
     )
@@ -8795,7 +8795,7 @@ const _SYR2K_SME_MIN = @load_preference("syr2k_sme_min", 2 * _SME_MIN_EXACT)::In
 @inline _syr2k_prefer_packed(::Type{T}, n::Int) where {T} =
     n > _fh_syr2k_pack_cut() && !(_SME_F64 && T === Float64 && n >= _SYR2K_SME_MIN)
 
-function syr2k!(
+@gated function syr2k!(
         C::AbstractMatrix, A::AbstractMatrix, Bm::AbstractMatrix; uplo::Char = 'U',
         trans::Char = 'N', alpha::Number = true, beta::Number = false
     )
@@ -8878,7 +8878,7 @@ function syr2k!(
     end
     return C
 end
-function her2k!(
+@gated function her2k!(
         C::AbstractMatrix, A::AbstractMatrix, Bm::AbstractMatrix; uplo::Char = 'U',
         trans::Char = 'N', alpha::Number = true, beta::Real = false
     )

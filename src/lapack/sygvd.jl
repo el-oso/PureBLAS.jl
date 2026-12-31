@@ -135,7 +135,7 @@ end
 # hegvd!(itype, jobz, uplo, A, B) — COMPLEX generalized Hermitian-definite eigensolver.
 # A, B are overwritten (A → eigenvectors for jobz='V'; B → its Cholesky factor). Returns
 # (w, A) for jobz='V' or (w,) for jobz='N'; w ascending, length n.
-function sygvd!(
+@gated function sygvd!(
         itype::Integer, jobz::Char, uplo::Char,
         A::AbstractMatrix{T}, B::AbstractMatrix{T}
     ) where {T <: Real}
@@ -145,7 +145,7 @@ function sygvd!(
     return jobz == 'V' ? (w, A) : (w,)
 end
 
-function hegvd!(
+@gated function hegvd!(
         itype::Integer, jobz::Char, uplo::Char,
         A::AbstractMatrix{T}, B::AbstractMatrix{T}
     ) where {T <: Complex}
@@ -162,7 +162,7 @@ end
 # (::AbstractMatrix), which is concrete — and with the `_EDCWork`/`_GVDWork` buffers behind them they
 # are 0-alloc. `w` receives the ascending eigenvalues; at jobz='V' `A` receives the generalized
 # eigenvectors, at 'N' `A` is destroyed (as LAPACK's own dsygvd/zhegvd leave it).
-function sygvd!(
+@gated function sygvd!(
         itype::Integer, jobz::AbstractChar, uplo::AbstractChar,
         A::AbstractMatrix{T}, B::AbstractMatrix{T}, w::AbstractVector{T}
     ) where {T <: Real}
@@ -198,7 +198,7 @@ function _gvd_solve!(
     return
 end
 
-function hegvd!(
+@gated function hegvd!(
         itype::Integer, jobz::AbstractChar, uplo::AbstractChar,
         A::AbstractMatrix{T}, B::AbstractMatrix{T}, w::AbstractVector{R}
     ) where {T <: Complex, R <: Real}

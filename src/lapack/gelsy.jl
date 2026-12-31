@@ -241,7 +241,7 @@ const unmrz! = ormrz!
 # ≤ min(m,n), determined so the leading R-submatrix has 2-norm condition ≤ 1/rcond. B is size
 # ≥ max(m,n) × nrhs (LAPACK ldb): input rows 1:m hold b, output rows 1:n hold X. `jpvt` (length ≥ n)
 # receives the geqp3 pivots; its contents on entry are ignored. Overwrites A and B. Returns (B, rank).
-function gelsy!(
+@gated function gelsy!(
         A::AbstractMatrix{T}, B::AbstractMatrix{T}, jpvt::AbstractVector{<:Integer},
         rcond::Real
     ) where {T <: BlasFloat}

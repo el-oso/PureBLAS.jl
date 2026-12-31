@@ -8377,7 +8377,7 @@ end
     return C
 end
 
-function gemm!(
+@gated function gemm!(
         C::AbstractMatrix, A::AbstractMatrix, B::AbstractMatrix;
         alpha = one(eltype(C)), beta = zero(eltype(C)), transA::Char = 'N', transB::Char = 'N'
     )

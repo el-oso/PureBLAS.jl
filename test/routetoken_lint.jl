@@ -80,7 +80,7 @@ function routetoken_scan()
         for (i, ln) in enumerate(lines)
             # Crude function tracking: a `function` at column 0 opens, `end` at column 0 closes. Good
             # enough because every token-bearing routine here is a top-level function.
-            if occursin(r"^(function|@inline function|@noinline function)\b", ln)
+            if occursin(r"^(@gated )?(function|@inline function|@noinline function)\b", ln)
                 depth = 1
                 intoken = occursin(_RT_HAS_TOKEN, ln)
             elseif depth == 1 && occursin(r"^end\b", ln)

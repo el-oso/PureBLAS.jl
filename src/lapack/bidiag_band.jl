@@ -248,7 +248,7 @@ end
 # Two-stage bidiagonalization, VALUES path: A (m×n, m ≥ n) → bidiagonal (d, e). A is destroyed and no
 # transformation is retained, so this is only for a caller that wants singular values. It has no
 # caller in the package (see the note at the top of the file). d needs n entries and e needs n−1.
-function gebrd_vals!(
+@gated function gebrd_vals!(
         A::AbstractMatrix{Float64}, d::AbstractVector{Float64}, e::AbstractVector{Float64};
         b::Int = _band_b(size(A, 1), size(A, 2))
     )

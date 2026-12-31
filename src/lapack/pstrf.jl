@@ -324,7 +324,7 @@ full-rank else 1. `tol < 0` ⇒ default LAPACK stop = n·ε·max_diagonal, with 
 `Pᵀ·A·P` reconstructs from the factor: LOWER ⇒ L(:,1:rank)·L(:,1:rank)ᴴ, UPPER ⇒ U(1:rank,:)ᴴ·U(1:rank,:),
 with P defined by `piv`.
 """
-function pstrf!(A::AbstractMatrix{T}, piv::AbstractVector{<:Integer}, tol::Real; uplo::Char = 'L') where {T}
+@gated function pstrf!(A::AbstractMatrix{T}, piv::AbstractVector{<:Integer}, tol::Real; uplo::Char = 'L') where {T}
     Base.require_one_based_indexing(A, piv)
     R = real(T); n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("pstrf!: A must be square"))
@@ -462,7 +462,7 @@ function pstrf!(A::AbstractMatrix{T}, piv::AbstractVector{<:Integer}, tol::Real;
 end
 
 # Convenience: allocate piv (LinearAlgebra.LAPACK.pstrf!-style return).
-function pstrf!(A::AbstractMatrix, tol::Real; uplo::Char = 'L')
+@gated function pstrf!(A::AbstractMatrix, tol::Real; uplo::Char = 'L')
     Base.require_one_based_indexing(A)
     piv = Vector{Int}(undef, size(A, 1))
     return pstrf!(A, piv, tol; uplo = uplo)

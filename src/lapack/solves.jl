@@ -14,7 +14,7 @@
 # ── potrs: A·X = B given the Cholesky factor of A (dpotrs.f) ──────────────────────────────────────
 # uplo='L': A = L·Lᴴ ⇒ solve L·Y = B then Lᴴ·X = Y.  uplo='U': A = Uᴴ·U ⇒ Uᴴ·Y = B then U·X = Y.
 # Overwrites B with X.
-function potrs!(A::AbstractMatrix, B::AbstractVecOrMat; uplo::AbstractChar = 'L')
+@gated function potrs!(A::AbstractMatrix, B::AbstractVecOrMat; uplo::AbstractChar = 'L')
     Base.require_one_based_indexing(A, B)
     return GC.@preserve B _potrs!(A, B, _gt_asmat(B), _upper_ascii(Char(uplo)))
 end
@@ -36,7 +36,7 @@ function _potrs!(A::AbstractMatrix{T}, B::AbstractVecOrMat, Bm::AbstractMatrix, 
 end
 
 # ── trtrs: op(A)·X = B, A triangular (dtrtrs.f) — a single trsm ───────────────────────────────────
-function trtrs!(
+@gated function trtrs!(
         A::AbstractMatrix, B::AbstractVecOrMat;
         uplo::AbstractChar = 'U', trans::AbstractChar = 'N', diag::AbstractChar = 'N'
     )
@@ -91,7 +91,7 @@ end
 # trans='T'/'C': Uᵀ\ then Lᵀ\, then the interchanges in REVERSE order — LAPACK's own ordering, and the
 # reversal is load-bearing (the permutation is applied on the other side of the transposed solve).
 # `ipiv` is LAPACK 1-based.
-function getrs!(
+@gated function getrs!(
         A::AbstractMatrix, ipiv::AbstractVector{<:Integer}, B::AbstractVecOrMat; trans::AbstractChar = 'N'
     )
     Base.require_one_based_indexing(A, ipiv, B)

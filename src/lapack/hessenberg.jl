@@ -278,7 +278,7 @@ blocked reduction (dlahr2 panels, compact-WY trailing update); everything else t
 dgehd2/zgehd2 reduction. Throws `ArgumentError` unless `1 ≤ ilo ≤ ihi ≤ n` (`ilo = 1`, `ihi = 0` for
 `n = 0`).
 """
-function gehrd!(
+@gated function gehrd!(
         A::AbstractMatrix{T}, ilo::Integer, ihi::Integer,
         tau::AbstractVector{T}
     ) where {T <: Number}
@@ -654,7 +654,7 @@ function _gehrd_blocked!(
 end
 
 # Convenience: whole-matrix reduction (ilo=1, ihi=n), allocate tau, return (A, tau) — mirrors LAPACK.gehrd!.
-function gehrd!(A::AbstractMatrix{T}) where {T <: Number}
+@gated function gehrd!(A::AbstractMatrix{T}) where {T <: Number}
     Base.require_one_based_indexing(A)
     n = size(A, 1)
     tau = Vector{T}(undef, max(n - 1, 0))
@@ -756,7 +756,7 @@ side='R' → `C := C·op(Q)`. `A`/`tau` are left unchanged (read-only, as in ref
 `side` must be `'L'` or `'R'`; `trans` must be `'N'`, `'T'` or `'C'` for real `A` (`'T'` and `'C'` are the
 same operation there) and `'N'` or `'C'` for complex `A`. Anything else throws `ArgumentError`.
 """
-function ormhr!(
+@gated function ormhr!(
         side::Char, trans::Char, ilo::Integer, ihi::Integer, A::AbstractMatrix{T},
         tau::AbstractVector{T}, C::AbstractMatrix{T}
     ) where {T <: Number}

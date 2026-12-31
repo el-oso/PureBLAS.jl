@@ -188,7 +188,7 @@ end
 # `jpvt` is OUTPUT ONLY here: its contents on entry are ignored and every column is free to move.
 # LAPACK's input meaning of `jpvt` (a nonzero entry fixes that column at the front) is `_geqp3!` with
 # `usemask = true`.
-function geqp3!(
+@gated function geqp3!(
         A::AbstractMatrix{T}, jpvt::AbstractVector{<:Integer},
         tau::AbstractVector{T}
     ) where {T <: BlasFloat}
@@ -362,7 +362,7 @@ function _geqp3!(
 end
 
 # Convenience: allocate jpvt + tau, return (A overwritten, jpvt, tau).
-function geqp3!(A::AbstractMatrix{T}) where {T <: BlasFloat}
+@gated function geqp3!(A::AbstractMatrix{T}) where {T <: BlasFloat}
     Base.require_one_based_indexing(A)
     m, n = size(A)
     jpvt = Vector{Int}(undef, n); tau = Vector{T}(undef, min(m, n))

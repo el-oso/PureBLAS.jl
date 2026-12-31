@@ -20,7 +20,7 @@ Componentwise backward error (`Berr`) and a forward-error bound (`Ferr`) for the
 returned. Mirrors `LinearAlgebra.LAPACK.trrfs!`. Generic over `T<:Number` (s/d/c/z); `A`, `B`, `X`
 are not modified.
 """
-function trrfs!(
+@gated function trrfs!(
         uplo::AbstractChar, trans::AbstractChar, diag::AbstractChar,
         A::AbstractMatrix{T}, B::AbstractVecOrMat{T}, X::AbstractVecOrMat{T},
         Ferr::AbstractVector{<:Real} = Vector{real(T)}(undef, size(B, 2)),

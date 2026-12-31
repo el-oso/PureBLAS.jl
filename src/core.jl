@@ -13,6 +13,48 @@ const BlasReal = Union{Float32, Float64}
 const BlasComplex = Union{ComplexF32, ComplexF64}
 const BlasFloat = Union{Float32, Float64, ComplexF32, ComplexF64}
 
+# ── INFERENCE GATE FOR THE NATIVE ENTRY POINTS ─────────────────────────────────────
+#
+# `_gate(f, args...)` is `f(args...)`. A caller whose argument types are concrete gets the call
+# inlined, with the return type of `f`. A caller that does not know them (an untyped field, a loop in
+# global scope, a run-time number of dual partials) gets `Any` and a dynamic call, and inference stops
+# there: Julia does not run a generator that reads its argument types until they are concrete. Without
+# the gate inference follows the abstract signature of an entry point through every kernel it can
+# reach (a factorization with an `Any` matrix: more than 90 s and gigabytes on Zen3 and Apple), for
+# code that never runs, since the dynamic call then compiles the concrete method anyway.
+#
+# The generator must READ `args`, as `eachindex(args)` does. Written with `1:N` it reads no argument
+# type, Julia runs it for abstract types too, and the gate does nothing.
+@generated function _gate(f::F, args::Vararg{Any, N}) where {F, N}
+    return Expr(:block, Expr(:meta, :inline), :(f($((:(args[$i]) for i in eachindex(args))...))))
+end
+
+# `@gated function f(args...; kw...) ... end` defines the method as written under the name
+# `_gated_f`, and `f` with the same signature (defaults, `where`, return annotation, docstring) as an
+# inlined forward to it through `_gate`. Method errors and keyword errors therefore name `f`.
+macro gated(def)
+    Meta.isexpr(def, :macrocall) && (def = macroexpand(__module__, def; recursive = false))   # `@inline function …`
+    Meta.isexpr(def, (:function, :(=))) || error("@gated: not a method definition")
+    call = def.args[1]
+    while Meta.isexpr(call, (:where, :(::)))
+        call = call.args[1]
+    end
+    Meta.isexpr(call, :call) || error("@gated: not a method definition")
+    name(a) = Meta.isexpr(a, (:kw, :(::))) ? name(a.args[1]) : a
+    forward(a) = Meta.isexpr(a, :...) ? Expr(:..., name(a.args[1])) : name(a)
+    for (i, a) in pairs(call.args)   # `::T` becomes `x::T`: the forward needs a name
+        Meta.isexpr(a, :(::), 1) && (call.args[i] = Expr(:(::), gensym(:arg), a.args[1]))
+    end
+    f = call.args[1]; impl = Symbol(:_gated_, f)
+    kws = Meta.isexpr(call.args[2], :parameters) ? call.args[2].args : []
+    pos = map(forward, call.args[(isempty(kws) ? 2 : 3):end])
+    body = isempty(kws) ? :(_gate($impl, $(pos...))) :
+        :(_gate(Core.kwcall, (; $(map(forward, kws)...)), $impl, $(pos...)))
+    wrapper = Expr(:function, deepcopy(def.args[1]), Expr(:block, Expr(:meta, :inline), __source__, body))
+    call.args[1] = impl
+    return esc(Expr(:block, def, :(Base.@__doc__ $wrapper)))
+end
+
 @inline _ld(p::Ptr, i::Integer) = unsafe_load(p, i)
 @inline _ld(a, i::Integer) = @inbounds a[i]
 @inline _st!(p::Ptr{T}, i::Integer, v::T) where {T} = (unsafe_store!(p, v, i); v)
