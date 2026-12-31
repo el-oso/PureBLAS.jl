@@ -340,16 +340,16 @@ end
     using PureBLAS, LinearAlgebra, Random
     const P = PureBLAS
     rng = MersenneTwister(47)
-    worst = 0.0
+    worst = Ref(0.0)
     for t in 1:1500
         n = rand(rng, 2:40); s = rand(rng, (0.0, 1.0, 1.0e-8, 1.0e-16))
         d = s .* rand(rng, 0:1, n); e = 10.0 .^ (-300 .* rand(rng, n - 1))
         for f in (P._stedc!, (d, e, Z) -> P._steqr!('V', d, e, Z))
             Z = Matrix{Float64}(I, n, n); dd = Vector{Float64}(d)
             @test iszero(f(dd, copy(e), Z))
-            worst = max(worst, opnorm(Z'Z - I, 1) / (n * eps()))
+            worst[] = max(worst[], opnorm(Z'Z - I, 1) / (n * eps()))
             @test norm(SymTridiagonal(Vector{Float64}(d), e) * Z - Z * Diagonal(dd)) <= 50 * n * eps() * (maximum(abs, d) + maximum(e))
         end
     end
-    @test worst <= 50
+    @test worst[] <= 50
 end

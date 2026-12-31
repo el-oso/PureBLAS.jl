@@ -573,7 +573,8 @@ end
     # the drivers reach it below the residency bound, and do not allocate there
     @testset "driver $T" for T in (Float64, ComplexF64)
         n = 40
-        @test PureBLAS._brd_unb(n, n, T)
+        # the complex form runs only where a vector holds four numbers
+        @test PureBLAS._brd_unb(n, n, T) == (T === Float64 || PureBLAS._vwidth(Float64) >= 8)
         A0 = randn(T, n, n); A = copy(A0)
         d = zeros(n); e = zeros(n - 1); tq = zeros(T, n); tp = zeros(T, n)
         brd!(A, d, e, tq, tp) = (PureBLAS.gebrd!(A, d, e, tq, tp); nothing)

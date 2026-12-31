@@ -215,7 +215,9 @@ function _dlanv2(a::R, b::R, c::R, d::R) where {R <: Real}
     a0 = a; b0 = b; c0 = c; d0 = d
     eps_p = eps(R)
     safmin = _hqr_safmin(R)
-    safmn2 = TWO^trunc(Int, log(safmin / eps_p) / log(TWO) / 2)
+    # A power of two from the plain value: a dual type need not define `log` or a negative integer power.
+    sv = _l1v(safmin / eps_p); tv = oftype(sv, 2)
+    safmn2 = R(tv^trunc(Int, log(sv) / log(tv) / 2))
     safmx2 = ONE / safmn2
     cs = ONE; sn = Z0
     if _exactzero(c)
