@@ -188,7 +188,7 @@ PureBLAS.tune!(:common; routines = [:pbtrf])   # more careful, and only what pbt
 Singular vectors only work for Float64 and complex. Ask the generic path for vectors and it raises an
 error rather than quietly handing back less than you asked for.
 
-Precompiling PureBLAS peaks at about 7 GB of memory (x86-64 with AVX-512); see "Installing on a machine
+Precompiling PureBLAS peaks at about 4 GB of memory (Apple arm64, Julia 1.13); see "Installing on a machine
 with little memory" in the guide.
 
 ## Developing

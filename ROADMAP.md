@@ -553,7 +553,6 @@ deleted. A new unfinished branch gets a row in the same change that creates it.
 | Branch | What it holds | What is left | Release |
 |---|---|---|---|
 | `release-0.1.0` | everything finished for 0.1.0 so far; draft pull request #176 | CI, final speed run on every machine, the faer cells timed before the release code, approval | 0.1.0 |
-| `wip/build-split` | the LAPACK C entries compiled as two extensions of this package: half the build memory; tests pass on Zen5 and Apple. Replaces `wip/build-memory` | the maintainer's decision | 0.1.0 |
 | `wip/overlap-memory-api` | error when an output overlaps an input; `scratch_bytes`, `reserve!`, `release!` | rebase, tests, speed | open |
 | `wip/strict-coverage` | proof of every registered StrictMode signature, more memory-safety checks | split the tests, x86-only names | open |
 | `dot-neon`, `dot-neon-apple`, `dot-neon-rb` | chain count of `dot` on arm64 (#131) | resolve conflicts, time on Apple, keep one branch | open |
