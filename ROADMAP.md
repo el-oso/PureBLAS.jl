@@ -544,6 +544,32 @@ region must not allocate, yield, or hit a GC safepoint.
 - Ready-made libraries for several processor types plus a small C starter that picks one; only when
   there is demand.
 
+## Unfinished branches
+
+Every branch on GitHub that holds work not on master. Each one ends in one of two ways: its work is
+merged into master, or it is dropped with the reason written here. Then the branch and its row are
+deleted. A new unfinished branch gets a row in the same change that creates it.
+
+| Branch | What it holds | What is left | Release |
+|---|---|---|---|
+| `release-0.1.0` | review repairs, faster eigenvalue, SVD, QR and triangular routines, loss index | timing on Zen3 and Zen5, then pull requests | 0.1.0 |
+| `wip/tune-levels` | `tune!()` levels quick, common and full | measure each level, rebase | 0.1.0 |
+| `wip/blas-set-num-threads` | `BLAS.set_num_threads` reaches PureBLAS after `activate()` (#143) | conflict in `src/lbt.jl`, tests | 0.1.0 |
+| `wip/faer-comparison` | benchmark arm and documentation page for faer 0.24.4 | generate the page, rebase | 0.1.0 |
+| `wip/overlap-memory-api` | error when an output overlaps an input; `scratch_bytes`, `reserve!`, `release!` | rebase, tests, speed | open |
+| `wip/strict-coverage` | proof of every registered StrictMode signature, more memory-safety checks | split the tests, x86-only names | open |
+| `wip/build-memory` | experiments for less memory during a build; wrapper for pool wait points | measure the wrapper's cost, drop the rest | open |
+| `lapack-blas-layering` | LAPACK routines on the BLAS kernels, one norm estimator | port three of five commits, time them | open |
+| `dot-neon`, `dot-neon-apple`, `dot-neon-rb` | chain count of `dot` on arm64 (#131) | resolve conflicts, time on Apple, keep one branch | open |
+| `gemvt-half-width-misaligned` | `pbtrf!` crossover at 128 and figures (#172) | the gemv part is in `release-0.1.0`; take the crossover, close #172 | open |
+| `gemvn-rb-tuner` | on-host choice of the aligned-stride cap for gemv-N | needs a pin, which is the maintainer's decision | open |
+| `mt-pin-restricted` | pin workers to cores on a restricted CPU set | #102 was closed; decide whether to keep it | open |
+| `arena-malloc-slabs` | arena memory from `malloc` instead of the GC heap | compare with today's arena, then merge or drop | open |
+| `strict-cov-alloc`, `strict-cov-package`, `strict-cov-safety`, `strict-cov-types` | StrictMode tests by topic | compare with `wip/strict-coverage`, take what it lacks | open |
+| `strict-findings-fixes` | four repairs found by those tests | check which ones master still needs | open |
+| `so-size` | smaller `libpureblas.so` | contained in `release-0.1.0`; delete after the merge | 0.1.0 |
+| `strict-cov-kernel`, `xover-rule-wip` | nothing that is not on master or in `release-0.1.0` | delete after the merge | 0.1.0 |
+
 ## Release — 0.1.0, not yet tagged or registered
 
 The first registered release is `0.1.0`. Release criteria: every gate cell below 0.90 is fixed, and
