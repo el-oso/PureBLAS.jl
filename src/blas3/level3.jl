@@ -948,7 +948,9 @@ _trmml_prefit!(::Type{T}, ::Int, ::Int, ::Int) where {T} = nothing
 function _trmm_left!(up::Bool, tr::Bool, cj::Bool, unit::Bool, A, B, nroute::Int = -1)
     nrt = nroute < 0 ? size(B, 2) : nroute
     k = size(A, 1)
-    if eltype(B) <: BlasReal && !cj && k <= _TRMM_BASE_R
+    if !cj && _sme_trmm_owns(k, nrt, A, B)
+        return _sme_trmm!(true, up, tr, unit, A, B)
+    elseif eltype(B) <: BlasReal && !cj && k <= _TRMM_BASE_R
         return k <= _fh_trmm_ddirect() ? _trmm_dense_L!(up, tr, unit, A, B) :
             _trmm_small!(true, up, tr, unit, A, B)
     elseif eltype(B) <: BlasComplex && k <= _TRMM_BASE     # complex: K-TRIM small kernel (half flops);
@@ -1160,11 +1162,14 @@ end
 # ROW extent is the band's under a split, and `_gemm_core!` picks its kernel from that extent.
 function _trmm_right!(up::Bool, tr::Bool, cj::Bool, unit::Bool, A, B, wi::Int = 0, mroute::Int = -1)
     k = size(A, 1)
-    if eltype(B) <: BlasReal && !cj && k <= _TRMM_BASE_R
+    mrt = mroute < 0 ? size(B, 1) : mroute
+    if !cj && _sme_trmm_owns(k, mrt, A, B)
+        return _sme_trmm!(false, up, tr, unit, A, B)
+    elseif eltype(B) <: BlasReal && !cj && k <= _TRMM_BASE_R
         return k <= _fh_trmm_ddirect() ? _trmm_right_base!(up, tr, cj, unit, k, A, B) :
             _trmm_small!(false, up, tr, unit, A, B)
     elseif _strided1(B) && eltype(B) === Float64 && !cj && k > _fh_trmm_rpack() &&
-            !_trmmr_sme_owns(Float64, k, size(B, 1), A, B)
+            !_trmmr_sme_owns(Float64, k, mrt, A, B)
         return _trmm_packedR!(up, tr, unit, A, B, Float64, wi)
     elseif eltype(B) <: BlasReal && !cj
         # FLAT panel loop: each _TRMM_RPANEL-column panel of B gets ONE fat off-diagonal gemm on a
@@ -1807,7 +1812,8 @@ function trmm!(
     # TINY real trmm: go straight to the base kernel, skipping the `_trmm!`→`_trmm_left!/_trmm_right!`
     # wrapper chain (ROADMAP: adds ~16% on a ~50 ns 8×8 op — trmm@8 0.84 via chain vs 0.999 direct). The
     # dispatch below MIRRORS the k≤_TRMM_BASE branches of `_trmm_left!`/`_trmm_right!` exactly.
-    if eltype(B) <: BlasReal && transA != 'C' && k <= _TRMM_BASE_R
+    if eltype(B) <: BlasReal && transA != 'C' && k <= _TRMM_BASE_R &&
+            !_sme_trmm_owns(k, sl ? size(B, 2) : size(B, 1), A, B)
         up_ = uplo == 'U'; tr_ = transA != 'N'; unit_ = diag == 'U'
         if sl
             k <= _fh_trmm_ddirect() ? _trmm_dense_L!(up_, tr_, unit_, A, B) : _trmm_small!(true, up_, tr_, unit_, A, B)
@@ -7864,7 +7870,9 @@ const _SYRK_SME_MIN = @load_preference("syrk_sme_min", 2 * _SME_MIN_EXACT)::Int
 
 function _syrk_blocked!(up::Bool, tr::Bool, herm::Bool, α, A, C, k::Int)
     T = eltype(C)
-    if !herm && T <: BlasReal && _syrk_prefer_packed(T, size(C, 1)) && k > 0
+    if k > 0 && _sme_syrk_owns(T, size(C, 1), C, A, A)
+        return _sme_syrk!(up, tr, Float64(α), A, A, C, size(C, 1), k, false, false)
+    elseif !herm && T <: BlasReal && _syrk_prefer_packed(T, size(C, 1)) && k > 0
         return _syrk_packed!(up, tr, convert(T, α), A, C, k)
     elseif T <: Union{ComplexF64, ComplexF32} && k > 0
         n = size(C, 1)
@@ -7990,6 +7998,10 @@ function syrk!(
     # exact route that honours it — the real packed kernels, which `_syrk_blocked!` below would pick
     # under these same conditions and which both take the decision — and to α≠0, where reference BLAS
     # returns zeros rather than 0·A·Aᵀ (0·NaN is NaN, 0·(−x) is −0).
+    if _sme_syrk_owns(T, n, C, A, A)
+        _exactzero(beta) || _syrk_scaleC!(C, up, beta)
+        return _sme_syrk!(up, trans != 'N', Float64(alpha), A, A, C, n, k, _exactzero(beta), false)
+    end
     ov = T <: BlasReal && _exactzero(beta) && !_exactzero(alpha) && k > 0 && _syrk_prefer_packed(T, size(C, 1))
     ov || _syrk_scaleC!(C, up, beta)
     # ── M4 PHASE 4: SPLIT THE TRIANGLE ACROSS THE POOL ─────────────────────────────────────────────
@@ -8879,6 +8891,10 @@ function syr2k!(
     #
     # β is applied here, so each chunk is a pure accumulate and no worker has to sequence against β.
     Tr = eltype(C)
+    if _sme_syrk_owns(Tr, n, C, A, Bm)
+        _exactzero(beta) || _syrk_scaleC!(C, up, beta)
+        return _sme_syrk!(up, trans != 'N', Float64(alpha), A, Bm, C, n, k, _exactzero(beta), true)
+    end
     nw2 = (Tr === Float64 || Tr === Float32) && eltype(A) === Tr && eltype(Bm) === Tr &&
         _strided1(A) && _strided1(Bm) && _strided1(C) &&
         _syr2k_prefer_packed(Tr, n) && k > 0 ?
