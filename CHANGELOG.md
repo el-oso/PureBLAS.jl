@@ -37,7 +37,8 @@ default. Part of the **Pure Julia Ecosystem** (sibling of PureFFT.jl).
   - *Whole-ecosystem reroute* — `PureBLAS.activate()` sends all of LinearAlgebra's BLAS/LAPACK to
     PureBLAS in the running process, through libblastrampoline. After it, `A*B`, `mul!`, `cholesky`,
     `qr`, `svd` and `LinearAlgebra.BLAS.*` use PureBLAS with no code change; `deactivate()` reloads
-    the libraries that were loaded before `activate()`.
+    the libraries that were loaded before `activate()`. If `activate()` cannot set a forward it
+    undoes the ones it set and throws.
 - **`libpureblas.so` for non-Julia hosts.** `juliac --trim` builds the same ILP64 BLAS symbols into a
   shared library that C, C++ or Rust can link. CI builds it on every push and calls it from C.
 - **Multithreading.** `PureBLAS.set_num_threads(n)` enables a worker pool for BLAS-2, BLAS-3,
@@ -62,8 +63,11 @@ Arguments and options:
   either case. In the Julia API, the level-3 routines other than `gemm!`, the banded solves and
   `potrf!`, `potrs!`, `trtrs!`, `getrs!`, `trtri!`, `potri!`, `trcon!`, `pocon!`, `gels!`, `ormqr!`,
   `ormlq!`, `ormql!`, `ormrq!`, `ormhr!` and `hseqr!` read either case; `gemm!` and the remaining
-  routines require uppercase. Through the C interface an invalid LAPACK argument sets
-  `info < 0` and an invalid BLAS argument makes the call return without doing anything.
+  routines require uppercase. Through the C interface a LAPACK routine checks its option letters,
+  sizes and leading dimensions and stores the negative position of the first invalid one in `info`
+  (`gelsd` does not check its arguments); an error inside a LAPACK routine other than `gelsd` that
+  these checks do not anticipate stores `info = -1000` instead of raising a Julia exception. An
+  invalid BLAS argument makes the call return without doing anything.
 - Outputs that are too small throw `DimensionMismatch` before anything is written. `gbtrs!`, `pbtrs!`,
   `pttrs!`, `gttrs!`, `sytrs!`, `hetrs!`, `gghrd!`, `hgeqz!`, `tgevc!` and the in-place `ggev!`/`gges!`
   check their sizes; `pbtrf!`/`pbtrs!` reject `kd < 0`; `gtsv!`/`gttrf!` accept `n = 0`.

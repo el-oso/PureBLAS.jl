@@ -473,3 +473,68 @@ end
     alternate_bytes(A1, B1, U1, V1, A2, B2, U2, V2, S)
     @test iszero(alternate_bytes(A1, B1, U1, V1, A2, B2, U2, V2, S))
 end
+
+@testitem "edge svd: a column zero in value with live partials is an error, not a silent identity" begin
+    using PureBLAS, LinearAlgebra, ForwardDiff
+    @testset "N=$N" for N in (1, 3)
+        D = ForwardDiff.Dual{Nothing, Float64, N}
+        mk(v, s) = D(v, ForwardDiff.Partials(ntuple(k -> s * k, N)))
+        A = [mk(0.0, 1.0 + i + 2j) for i in 1:3, j in 1:3]                 # zero matrix, live partials
+        @test_throws "has no derivative" PureBLAS.gesvd!(copy(A); want_vectors = false)
+        @test_throws "has no derivative" PureBLAS.geqrf!(copy(A), zeros(D, 3))
+        A2 = [mk(i == 1 && j == 1 ? 2.0 : 0.0, 1.0 + i + 2j) for i in 1:3, j in 1:3]   # rank 1 in value
+        @test_throws ArgumentError PureBLAS.gesvd!(copy(A2); want_vectors = false)
+        @test_throws ArgumentError PureBLAS.geqrf!(copy(A2), zeros(D, 3))
+        C = Complex{D}
+        Ac = [complex(mk(0.0, 1.0 + i), mk(0.0, 0.5 * j)) for i in 1:3, j in 1:2]
+        @test_throws "has no derivative" PureBLAS.gebd2!(Ac, zeros(D, 2), zeros(D, 1), zeros(C, 2), zeros(C, 2))
+        # zero in value AND in the partials is the identity reflector, as for plain numbers
+        (S,) = PureBLAS.gesvd!(zeros(D, 3, 3); want_vectors = false)
+        @test all(iszero, S)
+        Q = [mk(1.0 + i * i + j, 1.0) for i in 1:3, j in 1:3]; Q[:, 1] .= zero(D)
+        tau = zeros(D, 3)
+        PureBLAS.geqrf!(Q, tau)
+        @test isinf(ForwardDiff.value(tau[1])) && all(iszero, Q[:, 1])
+    end
+end
+
+@testitem "edge svd: gelsd reports an SVD that does not converge" begin
+    using PureBLAS, LinearAlgebra, Random
+    Random.seed!(25)
+    @testset "$T" for T in (Float64, Float32, ComplexF64)
+        G = randn(T, 5, 4)
+        rk, info = PureBLAS._gelsd_info!(copy(G), randn(T, 5, 1), -1.0, zeros(real(T), 4))
+        @test rk == 4 && iszero(info)
+        A = Matrix{T}(I, 5, 4); A[2, 3] = NaN
+        rk, info = PureBLAS._gelsd_info!(copy(A), ones(T, 5, 1), -1.0, zeros(real(T), 4))
+        @test info > 0
+        @test_throws LAPACKException PureBLAS.gelsd!(copy(A), ones(T, 5, 1), -1.0)
+    end
+    # the C entries store that info
+    function cinfo(::Type{T}, A0) where {T}
+        A = copy(A0); B = ones(T, 5, 1); S = zeros(real(T), 4); work = zeros(T, 8); rwork = zeros(real(T), 8)
+        m = Int64[5]; n = Int64[4]; nrhs = Int64[1]; ld = Int64[5]; rcond = real(T)[-1]
+        rank = Int64[-1]; lwork = Int64[8]; iwork = zeros(Int64, 8); info = Int64[-99]
+        GC.@preserve A B S work rwork m n nrhs ld rcond rank lwork iwork info begin
+            if T <: Complex
+                PureBLAS.zgelsd_64_(
+                    pointer(m), pointer(n), pointer(nrhs), pointer(A), pointer(ld), pointer(B), pointer(ld),
+                    pointer(S), pointer(rcond), pointer(rank), pointer(work), pointer(lwork), pointer(rwork),
+                    pointer(iwork), pointer(info)
+                )
+            else
+                PureBLAS.dgelsd_64_(
+                    pointer(m), pointer(n), pointer(nrhs), pointer(A), pointer(ld), pointer(B), pointer(ld),
+                    pointer(S), pointer(rcond), pointer(rank), pointer(work), pointer(lwork),
+                    pointer(iwork), pointer(info)
+                )
+            end
+        end
+        return info[1], rank[1]
+    end
+    @testset "C entry $T" for T in (Float64, ComplexF64)
+        @test cinfo(T, randn(T, 5, 4)) == (0, 4)
+        A = Matrix{T}(I, 5, 4); A[2, 3] = NaN
+        @test cinfo(T, A)[1] > 0
+    end
+end

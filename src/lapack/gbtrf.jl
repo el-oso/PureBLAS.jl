@@ -527,6 +527,8 @@ function _gbtrf_blocked!(
 end
 
 # gbtrs!(trans, kl, ku, m, AB, ipiv, B) → B.  Solve op(A)·X = B in place from gbtrf!'s factors.
+# `m`, the row count gbtrf! was given, is accepted for the argument order of LinearAlgebra.LAPACK and not
+# used: the system is n×n with n = size(AB, 2).
 # trans ∈ {'N','T','C'}. Mirrors dgbtrs: for 'N', apply L⁻¹·P then a banded upper back-substitution
 # (band width kl+ku); for 'T'/'C', a banded upper Uᵀ/Uᴴ forward solve then Lᵀ/Lᴴ with reverse swaps.
 function gbtrs!(

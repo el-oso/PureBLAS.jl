@@ -124,7 +124,11 @@ end
         end
         nw1, measured1 = results[one_per_core]
         nw2, measured2 = results[siblings]
-        if !iszero(measured1) && !iszero(measured2) && measured2 < length(siblings)
+        # The host may run two of a guest's cores on one real core, so on a virtual machine one CPU per
+        # listed core must also measure as that many cores before the lists count as confirmed.
+        virtual = occursin(r"^flags.*\bhypervisor\b"m, read("/proc/cpuinfo", String))
+        if !iszero(measured1) && !iszero(measured2) && measured2 < length(siblings) &&
+                (!virtual || measured1 == nc)
             # The measurement saw cores shared, which confirms the sibling lists: both siblings of
             # each core collapse to that core, and one CPU per core keeps every core, where the
             # formula gives half of them.
@@ -248,6 +252,7 @@ end
 # A more specific `_gemm_run_chunk` method makes only the driver's chunk (`i == nw`) throw; workers always
 # get `i < nw`. A hang is the failure mode, so the case runs in a child process with a SIGKILL deadline.
 @testitem "threaded gemm: a throw in the driver's chunk reaches the caller" begin
+    using PureBLAS
     script = """
     using PureBLAS, Random
     rng = MersenneTwister(3)
@@ -294,8 +299,14 @@ end
     wait(reader)
     @test finished
     @test success(proc)
-    @test "THROWN injected" in lines
-    @test "COOP 1" in lines        # the barrier branch ran, so the old code would have hung here
+    if PureBLAS._SME_F64
+        # The matrix unit computes this product without the pool, so no chunk exists that could throw.
+        @test "THROWN returned" in lines
+        @test_skip "a throw in the driver's chunk: the matrix unit owns this product"
+    else
+        @test "THROWN injected" in lines
+        @test "COOP 1" in lines    # the barrier branch ran
+    end
     @test "REUSE true" in lines
     @test "DONE" in lines
 end

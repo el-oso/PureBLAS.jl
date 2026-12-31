@@ -69,6 +69,9 @@ end
     using PureBLAS
     import LinearAlgebra.BLAS as B
     # Squares in the subnormal range are finite and nonzero but lose bits; two Infs must not make Inf/Inf.
+    # The reference `nrm2` returns NaN when an element holds a NaN, and otherwise Inf when one holds an
+    # Inf. Those two results are stated here and not read from the installed library, whose kernels
+    # differ by architecture on a vector that holds an Inf.
     @testset "$T" for T in (Float32, Float64, ComplexF32, ComplexF64)
         R = real(T); s = R === Float32 ? R(1.0f-20) : R(1.0e-160)
         small = (fill(T(s), 16), fill(T(s), 3000), T.(s .* (1:40)))
@@ -76,10 +79,12 @@ end
         special = T <: Complex ? (special..., T[complex(R(Inf), R(Inf))], T[complex(R(1), R(-Inf)), R(Inf)]) : special
         for x in (small..., special...), v in (x, view(repeat(x; inner = 2), 1:2:(2length(x))))
             pb = PureBLAS.nrm2(v); ob = B.nrm2(collect(v))
-            if isfinite(ob)
-                @test pb ≈ ob rtol = 8eps(R)
+            if any(isnan, v)
+                @test isnan(pb)
+            elseif any(isinf, v)
+                @test pb == R(Inf)
             else
-                @test isequal(pb, ob)
+                @test isfinite(ob) && isapprox(pb, ob; rtol = 8eps(R))
             end
         end
     end

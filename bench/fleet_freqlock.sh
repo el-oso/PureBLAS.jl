@@ -136,13 +136,14 @@ quiesce_ppd() {
     command -v systemctl >/dev/null 2>&1 || return 0
     for svc in power-profiles-daemon tuned; do
         if systemctl is-active --quiet "$svc" 2>/dev/null; then
-            if systemctl stop "$svc" 2>/dev/null; then
+            # Root only. Without root, `systemctl stop` opens a password dialog on the owner's desktop.
+            if is_root && systemctl stop "$svc" 2>/dev/null; then
                 echo "  stopped $svc (was re-asserting scaling_max_freq)"
             else
                 # The setuid helper deliberately cannot do this — it never execs anything. So on the
                 # helper-only path a live PPD/tuned can still revert the pin AFTER we verify. Say so:
                 # a silent failure here is how a run that verified once drifts later.
-                echo "  ⚠ could NOT stop $svc (needs real root; the setuid helper does not exec)."
+                echo "  ⚠ did not stop $svc (needs real root; the setuid helper does not exec)."
                 echo "    It may re-assert scaling_max_freq and undo this pin mid-sweep."
                 echo "    Re-run 'sudo $0 lock' for a fully quiesced box, or re-verify between groups."
             fi
@@ -262,7 +263,8 @@ case "${1:-verify}" in
     need_priv restore
     priv_pstate active
     priv_boost 1
-    if command -v systemctl >/dev/null 2>&1; then             # bring PPD/tuned back (undo quiesce_ppd)
+    # Undo quiesce_ppd, which stops them only as root. Without root this would open a password dialog.
+    if is_root && command -v systemctl >/dev/null 2>&1; then
         for svc in power-profiles-daemon tuned; do systemctl start "$svc" 2>/dev/null || true; done
     fi
     # `unpin` restores each core to its OWN cpuinfo_min/max, which is what the loop here used to do by

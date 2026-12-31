@@ -15,7 +15,9 @@
 # exactly zero. A dual-number tail with zero values and nonzero partials still moves x to first
 # order, so it takes the general formula with ‖tail‖ = 0: β = −α, τ = 2, v = tail/(2α). The
 # partials then reach v, and through it every later column. With α also zero in value the norm of x
-# has no derivative at that point and the identity reflector is returned.
+# has no derivative at that point: the identity reflector is returned and x is left as it is, live
+# partials included. A caller that can be reached with dual numbers must not go on from there as if
+# the tail were annihilated; `_larfg_chk` is the test and the error for it.
 @inline function _larfg!(x::AbstractVector{T}) where {T <: Real}
     n = length(x)
     @inbounds begin
@@ -62,6 +64,18 @@ end
     end
     return true
 end
+# To be called right after `β, τ = _larfg!(x)`, with the same x. Throws when `_larfg!` returned the
+# identity for an x that is zero in value but carries partials it could not use (in the tail, or in
+# the imaginary part of a complex α): β = ±‖x‖ has no derivative there, so neither has the factor
+# `op` computes. Never true for a plain floating-point x, where τ = 0 means the tail is exactly zero.
+@inline function _larfg_chk(op::Symbol, what::Symbol, i::Int, τ, x::AbstractVector)
+    (_exactzero(τ) && !(_larfg_tail_exactzero(x) && _exactzero(imag(@inbounds x[1])))) &&
+        _throw_larfg_nodiff(op, what, i)
+    return nothing
+end
+@noinline _throw_larfg_nodiff(op::Symbol, what::Symbol, i::Int) = throw(
+    ArgumentError(lazy"$op: $what $i is zero in value from the pivot on but not in its partials, so the factorization has no derivative at this matrix")
+)
 # ‖x[2:end]‖₂ for `_larfg!`. A tail whose values are all zero returns `zero(T)` itself, never a
 # zero carrying partials: √ has no derivative at 0, and `_larfg!` decides that case from the tail.
 @inline function _larfg_xnorm(x::AbstractVector{T}) where {T <: Real}
@@ -320,6 +334,7 @@ function gebd2!(
     _gebrd_chklen(:gebd2!, n, d, e, tauq, taup)
     @inbounds for i in 1:n
         β, τq = _larfg!(view(A, i:m, i))
+        _larfg_chk(:gebd2!, :column, i, τq, view(A, i:m, i))
         d[i] = β; tauq[i] = τq
         i < n && _house_left!(view(A, i:m, (i + 1):n), view(A, i:m, i), conj(τq))
         A[i, i] = β
@@ -329,6 +344,7 @@ function gebd2!(
                 xp[j] = conj(xp[j])
             end
             β2, τp = _larfg!(xp); e[i] = β2; taup[i] = τp
+            _larfg_chk(:gebd2!, :row, i, τp, xp)
             i < m && _house_right!(view(A, (i + 1):m, (i + 1):n), xp, τp)
             for j in eachindex(xp)
                 xp[j] = conj(xp[j])
@@ -1827,10 +1843,12 @@ function _gebrd_unblocked!(
     m, n = size(A)
     @inbounds for i in 1:n
         βq, τq = _larfg!(view(A, i:m, i))                       # annihilate below the diagonal
+        _larfg_chk(:gesvd!, :column, i, τq, view(A, i:m, i))
         d[i] = βq; tauq[i] = τq
         i < n && _house_left!(view(A, i:m, (i + 1):n), view(A, i:m, i), τq)
         if i < n
             βp, τp = _larfg!(view(A, i, (i + 1):n))             # annihilate right of the superdiagonal
+            _larfg_chk(:gesvd!, :row, i, τp, view(A, i, (i + 1):n))
             e[i] = βp; taup[i] = τp
             i < m && _larf_right!(view(A, (i + 1):m, (i + 1):n), view(A, i, (i + 1):n), τp)
         end

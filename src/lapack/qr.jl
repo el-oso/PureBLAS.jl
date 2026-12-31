@@ -391,7 +391,12 @@ const _NARROW_SIMD = _W64 == 4      # AVX2-class complex path — NOT "3M is ena
 const _QR_WS_C = Base.OncePerTask{Base.RefValue{NTuple{4, Matrix{ComplexF64}}}}(
     () -> Ref{NTuple{4, Matrix{ComplexF64}}}(ntuple(_ -> Matrix{ComplexF64}(undef, 0, 0), 4))
 )
+# Grow-only in each of m, n and nb: the new set keeps the largest extent seen in every dimension, so
+# calls that alternate between a tall and a wide matrix stop reallocating after one of each. The loop
+# takes `view`s of these buffers and does not read their sizes.
 @noinline function _qr_ws_c_grow!(r::Base.RefValue{NTuple{4, Matrix{ComplexF64}}}, m::Int, n::Int, nb::Int)
+    V0, _, _, Wb0 = r[]
+    m = max(m, size(V0, 1)); nb = max(nb, size(V0, 2)); n = max(n, size(Wb0, 2))
     V = Matrix{ComplexF64}(undef, m, nb); Tm = Matrix{ComplexF64}(undef, nb, nb)
     G = Matrix{ComplexF64}(undef, nb, nb); Wb = Matrix{ComplexF64}(undef, nb, n)
     r[] = (V, Tm, G, Wb)
@@ -507,7 +512,12 @@ end
 const _QR_WS = Base.OncePerTask{Base.RefValue{NTuple{4, Matrix{Float64}}}}(
     () -> Ref{NTuple{4, Matrix{Float64}}}(ntuple(_ -> Matrix{Float64}(undef, 0, 0), 4))
 )
+# Grow-only in each of m, n and nb: the new set keeps the largest extent seen in every dimension, so
+# calls that alternate between a tall and a wide matrix stop reallocating after one of each. The loop
+# takes `view`s of these buffers and does not read their sizes.
 @noinline function _qr_ws_grow!(r::Base.RefValue{NTuple{4, Matrix{Float64}}}, m::Int, n::Int, nb::Int)
+    V0, _, _, Wb0 = r[]
+    m = max(m, size(V0, 1)); nb = max(nb, size(V0, 2)); n = max(n, size(Wb0, 2))
     V = Matrix{Float64}(undef, m, nb); Tm = Matrix{Float64}(undef, nb, nb)
     G = Matrix{Float64}(undef, nb, nb); Wb = Matrix{Float64}(undef, nb, n)
     r[] = (V, Tm, G, Wb)
@@ -559,6 +569,7 @@ function _qr_unblocked_generic!(A::AbstractMatrix{T}, tau::AbstractVector{T}) wh
     m, n = size(A); k = min(m, n)
     @inbounds for i in 1:k
         β, τL = _larfg!(view(A, i:m, i))
+        _larfg_chk(:geqrf!, :column, i, τL, view(A, i:m, i))    # R[i,i] = ±‖column‖ has no derivative at 0
         i < n && _house_left!(view(A, i:m, (i + 1):n), view(A, i:m, i), τL)
         tau[i] = _valzero(τL) ? convert(T, Inf) : one(T) / τL   # faer τ; Inf ⇒ identity reflector
         A[i, i] = β

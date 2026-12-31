@@ -87,12 +87,18 @@ for the option's argument, which LinearAlgebra reports as an `ArgumentError`:
 - `tgsen` with `ijob ≠ 0` (condition estimates)
 - `gebrd` with fewer rows than columns
 - real `bdsqr` with `ncc ≠ 0`, and `bdsdc` with `compq = 'P'`
+- `syconv` with `way = 'R'`
 
-The C interface reads option letters in either case (`'u'` means `'U'`); any other letter sets
-`info < 0`. In the Julia API an unknown letter is an `ArgumentError`; uppercase always works, and
-lowercase is accepted by some routines only (the CHANGELOG lists them). An invalid argument to a BLAS routine through
-the C interface makes the call return without doing anything (the reference library would call
-`xerbla`).
+The C interface reads option letters in either case (`'u'` means `'U'`). Before computing, a LAPACK
+routine checks its option letters, its sizes and the leading dimensions of its matrices, and stores
+the negative position of the first invalid one in `info`, with LAPACK's numbering; nothing is
+computed then. Workspace lengths are not checked (PureBLAS uses its own workspace; a length of -1 is
+answered as a query), nor are the scale factors passed to `gesvx`. `gelsd` is the exception: it does
+not check its arguments. No Julia exception leaves a LAPACK routine other than `gelsd`: an error
+inside the computation that these checks do not anticipate stores `info = -1000`. In the Julia API
+an unknown letter is an `ArgumentError`; uppercase always works, and lowercase is accepted by some
+routines only (the CHANGELOG lists them). An invalid argument to a BLAS routine through the C
+interface makes the call return without doing anything (the reference library would call `xerbla`).
 
 For speed the bar is `max(OpenBLAS, AOCL-BLIS)`, so beating one of them and losing to the other counts
 as a loss. About 88% of benchmarked cells clear it, single-threaded, on frequency-locked Zen3, Zen4 and

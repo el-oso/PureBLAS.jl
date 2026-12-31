@@ -139,14 +139,17 @@
         return r[]
     end
     # laic1(job, j, x, sest, w, gamma, sestpr, s, c): no character arguments; returns the three outputs.
-    function la_laic1(fp, job, j, x::Vector{T}, sest, w::Vector{T}, gamma::T) where {T}
+    # A ccall's argument types cannot name a local variable, so the real type is spliced per element type.
+    for T in (Float32, Float64, ComplexF32, ComplexF64)
         R = real(T)
-        sestpr = Ref{R}(R(NaN)); s = Ref{T}(T(NaN)); cc = Ref{T}(T(NaN))
-        ccall(
-            fp, Cvoid, (Ref{BI}, Ref{BI}, Ptr{T}, Ref{R}, Ptr{T}, Ref{T}, Ref{R}, Ref{T}, Ref{T}),
-            job, j, x, R(sest), w, gamma, sestpr, s, cc
-        )
-        return (sestpr[], s[], cc[])
+        @eval function la_laic1(fp, job, j, x::Vector{$T}, sest, w::Vector{$T}, gamma::$T)
+            sestpr = Ref{$R}($R(NaN)); s = Ref{$T}($T(NaN)); cc = Ref{$T}($T(NaN))
+            ccall(
+                fp, Cvoid, (Ref{BI}, Ref{BI}, Ptr{$T}, Ref{$R}, Ptr{$T}, Ref{$T}, Ref{$R}, Ref{$T}, Ref{$T}),
+                job, j, x, $R(sest), w, gamma, sestpr, s, cc
+            )
+            return (sestpr[], s[], cc[])
+        end
     end
 
     l2_gemv(fp, t, m, n, a::T, A::Matrix{T}, lda, x, ix, b, y, iy) where {T} = ccall(

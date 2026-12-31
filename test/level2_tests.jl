@@ -352,19 +352,15 @@ end
     end
 end
 
-# `_trmv_fused_min` hoisted trmv's unblocked-vs-fused8 predicate out of `_trmv_blk!` so the crossover is
-# forceable (PUREBLAS_FORCE_trmv_fused_min). The whole point is that the SHIPPED routing is byte-identical
-# to the predicate it replaced — assert that directly rather than hope, over every n the routine can see.
-@testitem "trmv fused-vs-unblocked threshold == the predicate it replaced" begin
+# `_trmv_fused_min` is the n below which real trmv takes the unblocked `_trmv_simd!`. Its default is 1:
+# the fused sweep at every n, for every element type and cache size.
+@testitem "trmv fused-vs-unblocked threshold: the fused sweep at every n" begin
     using PureBLAS
-    NB = PureBLAS._TRI_NB
-    L2 = PureBLAS._L2_BYTES
     # Skip under a deliberate override — a forced/pinned sweep must not read as a red suite.
     forced = !isnothing(PureBLAS._TRMV_FUSED_MIN_PREF) || haskey(ENV, "PUREBLAS_FORCE_trmv_fused_min")
     @testset "$T" for T in (Float32, Float64)
         fmin = PureBLAS._trmv_fused_min(T)
-        @test forced || fmin == max(NB, isqrt(L2 ÷ (2 * sizeof(T)))) + 1
-        @test forced || all(n -> (n <= NB || 2 * n * n * sizeof(T) <= L2) == (n < fmin), 1:16384)
+        @test forced || fmin == 1
     end
 end
 
@@ -1028,8 +1024,14 @@ end
             n = max(1024, isqrt(4 * P._L1_MT_MIN ÷ sizeof(T)) + 1)
             A = randn(T, n, n) + n * I; x0 = randn(T, n)
             @test P._trmvn_workers(n, T) > 1
-            @test n < P._TRMV_SME_MIN
-            @test ran(p, () -> nmv!(A, copy(x0), ul, dg))
+            # From `_TRMV_SME_MIN` up the N form runs as two sweeps on the calling thread, its cover
+            # on the matrix unit for Float64, and forks no task. That floor is finite only where the
+            # matrix unit exists; elsewhere every admitted n takes the pool.
+            pooled = n < P._TRMV_SME_MIN
+            @test pooled || P._SME_F64
+            sme0 = P._SME_GEMV_CALLS[]
+            @test ran(p, () -> nmv!(A, copy(x0), ul, dg)) == pooled
+            @test pooled || T !== Float64 || P._SME_GEMV_CALLS[] > sme0
             P.set_num_threads(1)
             want = (t = copy(x0); nmv!(A, t, ul, dg); t)
             P.set_num_threads(nt)
@@ -1044,7 +1046,7 @@ end
             finally
                 P._MT_CLAIM[] = false
             end
-            @test P._MT_LOST[] == lost0 + 1
+            @test P._MT_LOST[] == lost0 + pooled   # a call that asks for no pool loses no claim
             @test bitsame(xf, want)
             # Each task owns its operand (`let`), so no variable is shared across the spawned closures.
             tasks = [
@@ -1067,7 +1069,7 @@ end
             finally
                 P.deactivate()
             end
-            @test ranact
+            @test ranact == pooled
             @test bitsame(xa, want)
             xw = copy(x0)
             a_nmv(A, x, ul, dg) = @allocated P.trmv!(A, x; uplo = ul, diag = dg)

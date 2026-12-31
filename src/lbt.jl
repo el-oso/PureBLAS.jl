@@ -134,10 +134,18 @@ function activate()
 end
 
 # Reload the libraries recorded by `activate()`, in their load order. `clear = true` on the first one
-# removes every forward, PureBLAS's included.
+# removes every forward, PureBLAS's included. With no recorded library there is nothing to reload, so
+# each forward PureBLAS installed is pointed back at libblastrampoline's default function, which is
+# what a symbol without a backing library calls.
 function _restore_prev_libs!()
     for (i, (path, suffix)) in enumerate(_PREV_LIBS)
         BLAS.lbt_forward(path; clear = i == 1, suffix_hint = suffix)
+    end
+    if isempty(_PREV_LIBS)
+        dflt = BLAS.lbt_get_default_func()
+        for name in keys(_OUR_PTRS)
+            lbt_set_forward(name, dflt, LBT_INTERFACE_ILP64, LBT_COMPLEX_RETSTYLE_NORMAL, LBT_F2C_PLAIN)
+        end
     end
     _ACTIVE[] = false
     empty!(_OUR_PTRS)
@@ -148,13 +156,12 @@ end
     deactivate() -> RoutingStatus
 
 Undo [`activate`](@ref): reload the libraries that were loaded when `activate()` was called, which
-removes PureBLAS's forwards. A library loaded after `activate()` is not kept. Without a preceding
-`activate()` this does nothing.
+removes PureBLAS's forwards. A library loaded after `activate()` is not kept. If no library was loaded
+then, PureBLAS's forwards are removed and the symbols are left without a backing library, as they
+were. Without a preceding `activate()` this does nothing.
 """
 function deactivate()
     _ACTIVE[] || return RoutingStatus(BLAS.get_config())
-    isempty(_PREV_LIBS) &&
-        error("PureBLAS.deactivate: no BLAS library was loaded when activate() was called, so there is nothing to restore")
     _restore_prev_libs!()
     return RoutingStatus(BLAS.get_config())
 end

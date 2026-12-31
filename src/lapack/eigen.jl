@@ -155,7 +155,9 @@ _TRDWork{T, R}() where {T, R} = _TRDWork{T, R}(0, 0, Matrix{T}(undef, 0, 0), T[]
 
 @noinline function _trd_grow!(ws::_TRDWork{T, R}, n::Int, nb::Int) where {T, R}
     (ws.n >= n && ws.nb >= nb) && return ws
-    m = max(n, 1); b = max(nb, 1)
+    # Grow-only in each dimension: an order that is larger with a panel width that is smaller (or the
+    # reverse) keeps the larger of both, so alternating calls stop reallocating.
+    m = max(n, ws.n, 1); b = max(nb, ws.nb, 1)
     ws.W = Matrix{T}(undef, m, b); ws.tmp = Vector{T}(undef, b)
     ws.n = m; ws.nb = b
     return ws

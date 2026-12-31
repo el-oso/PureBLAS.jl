@@ -14,11 +14,15 @@
 # `{d,c,z}gesv_64_(n, nrhs, A, lda, ipiv, B, ldb, info)` — 0 chars. `s` is mixed-precision (promote→F64
 # getrf!+solve→demote), matching sgetrf_64_/sgeqrt_64_'s established pattern (no native F32 getrf!).
 for (p, T) in (("d", Float64), ("c", ComplexF32), ("z", ComplexF64))
-    @eval Base.@ccallable function $(Symbol(p, "gesv_64_"))(
+    @eval @_cabi_lapack function $(Symbol(p, "gesv_64_"))(
             n::Ptr{Int64}, nrhs::Ptr{Int64},
             A::Ptr{$T}, lda::Ptr{Int64}, ipiv::Ptr{Int64}, B::Ptr{$T}, ldb::Ptr{Int64},
             info::Ptr{Int64}
         )::Cvoid
+        _cabi_bad!(
+            info, _ival(n) < 0 ? -1 : _ival(nrhs) < 0 ? -2 : _ival(lda) < max(1, _ival(n)) ? -4 :
+                _ival(ldb) < max(1, _ival(n)) ? -7 : 0
+        ) && return
         N = Int(unsafe_load(n)); R = Int(unsafe_load(nrhs))
         Am = PtrMatrix(A, N, N, Int(unsafe_load(lda)))
         Bm = PtrMatrix(B, N, R, Int(unsafe_load(ldb)))
@@ -32,10 +36,14 @@ for (p, T) in (("d", Float64), ("c", ComplexF32), ("z", ComplexF64))
         unsafe_store!(info, Int64(inf)); return
     end
 end
-Base.@ccallable function sgesv_64_(
+@_cabi_lapack function sgesv_64_(
         n::Ptr{Int64}, nrhs::Ptr{Int64}, A::Ptr{Float32}, lda::Ptr{Int64},
         ipiv::Ptr{Int64}, B::Ptr{Float32}, ldb::Ptr{Int64}, info::Ptr{Int64}
     )::Cvoid
+    _cabi_bad!(
+        info, _ival(n) < 0 ? -1 : _ival(nrhs) < 0 ? -2 : _ival(lda) < max(1, _ival(n)) ? -4 :
+            _ival(ldb) < max(1, _ival(n)) ? -7 : 0
+    ) && return
     N = Int(unsafe_load(n)); R = Int(unsafe_load(nrhs))
     Am = PtrMatrix(A, N, N, Int(unsafe_load(lda))); Bm = PtrMatrix(B, N, R, Int(unsafe_load(ldb)))
     Af = Matrix{Float64}(undef, N, N); _f32_to_f64!(Af, Am, N, N)
@@ -64,11 +72,12 @@ end
 # generic over s/d/c/z (Float32-capable), so all 4 types are native, no mixed precision needed.
 # `{s,d,c,z}posv_64_(uplo, n, nrhs, A, lda, B, ldb, info, len_uplo)` — 1 char.
 for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF64))
-    @eval Base.@ccallable function $(Symbol(p, "posv_64_"))(
+    @eval @_cabi_lapack function $(Symbol(p, "posv_64_"))(
             uplo::Ptr{UInt8}, n::Ptr{Int64},
             nrhs::Ptr{Int64}, A::Ptr{$T}, lda::Ptr{Int64}, B::Ptr{$T}, ldb::Ptr{Int64},
             info::Ptr{Int64}, lu::Clong
         )::Cvoid
+        _cabi_bad!(info, _cabi_usolve(_cabi_char(uplo), _ival(n), _ival(nrhs), _ival(lda), _ival(ldb), 7)) && return
         ul = _cabi_char(uplo)
         N = Int(unsafe_load(n)); R = Int(unsafe_load(nrhs))
         Am = PtrMatrix(A, N, N, Int(unsafe_load(lda)))
@@ -189,7 +198,7 @@ for (p, T, Tr) in (
         ("s", Float32, Float32), ("d", Float64, Float64),
         ("c", ComplexF32, Float32), ("z", ComplexF64, Float64),
     )
-    @eval Base.@ccallable function $(Symbol(p, "gebak_64_"))(
+    @eval @_cabi_lapack function $(Symbol(p, "gebak_64_"))(
             job::Ptr{UInt8}, side::Ptr{UInt8},
             n::Ptr{Int64}, ilo::Ptr{Int64}, ihi::Ptr{Int64}, scale::Ptr{$Tr}, m::Ptr{Int64}, V::Ptr{$T},
             ldv::Ptr{Int64}, info::Ptr{Int64}, lj::Clong, ls::Clong
@@ -198,7 +207,8 @@ for (p, T, Tr) in (
         jb = _cabi_char(job); sd = _cabi_char(side)
         bad = (jb != 'N' && jb != 'P' && jb != 'S' && jb != 'B') ? -1 : !_cabi_side_ok(sd) ? -2 : N < 0 ? -3 :
             !(1 <= Int(unsafe_load(ilo)) <= max(1, N)) ? -4 :
-            !_cabi_ilohi_ok(N, Int(unsafe_load(ilo)), Int(unsafe_load(ihi))) ? -5 : M < 0 ? -7 : 0
+            !_cabi_ilohi_ok(N, Int(unsafe_load(ilo)), Int(unsafe_load(ihi))) ? -5 : M < 0 ? -7 :
+            _ival(ldv) < max(1, N) ? -9 : 0
         iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         Vm = PtrMatrix(V, N, M, Int(unsafe_load(ldv)))
         sc = PtrVector(scale, N)
@@ -218,7 +228,7 @@ end
 # outputs (PureBLAS's real `hseqr!` wants one Complex-valued `w`, so we round-trip through a small owned
 # buffer); COMPLEX ABI has one `w` output directly (`hseqr!`'s complex method writes into it in place).
 for (p, T) in (("s", Float32), ("d", Float64))
-    @eval Base.@ccallable function $(Symbol(p, "hseqr_64_"))(
+    @eval @_cabi_lapack function $(Symbol(p, "hseqr_64_"))(
             job::Ptr{UInt8}, compz::Ptr{UInt8},
             n::Ptr{Int64}, ilo::Ptr{Int64}, ihi::Ptr{Int64}, H::Ptr{$T}, ldh::Ptr{Int64}, wr::Ptr{$T},
             wi::Ptr{$T}, Z::Ptr{$T}, ldz::Ptr{Int64}, work::Ptr{$T}, lwork::Ptr{Int64},
@@ -231,7 +241,8 @@ for (p, T) in (("s", Float32), ("d", Float64))
         jb = _cabi_char(job); cz = _cabi_char(compz)
         bad = (jb != 'E' && jb != 'S') ? -1 : (cz != 'N' && cz != 'I' && cz != 'V') ? -2 : N < 0 ? -3 :
             !(1 <= Int(unsafe_load(ilo)) <= max(1, N)) ? -4 :
-            !_cabi_ilohi_ok(N, Int(unsafe_load(ilo)), Int(unsafe_load(ihi))) ? -5 : 0
+            !_cabi_ilohi_ok(N, Int(unsafe_load(ilo)), Int(unsafe_load(ihi))) ? -5 : _ival(ldh) < max(1, N) ? -7 :
+            (_ival(ldz) < 1 || (cz != 'N' && _ival(ldz) < N)) ? -11 : 0
         iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         Hm = PtrMatrix(H, N, N, Int(unsafe_load(ldh)))
         Zm = PtrMatrix(Z, N, N, Int(unsafe_load(ldz)))
@@ -248,7 +259,7 @@ for (p, T) in (("s", Float32), ("d", Float64))
     end
 end
 for (p, T) in (("c", ComplexF32), ("z", ComplexF64))
-    @eval Base.@ccallable function $(Symbol(p, "hseqr_64_"))(
+    @eval @_cabi_lapack function $(Symbol(p, "hseqr_64_"))(
             job::Ptr{UInt8}, compz::Ptr{UInt8},
             n::Ptr{Int64}, ilo::Ptr{Int64}, ihi::Ptr{Int64}, H::Ptr{$T}, ldh::Ptr{Int64}, w::Ptr{$T},
             Z::Ptr{$T}, ldz::Ptr{Int64}, work::Ptr{$T}, lwork::Ptr{Int64}, info::Ptr{Int64},
@@ -261,7 +272,8 @@ for (p, T) in (("c", ComplexF32), ("z", ComplexF64))
         jb = _cabi_char(job); cz = _cabi_char(compz)
         bad = (jb != 'E' && jb != 'S') ? -1 : (cz != 'N' && cz != 'I' && cz != 'V') ? -2 : N < 0 ? -3 :
             !(1 <= Int(unsafe_load(ilo)) <= max(1, N)) ? -4 :
-            !_cabi_ilohi_ok(N, Int(unsafe_load(ilo)), Int(unsafe_load(ihi))) ? -5 : 0
+            !_cabi_ilohi_ok(N, Int(unsafe_load(ilo)), Int(unsafe_load(ihi))) ? -5 : _ival(ldh) < max(1, N) ? -7 :
+            (_ival(ldz) < 1 || (cz != 'N' && _ival(ldz) < N)) ? -10 : 0
         iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         Hm = PtrMatrix(H, N, N, Int(unsafe_load(ldh)))
         Zm = PtrMatrix(Z, N, N, Int(unsafe_load(ldz)))
@@ -281,17 +293,17 @@ end
 # are accepted (ABI positional) but unused (PureBLAS's `trevc!` always computes all n vectors); `m` is
 # always set to n. `VL` is passed through (ignored) for signature compatibility, as `trevc!` documents.
 for (p, T) in (("s", Float32), ("d", Float64))
-    @eval Base.@ccallable function $(Symbol(p, "trevc_64_"))(
+    @eval @_cabi_lapack function $(Symbol(p, "trevc_64_"))(
             side::Ptr{UInt8}, howmny::Ptr{UInt8},
             select::Ptr{Int64}, n::Ptr{Int64}, Tm_::Ptr{$T}, ldt::Ptr{Int64}, VL::Ptr{$T}, ldvl::Ptr{Int64},
             VR::Ptr{$T}, ldvr::Ptr{Int64}, mm::Ptr{Int64}, m::Ptr{Int64}, work::Ptr{$T}, info::Ptr{Int64},
             ls::Clong, lh::Clong
         )::Cvoid
         sd = _cabi_char(side); hn = _cabi_char(howmny)
-        if sd != 'R' || (hn != 'A' && hn != 'B')
-            unsafe_store!(info, Int64(-1)); return
-        end
         N = Int(unsafe_load(n))
+        bad = sd != 'R' ? -1 : (hn != 'A' && hn != 'B') ? -2 : N < 0 ? -4 : _ival(ldt) < max(1, N) ? -6 :
+            _ival(ldvl) < 1 ? -8 : _ival(ldvr) < max(1, N) ? -10 : _ival(mm) < N ? -11 : 0
+        iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         Tmat = PtrMatrix(Tm_, N, N, Int(unsafe_load(ldt)))
         VLm = PtrMatrix(VL, N, N, max(Int(unsafe_load(ldvl)), 1))
         VRm = PtrMatrix(VR, N, N, Int(unsafe_load(ldvr)))
@@ -300,17 +312,17 @@ for (p, T) in (("s", Float32), ("d", Float64))
     end
 end
 for (p, T, R) in (("c", ComplexF32, Float32), ("z", ComplexF64, Float64))
-    @eval Base.@ccallable function $(Symbol(p, "trevc_64_"))(
+    @eval @_cabi_lapack function $(Symbol(p, "trevc_64_"))(
             side::Ptr{UInt8}, howmny::Ptr{UInt8},
             select::Ptr{Int64}, n::Ptr{Int64}, Tm_::Ptr{$T}, ldt::Ptr{Int64}, VL::Ptr{$T}, ldvl::Ptr{Int64},
             VR::Ptr{$T}, ldvr::Ptr{Int64}, mm::Ptr{Int64}, m::Ptr{Int64}, work::Ptr{$T}, rwork::Ptr{$R},
             info::Ptr{Int64}, ls::Clong, lh::Clong
         )::Cvoid
         sd = _cabi_char(side); hn = _cabi_char(howmny)
-        if sd != 'R' || (hn != 'A' && hn != 'B')
-            unsafe_store!(info, Int64(-1)); return
-        end
         N = Int(unsafe_load(n))
+        bad = sd != 'R' ? -1 : (hn != 'A' && hn != 'B') ? -2 : N < 0 ? -4 : _ival(ldt) < max(1, N) ? -6 :
+            _ival(ldvl) < 1 ? -8 : _ival(ldvr) < max(1, N) ? -10 : _ival(mm) < N ? -11 : 0
+        iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         Tmat = PtrMatrix(Tm_, N, N, Int(unsafe_load(ldt)))
         VLm = PtrMatrix(VL, N, N, max(Int(unsafe_load(ldvl)), 1))
         VRm = PtrMatrix(VR, N, N, Int(unsafe_load(ldvr)))
@@ -439,7 +451,7 @@ end
 
 # `{s,d}sytrd_64_(uplo, n, A, lda, d, e, tau, work, lwork, info, len_uplo)` — 1 char.
 for (p, T) in (("s", Float32), ("d", Float64))
-    @eval Base.@ccallable function $(Symbol(p, "sytrd_64_"))(
+    @eval @_cabi_lapack function $(Symbol(p, "sytrd_64_"))(
             uplo::Ptr{UInt8}, n::Ptr{Int64}, A::Ptr{$T},
             lda::Ptr{Int64}, d::Ptr{$T}, e::Ptr{$T}, tau::Ptr{$T}, work::Ptr{$T}, lwork::Ptr{Int64},
             info::Ptr{Int64}, lu::Clong
@@ -453,7 +465,7 @@ for (p, T) in (("s", Float32), ("d", Float64))
 end
 # `{c,z}hetrd_64_(uplo, n, A, lda, d, e, tau, work, lwork, info, len_uplo)` — d/e are REAL ($R).
 for (p, T, R) in (("c", ComplexF32, Float32), ("z", ComplexF64, Float64))
-    @eval Base.@ccallable function $(Symbol(p, "hetrd_64_"))(
+    @eval @_cabi_lapack function $(Symbol(p, "hetrd_64_"))(
             uplo::Ptr{UInt8}, n::Ptr{Int64}, A::Ptr{$T},
             lda::Ptr{Int64}, d::Ptr{$R}, e::Ptr{$R}, tau::Ptr{$T}, work::Ptr{$T}, lwork::Ptr{Int64},
             info::Ptr{Int64}, lu::Clong
@@ -469,7 +481,7 @@ end
 # ── orgtr / ungtr: form Q from sytrd/hetrd reflectors (LAPACK dorgtr/zungtr). Overwrites A with Q.
 # `{s,d}orgtr_64_(uplo, n, A, lda, tau, work, lwork, info, len_uplo)` — 1 char.
 for (p, T) in (("s", Float32), ("d", Float64))
-    @eval Base.@ccallable function $(Symbol(p, "orgtr_64_"))(
+    @eval @_cabi_lapack function $(Symbol(p, "orgtr_64_"))(
             uplo::Ptr{UInt8}, n::Ptr{Int64}, A::Ptr{$T},
             lda::Ptr{Int64}, tau::Ptr{$T}, work::Ptr{$T}, lwork::Ptr{Int64}, info::Ptr{Int64},
             lu::Clong
@@ -482,7 +494,7 @@ for (p, T) in (("s", Float32), ("d", Float64))
     end
 end
 for (p, T) in (("c", ComplexF32), ("z", ComplexF64))
-    @eval Base.@ccallable function $(Symbol(p, "ungtr_64_"))(
+    @eval @_cabi_lapack function $(Symbol(p, "ungtr_64_"))(
             uplo::Ptr{UInt8}, n::Ptr{Int64}, A::Ptr{$T},
             lda::Ptr{Int64}, tau::Ptr{$T}, work::Ptr{$T}, lwork::Ptr{Int64}, info::Ptr{Int64},
             lu::Clong
@@ -498,7 +510,7 @@ end
 # ── ormtr / unmtr: apply Q from sytrd/hetrd reflectors (LAPACK dormtr/zunmtr).
 # `{s,d}ormtr_64_(side, uplo, trans, mC, nC, A, lda, tau, C, ldc, work, lwork, info, +3 lens)`.
 for (p, T) in (("s", Float32), ("d", Float64))
-    @eval Base.@ccallable function $(Symbol(p, "ormtr_64_"))(
+    @eval @_cabi_lapack function $(Symbol(p, "ormtr_64_"))(
             side::Ptr{UInt8}, uplo::Ptr{UInt8},
             trans::Ptr{UInt8}, mC::Ptr{Int64}, nC::Ptr{Int64}, A::Ptr{$T}, lda::Ptr{Int64}, tau::Ptr{$T},
             C::Ptr{$T}, ldc::Ptr{Int64}, work::Ptr{$T}, lwork::Ptr{Int64}, info::Ptr{Int64},
@@ -515,7 +527,7 @@ for (p, T) in (("s", Float32), ("d", Float64))
     end
 end
 for (p, T) in (("c", ComplexF32), ("z", ComplexF64))
-    @eval Base.@ccallable function $(Symbol(p, "unmtr_64_"))(
+    @eval @_cabi_lapack function $(Symbol(p, "unmtr_64_"))(
             side::Ptr{UInt8}, uplo::Ptr{UInt8},
             trans::Ptr{UInt8}, mC::Ptr{Int64}, nC::Ptr{Int64}, A::Ptr{$T}, lda::Ptr{Int64}, tau::Ptr{$T},
             C::Ptr{$T}, ldc::Ptr{Int64}, work::Ptr{$T}, lwork::Ptr{Int64}, info::Ptr{Int64},
@@ -535,11 +547,12 @@ end
 # ── orgqr / ungqr: form Q from geqrf reflectors (LAPACK dorgqr/zungqr) — direct wrap of `orgqr!`/`ungqr!`
 # (qr.jl). `{s,d,c,z}orgqr_64_(m, n, k, A, lda, tau, work, lwork, info)` — 0 chars.
 for (p, T) in (("s", Float32), ("d", Float64))
-    @eval Base.@ccallable function $(Symbol(p, "orgqr_64_"))(
+    @eval @_cabi_lapack function $(Symbol(p, "orgqr_64_"))(
             m::Ptr{Int64}, n::Ptr{Int64}, k::Ptr{Int64},
             A::Ptr{$T}, lda::Ptr{Int64}, tau::Ptr{$T}, work::Ptr{$T}, lwork::Ptr{Int64},
             info::Ptr{Int64}
         )::Cvoid
+        _cabi_bad!(info, _cabi_orgchk(_ival(m), _ival(n), _ival(k), _ival(lda), false)) && return
         if unsafe_load(lwork) == Int64(-1)
             unsafe_store!(work, one($T)); unsafe_store!(info, Int64(0)); return
         end
@@ -551,11 +564,12 @@ for (p, T) in (("s", Float32), ("d", Float64))
     end
 end
 for (p, T) in (("c", ComplexF32), ("z", ComplexF64))
-    @eval Base.@ccallable function $(Symbol(p, "ungqr_64_"))(
+    @eval @_cabi_lapack function $(Symbol(p, "ungqr_64_"))(
             m::Ptr{Int64}, n::Ptr{Int64}, k::Ptr{Int64},
             A::Ptr{$T}, lda::Ptr{Int64}, tau::Ptr{$T}, work::Ptr{$T}, lwork::Ptr{Int64},
             info::Ptr{Int64}
         )::Cvoid
+        _cabi_bad!(info, _cabi_orgchk(_ival(m), _ival(n), _ival(k), _ival(lda), false)) && return
         if unsafe_load(lwork) == Int64(-1)
             unsafe_store!(work, one($T)); unsafe_store!(info, Int64(0)); return
         end
@@ -571,19 +585,22 @@ end
 # `unmqr!` (qr.jl). `{s,d,c,z}ormqr_64_(side, trans, m, n, k, A, lda, tau, C, ldc, work, lwork, info,
 # +2 lens)` — 2 chars. Q's order (nq) = A's row count = M (side='L') or N (side='R').
 for (p, T) in (("s", Float32), ("d", Float64))
-    @eval Base.@ccallable function $(Symbol(p, "ormqr_64_"))(
+    @eval @_cabi_lapack function $(Symbol(p, "ormqr_64_"))(
             side::Ptr{UInt8}, trans::Ptr{UInt8},
             m::Ptr{Int64}, n::Ptr{Int64}, k::Ptr{Int64}, A::Ptr{$T}, lda::Ptr{Int64}, tau::Ptr{$T},
             C::Ptr{$T}, ldc::Ptr{Int64}, work::Ptr{$T}, lwork::Ptr{Int64}, info::Ptr{Int64},
             ls::Clong, lt::Clong
         )::Cvoid
+        _cabi_bad!(
+            info, _cabi_ormchk(
+                $T, _cabi_char(side), _cabi_char(trans), _ival(m), _ival(n), _ival(k), _ival(lda), _ival(ldc), false
+            )
+        ) && return
         if unsafe_load(lwork) == Int64(-1)
             unsafe_store!(work, one($T)); unsafe_store!(info, Int64(0)); return
         end
         sd = _cabi_char(side); tr = _cabi_char(trans)
         M = Int(unsafe_load(m)); N = Int(unsafe_load(n)); K = Int(unsafe_load(k))
-        bad = _cabi_ormchk($T, sd, tr, M, N, K)
-        iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         mA = sd == 'L' ? M : N
         Am = PtrMatrix(A, mA, K, Int(unsafe_load(lda)))
         tm = PtrVector(tau, K)
@@ -593,19 +610,22 @@ for (p, T) in (("s", Float32), ("d", Float64))
     end
 end
 for (p, T) in (("c", ComplexF32), ("z", ComplexF64))
-    @eval Base.@ccallable function $(Symbol(p, "unmqr_64_"))(
+    @eval @_cabi_lapack function $(Symbol(p, "unmqr_64_"))(
             side::Ptr{UInt8}, trans::Ptr{UInt8},
             m::Ptr{Int64}, n::Ptr{Int64}, k::Ptr{Int64}, A::Ptr{$T}, lda::Ptr{Int64}, tau::Ptr{$T},
             C::Ptr{$T}, ldc::Ptr{Int64}, work::Ptr{$T}, lwork::Ptr{Int64}, info::Ptr{Int64},
             ls::Clong, lt::Clong
         )::Cvoid
+        _cabi_bad!(
+            info, _cabi_ormchk(
+                $T, _cabi_char(side), _cabi_char(trans), _ival(m), _ival(n), _ival(k), _ival(lda), _ival(ldc), false
+            )
+        ) && return
         if unsafe_load(lwork) == Int64(-1)
             unsafe_store!(work, one($T)); unsafe_store!(info, Int64(0)); return
         end
         sd = _cabi_char(side); tr = _cabi_char(trans)
         M = Int(unsafe_load(m)); N = Int(unsafe_load(n)); K = Int(unsafe_load(k))
-        bad = _cabi_ormchk($T, sd, tr, M, N, K)
-        iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         mA = sd == 'L' ? M : N
         Am = PtrMatrix(A, mA, K, Int(unsafe_load(lda)))
         tm = PtrVector(tau, K)
@@ -619,7 +639,7 @@ end
 # `unmhr!` (hessenberg.jl). `{s,d,c,z}ormhr_64_(side, trans, mC, nC, ilo, ihi, A, lda, tau, C, ldc, work,
 # lwork, info, +2 lens)` — 2 chars.
 for (p, T) in (("s", Float32), ("d", Float64))
-    @eval Base.@ccallable function $(Symbol(p, "ormhr_64_"))(
+    @eval @_cabi_lapack function $(Symbol(p, "ormhr_64_"))(
             side::Ptr{UInt8}, trans::Ptr{UInt8},
             mC::Ptr{Int64}, nC::Ptr{Int64}, ilo::Ptr{Int64}, ihi::Ptr{Int64}, A::Ptr{$T}, lda::Ptr{Int64},
             tau::Ptr{$T}, C::Ptr{$T}, ldc::Ptr{Int64}, work::Ptr{$T}, lwork::Ptr{Int64},
@@ -635,7 +655,8 @@ for (p, T) in (("s", Float32), ("d", Float64))
         bad = _cabi_ormchk($T, sd, tr, M, Ncol, 0)
         iszero(bad) && (
             bad = !(1 <= Int(unsafe_load(ilo)) <= max(1, n)) ? -5 :
-                !_cabi_ilohi_ok(n, Int(unsafe_load(ilo)), Int(unsafe_load(ihi))) ? -6 : 0
+                !_cabi_ilohi_ok(n, Int(unsafe_load(ilo)), Int(unsafe_load(ihi))) ? -6 :
+                _ival(lda) < max(1, n) ? -8 : _ival(ldc) < max(1, M) ? -11 : 0
         )
         iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         Am = PtrMatrix(A, n, n, Int(unsafe_load(lda)))
@@ -646,7 +667,7 @@ for (p, T) in (("s", Float32), ("d", Float64))
     end
 end
 for (p, T) in (("c", ComplexF32), ("z", ComplexF64))
-    @eval Base.@ccallable function $(Symbol(p, "unmhr_64_"))(
+    @eval @_cabi_lapack function $(Symbol(p, "unmhr_64_"))(
             side::Ptr{UInt8}, trans::Ptr{UInt8},
             mC::Ptr{Int64}, nC::Ptr{Int64}, ilo::Ptr{Int64}, ihi::Ptr{Int64}, A::Ptr{$T}, lda::Ptr{Int64},
             tau::Ptr{$T}, C::Ptr{$T}, ldc::Ptr{Int64}, work::Ptr{$T}, lwork::Ptr{Int64},
@@ -662,7 +683,8 @@ for (p, T) in (("c", ComplexF32), ("z", ComplexF64))
         bad = _cabi_ormchk($T, sd, tr, M, Ncol, 0)
         iszero(bad) && (
             bad = !(1 <= Int(unsafe_load(ilo)) <= max(1, n)) ? -5 :
-                !_cabi_ilohi_ok(n, Int(unsafe_load(ilo)), Int(unsafe_load(ihi))) ? -6 : 0
+                !_cabi_ilohi_ok(n, Int(unsafe_load(ilo)), Int(unsafe_load(ihi))) ? -6 :
+                _ival(lda) < max(1, n) ? -8 : _ival(ldc) < max(1, M) ? -11 : 0
         )
         iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         Am = PtrMatrix(A, n, n, Int(unsafe_load(lda)))
@@ -679,11 +701,12 @@ end
 # this one); m<n → info=-1. `s` is mixed-precision (promote→F64→demote); `c`/`z` are native (`gebrd!` has
 # a T<:Complex,R<:Real method already). `{s,d}gebrd_64_(m, n, A, lda, d, e, tauq, taup, work, lwork,
 # info)` — 0 chars.
-Base.@ccallable function dgebrd_64_(
+@_cabi_lapack function dgebrd_64_(
         m::Ptr{Int64}, n::Ptr{Int64}, A::Ptr{Float64}, lda::Ptr{Int64},
         d::Ptr{Float64}, e::Ptr{Float64}, tauq::Ptr{Float64}, taup::Ptr{Float64}, work::Ptr{Float64},
         lwork::Ptr{Int64}, info::Ptr{Int64}
     )::Cvoid
+    _cabi_bad!(info, _cabi_mnld(_ival(m), _ival(n), _ival(lda))) && return
     if unsafe_load(lwork) == Int64(-1)
         unsafe_store!(work, 1.0); unsafe_store!(info, Int64(0)); return
     end
@@ -702,11 +725,12 @@ Base.@ccallable function dgebrd_64_(
     gebrd!(Am, dm, em, tqm, tpm, ws)
     unsafe_store!(info, Int64(0)); return
 end
-Base.@ccallable function sgebrd_64_(
+@_cabi_lapack function sgebrd_64_(
         m::Ptr{Int64}, n::Ptr{Int64}, A::Ptr{Float32}, lda::Ptr{Int64},
         d::Ptr{Float32}, e::Ptr{Float32}, tauq::Ptr{Float32}, taup::Ptr{Float32}, work::Ptr{Float32},
         lwork::Ptr{Int64}, info::Ptr{Int64}
     )::Cvoid
+    _cabi_bad!(info, _cabi_mnld(_ival(m), _ival(n), _ival(lda))) && return
     if unsafe_load(lwork) == Int64(-1)
         unsafe_store!(work, 1.0f0); unsafe_store!(info, Int64(0)); return
     end
@@ -732,11 +756,12 @@ Base.@ccallable function sgebrd_64_(
     unsafe_store!(info, Int64(0)); return
 end
 for (p, T, R) in (("c", ComplexF32, Float32), ("z", ComplexF64, Float64))
-    @eval Base.@ccallable function $(Symbol(p, "gebrd_64_"))(
+    @eval @_cabi_lapack function $(Symbol(p, "gebrd_64_"))(
             m::Ptr{Int64}, n::Ptr{Int64}, A::Ptr{$T},
             lda::Ptr{Int64}, d::Ptr{$R}, e::Ptr{$R}, tauq::Ptr{$T}, taup::Ptr{$T}, work::Ptr{$T},
             lwork::Ptr{Int64}, info::Ptr{Int64}
         )::Cvoid
+        _cabi_bad!(info, _cabi_mnld(_ival(m), _ival(n), _ival(lda))) && return
         if unsafe_load(lwork) == Int64(-1)
             unsafe_store!(work, one($T)); unsafe_store!(info, Int64(0)); return
         end
@@ -784,7 +809,7 @@ end
     return inf                                             # dbdsqr's INFO: 0, or > 0 when not converged
 end
 for (p, T) in (("s", Float32), ("d", Float64))
-    @eval Base.@ccallable function $(Symbol(p, "bdsqr_64_"))(
+    @eval @_cabi_lapack function $(Symbol(p, "bdsqr_64_"))(
             uplo::Ptr{UInt8}, n::Ptr{Int64},
             ncvt::Ptr{Int64}, nru::Ptr{Int64}, ncc::Ptr{Int64}, d::Ptr{$T}, e::Ptr{$T}, Vt::Ptr{$T},
             ldvt::Ptr{Int64}, U::Ptr{$T}, ldu::Ptr{Int64}, C::Ptr{$T}, ldc::Ptr{Int64}, work::Ptr{$T},
@@ -794,7 +819,8 @@ for (p, T) in (("s", Float32), ("d", Float64))
         N = Int(unsafe_load(n)); NCVT = Int(unsafe_load(ncvt)); NRU = Int(unsafe_load(nru))
         # dbdsqr numbering; ncc ≠ 0 (the C operand) is not implemented and is reported as -5.
         bad = !_cabi_uplo_ok(ul) ? -1 : N < 0 ? -2 : NCVT < 0 ? -3 : NRU < 0 ? -4 :
-            !iszero(unsafe_load(ncc)) ? -5 : 0
+            !iszero(unsafe_load(ncc)) ? -5 : _ival(ldvt) < (NCVT > 0 ? max(1, N) : 1) ? -9 :
+            _ival(ldu) < max(1, NRU) ? -11 : _ival(ldc) < 1 ? -13 : 0
         iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         dm = PtrVector(d, N); em = PtrVector(e, max(N - 1, 0))
         df = Vector{Float64}(undef, N); ef = Vector{Float64}(undef, max(N - 1, 0))
@@ -843,7 +869,7 @@ end
 # than LAPACK's true D&C; singular values/vectors match to numerical tolerance, which is all any SVD
 # consumer can rely on). `q`/`iq` (compq='P' packed outputs) are unused.
 for (p, T) in (("s", Float32), ("d", Float64))
-    @eval Base.@ccallable function $(Symbol(p, "bdsdc_64_"))(
+    @eval @_cabi_lapack function $(Symbol(p, "bdsdc_64_"))(
             uplo::Ptr{UInt8}, compq::Ptr{UInt8},
             n::Ptr{Int64}, d::Ptr{$T}, e::Ptr{$T}, u::Ptr{$T}, ldu::Ptr{Int64}, vt::Ptr{$T},
             ldvt::Ptr{Int64}, q::Ptr{$T}, iq::Ptr{Int64}, work::Ptr{$T}, iwork::Ptr{Int64},
@@ -851,7 +877,9 @@ for (p, T) in (("s", Float32), ("d", Float64))
         )::Cvoid
         ul = _cabi_char(uplo); cq = _cabi_char(compq)
         N = Int(unsafe_load(n))
-        bad = !_cabi_uplo_ok(ul) ? -1 : (cq != 'N' && cq != 'I') ? -2 : N < 0 ? -3 : 0
+        bad = !_cabi_uplo_ok(ul) ? -1 : (cq != 'N' && cq != 'I') ? -2 : N < 0 ? -3 :
+            (_ival(ldu) < 1 || (cq == 'I' && _ival(ldu) < N)) ? -7 :
+            (_ival(ldvt) < 1 || (cq == 'I' && _ival(ldvt) < N)) ? -9 : 0
         iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         dm = PtrVector(d, N); em = PtrVector(e, max(N - 1, 0))
         df = Vector{Float64}(undef, N); ef = Vector{Float64}(undef, max(N - 1, 0))

@@ -132,6 +132,7 @@ struct ArenaScope
     a::Arena
     cur::Int
     off::Int
+    carried::Int  # belongs to `cur`: the bytes used in the slabs below it
     depth::Int    # the depth this scope entered AT — see `_arena_exit!` for why it is stored, not counted
 end
 
@@ -200,14 +201,20 @@ const _ARENA = Base.OncePerThread{Arena}(Arena)
 @inline function _arena_enter!(a::Arena)
     d = a.depth + 1
     a.depth = d
-    return ArenaScope(a, a.cur, a.off, d)
+    return ArenaScope(a, a.cur, a.off, a.carried, d)
 end
 
 @inline function _arena_exit!(s::ArenaScope)
     a = s.a
     # A grown slab is larger than the borrow that forced it, and later borrows land in its spare part
     # without a grow. Count them here, or the coalesced slab is too small and the next call grows again.
-    a.cur > 1 && (a.high = max(a.high, a.carried + a.off))
+    # `carried` only changes together with `cur`, so it is restored on this cold side. Left alone, every
+    # later sibling scope that grows would add the outer offset once more, and `high` would rise with the
+    # number of siblings instead of with the demand.
+    if a.cur > 1
+        a.high = max(a.high, a.carried + a.off)
+        a.carried = s.carried
+    end
     a.cur = s.cur
     a.off = s.off
     # ABSOLUTE, not `a.depth -= 1`. `@leafscope` has no exception handler, so a throw passing through one
@@ -237,7 +244,6 @@ end
     # supply), so the fold lands on that. Never shrink below the slab already held: this is a high-water
     # allocator, and re-growing a slab we just released would put an allocation back on a hot path.
     if a.depth == 0
-        a.carried = 0
         length(a.slabs) > 1 && _arena_coalesce!(a)
     end
     return nothing
