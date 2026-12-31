@@ -104,7 +104,7 @@ function _calibrate_pbtrf_switch(label, ladder, upper::Bool, fa, fb; tol::Float6
         foreach((kd, r) -> @printf("  %d:%.3f", kd, r), ladder, ratios)
         if ok
             picks[string(T)] = pick_crossover(ladder, ratios)
-            @printf("  ⇒ %d\n", picks[string(T)])
+            @printf("  ⇒ %d  (machine state moved %.1f%%)\n", picks[string(T)], 100 * drift)
         else
             @printf("  ⇒ not decided: machine state moved %.1f%% during the measurement\n", 100 * drift)
         end

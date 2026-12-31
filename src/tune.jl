@@ -12,7 +12,8 @@ using Preferences: @load_preference, load_preference, set_preferences!
 """Identity of the machine + library state that a tuning run is valid for."""
 function _tuning_fingerprint()
     return string(
-        _CPU_VENDOR, "/", _CPU_FAMILY, "/simd", _SIMD_BYTES,
+        # Vendor and family come from CPUID, which only x86 has; elsewhere LLVM's name of the core.
+        _CPU_VENDOR === :Unknown ? Sys.CPU_NAME : _CPU_VENDOR, "/", _CPU_FAMILY, "/simd", _SIMD_BYTES,
         "/l1:", _L1_BYTES, "/l2:", _L2_BYTES, "/l3:", _L3_BYTES, "/nvreg", _NVREG,
         # THE TOOLCHAIN IS PART OF THE MACHINE, for tuning purposes. Every pinned value is a
         # MEASURED crossover, and a crossover is a property of the emitted code as much as of
