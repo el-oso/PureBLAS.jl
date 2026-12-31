@@ -3920,13 +3920,20 @@ end
 #               which is nearly free on one thread and 7-19% of runtime on six.
 #   _EXPINT[16] pool KEEP-AWAKE window override, in microseconds (0 = the host's window, negative =
 #               none): how long an idle worker keeps its core busy before it sleeps. See `_mt_keepawake_ns`.
+#   _EXPINT[17] A/B bits, 0 ships: bit 1 = `geev!` reduces A in place at an aliasing column stride (no
+#               alias-free copy for the whole pipeline); bit 2 = `_larf_right!` applies a reflector row
+#               by row (no gemv/ger).
+#   _EXPINT[18] 1 = LAPACK's `iparmq` shift/window set and nibble in `_dlaqr0!` (A/B arm; 0 ships
+#               `_laqr_ns`, `_laqr_nw`, `_LAQR_NIBBLE_REC`).
+#   _EXPINT[19] 1 = run the real QR iteration in place when the column stride would call for the
+#               alias-free copy (A/B arm; 0 ships the copy). See `_hseqr_real!`.
 #
 # ⚠ EVERY CONSUMER READS THIS `@inbounds`. Adding a reader at index k WITHOUT growing this array is an
 # OUT-OF-BOUNDS READ that no test will catch — `@inbounds` deletes the check, and a stale heap value
 # that happens to be 0 looks exactly like "knob off". That is not hypothetical: on 2026-08-18 a revert
 # removed a previous growth to 8 while a later commit re-added an `_EXPINT[7]` reader, shipping an OOB
 # read in the complex-gemm dispatch. GROW THIS ARRAY IN THE SAME COMMIT AS ANY NEW INDEX.
-const _EXPINT = fill(0, 16)
+const _EXPINT = fill(0, 19)
 const _EXPFLAG = fill(false, 19)
 # SLOT NAMES ARE DECLARED ONCE, HERE. A new experiment CLAIMS A FREE SLOT and writes method-body code
 # only — no new binding, so Revise applies it in-session with zero recompile.

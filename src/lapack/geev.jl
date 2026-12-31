@@ -517,7 +517,43 @@ end
 # then destructively reduced (the orgtr!('L',A,tau,A) failure class). Nothing here allocates: `tau`, the
 # complex eigenvalue staging `w` and the empty `Z` placeholder are ARENA BORROWS (arena.jl), taken once at
 # entry and live for the whole pipeline.
+#
+# When A's column stride is a multiple of a quarter of an L1 way (`_gehrd_needs_pad`, hessenberg.jl),
+# gebal's row walks, gehrd and the QR iteration all miss L1 on it, so the whole pipeline runs on one copy
+# with the alias-free leading dimension `_offway_ld` and A receives the result: two n² copies against an
+# O(n³) pipeline. Bit 1 of `_EXPINT[17]` runs on A itself for an A/B.
+# ESCAPE AUDIT (@scope arn): `b` reaches `_geev_core!`, whose callees read and write it elementwise or
+# pass it to BLAS kernels as an operand; none keeps it. The copy back is inside the block and the return
+# value is a tuple of scalars.
 function _geev_info!(
+        balanc::Char, jobvl::Char, jobvr::Char, A::AbstractMatrix{T},
+        wr::AbstractVector{T}, wi::AbstractVector{T}, VL::AbstractMatrix{T},
+        VR::AbstractMatrix{T}, scale::AbstractVector{<:Real}
+    ) where {T <: Real}
+    n = size(A, 1)
+    if T <: BlasReal && size(A, 2) == n && _gehrd_needs_pad(A, n) && iszero(@inbounds(_EXPINT[17]) & 1)
+        Base.mightalias(VR, A) && throw(ArgumentError("geev!: VR must not alias A (A is reduced destructively after Q is formed into VR)"))
+        @scope arn begin
+            ldb = _offway_ld(n, T)
+            b = borrow!(arn, T, n, n, ldb)
+            lda = stride(A, 2); sz = sizeof(T)
+            GC.@preserve A b begin
+                pa = pointer(A); pb = pointer(b)
+                for j in 0:(n - 1)
+                    unsafe_copyto!(pb + (j * ldb) * sz, pa + (j * lda) * sz, n)
+                end
+                r = _geev_core!(balanc, jobvl, jobvr, b, wr, wi, VL, VR, scale)
+                for j in 0:(n - 1)
+                    unsafe_copyto!(pa + (j * lda) * sz, pb + (j * ldb) * sz, n)
+                end
+            end
+            return r
+        end
+    end
+    return _geev_core!(balanc, jobvl, jobvr, A, wr, wi, VL, VR, scale)
+end
+
+function _geev_core!(
         balanc::Char, jobvl::Char, jobvr::Char, A::AbstractMatrix{T},
         wr::AbstractVector{T}, wi::AbstractVector{T}, VL::AbstractMatrix{T},
         VR::AbstractMatrix{T}, scale::AbstractVector{<:Real}

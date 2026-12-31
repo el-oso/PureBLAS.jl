@@ -381,6 +381,26 @@ const _LAQR_KEXNW = 5      # exceptional window growth after this many deflation
 # PDM: Literal — LAPACK dlaqr0 KEXSH, algorithm-intrinsic and machine-independent.
 const _LAQR_KEXSH = 6      # exceptional shifts after this many deflation-free iterations
 
+# Shifts per sweep, recommended deflation window, and the share of that window that must deflate for
+# the next sweep to be skipped: faer 0.24.4's defaults (`SchurParams`, src/linalg/evd/schur/mod.rs, MIT;
+# see THIRD_PARTY_NOTICES.md). Against LAPACK's `iparmq` set above they take 32 shifts for every
+# 150 <= nh < 590, a window of nh/log2(nh) there and of 96 above with no widening past `_LAQR_KNWSWP`,
+# and they skip the sweep only when the window deflated more than half of its recommended size, where
+# LAPACK skips at 14 % of the window it ran. LAPACK's set assumes its own window solver (dlaqr3 hands a
+# window above 75 to dlaqr4); `_aed!` solves every window with `_dlahqr!`, so a window costs more here
+# relative to a sweep and repeating one in place of a sweep pays less often.
+# MEASURED on Zen4, hseqr eigenvalues only on randn(n, n), this set / LAPACK's, 3 seeds each (driver
+# time, `bench/probes/geev_nn_decomp.jl`):   n=256 0.84-0.86 | 512 0.61-0.63 | 1000 0.71-0.73 | 1024 0.94-0.97
+# At n = 1000 LAPACK's set ran 42 windows and 12 sweeps (24 deflations per window), this one 25 windows
+# and 20 sweeps (40 per window). `_EXPINT[18] = 1` restores LAPACK's set for an A/B.
+# PDM: Literal — faer's published shift counts and windows, algorithm-intrinsic and machine-independent. | req8-ok
+@inline _laqr_ns(nh::Int) =
+    nh < 30 ? 2 : nh < 60 ? 4 : nh < 150 ? 12 : nh < 590 ? 32 : nh < 3000 ? 64 : nh < 6000 ? 128 : 256
+@inline _laqr_nw(nh::Int) =
+    nh < 30 ? 2 : nh < 60 ? 4 : nh < 150 ? 10 : nh < 590 ? floor(Int, nh / log2(nh)) : nh < 3000 ? 96 : nh < 6000 ? 192 : 384
+# PDM: Literal — faer's `nibble_threshold`, percent of the recommended window; algorithm-intrinsic and machine-independent. | req8-ok
+const _LAQR_NIBBLE_REC = 50
+
 # ── Aggressive early deflation (dlaqr2 semantics) ────────────────────────────────────────────────────
 # Schur-decompose the trailing `nw`-window, test the spike for negligible tips, deflate what it can, and
 # hand back the undeflated eigenvalues as the next sweep's shifts. Returns `(ns, nd)` — shifts kept and
@@ -616,12 +636,14 @@ function _dlaqr0!(
         H[ihi, ihi - 2] = zero(R)
     end
     nhtot = ihi - ilo + 1
-    nwr = clamp(_iparmq_ns(nhtot), 2, min(nhtot, (n - 1) ÷ 3))
-    nhtot > _LAQR_KNWSWP && (nwr = min(3 * nwr ÷ 2, min(nhtot, (n - 1) ÷ 3)))
-    nsr = _iparmq_ns(nhtot)
+    lap = isone(@inbounds _EXPINT[18])                  # A/B arm: LAPACK's iparmq set and nibble
+    nwr = clamp(lap ? _iparmq_ns(nhtot) : _laqr_nw(nhtot), 2, min(nhtot, (n - 1) ÷ 3))
+    lap && nhtot > _LAQR_KNWSWP && (nwr = min(3 * nwr ÷ 2, min(nhtot, (n - 1) ÷ 3)))
+    nsr = lap ? _iparmq_ns(nhtot) : _laqr_ns(nhtot)
     nsr = min(nsr, (n - 3) ÷ 6, ihi - ilo)
     nsr = max(2, nsr - (nsr % 2))
     nwmax = max(2, min((n - 1) ÷ 3, nwr * 2))
+    skipat = lap ? 0 : _LAQR_NIBBLE_REC * nwr         # 0: LAPACK's test, against the window that ran
     nsmax = max(2, min((n - 3) ÷ 6, nsr))
     nsmax -= nsmax % 2
     kdumax = 4 * (nsmax ÷ 2)
@@ -690,7 +712,7 @@ function _dlaqr0!(
             kbot -= ld
             ks = kbot - ls + 1
             # ---- skip the sweep when AED deflated enough that another one is likely wasted ----
-            if ld == 0 || (100 * ld <= nw * _LAQR_NIBBLE && kbot - ktop + 1 > min(_LAQR_SKIPMIN, nwmax))
+            if iszero(ld) || (100 * ld <= (lap ? nw * _LAQR_NIBBLE : skipat) && kbot - ktop + 1 > min(_LAQR_SKIPMIN, nwmax))
                 ns = min(nsmax, nsr, max(2, kbot - ktop))
                 ns -= ns % 2
                 if ndfl % _LAQR_KEXSH == 0
