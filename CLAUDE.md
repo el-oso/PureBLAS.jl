@@ -51,6 +51,18 @@ Both modes share ONE set of low-level kernels. Source map:
    `plots.jl`, `gate_misses.jl`, `gate_gaps.jl`, `coverage_ops.jl`, `coverage_routing.jl`,
    `gate_verdict.jl` (compares in log space against `log(GATE_MIN)`), and `adjudicate.sh` (carries the
    literal, kept in sync by comment — inline julia cannot `include`).
+   **Whether a version is good enough, and what to optimize next, is decided per machine by four rules
+   (user decision, 2026-12-31), not by the number of failing cells**, which moves with the noise of the
+   cells at the limit and weighs a loss of 0.6 % like one of 20 %:
+   - **Loss index** below 0.2 %: mean of `max(0, -log(ratio))` over the sizes of a function, then over
+     the functions. A gain never offsets a loss. Work on the function with the largest loss first.
+   - **Worst 1 %** of all cells: mean loss below 5 %.
+   - **Floor**: no cell below 0.95.
+   - **No step backwards**: a pull request makes no cell more than 3 % slower than master, measured
+     directly with both versions in turns. Two runs hours apart do not decide it.
+   `julia bench/gate_index.jl <cache> [ref=<cache>] [base=<cache>]` prints them; the goals are constants
+   in `bench/gatecrit.jl`. A release with an index above 0 still has small losses: the docs say so.
+   Reference arms are measured once and cached; a call of 5 s or more is timed once.
 2. **SIMD.jl for kernels** (`Vec`, `vload`/`vstore`, `muladd`). Real unit-stride dense → SIMD fast
    path; everything else (complex, strided, any other `T<:Number`) → generic scalar loop.
 3. **Generic over `T<:Number`.** ONE kernel implementation covers s/d/c/z (and ForwardDiff.Dual,
