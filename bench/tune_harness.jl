@@ -135,17 +135,19 @@ function stabilise!(; tol::Float64 = 0.02, maxsecs::Float64 = STABILISE_MAX_S)
 end
 
 """
-    with_anchor(f; tol = ANCHOR_TOL) -> (result, ok::Bool, drift)
+    with_anchor(f; tol = ANCHOR_TOL, tries = 1) -> (result, ok::Bool, drift)
 
 Run `f()` between two anchor measurements. `ok` is false when the machine state moved by more than `tol`
 across it — in which case the enclosed measurement is NOT adjudicable and the caller must refuse to pin,
 however clean the numbers look. This is the guard that makes tuning safe on an uncontrolled machine.
+A measurement the machine state moved under is discarded and repeated, `tries` times in all.
 """
-function with_anchor(f; tol::Float64 = ANCHOR_TOL)
+function with_anchor(f; tol::Float64 = ANCHOR_TOL, tries::Int = 1)
     a0 = _anchor_secs()
     r = f()
     a1 = _anchor_secs()
     drift = abs(a1 - a0) / a0
+    drift > tol && tries > 1 && return with_anchor(f; tol, tries = tries - 1)
     return (r, drift <= tol, drift)
 end
 

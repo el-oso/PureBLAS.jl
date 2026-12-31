@@ -26,9 +26,14 @@ const _QUICK_SCRIPT = abspath(PROGRAM_FILE) == @__FILE__
 _QUICK_SCRIPT && include(joinpath(@__DIR__, "measure.jl"))        # Measure.ab
 _QUICK_SCRIPT && include(joinpath(@__DIR__, "tune_harness.jl"))   # contention / stabilise! / with_anchor
 
+# How often a measurement is taken before the knob is left undecided because the machine state moved.
+# An undecided type falls back to its untuned kernels, and on an Apple laptop with a floating clock
+# about one measurement in five was refused while its ratios agreed with the accepted ones.
+const QUICK_TRIES = 3
+
 # The drift tolerance, the margin a value must beat the untuned one by, and the rounds per A/B. A
-# clock that is not frequency-locked gets the tighter set, because the anchor check then does the
-# work the lock would have done.
+# clock that is not frequency-locked, or that the OS does not report, gets the tighter set, because
+# the anchor check then does the work the lock would have done.
 tune_margins(locked::Bool) = locked ? (tol = ANCHOR_TOL, delta = 0.02, rounds = 8) :
     (tol = 0.03, delta = 0.05, rounds = 12)
 
@@ -97,7 +102,7 @@ end
 function _calibrate_pbtrf_switch(label, ladder, upper::Bool, fa, fb; tol::Float64)
     picks = Dict{String, Any}()
     for T in QUICK_ELTYPES
-        ratios, ok, drift = with_anchor(; tol) do
+        ratios, ok, drift = with_anchor(; tol, tries = QUICK_TRIES) do
             [_pbtrf_ratio(T, kd, upper, fa, fb) for kd in ladder]
         end
         @printf("  %-17s %-10s", label, T)
@@ -164,7 +169,7 @@ function calibrate_geqp3_blk_area(::Type{T} = Float64; tol::Float64, delta::Floa
     area(m, n) = m * (n - 2nbmin)                      # the term `_geqp3_blocked` compares
     shapes = [(m, n) for m in sides for n in sides]
     @printf("  geqp3_blk_area: %d shapes (sides %s)\n", length(shapes), sides)
-    gains, ok, drift = with_anchor(; tol) do
+    gains, ok, drift = with_anchor(; tol, tries = QUICK_TRIES) do
         map(shapes) do (m, n)
             A0, A0buf = _aligned_matrix(T, m, n)
             copyto!(A0, randn(Xoshiro(m * 4099 + n), T, m, n))
@@ -232,7 +237,7 @@ function quick_main(args)
     @printf("anchor=%.3fus  clock=%.0fMHz  steady=%s\n", anchor * 1.0e6, khz / 1000, steady)
     locked, why = freq_locked()
     println("clock: ", why)
-    m = tune_margins(locked)
+    m = tune_margins(locked && khz > 0)
     active = Base.get_preferences(Base.PkgId(PureBLAS).uuid)
     prefs = Pair{String, Any}[]
     for k in QUICK_KNOBS

@@ -512,10 +512,12 @@ for a more careful level.
 `routines` restricts the run to what those routines need, so a machine can be tuned one routine at a
 time: `tune!(:common; routines = [:pbtrf])`. The names are $(join(("`:$k`" for k in keys(_TUNE_ROUTINES)), ", ")).
 
-The processes run one after the other. Each one needs an idle machine and waits for it; one that
-finds the machine busy measures nothing, and then nothing is written. Operands are seeded and start
-on a page boundary, so two runs time the same bytes; `:quick` can still differ between runs where
-two kernels tie, which is what the votes of `:common` and `:full` remove.
+The processes run one after the other. Each one needs an idle machine and waits up to ten minutes for
+it; one that finds the 1-minute load average above 1.5 measures nothing, and then nothing is written.
+The environment variable `PUREBLAS_TUNE_MAXLOAD` raises that limit, for a machine whose background
+services keep it above. A value on which the processes do not agree stays as it was. Operands are
+seeded and start on a page boundary, so two runs time the same bytes; `:quick` can still differ
+between runs where two kernels tie, which is what the votes of `:common` and `:full` remove.
 
 # Where the values go
 
@@ -524,13 +526,16 @@ at once. A value there is used only while the machine fingerprint (CPU, caches, 
 version) still matches. A Preference for the same key outranks it; without either, `pbtrf!` runs its
 wide-band kernels at every bandwidth and PureBLAS warns once at load, and `geqp3!` uses area 0.
 
-The other knobs of `:full` are written as Preferences of the active project, and need a restart.
+The other knobs of `:full` are written as Preferences of the active project, and need a restart. A
+knob that a Preference pins is not measured. To undo a tuning, delete `tuning_status().store_file` and
+the Preferences in `tuning_status().pins`.
 
 # Requirements
 
 Chairmarks must be loadable from the active or the default environment. `:full` wants a
-frequency-locked clock and refuses without one; `unlocked = true` makes it decide in cycles, with
-tighter margins and more rounds. `:quick` and `:common` choose between those two modes themselves.
+frequency-locked clock and, where the OS reports the clock (Linux), refuses without one;
+`unlocked = true` asks for clearer wins and more rounds instead. `:quick` and `:common` choose between
+those two modes themselves.
 
 `dryrun = true` measures and reports without writing anything. Returns the agreed values, or `nothing`
 when a process produced no result.
