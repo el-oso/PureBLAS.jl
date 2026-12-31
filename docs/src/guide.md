@@ -83,9 +83,15 @@ before and after — a changed pointer means PureBLAS is handling it.
 
 ## Installing on a machine with little memory
 
-Precompiling PureBLAS peaks at about 7 GB of memory, measured with Julia 1.13 on an x86-64 machine with
-AVX-512. The peak comes in the last step, when Julia compiles the saved code to machine code. PureBLAS
-asks for one thread in that step, because every further thread holds its own part of the code in memory.
+Precompiling PureBLAS peaks at about 4 GB of memory, measured with Julia 1.13 on an Apple arm64 machine.
+The peak comes in the last step, when Julia compiles the saved code to machine code. Two things keep it
+low:
+
+- PureBLAS asks for one thread in that step, because every further thread holds its own part of the code
+  in memory.
+- The LAPACK entries that `activate()` registers are compiled in two further processes, the package
+  extensions `PureBLASLapack1Ext` and `PureBLASLapack2Ext`. Julia runs them one after the other, after
+  PureBLAS itself, and loads them with PureBLAS; there is nothing to install or to set.
 
 On a machine with enough memory, more threads make the precompilation faster. Set the number before the
 first `using PureBLAS` after an install or an update:
@@ -95,9 +101,8 @@ export JULIA_IMAGE_THREADS=8
 julia -e 'using PureBLAS'
 ```
 
-With the number Julia chooses by itself on that machine, the peak was about 16 GB. A value that is
-already set is kept. Later sessions load the saved result and need neither the memory
-nor the setting.
+On the machine above, 8 threads take 80 s instead of 150 s, and the peak is about 11 GB. A value that is
+already set is kept. Later sessions load the saved result and need neither the memory nor the setting.
 
 ## Building the shared library
 

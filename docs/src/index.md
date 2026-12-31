@@ -32,7 +32,7 @@ PureBLAS.dot(x, y)               # conjugated inner product
 ```
 
 Or hand the whole ecosystem over. `PureBLAS.activate()` registers in-process `@cfunction` pointers to
-the native `@ccallable` kernels — 492 symbols — after which `A*B`, `mul!`, `cholesky`, `qr`, `svd`,
+the C entry points of the native kernels — 508 symbols — after which `A*B`, `mul!`, `cholesky`, `qr`, `svd`,
 `eigen` and `LinearAlgebra.BLAS.*` all land in PureBLAS. `deactivate()` puts OpenBLAS back.
 
 ```julia
@@ -43,7 +43,7 @@ U, S, V = svd(B)                 # → PureBLAS gesdd
 PureBLAS.deactivate()
 ```
 
-Those same `@ccallable` symbols compile to `libpureblas.so` through `juliac --trim`, so a C, C++ or Rust
+Those same symbols compile to `libpureblas.so` through `juliac --trim`, so a C, C++ or Rust
 program can link PureBLAS as its BLAS backend. The kernels are trim-compatible.
 
 ## What is covered
