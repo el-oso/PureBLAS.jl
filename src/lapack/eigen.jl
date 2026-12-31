@@ -801,6 +801,21 @@ end
     return C
 end
 
+# Block width of `_unmtr!` for a C of nc columns. Every block costs two complex products of depth or
+# height nb over all of C, whose packing and streaming are a fixed O(m·nc) per product, and a T factor
+# with a triangular product, which are nb/nc of the update. The two shares meet at nb ∝ √nc. Nothing is
+# factored here, so the panel cost that keeps the `_qr_nb` width small does not apply.
+# Measured on Zen5, ComplexF64, square C, time at width 8 over time at nb (`*` = this rule's width):
+#     nc      nb=8    16     24     32     48     64     96    128
+#     64      1.00   1.23*  1.16   1.00   0.82   0.54
+#     128     1.00   1.45   1.44*  1.34   1.17   0.92
+#     256     1.00   1.57   1.62   1.60*  1.53   1.37
+#     512     1.00   1.55   1.66   1.69   1.68*  1.63
+#     1000    1.00   1.27   1.54   1.66   1.81   1.86*
+#     2048 (against 32)             1.00   1.08   1.17   1.22   1.23     (88 by this rule)
+# PDM: Literal — the factor 2 is the measured optimum above; the square root is the cost balance. | tune: candidate
+@inline _unmtr_nb(nc::Int) = max(8, (2 * isqrt(nc) + 4) & ~7)
+
 # BLOCKED zunmtr (side='L', lower): reflectors H_1..H_{n-1} in nb-wide compact-WY blocks (`_wy_t_cplx!`/
 # `_wy_apply_cplx!`) → Level-3, mirroring the real `_ormtr!`. Panel for columns [pc:pc+pb-1] occupies rows
 # [pc+1:n] as a unit-lower-trapezoid. Reverse block order for Q·C, forward for Qᴴ·C.
@@ -813,7 +828,7 @@ function _unmtr!(
     n = size(A, 1); nc = size(C, 2)
     (n <= 1 || nc == 0) && return C           # no reflectors (H_1..H_{n-1} needs n≥2)
     k = n - 1                                  # reflector count (complex: incl. the nontrivial H_{n-1})
-    nb = clamp(_qr_nb(n, nc), 1, k)
+    nb = clamp(_unmtr_nb(nc), 1, k)
     # Arena borrows, the complex mirror of `_ormtr!` above — same four roles (V n×nb, G nb×nb, W nb×nc,
     # Tm nb×nb), same exact ld, same reason G and Tm are two distinct borrows (`_wy_t_cplx!` reads the
     # Hermitian Gram G while writing Tm). The Gram is passed as `ws.G`, which IS the mtrg borrow — the old
