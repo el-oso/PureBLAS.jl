@@ -555,7 +555,6 @@ deleted. A new unfinished branch gets a row in the same change that creates it.
 | `release-0.1.0` | review repairs, faster eigenvalue, SVD, QR and triangular routines, loss index | timing on Zen3 and Zen5, then pull requests | 0.1.0 |
 | `wip/tune-levels` | `tune!()` levels quick, common and full | measure each level, rebase | 0.1.0 |
 | `wip/faer-comparison` | benchmark arm and documentation page for faer 0.24.4 | generate the page, rebase | 0.1.0 |
-| `wip/speed-next` | faster `sytri!`, `gemv!` 'T', complex `scal!`, one rule for wide right-side `trsm!` | timing on Zen3 and Zen4 | 0.1.0 |
 | `wip/build-split` | the LAPACK C entries compiled as two extensions of this package: half the build memory | the maintainer's decision | 0.1.0 |
 | `wip/small-branches` | `trevc!`, `tgevc!`, `trsyl!`, `stein!` and the condition estimators on the BLAS kernels | time on x86, above all n = 2 to 12 | 0.1.0 |
 | `wip/overlap-memory-api` | error when an output overlaps an input; `scratch_bytes`, `reserve!`, `release!` | rebase, tests, speed | open |
