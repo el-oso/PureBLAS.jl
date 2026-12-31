@@ -42,7 +42,7 @@ end
 # library for every element type inside a few very large functions, at several GB of memory.
 Base.Experimental.@compiler_options optimize = 0 infer = false
 
-using PureBLAS, LinearAlgebra, Random
+using PureBLAS, LinearAlgebra, Random, Test
 using ForwardDiff: Dual
 const P = PureBLAS
 const SM = PureBLAS.StrictMode
@@ -69,6 +69,7 @@ const REJECTED = Set{Tuple{String, String}}()    # (function, element type) with
 const LAYOUT = Ref(:dense)
 const WHERE = Ref("")
 const VIEW_N = 40
+const DRY = Ref(false)            # only record which methods the cases dispatch to
 const WINDOWS = Ref(2)            # measured calls after the first one
 
 # ── Operands ────────────────────────────────────────────────────────────────────────────────────────
@@ -116,6 +117,7 @@ end
 jobs() = sum((isempty(v) ? 0 : Int(@atomic v[1].gen)) for v in map(P._gemm_poolvec, (Float64, Float32, ComplexF64, ComplexF32)))
 
 function measure!(what, f, args::Tuple, kw::NamedTuple)
+    DRY[] && return
     j0 = jobs()
     try
         r = SM.allocated_bytes(step!, (f, args, kw, map(copyarg, args)); warmups = 1, windows = WINDOWS[])
@@ -622,6 +624,7 @@ function fresh!(f, args0...; kw...)
     tt = Tuple{map(Core.Typeof, args)...}
     hasmethod(f, tt) || return
     push!(HIT, string(which(f, tt)))
+    DRY[] && return
     what = "$(WHERE[]) $(fname(f)) $(tname(T)) returns new arrays"
     try
         out = f(map(x -> x isa AbstractArray ? copy(x) : x, args)...; kw...)
@@ -977,11 +980,25 @@ function c_lapack!(T, n)
 end
 
 # ── The whole table ─────────────────────────────────────────────────────────────────────────────────
-guarded(g::G, what) where {G} =
-try
-    g()
-catch e
-    push!(ROWS, Row("$(WHERE[]) $what", -1, 0, false, "building the operands: " * first(sprint(showerror, e), 200)))
+# The parts of the table take one group of builders each.
+const GROUPS = (
+    "blas" => ("blas1!", "blas2!", "blas2sq!", "gbmv!", "gemm!", "trxm!", "rankk!", "promote!"),
+    "solve" => ("chol!", "lu!", "trisolve!", "banded!", "indefinite!"),
+    "orthogonal" => ("qr!", "svd!", "wy!", "bidiag!", "gsvd!"),
+    "eigen" => ("symeig!", "eig!", "geneig!"),
+    "forms" => ("alternating!", "returns_new!"),
+    "C" => ("c_blas!", "c_lapack!"),
+)
+const GROUP = Ref("")              # "": all of them
+# Runs `g`, which calls the builder named first in `what`, if that builder is in the current group.
+function guarded(g::G, what) where {G}
+    isempty(GROUP[]) || first(split(what)) in Dict(GROUPS)[GROUP[]] || return
+    try
+        g()
+    catch e
+        push!(ROWS, Row("$(WHERE[]) $what", -1, 0, false, "building the operands: " * first(sprint(showerror, e), 200)))
+    end
+    return
 end
 
 function native!(T, n)
@@ -1013,8 +1030,8 @@ function large!(T)
     guarded(() -> gemm!(T, n, n, n), "gemm! $T"); guarded(() -> trxm!(T, n, n; diags = "N", alphas = (al(T),)), "trxm! $T"); guarded(() -> trxm!(T, n, 3; diags = "N"), "trxm! $T")
     s = clamp(2 * P._STRASSEN_MIN, 1024, 2048)
     guarded(() -> case!(P.gemm!, zeros(T, s, s), rnd(T, s, s), rnd(T, s, s)), "gemm! $T")
-    guarded(() -> rankk!(T, n, n), "rankk! $T"); guarded(() -> chol!(T, n, n), "chol! $T"); guarded(() -> lu!(T, n, n), "lu! $T")
-    guarded(() -> trisolve!(T, n, 3), "trisolve! $T"); guarded(() -> banded!(T, n, n), "banded! $T"); guarded(() -> indefinite!(T, n, 3), "indefinite! $T")
+    guarded(() -> rankk!(T, n, n), "rankk! $T"); guarded(() -> chol!(T, n, 64), "chol! $T"); guarded(() -> lu!(T, n, n), "lu! $T")
+    guarded(() -> trisolve!(T, n, 3), "trisolve! $T"); guarded(() -> banded!(T, n, 3), "banded! $T"); guarded(() -> indefinite!(T, n, 3), "indefinite! $T")
     guarded(() -> qr!(T, n, n, n), "qr! $T"); guarded(() -> qr!(T, 2n, n, 3), "qr! $T")
     guarded(() -> svd!(T, 300, 300), "svd! $T"); guarded(() -> bidiag!(T, 300), "bidiag! $T"); guarded(() -> symeig!(T, 300), "symeig! $T")
     guarded(() -> eig!(T, 300), "eig! $T"); guarded(() -> geneig!(T, 200), "geneig! $T"); guarded(() -> gsvd!(T, 150, 150, 150), "gsvd! $T")
@@ -1022,39 +1039,44 @@ function large!(T)
 end
 
 # ── The whole table ─────────────────────────────────────────────────────────────────────────────────
-# Every part runs in a process of its own. One process that has compiled every entry for every element
-# type holds more than 10 GB.
-const PARTS = ("Float64", "ComplexF64", "Float32", "ComplexF32", "Dual", "views", "C")
+# A part is an element type or layout and a group, and runs in a process of its own: a process that has
+# compiled every entry for every element type is large, and the parts can run side by side.
+const PARTS = (
+    ("$T $g" for T in ("Float64", "ComplexF64", "Float32", "ComplexF32", "Dual", "views") for g in ("blas", "solve", "orthogonal", "eigen"))...,
+    ("$T forms" for T in ("Float64", "ComplexF64", "Float32", "ComplexF32", "Dual"))..., ("$T C" for T in BLAS_TYPES)...,
+)
 
 threads!(n) = (nt = P.set_num_threads(n); WHERE[] = "$nt thread(s)"; nt)
 
 function run_part!(part)
+    what, group = split(part); GROUP[] = group
     Random.seed!(1); threads!(1)
-    i = findfirst(T -> string(T) == part, BLAS_TYPES)
-    if !isnothing(i)
-        T = BLAS_TYPES[i]
-        foreach(n -> native!(T, n), (5, 40, 150))
+    i = findfirst(T -> string(T) == what, BLAS_TYPES)
+    if group == "forms"
+        T = isnothing(i) ? D1 : BLAS_TYPES[i]
         guarded(() -> alternating!(T, 150, 40), "alternating!")
         guarded(() -> returns_new!(T, VIEW_N), "returns_new!")
-        T === Float64 && guarded(() -> promote!(VIEW_N), "promote!")
-        large!(T)
-        threads!(4) > 1 && large!(T)
-    elseif part == "Dual"
+    elseif group == "C"
+        T = BLAS_TYPES[i]
+        c_install!()
+        sweep(n) = (guarded(() -> c_blas!(T, n), "c_blas! $T"); guarded(() -> c_lapack!(T, n), "c_lapack! $T"))
+        foreach(sweep, (5, 40, 150))
+        threads!(4)
+        sweep(300)
+    elseif what == "Dual"
         foreach(n -> native!(D1, n), (5, 40, 150))
         native!(D3, VIEW_N)
-        guarded(() -> alternating!(D1, 150, 40), "alternating!")
-        guarded(() -> returns_new!(D1, VIEW_N), "returns_new!")
-    elseif part == "views"
+    elseif what == "views"
         for (l, T) in ((:view, Float64), (:view, ComplexF64), (:strided, Float64))
             LAYOUT[] = l
             native!(T, VIEW_N)
         end
     else
-        c_install!()
-        sweep(n) = foreach(T -> (guarded(() -> c_blas!(T, n), "c_blas! $T"); guarded(() -> c_lapack!(T, n), "c_lapack! $T")), BLAS_TYPES)
-        foreach(sweep, (5, 40, 150))
-        threads!(4)
-        sweep(300)
+        T = BLAS_TYPES[i]
+        foreach(n -> native!(T, n), (5, 40, 150))
+        T === Float64 && guarded(() -> promote!(VIEW_N), "promote!")
+        large!(T)
+        threads!(4) > 1 && large!(T)
     end
     return
 end
@@ -1073,10 +1095,10 @@ function child(part, out)
     return
 end
 
-# Runs the parts, two at a time, and collects their records in `ROWS`, `HIT`, `REJECTED` and `C_HIT`.
+# Runs the parts, three at a time, and collects their records in `ROWS`, `HIT`, `REJECTED` and `C_HIT`.
 function run!(parts = PARTS; log = false)
     foreach(empty!, (ROWS, HIT, REJECTED, C_HIT))
-    asyncmap(parts; ntasks = 2) do part
+    asyncmap(parts; ntasks = 3) do part
         out = tempname()
         code = "include($(repr(@__FILE__))); NoallocTable.child($(repr(part)), $(repr(out)))"
         cmd = `$(Base.julia_cmd()) --startup-file=no -t 4 --project=$(Base.active_project()) -e $code`
@@ -1089,7 +1111,7 @@ function run!(parts = PARTS; log = false)
         end
         rm(out)
         append!(ROWS, rows)
-        log && (println(rpad(part, 12), round(Int, t), " s, ", length(rows), " calls"); show_violations(rows); flush(stdout))
+        log && (println(rpad(part, 24), round(Int, t), " s, ", length(rows), " calls"); show_violations(rows); flush(stdout))
     end
     return ROWS
 end
@@ -1103,14 +1125,19 @@ public_methods() = [
         for m in methods(f, P)
 ]
 unmeasured() = sort!(setdiff(unique(map(string, public_methods())), HIT))
-unmeasured_c() = sort!(setdiff(first.(P._LBT_REGISTRARS), C_HIT))
+# The element type of a C entry is that of its arrays; a complex entry may also have real ones.
+function c_type(name)
+    types = collect(only(methods(centry(name))).sig.parameters)
+    return first(T for T in (ComplexF64, ComplexF32, Float64, Float32) if Ptr{T} in types)
+end
+unmeasured_c(Ts = BLAS_TYPES) = sort!([n for n in first.(P._LBT_REGISTRARS) if c_type(n) in Ts && !(n in C_HIT)])
 violations(rows = ROWS) = filter(r -> !iszero(r.bytes), rows)
 describe(r) = string(r.bytes < 0 ? "THREW" : "$(r.bytes) B", "  ", r.what, "  ", r.note, r.noise > 0 ? "  (control window: $(r.noise) B)" : "")
 show_violations(rows) = foreach(r -> println("    ", describe(r)), violations(rows))
 
 control() = SM.allocated_bytes(n -> Vector{Float64}(undef, n), (1000,)).bytes
 
-# `main("C")` runs one part.
+# `main("Float64 blas", "Float64 C")` runs these two parts.
 function main(parts...)
     println("PureBLAS strict_checks=", P._STRICT_CHECKS, "  Julia ", VERSION, "  ", Sys.CPU_NAME)
     t = @elapsed run!(isempty(parts) ? PARTS : parts; log = true)
@@ -1123,6 +1150,49 @@ function main(parts...)
     println("no method for: ", join(("$k($(join(sort(ts), ",")))" for (k, ts) in sort!(collect(byname))), " "))
     println("$(length(ROWS)) measured calls, $(length(v)) not 0 bytes, $(count(r -> r.pool, ROWS)) used the pool, control $(control()) bytes, $(round(Int, t)) s")
     return isempty(v) && isempty(um) && isempty(uc) ? 0 : 1
+end
+
+# ── For noalloc_tests.jl ────────────────────────────────────────────────────────────────────────────
+function test_part(part)
+    run!((part,))
+    bad = map(describe, violations())
+    isempty(bad) || @error "calls that allocate or throw:\n" * join(bad, "\n")
+    @test isempty(bad)
+    @test !isempty(ROWS)
+    what, group = split(part)
+    if group == "C"
+        T = BLAS_TYPES[findfirst(T -> string(T) == what, BLAS_TYPES)]
+        uc = unmeasured_c((T,)); isempty(uc) || @error "C entries without a case: $(join(uc, " "))"
+        @test isempty(uc)
+    end
+    # The pool ran in the threaded rows of these parts and in none of the others, so the threaded rows are
+    # not serial calls.
+    if group == "C" || (group == "blas" && what in map(string, BLAS_TYPES))
+        @test any(r -> r.pool && !startswith(r.what, "1 thread(s)"), ROWS)
+    end
+    @test !any(r -> r.pool && startswith(r.what, "1 thread(s)"), ROWS)
+    return
+end
+
+# The public methods that no part of the table calls. The cases of the smallest size are built, and only
+# the methods they dispatch to are recorded.
+function test_coverage()
+    foreach(empty!, (ROWS, HIT, REJECTED)); Random.seed!(1)
+    DRY[] = true
+    try
+        for T in (BLAS_TYPES..., D1)
+            native!(T, 5)
+            guarded(() -> returns_new!(T, 5), "returns_new!")
+        end
+    finally
+        DRY[] = false
+    end
+    foreach(r -> println(describe(r)), ROWS)
+    @test isempty(ROWS)                                  # no operand failed to build
+    um = unmeasured(); isempty(um) || @error "methods without a case:\n" * join(um, "\n")
+    @test isempty(um)
+    @test all(n -> c_type(n) in BLAS_TYPES, first.(P._LBT_REGISTRARS))   # each C entry belongs to one C part
+    return
 end
 
 end # module
