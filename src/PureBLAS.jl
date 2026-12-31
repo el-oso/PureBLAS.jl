@@ -153,9 +153,16 @@ using PrecompileTools: @setup_workload, @compile_workload
     end
 end
 
-# Precompile-time @verify_strict SIMDBackend: needs every op and C-ABI entry defined first, and runs
-# after the workload so its checks reuse the code the workload inferred.
-include("verify.jl")
+# The precompile-time StrictMode checks (`@verify_strict SIMDBackend` and the policies in verify.jl) are
+# for developing PureBLAS, so they are off unless this preference turns them on, as test/Project.toml does.
+# StrictMode's own switch cannot do this: its default is on, and Julia reads preferences only from the
+# environment a user works in, never from a dependency's Project.toml. The checks need every op and C-ABI
+# entry defined first, and run after the workload so that they reuse the code it inferred.
+# PDM: Literal — a build switch, not a tuning value. | tune: n/a
+const _STRICT_CHECKS = @load_preference("strict_checks", false)::Bool
+@static if _STRICT_CHECKS
+    include("verify.jl")
+end
 
 # The threaded setup path runs only in a process with more than one thread, which a precompile process
 # never is, so the workload above cannot reach it. These directives compile it without running it: the

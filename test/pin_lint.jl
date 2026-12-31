@@ -117,6 +117,10 @@ _build_pins() = Set{String}(
         for m in eachmatch(r"set_preferences!\(\s*PUREBLAS_UUID\s*,\s*\"([A-Za-z0-9_]+)\"\s*=>", split(ln, '#')[1])
 )
 
+# Preferences that select what a build contains instead of a tuning value. `strict_checks` runs the checks
+# of src/verify.jl at precompile: on in the test environment, off in the shipped library.
+const _BUILD_SWITCHES = ("strict_checks",)
+
 # Hand-parsed rather than via TOML so this file keeps its zero-dependency, run-standalone property:
 # read the `[preferences.PureBLAS]` table's bare `key = value` lines until the next section header.
 function _test_pins()
@@ -131,7 +135,7 @@ function _test_pins()
         end
         inblk || continue
         m = match(r"^([A-Za-z0-9_]+)\s*=", s)
-        isnothing(m) || push!(out, m.captures[1])
+        isnothing(m) || m.captures[1] in _BUILD_SWITCHES || push!(out, m.captures[1])
     end
     return out
 end

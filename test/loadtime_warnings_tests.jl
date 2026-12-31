@@ -1,4 +1,5 @@
-# The StrictMode checks in src/verify.jl (`@verify_strict`, `@strict_policy`) run at every precompile.
+# The StrictMode checks in src/verify.jl (`@verify_strict`, `@strict_policy`) run at every precompile with
+# the preference `strict_checks = true`, which test/Project.toml sets.
 # A gating failure there stops the build; a heuristic one only logs a warning. src/verify.jl records each such
 # warning in `PureBLAS._LOADTIME_WARNINGS`, saved with the package image, so this item reads the warnings
 # of the build under test without compiling anything, and fails on any one not listed in
@@ -8,6 +9,7 @@
     using PureBLAS, StrictMode
     # With checks disabled the checks expand to bare calls and logs nothing, so a pass would be vacuous.
     @test StrictMode.checks_enabled()
+    @test PureBLAS._STRICT_CHECKS
     file = joinpath(@__DIR__, "loadtime_warnings_baseline.txt")
     baseline = Set(l for l in eachline(file) if !isempty(strip(l)) && !startswith(l, '#'))
     # One key per finding, `<guarantee>\t<target>`. A `StrictViolation` names them in its first two
