@@ -1,0 +1,4 @@
+# Findings of test/strict_coverage_tests.jl that are accepted, one per line as `<section><TAB><key>`.
+# An item fails on a finding that is not listed here and on a listed one that no longer occurs.
+# Sections: `signatures` (key: the signature), `calls` (key: report kind, function and signature, and
+# the call or name reported), `threadid` (key: function and signature).

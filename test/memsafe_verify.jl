@@ -16,7 +16,7 @@
 # gemm! in the isolated subprocess on guard-page-backed COPIES of A/B/C: the clamp keeps every read in-bounds
 # ⇒ clean. POSITIVE-CONTROL verified (2026-07-17): deleting the clamp makes THIS EXACT shape SIGSEGV at the
 # guard page (caught as a violation) — the guard genuinely bites, it is not a vacuous pass.
-using PureBLAS, StrictMode
+using PureBLAS, StrictMode, LinearAlgebra
 import PureBLAS as P
 include("memsafe_wrappers.jl")
 
@@ -67,7 +67,7 @@ function main()
         isnothing(r.violation) || (fails += 1; println("  VIOLATION  ", nm, " : ", r.violation))
     end
 
-    for T in (Float64, Float32, ComplexF64)
+    for T in (Float64, Float32, ComplexF64, ComplexF32)
         # gbmv — the 186f63f shape class. m>n is what overran `y` (length n on trans='T'); m<n adds
         # the empty-column suffix. Odd n hits the single-column remainder of any paired column loop.
         for (kl, ku) in ((15, 16), (31, 32)), (m, n) in ((40, 96), (96, 40), (40, 97), (97, 40), (41, 41))
@@ -89,6 +89,108 @@ function main()
         end
     end
     println("  swept $shapes shape(s)")
+
+    # ── PHASE 3: operands of two element types, and LAPACK entries with pivots and right-hand sides
+    # of the wrong length ──────────────────────────────────────────────────────────────────────────
+    # A kernel that takes a raw pointer to an operand reads it at the element type it was compiled
+    # for. With a real operand beside complex ones that is twice the operand's bytes, and with a pivot
+    # vector or right-hand side shorter than the factor it is a read or a write past the end. Each
+    # probe below is one such call.
+    println("\nphase 3: mixed element types, short and long LAPACK arguments")
+    shapes = 0
+    # A probe that must not fault. `memsafe_report` raises for a call that fails in any other way
+    # (`refuses` does when the entry accepts what it must reject); that is a failure here too.
+    function probe(f, args...; nm)
+        shapes += 1
+        return try
+            r = memsafe_report(f, args...)
+            isnothing(r.violation) || (fails += 1; println("  VIOLATION  ", nm, " : ", r.violation))
+        catch e
+            fails += 1
+            println("  FAILED  ", nm, " : ", first(sprint(showerror, e), 600))
+        end
+    end
+    # Controls: the harness reports a load and a store one element past the end.
+    for ctl in (ctl_read_past, ctl_write_past!)
+        r = memsafe_report(ctl, randn(512))
+        isnothing(r.violation) && error("memsafe_verify: the control $ctl was not reported; the harness detects nothing")
+    end
+    # And `refuses` reports an entry that accepts its arguments.
+    accepted = try
+        memsafe_report(refuses, tolerates, sum, randn(8)); false
+    catch
+        true
+    end
+    accepted || error("memsafe_verify: `refuses` did not report a call that returned")
+
+    for R in (Float32, Float64)
+        T = Complex{R}
+        for n in (8, 33, 200)
+            # complex result, one real operand: the real operand is half the bytes of a complex one
+            probe(tolerates, gemm3!, zeros(T, n, n), randn(R, n, n), randn(T, n, n); nm = "gemm! C::$T A::$R B::$T n=$n")
+            probe(tolerates, gemm3!, zeros(T, n, n), randn(T, n, n), randn(R, n, n); nm = "gemm! C::$T A::$T B::$R n=$n")
+            probe(tolerates, gemvN!, zeros(T, n), randn(R, n, n), randn(T, n); nm = "gemv!N y::$T A::$R x::$T n=$n")
+            probe(tolerates, gemvT!, zeros(T, n), randn(T, n, n), randn(R, n); nm = "gemv!T y::$T A::$T x::$R n=$n")
+            probe(tolerates, geru!, randn(R, n), randn(T, n), randn(T, n, n); nm = "ger! x::$R y::$T A::$T n=$n")
+            probe(tolerates, axpy3!, zeros(T, n), one(T), randn(R, n); nm = "axpy! y::$T x::$R n=$n")
+        end
+        # real result, wider and narrower operands
+        S = R === Float32 ? Float64 : Float32
+        probe(tolerates, gemm3!, zeros(R, 33, 33), randn(S, 33, 33), randn(R, 33, 33); nm = "gemm! C::$R A::$S B::$R")
+        probe(tolerates, axpy3!, zeros(R, 200), one(R), randn(S, 200); nm = "axpy! y::$R x::$S")
+    end
+
+    for T in (Float32, Float64, ComplexF32, ComplexF64), n in (5, 40, 130)
+        A = randn(T, n, n) + n * I
+        F = copy(A); ipiv = zeros(Int, n); P.getrf!(F, ipiv)
+        B = randn(T, n, 3)
+        long = vcat(ipiv, fill(1, 7)); short = ipiv[1:(n - 1)]
+        bad = copy(ipiv); bad[n] = 2n + 5                      # a pivot outside the matrix
+        for (nm, f) in (("getrs!N", getrsN!), ("getrs!T", getrsT!))
+            probe(f, copy(F), copy(ipiv), copy(B); nm = "$nm $T n=$n")
+            probe(tolerates, f, copy(F), long, copy(B); nm = "$nm $T n=$n long ipiv")
+            probe(refuses, f, copy(F), short, copy(B); nm = "$nm $T n=$n short ipiv")
+            probe(refuses, f, copy(F), bad, copy(B); nm = "$nm $T n=$n pivot out of range")
+            probe(refuses, f, copy(F), copy(ipiv), B[1:(n - 1), :]; nm = "$nm $T n=$n short B")
+            probe(tolerates, f, copy(F), copy(ipiv), vcat(B, B[1:2, :]); nm = "$nm $T n=$n long B")
+            probe(f, copy(F), copy(ipiv), B[:, 1]; nm = "$nm $T n=$n vector B")
+        end
+        probe(getrf2!, copy(A), zeros(Int, n); nm = "getrf! $T n=$n")
+        probe(tolerates, getrf2!, copy(A), zeros(Int, n + 7); nm = "getrf! $T n=$n long ipiv")
+        probe(refuses, getrf2!, copy(A), zeros(Int, n - 1); nm = "getrf! $T n=$n short ipiv")
+        probe(getri2!, copy(F), copy(ipiv); nm = "getri! $T n=$n")
+        probe(refuses, getri2!, copy(F), short; nm = "getri! $T n=$n short ipiv")
+        probe(refuses, getri2!, copy(F), bad; nm = "getri! $T n=$n pivot out of range")
+
+        # Bunch-Kaufman: symmetric factor, then the solve.
+        Sy = A + transpose(A)
+        Fs = copy(Sy); ips = zeros(Int, n); P.sytrf!(Fs, ips; uplo = 'L')
+        probe(sytrf2!, copy(Sy), zeros(Int, n); nm = "sytrf! $T n=$n")
+        probe(refuses, sytrf2!, copy(Sy), zeros(Int, n - 1); nm = "sytrf! $T n=$n short ipiv")
+        probe(sytrsL!, copy(Fs), copy(ips), copy(B); nm = "sytrs! $T n=$n")
+        probe(refuses, sytrsL!, copy(Fs), ips[1:(n - 1)], copy(B); nm = "sytrs! $T n=$n short ipiv")
+        probe(refuses, sytrsL!, copy(Fs), copy(ips), B[1:(n - 1), :]; nm = "sytrs! $T n=$n short B")
+        bads = copy(ips); bads[1] = 2n + 5
+        probe(refuses, sytrsL!, copy(Fs), bads, copy(B); nm = "sytrs! $T n=$n pivot out of range")
+
+        # Tridiagonal.
+        dl = randn(T, n - 1); d = randn(T, n) .+ 4; du = randn(T, n - 1); du2 = zeros(T, n - 2); ipt = zeros(Int, n)
+        P.gttrf!(dl, d, du, du2, ipt)
+        probe(gttrsN!, copy(dl), copy(d), copy(du), copy(du2), copy(ipt), copy(B); nm = "gttrs! $T n=$n")
+        probe(refuses, gttrsN!, copy(dl), copy(d), copy(du), copy(du2), ipt[1:(n - 1)], copy(B); nm = "gttrs! $T n=$n short ipiv")
+        probe(refuses, gttrsN!, copy(dl), copy(d), copy(du), copy(du2), copy(ipt), B[1:(n - 1), :]; nm = "gttrs! $T n=$n short B")
+        probe(refuses, gttrsN!, copy(dl), copy(d), copy(du), du2[1:(n - 3)], copy(ipt), copy(B); nm = "gttrs! $T n=$n short du2")
+
+        # Banded.
+        kl, ku = 2, 1
+        AB = randn(T, 2kl + ku + 1, n); AB[kl + ku + 1, :] .+= 8
+        ipb = zeros(Int, n); P.gbtrf!(kl, ku, n, AB, ipb)
+        probe(gbtrsN!, copy(AB), copy(ipb), copy(B), kl, ku; nm = "gbtrs! $T n=$n")
+        probe(refuses, gbtrsN!, copy(AB), ipb[1:(n - 1)], copy(B), kl, ku; nm = "gbtrs! $T n=$n short ipiv")
+        probe(refuses, gbtrsN!, copy(AB), copy(ipb), B[1:(n - 1), :], kl, ku; nm = "gbtrs! $T n=$n short B")
+        probe(refuses, gbtrsN!, AB[1:(end - 1), :], copy(ipb), copy(B), kl, ku; nm = "gbtrs! $T n=$n short AB")
+    end
+    println("  swept $shapes probe(s)")
     fails == 0 || error("memsafe_verify: $fails OOB violation(s)")
     return println("memsafe_verify: all clean.")
 end

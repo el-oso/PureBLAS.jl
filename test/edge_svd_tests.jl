@@ -473,3 +473,28 @@ end
     alternate_bytes(A1, B1, U1, V1, A2, B2, U2, V2, S)
     @test iszero(alternate_bytes(A1, B1, U1, V1, A2, B2, U2, V2, S))
 end
+
+# The five-argument `gebrd!` admits every `T <: Number`. Element types with no blocked kernel (Float32,
+# dual numbers) take the unblocked reduction. The bidiagonal must carry A's singular values and, as
+# after `gebd2!`, sit on A's diagonal and superdiagonal.
+@testitem "edge svd: gebrd! without a workspace, every admitted element type" begin
+    using PureBLAS, LinearAlgebra, ForwardDiff, Random
+    Random.seed!(31)
+    D1 = ForwardDiff.Dual{Nothing, Float64, 1}
+    val(x) = x isa ForwardDiff.Dual ? ForwardDiff.value(x) : x
+    @testset "$T" for T in (Float32, Float64, ComplexF32, ComplexF64, D1)
+        m, n = 20, 12
+        A0 = T <: ForwardDiff.Dual ? T.(randn(m, n), ForwardDiff.Partials.(tuple.(randn(m, n)))) : randn(T, m, n)
+        A = copy(A0)
+        R = T <: ForwardDiff.Dual ? T : real(T)
+        d = zeros(R, n); e = zeros(R, n - 1); tauq = zeros(T, n); taup = zeros(T, n)
+        @test PureBLAS.gebrd!(A, d, e, tauq, taup) === A
+        ref = svdvals(val.(A0))
+        got = svdvals(Bidiagonal(Float64.(val.(d)), Float64.(val.(e)), :U))
+        @test maximum(abs, got .- ref) / ref[1] < (T in (Float32, ComplexF32) ? 1.0e-5 : 1.0e-12)
+        @test all(i -> A[i, i] == d[i], 1:n) && all(i -> A[i, i + 1] == e[i], 1:(n - 1))
+    end
+    z5 = zeros(Float32, 5)
+    @test_throws ArgumentError PureBLAS.gebrd!(randn(Float32, 3, 5), z5, zeros(Float32, 4), z5, z5)
+    @test_throws DimensionMismatch PureBLAS.gebrd!(randn(Float32, 5, 3), zeros(Float32, 2), zeros(Float32, 2), z5, z5)
+end

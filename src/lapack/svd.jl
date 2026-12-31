@@ -797,9 +797,28 @@ function gebrd!(
     ) where {T <: Number}
     Base.require_one_based_indexing(A, d, e, tauq, taup)
     m, n = size(A)
+    _has_brd_kernel(T) || return _gebrd_generic!(A, d, e, tauq, taup)
     ws = _svdws(T)
     _svd_grow_bidiag!(ws, m, n, min(nb, n))
     return gebrd!(A, d, e, tauq, taup, ws; nb = nb)
+end
+
+# Element types with a blocked `gebrd!` kernel on an owned `SVDWorkspace`. Every other real element type
+# (Float32, dual numbers) takes the unblocked reduction, which needs no workspace.
+_has_brd_kernel(::Type) = false
+_has_brd_kernel(::Type{<:Union{Float64, ComplexF64, ComplexF32}}) = true
+function _gebrd_generic!(A::AbstractMatrix, d, e, tauq, taup)
+    m, n = size(A)
+    m >= n || _throw_mge_n(:gebrd!, m, n)
+    _gebrd_chklen(:gebrd!, n, d, e, tauq, taup)
+    _gebrd_unblocked!(A, d, e, tauq, taup)
+    n > 0 && (taup[n] = zero(eltype(taup)))            # no right reflector in the last row
+    # The bidiagonal goes back into A, as `gebd2!` leaves it.
+    for i in 1:n
+        A[i, i] = d[i]
+        i < n && (A[i, i + 1] = e[i])
+    end
+    return A
 end
 
 # Argument checks shared by `gebd2!` and `gebrd!`, made once before the first write. The reduction

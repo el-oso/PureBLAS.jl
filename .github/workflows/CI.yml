@@ -52,6 +52,10 @@ jobs:
       # `_gemm_workers` needs enough workers to split, and the hosted runners are small enough that
       # oversubscribing slows the suite without covering more.
       - uses: julia-actions/julia-runtest@v1
+        with:
+          # Stated, not left to the action's default: with it every `@inbounds` is neutralized and an
+          # index out of range raises a BoundsError.
+          check_bounds: 'yes'
         env:
           PUREBLAS_TEST_GROUP: main
           PUREBLAS_SHARD: ${{ matrix.shard }}
@@ -94,6 +98,7 @@ jobs:
           # The action pastes this into a shell command unquoted: words split into separate ARGS, which
           # test/runtests.jl joins as alternatives, and `.` stands in for the spaces inside a name.
           test_args: 'same.answer.as.the.serial.path keeps.its.speedup pool.is.actually.used pinned.on.a.restricted L1.way.is.one.memory.page'
+          check_bounds: 'yes'
         env:
           JULIA_NUM_THREADS: '4'
 
@@ -139,6 +144,7 @@ jobs:
       - uses: julia-actions/julia-runtest@v1
         with:
           coverage: false
+          check_bounds: 'yes'
         env:
           PUREBLAS_TEST_GROUP: checks
           JULIA_NUM_THREADS: '4'
@@ -163,7 +169,9 @@ jobs:
           cache-name: julia-cache;workflow=${{ github.workflow }};job=${{ github.job }};cpu_model=${{ env.CPU_MODEL }}
       - uses: julia-actions/julia-buildpkg@v1
       - name: memsafe_verify.jl
-        run: julia --project=. test/memsafe_verify.jl
+        # `--check-bounds=auto`, as a user runs the package: the probes look for what an `@inbounds`
+        # access does past the end of an argument, which `yes` would turn into a BoundsError first.
+        run: julia --project=. --check-bounds=auto test/memsafe_verify.jl
 
   # AUTHORITATIVE trim gate: actually build libpureblas.so via juliac --trim=safe. The `checks` job's
   # StrictModeTest @test_trim_compatible + TrimCheck @validate are dev-time HEURISTICS that miss the
