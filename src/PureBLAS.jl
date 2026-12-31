@@ -15,10 +15,15 @@ using LinearAlgebra: Adjoint, Transpose
 # peak of the process is 3.9 GB with one thread and 9.4 GB with Julia's default count, for 26 s more
 # build time (image without the C entry points and checks). A value the user has set is kept. The
 # kernels compile to the same code at any count; with more than one thread a call into another
-# thread's part of the image goes through a stub, with one thread it is direct.
-if ccall(:jl_generating_output, Cint, ()) == 1 && !haskey(ENV, "JULIA_IMAGE_THREADS")
-    ENV["JULIA_IMAGE_THREADS"] = "1"
+# thread's part of the image goes through a stub, with one thread it is direct. The extensions
+# that compile the LAPACK entries call this too, each in its own process.
+function _one_image_thread!()
+    if ccall(:jl_generating_output, Cint, ()) == 1 && !haskey(ENV, "JULIA_IMAGE_THREADS")
+        ENV["JULIA_IMAGE_THREADS"] = "1"
+    end
+    return
 end
+_one_image_thread!()
 
 # The dual-number protocol (docs/src/dual.md); defined in simd_kernels.jl.
 public pair_eltype, pair_nplanes, pair_parts, pair_make

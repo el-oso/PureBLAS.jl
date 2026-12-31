@@ -1,4 +1,4 @@
-# Mode 1 C/Fortran-ABI boundary for LAPACK — `@ccallable` entry points forwarded via libblastrampoline.
+# Mode 1 C/Fortran-ABI boundary for LAPACK — entry points forwarded via libblastrampoline.
 #
 # Same ABI as cabi.jl (GEMM): char args are `Ptr{UInt8}` FIRST (deref + byte-uppercase via `_cabi_char`
 # from cabi.jl), then by-ref `Ptr` scalars/arrays, then TRAILING hidden Fortran string-length `Clong`s —
@@ -1563,6 +1563,10 @@ for (nm, T) in (("sorghr", Float32), ("dorghr", Float64), ("cunghr", ComplexF32)
     end
 end
 
+# PureBLASLapack1Ext compiles the entries above this line, PureBLASLapack2Ext those below it. The line is
+# where the two processes need about the same memory.
+const _CABI_LAPACK_PART = length(_CABI_LAPACK)
+
 # ── geev / geevx: general eigensolver (eigenvalues + right eigenvectors) ───────────────────────────────
 # Routes eigen(A)/eigvals(A) (Julia's default is geevx! with sense='N', balanc='B'/'N'; geev is the plain
 # driver + non-Julia hosts). jobvl='V' (left vectors) is unsupported by our trevc — reported via info<0.
@@ -2983,7 +2987,7 @@ end
 # SPEED UNMEASURED.
 for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF64))
     R = real(T)
-    @eval Base.@ccallable function $(Symbol(p, "laic1_64_"))(
+    @eval @_cabi_entry function $(Symbol(p, "laic1_64_"))(
             job::Ptr{Int64}, j::Ptr{Int64}, x::Ptr{$T}, sest::Ptr{$R}, w::Ptr{$T}, gamma::Ptr{$T},
             sestpr::Ptr{$R}, s::Ptr{$T}, c::Ptr{$T}
         )::Cvoid
