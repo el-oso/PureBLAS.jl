@@ -91,11 +91,12 @@ On a machine with enough memory, more threads make the precompilation faster. Se
 first `using PureBLAS` after an install or an update:
 
 ```bash
-export JULIA_IMAGE_THREADS=8      # about 16 GB instead of 7 GB
+export JULIA_IMAGE_THREADS=8
 julia -e 'using PureBLAS'
 ```
 
-A value that is already set is kept. Later sessions load the saved result and need neither the memory
+With the number Julia chooses by itself on that machine, the peak was about 16 GB. A value that is
+already set is kept. Later sessions load the saved result and need neither the memory
 nor the setting.
 
 ## Building the shared library
