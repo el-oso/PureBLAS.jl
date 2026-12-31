@@ -1089,12 +1089,14 @@ end
 # `:specialization` findings are `:info`, `nfailures` counts only `status === :fail`, so an `:info`
 # count change is invisible to the diff. Do not reach for it here either.
 @testitem "StrictMode dogfood: compiled-specialization budget" tags = [:checks] begin
-    using PureBLAS, StrictMode
-    using LinearAlgebra
-    P = PureBLAS
+    using PureBLAS
 
-    # A workload, not a sweep: a method carries no specializations until something has called it, so
-    # the budget below means nothing unless the kernels it judges have been exercised in this process.
+    # A workload, not a sweep: a method carries no specializations until something has called it, so the
+    # budget means nothing unless the kernels it judges have been exercised. It runs in a process of its
+    # own, because every test that ran before in this one adds the array types it called with.
+    script = raw"""
+    using PureBLAS, StrictMode, LinearAlgebra
+    const P = PureBLAS
     function spec_workload()
         for T in (Float64, Float32)
             A = Matrix{T}(I, 24, 24) .+ T(0.5); B = copy(A); C = zeros(T, 24, 24)
@@ -1108,6 +1110,11 @@ end
         return nothing
     end
     spec_workload()
+    over(limit) = specialization_report(PureBLAS; max_specializations = limit, max_type_depth = typemax(Int))
+    foreach(f -> println("OVER ", f), over(1024))
+    println("CONTROL ", length(over(16)))
+    """
+    out = read(`$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -e $script`, String)
 
     # BUDGET. Every `Val` combination of a kernel is one compiled copy, and those are the design. What the
     # limit catches is a type multiplier on top of them. The largest count is `_trsv_reg!`: 128 `Val`
@@ -1116,12 +1123,8 @@ end
     # If a method appears above 1024, the question is whether its `Val` space is irreducible or carries a
     # removable type multiplier (array types that the body reduces to a pointer and a stride), not which
     # number makes the line green.
-    @test isempty(
-        specialization_report(
-            PureBLAS;
-            max_specializations = 1024, max_type_depth = typemax(Int)
-        )
-    )
+    @test filter(startswith("OVER"), split(out, '\n')) == []
+    @test parse(Int, match(r"CONTROL (\d+)", out)[1]) > 0     # the report sees the kernels at all
 end
 
 # RETURN ANNOTATIONS ON CONTRACT MEMBERS. `@verify` proves a member's declared return type from the

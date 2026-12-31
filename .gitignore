@@ -33,6 +33,9 @@ bench/plots_data_*.txt
 # (docs/src/threading.md, via bench/gen_threading.jl). The separate name is deliberate; see `CACHE` in
 # bench/plots.jl for why an mt run must never write the gate cache.
 bench/mt_data_*.txt
+# Per-host faer comparison cache, written by `arms=pb,faer` runs (docs/src/performance_faer.md). What
+# gets committed is built from it by bench/publish_faer.sh.
+bench/faer_data_*.txt
 
 # Claude Code agent worktrees (embedded git repos — never part of the project)
 .claude/worktrees/

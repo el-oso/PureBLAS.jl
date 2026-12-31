@@ -87,7 +87,8 @@ end
 # same shape `test/knob_registry.jl` already relies on for `src/`.
 @testitem "knob registry: every key calibrate.jl writes is in _TUNABLE_KEYS" begin
     using PureBLAS
-    src = read(joinpath(@__DIR__, "..", "bench", "calibrate.jl"), String)
+    # quick_tune.jl holds the calibrators calibrate.jl includes.
+    src = join(read(joinpath(@__DIR__, "..", "bench", f), String) for f in ("calibrate.jl", "quick_tune.jl"))
     # Only keys inside a `Pair{String, Any}[...]` literal are preference keys. A bare `"name" =>`
     # elsewhere is an A/B ARM label (`"percol" => (c -> ...)`) or a local status flag, not a pin.
     emitted = Set{String}()
@@ -111,7 +112,8 @@ end
 # calibrator to exist, which would contradict the deliberate gap documented in test/tuner_tests.jl.
 @testitem "knob registry: every Measured knob's tune: field matches calibrate.jl" begin
     include(joinpath(@__DIR__, "knob_registry.jl"))
-    src = read(joinpath(@__DIR__, "..", "bench", "calibrate.jl"), String)
+    # quick_tune.jl holds the calibrators calibrate.jl includes.
+    src = join(read(joinpath(@__DIR__, "..", "bench", f), String) for f in ("calibrate.jl", "quick_tune.jl"))
     emitted = Set{String}()
     for blk in eachmatch(r"Pair\{String,\s*Any\}\[(.*?)\]"s, src),
             m in eachmatch(r"\"([a-z][a-z0-9_]*)\"\s*=>", blk.captures[1])

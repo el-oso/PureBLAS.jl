@@ -457,6 +457,24 @@ end
     clamp(fl * cld(m * n * sizeof(T), _L2_BYTES), fl, 32)
 )
 @inline _qr_nb(m::Int, n::Int) = _qr_nb(Float64, m, n)
+# Panel width of the real `geqrf!`. With the matrix coprocessor the trailing update is a product with
+# `nb` rows, and a product runs there only from two register tiles in each extent (`_sme_tile_ok`).
+# So the ramp of `_qr_nb` starts at `2·_SME_MR` and doubles once when the matrix leaves L2. Under
+# `8·_SME_MR` rows or columns too few trailing updates reach the coprocessor, and the `_qr_nb` width stays.
+# Without the coprocessor this is `_qr_nb`.
+#
+# Measured on an Apple M-series part with SME (`_SME_MR` = 16, 20 MiB L2), one thread, time at the
+# `_qr_nb` width over time at nb, square n and two rectangles (median of 5 rounds; a second process
+# start agrees within 0.05):
+#     n       96   100   128   200   256   512  1000  1024  1536  2048  2000x200  200x2000
+#     nb=32  1.06  0.98  1.18  1.33  1.63  2.26  2.70  2.82  3.02  2.48    1.17      2.56
+#     nb=48  0.92  0.77  0.93  1.05  1.30  1.94  2.43  2.61  2.97  2.60    0.95      2.25
+#     nb=64  0.67  0.74  0.83  0.85  1.12  1.70  2.20  2.41  2.87  2.77    0.77      2.29
+# 1536² is the largest of these inside L2 and the last where nb = 32 is the fastest.
+@inline _geqrf_nb(::Type{T}, m::Int, n::Int) where {T} =
+    (_SME_F64 && T === Float64 && min(m, n) >= 8 * _SME_MR) ?
+    clamp(2 * _SME_MR * cld(m * n * sizeof(T), _L2_BYTES), 2 * _SME_MR, 4 * _SME_MR) :
+    _qr_nb(T, m, n)
 # Delayed trailing update (`_geqrf_wyd!`): outer panel width `nbo` and chunk width `cw`.
 # PDM: Derived — L3 residency. `_L3_BYTES ÷ (m·sizeof(T))` columns of full height fit L3. The V of
 # an outer panel takes a quarter of them and a chunk of the trailing matrix the rest, so a chunk and
@@ -739,7 +757,7 @@ function geqrf!(A::AbstractMatrix{T}, tau::AbstractVector{T}; nb::Int = 0, nbo::
         qr_unblocked!(view(A, 1:m, 1:n), view(tau, 1:k))
         return A
     end
-    nb = clamp(nb > 0 ? nb : _qr_nb(T, m, n), 1, k)  # nb>0 = caller override (tuning); else derive
+    nb = clamp(nb > 0 ? nb : _geqrf_nb(T, m, n), 1, k)  # nb>0 = caller override (tuning); else derive
     # Outer panel width of the delayed update; 0 selects the plain loop. nbo ≥ 0 = caller override.
     nbo = nbo >= 0 ? nbo : _qr_nbo(T, m, n, nb)
     nbo > 0 && return _geqrf_delayed!(A, tau, m, n, k, nb, clamp(nbo, nb, k))

@@ -7,12 +7,12 @@ Every `@load_preference` key in `src/` — 172 of them.
 | Tier | Meaning |
 |---|---|
 | **Derived** | The default is a formula over detected hardware consts, or the detection itself. |
-| **Measured** | The optimum depends on something that cannot be detected, so it is set with a `tune!()` pin. |
+| **Measured** | The optimum depends on something that cannot be detected, so `tune!()` measures it on the machine. |
 | **Measured, orphaned** | A Measured knob that `bench/calibrate.jl` has no calibrator for; its `tune!()` cell reads `none`. |
 | **Literal** | The default is a fixed value. |
 
-**Tier:** 94 Derived · 25 Measured (16 calibrated · 9 orphaned) · 53 Literal.
-**Default form** (mechanical): 71 formula · 24 delegates · 9 sibling · 62 literal · 1 flag · 5 other.
+**Tier:** 94 Derived · 27 Measured (18 calibrated · 9 orphaned) · 51 Literal.
+**Default form** (mechanical): 71 formula · 25 delegates · 9 sibling · 61 literal · 1 flag · 5 other.
 
 
 ## BLAS-1 SIMD kernels
@@ -149,10 +149,10 @@ Every `@load_preference` key in `src/` — 172 of them.
 
 | Knob | Default | Tier | Why | `tune!()` |
 |---|---|---|---|---|
-| `pbtrf_cross_kd` | delegates | Literal | a crossover, not a width; no formula over lanes or byte budget places it. | candidate |
+| `pbtrf_cross_kd` | delegates | Measured | blocked BLAS-3 against an L1-resident rank-1 loop: a call-overhead crossover that no cache size or lane count places. | about 15 s |
 | `pbtrf_nb` | delegates | Derived | a panel width is counted in vector registers. | n/a |
 | `pbtrf_nb_small` | delegates | Derived | same unit; the F32 method is the pure formula _lanes(hw, Float32). | n/a |
-| `pbtrf_u_native_kd` | delegates | Literal | crossover; F64 breaks the l2/4096 rule its F32 sibling obeys. | candidate |
+| `pbtrf_u_native_kd` | delegates | Measured | the repack's copy against the ratio of the upper to the lower BLAS-3 rates, a property of the kernels. | about 40 s |
 
 ## LAPACK · bunchkaufman
 
@@ -173,7 +173,7 @@ Every `@load_preference` key in `src/` — 172 of them.
 
 | Knob | Default | Tier | Why | `tune!()` |
 |---|---|---|---|---|
-| `geqp3_blk_area` | literal | Measured | crossover where the trailing reads a panel saves cover its extra per-call cost, which no detected const sets | < 8 s |
+| `geqp3_blk_area` | delegates | Measured | crossover where the trailing reads a panel saves cover its extra per-call cost, which no detected const sets | < 8 s |
 
 ## LAPACK · lapack
 
@@ -280,7 +280,7 @@ Every `@load_preference` key in `src/` — 172 of them.
 | Knob | Default | Tier | Why | `tune!()` |
 |---|---|---|---|---|
 | `sme_asum_min` | literal | Measured | this operation's own cold crossing, 131072 against dot's 65536; the four level-1 floors do not share one and no stream count predicts the ordering. | 4.2 s |
-| `sme_axpy_min` | literal | Measured | this operation's own cold crossing, 131072, half of scal's; the four level-1 floors do not share one and no stream count predicts the ordering. | 4.2 s |
+| `sme_axpy_min` | literal | Measured | this operation's own cold crossing, the same size as scal's; the four level-1 floors do not share one and no stream count predicts the ordering. | 4.2 s |
 | `sme_dot_min` | literal | Measured | where a fixed ZA prologue disappears into the stream; a ratio between two kernels, not a residency criterion. | 4.2 s |
 | `sme_l1_groups` | literal | Measured | every fmla into one ZA slice is a serial chain, so this is dependency depth, not residency or width; the optimum inverts either side of two. | none — orphaned; candidates (1,2,4,8) |
 | `sme_rmw_groups` | literal | Measured | each group carries its own load and store, so this is stream count and dependency depth together, not residency or width. | none — orphaned; candidates (1,2,4,8) |
@@ -298,7 +298,7 @@ Each row is identified by its knob key.
 
 ## Orphaned Measured knobs
 
-9 of the 25 Measured knobs have no entry in
+9 of the 27 Measured knobs have no entry in
 `bench/calibrate.jl`, so `tune!()` does not set them. Each row's `tune!()` cell reads
 `none`, followed by the handle to sweep by hand.
 

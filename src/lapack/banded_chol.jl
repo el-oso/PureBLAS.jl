@@ -26,20 +26,7 @@
 #     goes through pointer-based PtrMatrix views and the tuned L3 kernels, neither of which is
 #     AD-traceable).
 #
-# The crossover knob is a SELF-TUNING CONSTANT (PDM ladder):
-#   P — Preference "pbtrf_cross_kd" pins it (trim/.so builds MUST pin; bench/calibrate.jl may).
-#   M — MEASURE tier default: OncePerProcess per eltype, racing the two kernels over a DERIVED,
-#       formula-bounded candidate set kd ∈ {2,4,8,16}·W, W = _vwidth(T). Measure (not Derive)
-#       because the crossover pits an L1-resident SIMD rank-1 loop against blocked BLAS-3 with
-#       per-block dispatch/packing overhead — a port-balance/overhead crossover, not a residency
-#       one. The residency model was FALSIFIED on a box we have (Zen4: kd=64 triangle = 16 KB,
-#       L1-resident, yet blocked already wins) — the PDM tell for Measure tier, mirroring
-#       _ger_np (`_gemvt_nc` was only ever aspirational — never implemented, and MEASURED to be a
-#       net wash on 2026-07-31; see the NC table at level2.jl `_gemv_t_simd!`). Candidate bounds ARE Derived: below 2W a trsm/syrk panel column can't
-#       fill two SIMD registers, so BLAS-3 can't pay (measured: kd=16=2W unblocked wins on Zen4);
-#       by 16W the unblocked working set (16W)²·sizeof ≥ L1 on every fleet µarch, so the scalar
-#       rank-1 streams with zero reuse while blocked is compute-bound — if blocked hasn't won by
-#       16W the harness returns typemax (never block; keep the proven kernel).
+# Both switches are measured on the host, per element type (`_pbtrf_cross`, `_pbtrf_ucross` below).
 function pbtrf!(AB::AbstractMatrix; uplo::AbstractChar = 'L', kd::Integer = size(AB, 1) - 1)
     Base.require_one_based_indexing(AB)
     n = size(AB, 2)
@@ -186,61 +173,34 @@ end
     return kd >= nb ? nb : min(_pbtrf_nb_small(T), kd)   # clamp binds ⇒ use the narrow-band width
 end
 
-# ── crossover kd — MEASURE tier (see the tier discussion at pbtrf! above) ─────────────────────────
-# PDM: Literal — a crossover, not a width; no formula over lanes or byte budget places it. | tune: candidate
-const _PBTRF_CROSS_PREF = @load_preference("pbtrf_cross_kd", nothing)
-@inline _fh_pbtrf_cross_pref() = (f = _FKR_pbtrf_cross_kd[]; f >= 0 ? f : _PBTRF_CROSS_PREF)
-@static if isnothing(_fh_pbtrf_cross_pref())
-    # Base-only + TOTAL (OncePerProcess poisons the process if the initializer throws) → catch →
-    # the candidate-set midpoint 4W (the bracket center on the box the gap was measured on:
-    # Zen4 F64 W=8 → 32, inside the measured 16 < kd* < 64).
-    # Per-eltype OncePerProcess (complex kernels have 4× the flop density — a shared F64 crossover
-    # would misplace them); lazy, so only eltypes actually used pay the one-shot ~10–100 ms tune.
-    @inline _pbtrf_cross(::Type{Float32}) = (f = _FKR_pbtrf_cross_kd[]; f >= 0 ? f : _at_pbtrf_cross(_HW, Float32))
-    @inline _pbtrf_cross(::Type{Float64}) = (f = _FKR_pbtrf_cross_kd[]; f >= 0 ? f : _at_pbtrf_cross(_HW, Float64))
-    @inline _pbtrf_cross(::Type{ComplexF32}) = (f = _FKR_pbtrf_cross_kd[]; f >= 0 ? f : _at_pbtrf_cross(_HW, ComplexF32))
-    # req8-ok: measured-identical literal — 16 in 6/6 processes on BOTH boxes (2026-08-19). F64 and
-    # C32 stay on the duel: both FLIP across processes (wm F64 32/32/32/32/24/32, gl F64 36/36/36/40/
-    # 36/40), so there is no incumbent to reproduce and picking one needs gate evidence.
-    @inline _pbtrf_cross(::Type{ComplexF64}) = 16
-else
-    @inline _pbtrf_cross(::Type{<:BlasFloat}) = _fh_pbtrf_cross_pref()::Int   # pinned (trim builds land here)
-end
-
-# ── uplo='U' kernel crossover: re-pack-onto-L below, native-upper at and above ────────────────────
-# Which of the two upper kernels wins inverts with kd (table in the _pbtrf_repack_U! header:
-# repack 2.41→1.10 over kd=48…192 then falls off a cliff to 0.845 at kd=256; native climbs
-# 0.63→0.92 then takes over at 1.055/1.078). This knob is the switch point.
+# ── the two kernel switches — MEASURE tier ────────────────────────────────────────────────────────
+# `_pbtrf_cross(T)`: the bandwidth from which the blocked kernel runs. It pits an L1-resident rank-1
+# loop against blocked BLAS-3 with its per-block call and packing cost, so no cache size or lane count
+# places it, and it differs per element type.
+# `_pbtrf_ucross(T)`: for uplo='U', the bandwidth from which the native upper kernel runs in place of
+# the repack onto the lower kernel. It balances the repack's copy against the ratio of the upper to
+# the lower BLAS-3 rates, which is a property of the kernels and not of a detected const.
 #
-# req#8 tier: MEASURE. Not Derive — the crossover balances the re-pack's diagonal-walk bandwidth
-# against the RATIO of PB's upper/transposed L3 rate to its lower/normal one. That ratio is a
-# property of our own kernels' port balance, not of any detected const, and it MOVES whenever the
-# upper trsm/syrk paths improve — exactly the "our model mispredicts a box we have" tell that
-# separates M from D (same reasoning as _pbtrf_cross and _ger_np).
-# Candidate bounds ARE Derived, as one octave above _pbtrf_cross's {2,4,8,16}·W ladder, refined to
-# 4W granularity because the cliff is sharp (repack is 1.10 at 24W and 0.845 at 32W on Zen4, so a
-# pure doubling ladder would strand kd ∈ (24W, 32W) on the losing kernel):
-#   lower 8W — below it the walk spans < 8W columns and the copy is measured-trivial (repack wins
-#              by 2.3–3.3× at 6W/8W on Zen4); there is nothing for the native kernel to win back.
-#   upper 64W — a full band block already exceeds every fleet L2 by then; if native has not won by
-#              64W it never will, and the harness returns typemax (never go native).
-# PDM: Literal — crossover; F64 breaks the l2/4096 rule its F32 sibling obeys. | tune: candidate
+# Each resolves, per element type, in this order (`_tune_value`, cpuinfo.jl):
+#   1. `PUREBLAS_FORCE_<knob>`, the measurement instrument;
+#   2. a Preference pin — an integer for every type or a table per type (trim builds pin);
+#   3. the value `tune!()` measured on this host (`_TUNE_STORE`);
+#   4. the built-in value, `_at_pbtrf_cross` / `_at_pbtrf_ucross` (cpuinfo.jl).
+# PDM: Measured — blocked BLAS-3 against an L1-resident rank-1 loop: a call-overhead crossover that no cache size or lane count places. | tune: about 15 s
+const _PBTRF_CROSS_PREF = @load_preference("pbtrf_cross_kd", nothing)
+# PDM: Measured — the repack's copy against the ratio of the upper to the lower BLAS-3 rates, a property of the kernels. | tune: about 40 s
 const _PBTRF_UCROSS_PREF = @load_preference("pbtrf_u_native_kd", nothing)
-@inline _fh_pbtrf_ucross_pref() = (f = _FKR_pbtrf_u_native_kd[]; f >= 0 ? f : _PBTRF_UCROSS_PREF)
-@static if isnothing(_fh_pbtrf_ucross_pref())
-    # Exactly `hw.l2 ÷ 4096` on all three boxes. F64/C64 keep the duel: F64 flips on Zen3
-    # (192x4, 256, 192) and C64 flips on both Zen4 (176/192/208) and Zen5.
-    @inline _pbtrf_ucross(::Type{Float32}) = (f = _FKR_pbtrf_u_native_kd[]; f >= 0 ? f : _at_pbtrf_ucross(_HW))
-    @inline _pbtrf_ucross(::Type{Float64}) = (f = _FKR_pbtrf_u_native_kd[]; f >= 0 ? f : _at_pbtrf_ucross(_HW, Float64))
-    @inline _pbtrf_ucross(::Type{ComplexF32}) = (f = _FKR_pbtrf_u_native_kd[]; f >= 0 ? f : _at_pbtrf_ucross(_HW))
-    # C64 flipped 176/192/208 on Zen4 and 192..256 on Zen5 despite an IDENTICAL 1 MiB L2 — which is the
-    # signature of a CROSSOVER, not of a broken tuner: at the switch point the two kernels are within
-    # ~1% of each other BY DEFINITION, so the argmin over rungs wanders while the loss is ~nothing.
-    # Being one rung off therefore costs ~nothing, and the sibling formula is the principled place to
-    # sit. Zen3 measures 128 = exactly l2 ÷ 4096, agreeing with it outright.
-    @inline _pbtrf_ucross(::Type{ComplexF64}) = (f = _FKR_pbtrf_u_native_kd[]; f >= 0 ? f : _at_pbtrf_ucross(_HW))
-else
-    @inline _pbtrf_ucross(::Type{<:BlasFloat}) = _fh_pbtrf_ucross_pref()::Int   # pinned (trim builds land here)
+for (_i, _T) in enumerate(_TUNE_ELTYPES)
+    _pc = _tune_pin(_PBTRF_CROSS_PREF, _T, "pbtrf_cross_kd")
+    _pu = _tune_pin(_PBTRF_UCROSS_PREF, _T, "pbtrf_u_native_kd")
+    @eval begin
+        @inline _pbtrf_cross(::Type{$_T}) = _tune_value(
+            _FKR_pbtrf_cross_kd[], $_pc, _TUNE_STORE.pbtrf_cross_kd[$_i][], _at_pbtrf_cross(_HW, $_T)
+        )
+        @inline _pbtrf_ucross(::Type{$_T}) = _tune_value(
+            _FKR_pbtrf_u_native_kd[], $_pu, _TUNE_STORE.pbtrf_u_native_kd[$_i][], _at_pbtrf_ucross(_HW, $_T)
+        )
+    end
 end
 
 # ── band-block view: the LAPACK ld-1 trick ────────────────────────────────────────────────────────

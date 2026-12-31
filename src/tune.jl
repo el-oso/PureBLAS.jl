@@ -1,26 +1,22 @@
-# Per-machine tuning: status, fingerprint, and the `tune!()` entry point.
+# Per-machine tuning: the fingerprint, the per-host store of measured values, the status queries, and
+# the `tune!()` entry point.
 #
-# WHY THIS FILE CONTAINS NO BENCHMARK. The Measure tier (a `Base.OncePerProcess` duel per knob, resolved
-# on first call) was removed from src/ entirely on 2026-08-19 — 47 objects, plus every `_measure_*` body.
-# It had to go because a resolver that runs in EVERY process cannot afford enough samples: measured, one
-# knob picked a 17%-SLOWER kernel arm in 7 of 9 processes, and another shipped a 27% regression in 1 of 6.
-# Putting the sweep back here would undo that and three other things besides: `juliac --trim` would have
-# benchmark code to compile out again, the all-paths AllocCheck proofs would go red (a one-time init
-# allocates), and the pins that exist purely to gate those branches would come back.
-#
-# So `tune!()` SPAWNS `bench/calibrate.jl` in a fresh subprocess. That keeps src/ measurement-free, and it
-# buys the property the in-process duels could never have: the winner is confirmed across INDEPENDENT
-# PROCESSES. Per-process draws (page placement, allocator state) are exactly what made the old tier
-# unreliable — the same knob genuinely resolved differently run to run — so replication across processes,
-# not more reps inside one, is the thing that fixes it.
+# THIS FILE CONTAINS NO BENCHMARK. `tune!()` starts the calibration scripts in bench/ as child
+# processes, one after the other. That keeps src/ free of timing code (`juliac --trim` has none to
+# compile out and the allocation proofs see none), and it is what lets a value be confirmed across
+# independent processes: page placement and allocator state differ per process and can change which
+# kernel wins, which more repetitions inside one process cannot detect.
 
 using Preferences: @load_preference, load_preference, set_preferences!
 
 """Identity of the machine + library state that a tuning run is valid for."""
 function _tuning_fingerprint()
-    return string(
-        _CPU_VENDOR, "/", _CPU_FAMILY, "/simd", _SIMD_BYTES,
-        "/l1:", _L1_BYTES, "/l2:", _L2_BYTES, "/l3:", _L3_BYTES, "/nvreg", _NVREG,
+    # Several short `string` calls, because `__init__` reaches this and `juliac --trim` cannot resolve
+    # one with more than ten arguments.
+    # Vendor and family come from CPUID, which only x86 has; elsewhere LLVM's name of the core.
+    cpu = string(_CPU_VENDOR === :Unknown ? Sys.CPU_NAME : String(_CPU_VENDOR), "/", _CPU_FAMILY, "/simd", _SIMD_BYTES)
+    caches = string("/l1:", _L1_BYTES, "/l2:", _L2_BYTES, "/l3:", _L3_BYTES, "/nvreg", _NVREG)
+    toolchain = string(
         # THE TOOLCHAIN IS PART OF THE MACHINE, for tuning purposes. Every pinned value is a
         # MEASURED crossover, and a crossover is a property of the emitted code as much as of
         # the silicon — change the compiler and the value can move while the hardware has not.
@@ -32,6 +28,7 @@ function _tuning_fingerprint()
         "/jl", VERSION.major, ".", VERSION.minor,
         "/llvm", Base.libllvm_version.major, ".", Base.libllvm_version.minor
     )
+    return string(cpu, caches, toolchain)
 end
 
 # A FINGERPRINT, NOT A BOOLEAN. `tuned = true` would go stale silently: move the depot to another
@@ -49,16 +46,21 @@ end
 """
     is_tuned() -> Bool
 
-`true` when this machine has been tuned by [`tune!`](@ref) and the stored tuning still matches the
-detected hardware. Cheap: compares a stored fingerprint string against the detected one.
+`true` when a complete `tune!(:full)` has run on this machine and the Preference pins it wrote still
+match the detected hardware and the Julia version. Cheap: compares a stored fingerprint string against
+the detected one, which does not contain the PureBLAS version. The per-host store of the `:quick` knobs
+carries its own fingerprint; see [`tuning_status`](@ref).
 """
 is_tuned() = (f = load_preference(@__MODULE__, "tuned_for"); !isnothing(f) && f == _tuning_fingerprint())
 
 """
     tuning_status() -> NamedTuple
 
-`(tuned, stored, current, pins)` — whether this machine is tuned, the fingerprint the pins were written
-for, the fingerprint detected now, and the tuned preference keys currently set.
+`(tuned, stored, current, pins, store, store_file)`: whether a complete `tune!(:full)` is valid for this
+machine, the fingerprint its pins were written for, the fingerprint detected now, the tuned Preference
+keys currently set, the values in the per-host store that match this machine (`knob` or `knob.Type`),
+and the path of that store. An empty `store` means that this machine was not measured and the built-in
+values apply; deleting the file returns to that state.
 """
 function tuning_status()
     cur = _tuning_fingerprint()
@@ -67,7 +69,10 @@ function tuning_status()
         v = load_preference(@__MODULE__, k)
         isnothing(v) || (pins[k] = v)
     end
-    return (tuned = is_tuned(), stored = load_preference(@__MODULE__, "tuned_for"), current = cur, pins = pins)
+    return (
+        tuned = is_tuned(), stored = load_preference(@__MODULE__, "tuned_for"), current = cur, pins = pins,
+        store = _tune_store_read(_tune_store_file(cur), cur), store_file = _tune_store_file(cur),
+    )
 end
 
 # The keys `bench/calibrate.jl` may write. Kept here so `tuning_status()` can report them without
@@ -79,7 +84,7 @@ end
 # began accepting a tuned box as a valid gate subject) a legitimately tuned box would have been REFUSED
 # because four of its own pins looked unowned. The four are added below.
 # The reverse gap is real too and is NOT a bug to fix by deletion: `gbtrf_cross`, `gbtrf_nb`,
-# `pbtrf_cross_kd`, `pbtrf_u_native_kd`, `pbtrf_nb`, `pbtrf_nb_small` and `brd_nb` are declared tunable
+# `pbtrf_nb`, `pbtrf_nb_small` and `brd_nb` are declared tunable
 # but have NO calibrator, so `tune!()` can never set them. They are kept here (the key is still a valid
 # user pin) but must not be counted as "covered by tune!()" — a plan that assumed they were mis-scoped
 # pbtrfU, gbtrf and gesvd as user actions when they are code work.
@@ -136,209 +141,461 @@ all(in(_TUNABLE_KEYS), _TUNE_DECOMPOSED_KEYS) ||
 const _TUNE_NKNOBS = count(!in(_TUNE_DECOMPOSED_KEYS), _TUNABLE_KEYS)
 const _TUNE_ROUNDS = _tune_rounds(6)        # widest sweep in the tree; the default for callers
 
-"""
-Block until the 1-minute load average falls below calibrate.jl's contention threshold, or give up.
-A calibration run leaves its own load behind, so consecutive runs must be spaced or the second one
-refuses to measure. Bounded so a genuinely busy machine still makes progress rather than hanging.
+# ── The per-host store ──────────────────────────────────────────────────────────────────────────────
+# The measured values of the `_TUNE_STORE` knobs (cpuinfo.jl) live in a text file in PureBLAS's
+# scratch space, so they belong to the machine and the depot, not to a project. The file is named
+# after the fingerprint, so that two Julia versions, or two machines that share a depot over a
+# network, keep a file each. Line 1 is the fingerprint the values were measured under; every other
+# line is `knob=value` (every element type) or `knob.Type=value`. `__init__` reads it into the
+# `_TUNE_STORE` Refs. A file that is absent, malformed, or written under another fingerprint reads as
+# "nothing measured".
 
-⚠ THE BOUNDS ARE SET BY HOW loadavg DECAYS, NOT BY TASTE. The 1-minute average is a LAGGING
-indicator with roughly a 1-minute time constant, so after a multi-minute run that pinned a core it
-needs several minutes to fall back under calibrate.jl's 1.5 threshold. Measured on Zen3 2026-08-21:
-zero julia processes running and the 1-min average still read 2.69 (5-min 1.71, 15-min 0.70). A 180 s
-cap therefore expired while the box was still "busy" by the very guard this exists to satisfy, and the
-next run refused. `below` sits just under calibrate.jl's threshold so satisfying this satisfies that.
+function _tune_store_file(fingerprint::AbstractString = _tuning_fingerprint())
+    name = map(c -> isascii(c) && (isletter(c) || isdigit(c) || c == '.') ? c : '-', fingerprint)
+    return joinpath(scratch_path(_MT_KEEPAWAKE_UUID, "tune"), string("knobs-", name, ".txt"))
+end
+
+# `key=value` lines as a Dict; `nothing` when a line is not of that form.
+function _tune_parse(lines)
+    d = Dict{String, Int}()
+    for ln in lines
+        kv = split(ln, '='; limit = 2)
+        length(kv) == 2 || return nothing
+        v = tryparse(Int, strip(kv[2]))
+        isnothing(v) && return nothing
+        d[String(strip(kv[1]))] = v
+    end
+    return d
+end
+
+# The Refs a store key addresses: all four of `knob`, or one for `knob.Type`. `nothing` for a key
+# that names no stored knob or no element type.
+function _tune_store_slots(key::AbstractString)
+    parts = split(key, '.')
+    knob = Symbol(parts[1])
+    haskey(_TUNE_STORE, knob) || return nothing
+    refs = _TUNE_STORE[knob]
+    length(parts) == 1 && return refs
+    length(parts) == 2 || return nothing
+    i = findfirst(T -> string(T) == parts[2], _TUNE_ELTYPES)
+    return isnothing(i) ? nothing : (refs[i],)
+end
+
+"""
+    _tune_store_read(path, fingerprint) -> Dict{String, Int}
+
+The values stored at `path`, or an empty Dict when the file is absent, unreadable, malformed, or was
+written under a fingerprint other than `fingerprint`.
+"""
+function _tune_store_read(path::AbstractString, fingerprint::AbstractString)
+    none = Dict{String, Int}()
+    isfile(path) || return none
+    # Not `readlines`: `__init__` reaches this, and `juliac --trim` cannot resolve its `ondone` call.
+    lines = try
+        split(read(path, String), '\n'; keepempty = false)
+    catch e
+        e isa Union{SystemError, Base.IOError} || rethrow()
+        return none
+    end
+    (!isempty(lines) && lines[1] == fingerprint) || return none
+    d = _tune_parse(@view lines[2:end])
+    (isnothing(d) || any(k -> isnothing(_tune_store_slots(k)), keys(d))) && return none
+    return d
+end
+
+# Make `d` the values the knobs resolve to in this process.
+function _tune_store_apply!(d::AbstractDict)
+    foreach(refs -> foreach(r -> r[] = -1, refs), _TUNE_STORE)
+    for k in sort!(collect(keys(d)))            # `knob` sorts before `knob.Type`, which then overrides it
+        foreach(r -> r[] = d[k], _tune_store_slots(k))
+    end
+    return nothing
+end
+
+function _tune_store_write(path::AbstractString, fingerprint::AbstractString, d::AbstractDict)
+    mkpath(dirname(path))
+    tmp = tempname(dirname(path))
+    open(tmp, "w") do io
+        println(io, fingerprint)
+        foreach(k -> println(io, k, "=", d[k]), sort!(collect(keys(d))))
+    end
+    mv(tmp, path; force = true)
+    return nothing
+end
+
+# Whether the directory of `file` holds measured values and all of them are from other hardware: the
+# part of a file name before `-jl` names the machine. False when another Julia version measured here.
+function _tune_store_foreign(file::AbstractString)
+    dir = dirname(file)
+    isdir(dir) || return false
+    others = filter(startswith("knobs-"), readdir(dir))
+    here = first(split(basename(file), "-jl"))
+    return !isempty(others) && !any(startswith(here * "-jl"), others)
+end
+
+# Called from `__init__`: load this host's measured values. A machine that was not measured uses the
+# built-in values without a message; one whose depot holds only the values of other hardware says so.
+function _tune_store_init!()
+    isempty(Base.DEPOT_PATH) && return nothing      # no depot, so no scratch space to read
+    fp = _tuning_fingerprint()
+    file = _tune_store_file(fp)
+    _tune_store_apply!(_tune_store_read(file, fp))
+    # Not while precompiling a package that loads PureBLAS, where it would print on every build. A
+    # trimmed library has no use for it and pins the switch.
+    @static if isnothing(_PBTRF_CROSS_PREF)
+        if iszero(ccall(:jl_generating_output, Cint, ())) && _tune_store_foreign(file)
+            @warn "PureBLAS: the tuning values in $(dirname(file)) were measured on other hardware and \
+                are ignored; the built-in values apply. `PureBLAS.tune!()` measures this machine (one to \
+                two minutes); deleting the files there ends this message."
+        end
+    end
+    return nothing
+end
+
+# ── Levels and routines ─────────────────────────────────────────────────────────────────────────────
+# `runs` independent processes; a value is kept when at least `quorum` of them report it. `all`: every
+# knob the calibrators cover, not only the `_TUNE_STORE` ones.
+const _TUNE_LEVELS = (
+    quick = (runs = 1, quorum = 1, all = false),
+    common = (runs = 3, quorum = 2, all = false),
+    full = (runs = 3, quorum = 3, all = true),
+)
+
+# The calibrators (bench/calibrate.jl `KNOBS` names) behind each routine. `test/tuner_tests.jl` checks
+# that this covers exactly that list.
+const _TUNE_ROUTINES = (
+    pbtrf = ("pbtrf_cross_kd", "pbtrf_u_native_kd"),
+    geqp3 = ("geqp3_blk_area",),
+    gemm = ("gemm_mt_work", "sme_inplace_njp"),
+    gemv = ("gemv_mr", "gemvt_percol_window", "gemvt_pf"),
+    ger = ("ger_panel_np",),
+    potrf = ("potrf_upper_direct_max",),
+    sytrf = ("sytrf_cmult",),
+    trmv = ("trmv_fused_min",),
+    gbtrf = ("gbtrf_cmult",),
+    dot = ("sme_dot_min",),
+    asum = ("sme_asum_min",),
+    scal = ("sme_scal_min",),
+    axpy = ("sme_axpy_min",),
+)
+
+# Expected seconds per process, for the estimate `tune!()` prints before it starts. Rough figures:
+# start-up is Julia, the package load and the idle check; the three stored knobs are estimates from
+# their ladder sizes; every other knob gets an even share of a :full run (1069 s for three processes
+# on Zen4).
+const _TUNE_SECS = (start = 20, pbtrf_cross_kd = 15, pbtrf_u_native_kd = 40, geqp3_blk_area = 8, other = 24)
+
+"""
+    _tune_plan(level, routines) -> NamedTuple
+
+What `tune!(level; routines)` will run: `(level, runs, quorum, knobs, script, secs)`. Throws an
+`ArgumentError` for an unknown level or routine, or when no knob is left to measure.
+"""
+function _tune_plan(level::Symbol, routines)
+    haskey(_TUNE_LEVELS, level) ||
+        throw(ArgumentError("tune!: level must be :quick, :common or :full; got $(repr(level))"))
+    lv = _TUNE_LEVELS[level]
+    stored = collect(String.(keys(_TUNE_STORE)))
+    knobs = lv.all ? unique!(vcat(stored, (collect(v) for v in _TUNE_ROUTINES)...)) : stored
+    if !isnothing(routines)
+        want = String[]
+        for r in routines
+            haskey(_TUNE_ROUTINES, Symbol(r)) || throw(
+                ArgumentError("tune!: no tuning for routine $(repr(r)); choose from $(join(keys(_TUNE_ROUTINES), ", "))")
+            )
+            append!(want, _TUNE_ROUTINES[Symbol(r)])
+        end
+        knobs = filter(in(want), knobs)
+        isempty(knobs) && throw(
+            ArgumentError("tune!(:$level): the routines $(collect(routines)) have no knob at this level; use :full")
+        )
+    end
+    per_run = _TUNE_SECS.start + sum(k -> get(_TUNE_SECS, Symbol(k), _TUNE_SECS.other), knobs)
+    script = lv.all ? "calibrate.jl" : "quick_tune.jl"
+    return (; level, lv.runs, lv.quorum, knobs, script, secs = lv.runs * per_run)
+end
+
+"""
+    _tune_vote(results, quorum) -> (agreed, undecided)
+
+`agreed`: for each key, the value that at least `quorum` of the `results` (one Dict per process)
+report. `undecided`: the keys some process reported without reaching the quorum.
+"""
+function _tune_vote(results::AbstractVector, quorum::Int)
+    agreed = Dict{String, Any}()
+    undecided = String[]
+    for k in sort!(collect(union(keys.(results)...)))
+        vals = [r[k] for r in results if haskey(r, k)]
+        i = findfirst(v -> count(==(v), vals) >= quorum, vals)
+        isnothing(i) ? push!(undecided, k) : (agreed[k] = vals[i])
+    end
+    return agreed, undecided
+end
+
+"""
+Block until the 1-minute load average falls below the calibration scripts' contention threshold, or
+give up after `maxsecs`. A calibration run leaves its own load behind, so consecutive runs must be
+spaced or the second one refuses to measure.
+
+The 1-minute average lags by about a minute, so after a run that kept a core busy it needs several
+minutes to fall back: on Zen3, with no Julia process left, it still read 2.69. `below` sits just under
+the scripts' threshold so that passing here passes there.
 
 The load comes from `Sys.loadavg()` (libuv), which works on every OS Julia runs on without reading an
-OS file. Windows has no load average and libuv reports 0 there, so the wait returns at once and
-calibrate.jl's own guard is the only one — the same outcome as anywhere the value is unavailable.
+OS file. Windows has no load average and libuv reports 0 there, so the wait returns at once.
 """
-function _wait_idle(; below::Float64 = 1.4, maxsecs::Int = 600)
+function _wait_idle(; below::Float64 = _tune_maxload() - 0.1, maxsecs::Int = 600)
     t0 = time()
+    told = false
     while time() - t0 < maxsecs
         la = try
             first(Sys.loadavg())
         catch
-            return nothing        # unavailable: calibrate.jl's own guard still applies
+            return nothing        # unavailable: the scripts' own guard still applies
         end
         la < below && return nothing
+        told || @info "tune!: waiting up to $(cld(maxsecs, 60)) min for an idle machine (1-min load \
+            $(round(la; digits = 2)), needs less than $(round(below; digits = 2)))."
+        told = true
         sleep(5)
     end
     @warn "tune!: machine still busy after $(maxsecs)s; the next run may refuse to measure."
     return nothing
 end
 
-# Why a calibration subprocess failed, from its exit code. The codes are `bench/calibrate.jl`'s refusals.
+# The 1-minute load above which the calibration scripts refuse; `MAXLOAD` in bench/tune_harness.jl
+# reads the same variable with the same default.
+_tune_maxload() = something(tryparse(Float64, get(ENV, "PUREBLAS_TUNE_MAXLOAD", "")), 1.5)
+
+# Why a calibration subprocess failed, from its exit code. The codes are the scripts' refusals.
 function _calib_failure(e)
     e isa ProcessFailedException || return sprint(showerror, e)
-    code = first(e.procs).exitcode
-    code == 3 && return "refused: machine busy (1-min load average above 1.5)"
-    code == 4 && return "refused: clock not frequency-locked; use `tune!(unlocked = true)`"
+    p = first(e.procs)
+    iszero(p.termsignal) || return "ended by signal $(p.termsignal)"
+    code = p.exitcode
+    code == 3 && return "refused: machine busy (1-min load average above $(_tune_maxload())). Close other \
+        programs, or raise the limit with the environment variable PUREBLAS_TUNE_MAXLOAD"
+    code == 4 && return "refused: clock not frequency-locked; use `tune!(:full; unlocked = true)`"
     code == 5 && return "refused: achieved clock above the requested cpufreq cap"
     return "exited with code $code; its output above has the error"
 end
 
-"""
-    tune!(; dryrun = false, repeats = 3, project = Base.active_project(), unlocked = false)
+# One calibration process for `plan`. Returns its results as a Dict, or a String saying why it has none.
+function _tune_run(plan; project, unlocked::Bool, maxwait::Int)
+    script = joinpath(pkgdir(@__MODULE__), "bench", plan.script)
+    isfile(script) || error("tune!: $script not found; the installed package is incomplete.")
+    # The machine must be idle before EVERY run: the scripts refuse above a load limit, and earlier
+    # Julia work (a previous run, the caller's own session) is still in the 1-minute average.
+    _wait_idle(; maxsecs = maxwait)
+    jl = Base.julia_cmd()
+    return mktempdir() do dir
+        f = joinpath(dir, "result.txt")
+        sel = join(plan.knobs, ',')
+        args = plan.script == "calibrate.jl" ? ["emit=$f", "only=$sel", (unlocked ? ["unlocked"] : String[])...] :
+            ["emit=$f", "knobs=$sel"]
+        try
+            run(`$jl --startup-file=no --project=$project $script $args`)
+        catch e
+            return _calib_failure(e)
+        end
+        isfile(f) || return "exited cleanly but wrote no result file"
+        d = _tune_parse(readlines(f))
+        return isnothing(d) ? "wrote a result file that is not `key=value` lines" : d
+    end
+end
 
-Measure this machine's optimal values for the tuning knobs that are NOT derivable from detected
-hardware, and write them as Preferences pins. Reload PureBLAS afterwards for them to take effect.
-
-Runs `bench/calibrate.jl` in `repeats` fresh subprocesses and pins only values that AGREE across all of
-them; a knob whose winner differs between processes, or whose candidates are within measurement noise,
-is left at its in-code default and reported. That is deliberate — an unwritten pin means "the default is
-adequate here", keeps `LocalPreferences.toml` minimal, and lets a future code change re-adjudicate.
-
-Takes about 18 minutes with the default 3 repeats (measured on Zen4, frequency-locked: 1069 s end to
-end, the precompile and the idle waits included). A busy machine adds to the idle waits.
-
-## Frequency
-
-Best results come from a frequency-locked machine (`sudo bench/fleet_freqlock.sh lock`), because a
-pinned clock removes a whole class of measurement error at the source.
-
-**If you do not have root — the normal case — use `unlocked = true`.** It does not skip the safety
-checks; it changes the unit of measurement. The A/B then reduces in CYCLES rather than wall time, and
-cycles are invariant to boost: a faster clock shortens both arms' elapsed time and leaves the cycle
-counts where they were, so the RATIO the decision rests on is unaffected. To compensate for the missing
-lock it also tightens the machine-state drift tolerance (8% → 3%), raises the margin a candidate must
-beat the incumbent by (2% → 5%), and takes more rounds (8 → 12). Pins written this way are stamped
-`measured_unlocked = true` so their provenance is never ambiguous.
-
-Either way, run it on an **idle** machine — contention is a separate problem from clock speed, and
-calibration refuses outright on a busy box rather than pinning a knob decided against someone else's
-workload. Close other applications first.
-
-`dryrun = true` measures and prints without writing anything — worth doing first.
-"""
-function tune!(;
-        dryrun::Bool = false, repeats::Int = 3, project = Base.active_project(),
-        unlocked::Bool = false
+# The whole of `tune!`, with its three effects as arguments so that tests can replace them:
+# `runner(plan)` performs one calibration process; `store` is the per-host file; `pin!(key => value, …)`
+# writes Preferences, and `nothing` means that preferences are not written.
+function _tune(
+        level::Symbol; routines = nothing, dryrun::Bool = false,
+        runner, store::AbstractString = _tune_store_file(), pin! = nothing,
+        fingerprint::AbstractString = _tuning_fingerprint()
     )
-    # `project` steers the CALIBRATION SUBPROCESSES, but `set_preferences!` below writes to the
-    # CALLER's active project — it has no project argument. If those differ, the knobs are measured
-    # under one preference set and pinned into another, which is the exact per-project confusion the
-    # write-site comment warns about (the same key reads 108 under `--project=.` and 4 under
-    # `--project=bench` in this repo). Observed 2026-09-10: `tune!(project="bench")` from a
-    # `--project=.` session measured against bench's pins and wrote `gemv_mr = 4` into the main env,
-    # where the gate never reads it. Refuse instead of splitting them.
-    if normpath(project) != normpath(Base.active_project())
+    plan = _tune_plan(level, routines)
+    @info "PureBLAS.tune!(:$level): $(plan.runs) process(es), one after the other, measuring \
+        $(join(plan.knobs, ", ")). Expect about $(max(1, round(Int, plan.secs / 60))) min, plus any \
+        wait for the machine to be idle."
+    results = Dict{String, Int}[]
+    for k in 1:plan.runs
+        r = runner(plan)
+        if r isa AbstractString
+            # A value kept on fewer processes than the level asks for would not be what the level
+            # promises, so one failed run ends the tuning with nothing written.
+            @warn "tune!: calibration run $k of $(plan.runs) gave no result ($r). Nothing is written; \
+                the values in use stay as they are."
+            return nothing
+        end
+        push!(results, r)
+    end
+    isstored(key) = !isnothing(_tune_store_slots(key))
+    agreed, undecided = _tune_vote(results, plan.quorum)
+    # A stored knob without the votes keeps its earlier value. Without one it takes the middle of the
+    # reported values: they are neighbors around a tie, and closer than a built-in value from other
+    # hardware.
+    earlier = _tune_store_read(store, fingerprint)
+    filter!(undecided) do k
+        isstored(k) && !haskey(earlier, k) || return true
+        vals = sort!([r[k] for r in results if haskey(r, k)])
+        agreed[k] = vals[cld(length(vals), 2)]
+        return false
+    end
+    isempty(undecided) || @info "tune!: no value reached $(plan.quorum) of $(plan.runs) processes for \
+        $(join(undecided, ", ")); the value in use stays."
+    # Printed before anything is written, so that a failed write does not lose the measurement.
+    @info "PureBLAS.tune!(:$level): measured$(dryrun ? "; dry run, nothing written" : "")." agreed
+    dryrun && return agreed
+    pins = filter(!isstored ∘ first, agreed)
+    if isnothing(pin!)
+        isempty(pins) || @info "tune!: values for knobs that are set by Preferences, not written here:" pins
+    else
+        new = sort!(Pair{String, Any}[k => v for (k, v) in pins]; by = first)
+        # The fingerprint the Preference pins are valid for. Refreshed after a complete :full run
+        # even when no knob moved: the machine was measured and its defaults won.
+        level === :full && isnothing(routines) && push!(new, "tuned_for" => fingerprint)
+        # One call, so that the pins and their fingerprint reach the file together.
+        isempty(new) || pin!(new...)
+        isempty(pins) || @info "tune!: wrote $(length(pins)) Preference(s); restart Julia to use them." pins
+    end
+    # Stored knobs go to the per-host store and take effect in this process at once.
+    measured = Dict(k => Int(v) for (k, v) in agreed if isstored(k))
+    if !isempty(measured)
+        d = merge(earlier, measured)
+        _tune_store_write(store, fingerprint, d)
+        store == _tune_store_file() && _tune_store_apply!(d)
+    end
+    return agreed
+end
+
+# Fail before measuring, not after, when the results could not be written.
+function _tune_check_writable(dir::AbstractString, what::AbstractString)
+    try
+        path, io = mktemp(dir)
+        close(io)
+        rm(path)
+    catch e
+        e isa Union{SystemError, Base.IOError} || rethrow()
         error(
-            "tune!: `project` ($(project)) is not the active project ($(Base.active_project())). " *
-                "Pins are written to the ACTIVE project, so a mismatch would measure one preference " *
-                "set and pin another. Relaunch julia with `--project=$(project)` and call tune!() there."
+            "tune!: cannot write $what in $dir ($(sprint(showerror, e))). " *
+                "`dryrun = true` measures and prints the values without writing them."
         )
     end
-    root = normpath(joinpath(@__DIR__, ".."))
-    script = joinpath(root, "bench", "calibrate.jl")
-    isfile(script) || error(
-        "tune!: $script not found — tuning needs the full repository, not just an " *
-            "installed package. Clone PureBLAS.jl and run tune!() from there."
+    return nothing
+end
+
+# The calibrators skip a pinned knob, so a :full run cannot replace pins that were measured on other
+# hardware or under another Julia version. Refuse, rather than write new pins next to stale ones.
+function _tune_check_stale(status)
+    (isnothing(status.stored) || status.stored == status.current || isempty(status.pins)) && return nothing
+    ks = sort!(collect(keys(status.pins)))
+    return error(
+        "tune!: the Preferences $(join(ks, ", ")) were measured for another machine or Julia version " *
+            "($(status.stored); this is $(status.current)). Remove them and call tune!() again:\n" *
+            "    using Preferences\n" *
+            "    delete_preferences!(PureBLAS, $(join(repr.(["tuned_for"; ks]), ", ")); force = true)"
     )
-    jl = Base.julia_cmd()
-    # `unlocked` must be reachable from HERE, not only from the script. `tune!()` is the documented
-    # entry point — the one `_GER_NP`'s comment tells users to run — so a flag that exists only on
-    # calibrate.jl leaves the refusal in place for everyone who follows the documentation. The kwarg
-    # is forwarded to every subprocess; see the UNLOCKED MODE note in bench/calibrate.jl for what it
-    # trades (decides in CYCLES, which boost cannot bias, and tightens drift/margin/rounds to
-    # compensate for the missing lock).
-    extra = unlocked ? ["unlocked"] : String[]
-    if dryrun
-        run(`$jl --startup-file=no --project=$(project) $script dryrun $extra`)
-        return nothing
-    end
+end
 
-    # INDEPENDENT PROCESSES, then agreement. A per-process draw (page placement, allocator state) can
-    # change which arm wins — that is not a hypothesis, it is what made the retired OncePerProcess tier
-    # ship wrong kernels (one knob picked a 17%-SLOWER arm in 7 of 9 processes). Repeating inside one
-    # process cannot detect it; only separate processes can. A knob that does not agree across all of
-    # them is left at its in-code default and reported.
-    @info "PureBLAS.tune!: $(repeats) independent calibration runs (minutes each)." project
-    # PRECOMPILE BEFORE THE FIRST IDLE WAIT. A run that has to compile the environment does so after
-    # `_wait_idle` has returned, and the compile's own load then trips calibrate.jl's busy refusal:
-    # measured on Zen5 right after a source update, 1-min load 6.24 with nothing else running.
-    run(`$jl --startup-file=no --project=$(project) -e "import Pkg; Pkg.precompile()"`)
-    results = Dict{String, Any}[]
-    dropped = String[]
-    mktempdir() do dir
-        for k in 1:repeats
-            f = joinpath(dir, "run$k.toml")
-            # LET THE BOX SETTLE FIRST, before EVERY run. calibrate.jl refuses to measure on a busy
-            # machine (1-min loadavg > 1.5), and any earlier julia work leaves its load in that
-            # average: a previous run, a `tune!(dryrun = true)` just before this call, or the caller's
-            # own session. A run that refuses produces no file, and "unanimous agreement" then rests on
-            # fewer processes than asked for, which is the failure the multi-process design exists to
-            # prevent.
-            _wait_idle()
-            try
-                run(`$jl --startup-file=no --project=$(project) $script emit=$f $extra`)
-            catch e
-                why = _calib_failure(e)
-                push!(dropped, "run $k: $why")
-                @warn "tune!: calibration run $k failed ($why); skipping it."
-                continue
-            end
-            # Plain `key=value` lines, parsed here — deliberately NOT TOML, because TOML is not a
-            # PureBLAS dependency and adding one to read three integers would be the wrong trade.
-            isfile(f) || (push!(dropped, "run $k: exited cleanly but wrote no result file"); continue)
-            d = Dict{String, Any}()
-            for ln in eachline(f)
-                kv = split(strip(ln), '='; limit = 2)
-                length(kv) == 2 && (d[strip(kv[1])] = something(tryparse(Int, strip(kv[2])), strip(kv[2])))
-            end
-            push!(results, d)
+# Writing the store through Scratch records which project uses the space; attributed to this copy
+# of PureBLAS, `Pkg.gc` keeps it for as long as this version is installed.
+function _tune_store_claim!()
+    prev = Base.active_project()
+    Base.set_active_project(joinpath(pkgdir(@__MODULE__), "Project.toml"))
+    try
+        get_scratch!(_MT_KEEPAWAKE_UUID, "tune", nothing)
+    finally
+        Base.set_active_project(prev)
+    end
+    return nothing
+end
+
+"""
+    tune!(level = :quick; routines = nothing, dryrun = false, unlocked = false)
+
+Measure, on this machine, the tuning values that no formula over the detected hardware predicts.
+Prints the expected time before it starts.
+
+| `level`   | measures                                    | processes | a value is kept when        | time                  |
+|:----------|:--------------------------------------------|:----------|:----------------------------|:----------------------|
+| `:quick`  | the switches of `pbtrf!` and `geqp3!`       | 1         | it was measured             | 1 to 2 min            |
+| `:common` | the same knobs                              | 3         | 2 of the 3 processes agree  | 3 to 6 min            |
+| `:full`   | every knob that has a calibrator            | 3         | all 3 processes agree       | 10 to 20 min          |
+
+The switches are the two `pbtrf!` kernel switches, one value per element type, and `geqp3!`'s
+blocked-entry area. Installing PureBLAS runs the `:quick` level once (`deps/build.jl`), so calling
+`tune!()` by hand is for a machine where that was skipped or refused, or for a more careful level.
+
+`routines` restricts the run to what those routines need, so a machine can be tuned one routine at a
+time: `tune!(:common; routines = [:pbtrf])`. The names are $(join(("`:$k`" for k in keys(_TUNE_ROUTINES)), ", ")).
+
+The processes run one after the other. Each one needs an idle machine and waits up to ten minutes for
+it; one that finds the 1-minute load average above 1.5 measures nothing, and then nothing is written.
+The environment variable `PUREBLAS_TUNE_MAXLOAD` raises that limit, for a machine whose background
+services keep it above. A value on which the processes do not agree stays as it was; a `pbtrf!` or
+`geqp3!` value that was never measured takes the middle of what they reported. Operands are seeded and
+start on a page boundary, so two runs time the same bytes; `:quick` can still differ between runs where
+two kernels tie, which is what the votes of `:common` and `:full` remove.
+
+# Where the values go
+
+The `pbtrf!` and `geqp3!` values go to a per-host store in PureBLAS's scratch space and take effect
+at once. A value there is used only while the machine fingerprint (CPU, caches, Julia and LLVM
+version) still matches. A Preference for the same key outranks it; without either, the built-in value
+applies. `tuning_status().store` lists the measured values and is empty on a machine without any.
+
+The other knobs of `:full` are written as Preferences of the active project, and need a restart. A
+knob that a Preference pins is not measured. To undo a tuning, delete `tuning_status().store_file` and
+the Preferences in `tuning_status().pins`.
+
+# Requirements
+
+Chairmarks must be loadable from the active or the default environment. `:full` wants a
+frequency-locked clock and, where the OS reports the clock (Linux), refuses without one;
+`unlocked = true` asks for clearer wins and more rounds instead. `:quick` and `:common` choose between
+those two modes themselves.
+
+`dryrun = true` measures and reports without writing anything. Returns the agreed values, or `nothing`
+when a process produced no result.
+
+# Examples
+
+```julia
+PureBLAS.tune!()                               # :quick, every stored knob
+PureBLAS.tune!(:common; routines = [:pbtrf])   # only the pbtrf switches, voted over 3 processes
+PureBLAS.tune!(:full; unlocked = true)         # everything, on a machine without a locked clock
+PureBLAS.tuning_status()                       # what is in effect
+```
+"""
+function tune!(level::Symbol = :quick; routines = nothing, dryrun::Bool = false, unlocked::Bool = false)
+    return _tune_host(level; routines, dryrun, unlocked, pin! = (ps...) -> set_preferences!(@__MODULE__, ps...; force = true))
+end
+
+# `tune!` as deps/build.jl runs it: the active project is a temporary sandbox, so no Preference is
+# written, and no root is assumed, so the clock is taken as it is. Each run waits at most three
+# minutes for an idle machine: after the install's own precompilation the 1-minute load average needs
+# about two minutes to fall from 16 to the threshold.
+_tune_build(level::Symbol) =
+    _tune_host(level; routines = nothing, dryrun = false, unlocked = true, pin! = nothing, maxwait = 180)
+
+function _tune_host(level::Symbol; routines, dryrun::Bool, unlocked::Bool, pin!, maxwait::Int = 600)
+    project = Base.active_project()
+    isnothing(project) && error("tune!: no active project; activate an environment that contains PureBLAS.")
+    runner = plan -> _tune_run(plan; project, unlocked, maxwait)
+    plan = _tune_plan(level, routines)          # reject a bad request before starting a process
+    isnothing(Base.find_package("Chairmarks")) && error(
+        "tune!: the calibration scripts time with Chairmarks, which is not in the load path. " *
+            "Add it to the active or the default environment (`pkg> add Chairmarks`) and call tune!() again."
+    )
+    if !dryrun
+        _tune_store_claim!()
+        _tune_check_writable(dirname(_tune_store_file()), "the measured values")
+        if !isnothing(pin!) && !all(in(String.(keys(_TUNE_STORE))), plan.knobs)
+            _tune_check_stale(tuning_status())
+            _tune_check_writable(dirname(project), "Preferences")
         end
     end
-    # EVERY run must have produced a result. "Agreement across N independent processes" is the whole
-    # safeguard — a per-process draw is exactly what the retired OncePerProcess tier got wrong — and
-    # agreement among the SURVIVORS is not that. With runs silently dropped, one process could satisfy
-    # "unanimous" on its own, which is a single sample wearing the costume of a quorum.
-    if length(results) < repeats
-        @warn "tune!: only $(length(results)) of $(repeats) calibration runs produced a result — a " *
-            "dropped run makes 'unanimous' meaningless, so NOTHING is pinned.\n  " *
-            join(dropped, "\n  ") got = length(results) want = repeats
-        return nothing
-    end
-    isempty(results) && (@warn "tune!: no calibration run produced a result; defaults retained"; return nothing)
-
-    agreed = Dict{String, Any}()
-    keys_ = union(keys.(results)...)
-    for k in keys_
-        vals = [get(r, k, nothing) for r in results]
-        if all(==(first(vals)), vals) && !isnothing(first(vals)) && length(vals) == length(results)
-            agreed[k] = first(vals)
-        else
-            @info "tune!: `$k` did not agree across runs $(vals) — leaving the default in place."
-        end
-    end
-
-    if isempty(agreed)
-        # STILL REFRESH THE FINGERPRINT. "Nothing to pin" is a RESULT — this machine was measured and
-        # its defaults won — so the box has been tuned even though no key changed. Returning without
-        # writing `tuned_for` deadlocks it: any pin already present (from an earlier tune, or a user's)
-        # plus a stale fingerprint makes `bench/plots.jl`'s `save_cache` refuse EVERY write, and
-        # re-running tune!() can never clear it because it pins nothing again.
-        #
-        # That deadlock happened on Zen4 2026-09-12: five pins from an earlier tune, the
-        # fingerprint extended with the toolchain (jl/LLVM), tune!() re-run, every knob tied, so
-        # `tuned_for` kept its pre-toolchain value. A CL1 sweep then printed "merged 56 cells" and
-        # `save_cache` silently refused with "CACHE NOT WRITTEN — tuned_for is STALE". The measurement
-        # was real, the numbers were reported, and nothing reached disk.
-        set_preferences!(@__MODULE__, "tuned_for" => _tuning_fingerprint(); force = true)
-        @info "tune!: nothing to pin (every knob tied or disagreed). The in-code defaults are adequate \
-            here; `tuned_for` refreshed so this machine still reads as tuned."
-        return nothing
-    end
-    # Writing the pins is the ONE action that must land in the caller's project, because preferences are
-    # per project — the same key has read 108 under `--project=.` and 4 under `--project=bench` in this
-    # repo, which cost two full gate runs before it was understood.
-    # Written through Preferences, not by hand-editing the TOML: it resolves the right file for the
-    # ACTIVE project, and preferences are PER PROJECT — the same key has read 108 under `--project=.`
-    # and 4 under `--project=bench` in this repo, which cost two full gate runs before it was understood.
-    for (k, v) in agreed
-        set_preferences!(@__MODULE__, k => v; force = true)
-    end
-    set_preferences!(@__MODULE__, "tuned_for" => _tuning_fingerprint(); force = true)
-    @info "PureBLAS.tune!: pinned $(length(agreed)) knob(s)" agreed
-    @info "Restart Julia to pick them up. They are read at RUNTIME, so this costs no recompile."
-    return agreed
+    # Compile before the first idle wait, so that the compilation's load is not what a run then
+    # finds the machine busy with.
+    run(`$(Base.julia_cmd()) --startup-file=no --project=$project -e "using PureBLAS, Chairmarks"`)
+    return _tune(level; routines, dryrun, runner, pin!)
 end
