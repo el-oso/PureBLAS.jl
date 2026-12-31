@@ -199,8 +199,38 @@ end
 # position, so it cannot be read as one.
 const _CABI_INFO_THROWN = Int64(-1000)
 
-# `@_cabi_lapack function name(args..., info::Ptr{Int64}, ...)::Cvoid ... end` defines the
-# `@ccallable` entry with its body inside a handler. Called from another language, no Julia exception
+# The LAPACK entries, `name => argument types`, in the order they are defined. Each is an ordinary
+# function of this package. The extensions PureBLASLapack1Ext and PureBLASLapack2Ext compile them, each
+# in a process of its own, so no process holds the machine code of the whole library. Without an
+# extension's image the entries work the same, compiled at their first use. `juliac/entry.jl` gives them
+# their C symbols in libpureblas. (One concrete pair type: a pair per tuple type would compile `push!`
+# once for every signature.)
+const _CABI_LAPACK = Pair{Symbol, Any}[]
+
+# `@_cabi_entry function name(x::T, ...)::Cvoid ... end` defines the function and lists it in
+# `_CABI_LAPACK`. Every argument carries a concrete type.
+macro _cabi_entry(fdef)
+    call = fdef.args[1].args[1]
+    types = Expr(:tuple, (a.args[2] for a in call.args[2:end])...)
+    return esc(
+        quote
+            $fdef
+            push!(_CABI_LAPACK, Pair{Symbol, Any}($(QuoteNode(call.args[1])), $types))
+        end
+    )
+end
+
+# Compile `entries`, a part of `_CABI_LAPACK`, into the package image being written.
+function _compile_entries(entries)
+    _one_image_thread!()
+    for (name, types) in entries
+        precompile(getglobal(@__MODULE__, name), types) || error("$name does not compile for $types")
+    end
+    return
+end
+
+# `@_cabi_lapack function name(args..., info::Ptr{Int64}, ...)::Cvoid ... end` defines such an
+# entry with its body inside a handler. Called from another language, no Julia exception
 # leaves the function: one that reaches the handler stores `_CABI_INFO_THROWN` in `info`. After
 # `activate()` the caller is Julia (LinearAlgebra), so the exception goes on to it with its message and
 # stack, an interrupt included. The argument checks at the top of each entry are what report an invalid
@@ -217,7 +247,7 @@ macro _cabi_lapack(fdef)
         end
         return
     end
-    return esc(:(Base.@ccallable $fdef))
+    return esc(:(@_cabi_entry $fdef))
 end
 
 # Pointer→matrix bridge: wrap each operand as an isbits `PtrMatrix` (ptr, rows, cols, ld) — a
