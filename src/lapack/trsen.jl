@@ -361,13 +361,13 @@ function _lacn2_estimate(n::Int, apply!::F, ::Type{V}) where {F, V}
     # therefore defensive, not required — kept because they are O(n) against an O(n²) estimator and they
     # keep the buffer state independent of call history, which is what makes the poison-invariance test
     # meaningful. Do not "optimise" them away without re-running that test.
-    # ESCAPE AUDIT: `x` crosses the `apply!` callback five times. The three closures that reach here are
-    # `applyf` (trrfs.jl) and the two `apply!`s (`_dtrsen!`/`_ztrsen!` below); each writes through `x`
-    # and returns, none stores it. `v`/`isgn` never leave this function.
+    # ESCAPE AUDIT: `x` crosses the `apply!` callback five times. The closures that reach here are
+    # `applyf` (trrfs.jl), the two `apply!`s (`_dtrsen!`/`_ztrsen!` below) and the three `applyop!`s
+    # (gecon.jl); each writes through `x` and returns, none stores it. `v`/`isgn` never leave this function.
     @scope arn begin
         x = borrow!(arn, V, n)
         v = borrow!(arn, V, n)
-        isgn = borrow!(arn, Int, n)          # length n for BOTH real and complex (unlike gecon's lacnsgn)
+        isgn = borrow!(arn, Int, n)          # read for real V only
         fill!(x, V(one(R) / R(n))); fill!(v, zero(V)); fill!(isgn, 0)
         onenorm(w) = (
             s = zero(R); @inbounds for wi in w

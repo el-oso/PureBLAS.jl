@@ -16,7 +16,7 @@
 #      so a new accessor is covered without touching this file. A role outside the struct is declared by
 #      hand in `_EXTRA_ACCESSORS` below;
 #   3. a name-level call graph over src/**/*.jl. A function name passed as an ARGUMENT is an edge from
-#      the callee to it, which is what puts the `_lacn2!`/`_lacn2_estimate` callbacks in the graph
+#      the callee to it, which is what puts the `_lacn2_estimate` callbacks in the graph
 #      instead of leaving them as an untracked hole;
 #   4. finding = (field, claimant, transitively-reachable re-claimant). Conservative: it does not model
 #      sequential re-claims, if/ternary arms, or claim-once-and-thread-it-down, so legal pairs land in
@@ -26,17 +26,17 @@
 const _SRC = normpath(joinpath(@__DIR__, "..", "src"))
 const _EXTRA_ACCESSORS = Dict{String, Set{String}}()          # accessor => roles outside L3Workspace
 
-# Callback edges, DECLARED not exempted. A `::F` parameter is invisible to a name-level graph, so the two
-# Higham–Hager estimators would otherwise be a silent hole: whatever their caller's closure does runs
-# INSIDE a live claim of lacn*/lacn2*. Declaring the closure names puts every one of them (all methods, all
+# Callback edges, DECLARED not exempted. A `::F` parameter is invisible to a name-level graph, so the
+# Higham–Hager estimator would otherwise be a silent hole: whatever its caller's closure does runs
+# INSIDE a live claim of its scratch. Declaring the closure names puts every one of them (all methods, all
 # callers, name-merged) in the graph. A new callback-taking routine that claims a field must be added here.
 # EVERY NAME HERE MUST RESOLVE TO A DEFINITION IN src/ OR ws_scan() ERRORS — the edges below were silently
 # dropped for their whole existence because `applyf`/`apply!` are anonymous-function assignments that
 # `_bodies` did not record, and a filtered-away edge looks exactly like a working one.
 const _CALLBACK_EDGES = Dict(
-    "_lacn2!" => ["applyop!"],                  # gecon.jl:49  ← gecon!/trcon!/pocon!
-    "_lacn2_estimate" => ["apply!", "applyf"]
-)  # trsen.jl:402 ← trsen!/trrfs!
+    # trsen.jl ← trsen!, trrfs!, gecon!/trcon!/pocon!
+    "_lacn2_estimate" => ["apply!", "applyf", "applyop!"]
+)
 
 # `src/verify.jl` is EXCLUDED, and that is a correctness fix, not a convenience. It is a probe harness:
 # `@verify_strict SIMDBackend begin … end` names a few hundred routines SEQUENTIALLY at one nesting level.
@@ -162,7 +162,7 @@ function _bodies()
                 # `name = function (args)` and `name = (args) -> begin` are LONG forms that happen to
                 # match the anon-def pattern; their bodies run to an `end`. Clearing `cur` after them
                 # dropped the two Higham-Hager callbacks (`apply!`, `applyf`) entirely, which took the
-                # declared `_lacn2!`/`_lacn2_estimate` edges with them — six baseline entries went stale.
+                # declared `_lacn2_estimate` edges with them — six baseline entries went stale.
                 isshort = !isnothing(x) && !occursin(r"=\s*function\b", s) &&
                     !occursin(r"->\s*(?:begin)?\s*$", s)
                 x
