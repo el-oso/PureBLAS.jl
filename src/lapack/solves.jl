@@ -72,7 +72,7 @@ function trtrs!(
     # evidence, had to be reverted.
     if size(Bm, 2) == 1 && T <: BlasReal && stride(Bm, 1) == 1
         b = B isa AbstractVector ? B : view(Bm, :, 1)
-        trsv!(A, b; uplo = uplo, trans = trans, diag = diag)
+        _trsv!(uplo == 'U', trans != 'N', trans == 'C', diag == 'U', n, A, b, 1)      # sizes checked above
         return B
     end
     trsm!(Bm, A; side = 'L', uplo = uplo, transA = trans, diag = diag, alpha = one(T))

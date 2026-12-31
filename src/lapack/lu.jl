@@ -479,39 +479,50 @@ function getrf!(A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}; nb::Int =
     # above — the C-ABI hands this a `PtrMatrix{Float64}`, which failed the `isa` and so skipped the pad
     # entirely, factoring straight onto a 512-aliased leading dimension for m >= 512. `_strided1`
     # short-circuits before any `stride` call, preserving the property the original guard was picked for.
-    if T === Float64 && _strided1(A) && _lu_needs_pad(A, m)   # factor in a non-conflicting (ld=m+8) scratch
-        R = m + 8
-        pad = _opt(_LU_PAD)
-        b = pad[]
-        # Grow each dimension to the largest seen, so alternating tall and wide shapes settle on one
-        # buffer instead of replacing it on every call.
-        (size(b, 1) < R || size(b, 2) < n) && (b = _lu_pad_grow!(pad, max(R, size(b, 1)), max(n, size(b, 2))))
-        # The buffer is REUSED whenever it is already big enough, so after a larger call it is WIDER
-        # than m+8 — and `Mw` below strides by `size(b, 1)`, not by `R`. Copying at stride `R` then
-        # writes the columns to different addresses than `_getrf_core!` reads them from: a SILENT wrong
-        # factorization (measured: 1024 then 512 in one task gave relerr 140 on ‖PLU − A‖). Take the
-        # buffer's true leading dimension so the two can never disagree. Reallocating down to exactly
-        # `m+8` on every descent would also be correct, and would throw the buffer away each time.
-        # ponytail: a REUSED width is some earlier `m'+8`, and that is 512-aliased when `m' ≡ 504 (mod
-        # 512)` — reachable only from a view whose row count is not its leading dimension, since the
-        # predicate keys on `stride(A,2)`. That shape loses the pad's de-aliasing (perf, not
-        # correctness) and is equally reachable on a FIRST call, so it is pre-existing, not new here.
-        # Fix by choosing a pad that is never aliased if a gate cell ever lands on it.
-        R = size(b, 1)
-        Mw = view(b, 1:m, 1:n)
-        ld = stride(A, 2)
-        # Both copies go through the pool in column bands: at n=1024 the pair is 1.3 ms of a 9.6 ms
-        # three-worker call on Zen4, and it does not shrink with the worker count unless it is split.
-        info = GC.@preserve A b begin
-            pA = pointer(A); pB = pointer(b)
-            _copy2d_mt!(pB, R, pA, ld, m, n)                   # contiguous per-column copy in (A → scratch)
-            (_, _, i3) = _getrf_core!(Mw, ipiv, nb)
-            _copy2d_mt!(pA, ld, pB, R, m, n)                   # and back
-            i3
+    if T === Float64 && _strided1(A)
+        _lu_needs_pad(A, m) && return _getrf_padded!(A, ipiv, m, n, nb)
+        # One flat panel: what `_getrf_core!` would run for this shape, without its panel loop.
+        if n <= m && n <= min(nb, _GETF2_BASE)
+            info = GC.@preserve A _getf2_simd!(pointer(A), stride(A, 2), m, n, 0, ipiv, 0)
+            return A, ipiv, info
         end
-        return A, ipiv, info
     end
     return _getrf_core!(A, ipiv, nb)
+end
+
+# `getrf!` in a scratch copy whose leading dimension (m + 8) does not alias. Out of line, so that a small
+# `getrf!` does not carry its frame.
+@noinline function _getrf_padded!(A::AbstractMatrix{Float64}, ipiv::AbstractVector{<:Integer}, m::Int, n::Int, nb::Int)
+    R = m + 8
+    pad = _opt(_LU_PAD)
+    b = pad[]
+    # Grow each dimension to the largest seen, so alternating tall and wide shapes settle on one
+    # buffer instead of replacing it on every call.
+    (size(b, 1) < R || size(b, 2) < n) && (b = _lu_pad_grow!(pad, max(R, size(b, 1)), max(n, size(b, 2))))
+    # The buffer is REUSED whenever it is already big enough, so after a larger call it is WIDER
+    # than m+8 — and `Mw` below strides by `size(b, 1)`, not by `R`. Copying at stride `R` then
+    # writes the columns to different addresses than `_getrf_core!` reads them from: a SILENT wrong
+    # factorization (measured: 1024 then 512 in one task gave relerr 140 on ‖PLU − A‖). Take the
+    # buffer's true leading dimension so the two can never disagree. Reallocating down to exactly
+    # `m+8` on every descent would also be correct, and would throw the buffer away each time.
+    # ponytail: a REUSED width is some earlier `m'+8`, and that is 512-aliased when `m' ≡ 504 (mod
+    # 512)` — reachable only from a view whose row count is not its leading dimension, since the
+    # predicate keys on `stride(A,2)`. That shape loses the pad's de-aliasing (perf, not
+    # correctness) and is equally reachable on a FIRST call, so it is pre-existing, not new here.
+    # Fix by choosing a pad that is never aliased if a gate cell ever lands on it.
+    R = size(b, 1)
+    Mw = view(b, 1:m, 1:n)
+    ld = stride(A, 2)
+    # Both copies go through the pool in column bands: at n=1024 the pair is 1.3 ms of a 9.6 ms
+    # three-worker call on Zen4, and it does not shrink with the worker count unless it is split.
+    info = GC.@preserve A b begin
+        pA = pointer(A); pB = pointer(b)
+        _copy2d_mt!(pB, R, pA, ld, m, n)                   # contiguous per-column copy in (A → scratch)
+        (_, _, i3) = _getrf_core!(Mw, ipiv, nb)
+        _copy2d_mt!(pA, ld, pB, R, m, n)                   # and back
+        i3
+    end
+    return A, ipiv, info
 end
 
 # Panel width for the panel starting with `rem` columns left: a tail narrower than one vector of T
