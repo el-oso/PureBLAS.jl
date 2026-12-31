@@ -2108,7 +2108,7 @@ end
 @inline function _gemv_pack_ok(A, x, y, incx::Integer, incy::Integer)
     T = eltype(A)
     return T <: BlasFloat && eltype(x) === T && eltype(y) === T && _strided1(A) &&
-        !iszero(incx) && !iszero(incy) && !(incx == 1 && _dense1(x) && incy == 1 && _dense1(y))
+        !(incx == 1 && _dense1(x) && incy == 1 && _dense1(y)) && !iszero(incx) && !iszero(incy)
 end
 
 """
@@ -2129,7 +2129,7 @@ route and produces the same bits, including at every thread count.
     lx, ly = trans ? (m, n) : (n, m)
     xd = incx == 1 && _dense1(x)
     yd = incy == 1 && _dense1(y)
-    # NOTHING ESCAPES: the handles go down into `_copy!` and `_gemv!` and are dropped at block end.
+    # NOTHING ESCAPES: the handles go down into `_copy!` and `_gemv_direct!` and are dropped at block end.
     GC.@preserve x y begin
         @scope arn begin
             xb = borrow!(arn, T, xd ? 0 : lx)
@@ -2138,7 +2138,7 @@ route and produces the same bits, including at every thread count.
             (yd || _exactzero(β)) || _copy!(ly, y, incy, yb, 1)
             xv = xd ? PtrVector{T}(_ptr(x), lx) : xb
             yv = yd ? PtrVector{T}(_ptr(y), ly) : yb
-            _gemv!(trans, cj, m, n, α, A, xv, 1, β, yv, 1)
+            _gemv_direct!(trans, cj, m, n, α, A, xv, 1, β, yv, 1)
             yd || _copy!(ly, yb, 1, y, incy)
             nothing
         end
@@ -2146,7 +2146,23 @@ route and produces the same bits, including at every thread count.
     return y
 end
 
-function _gemv!(
+# gemv: strided BLAS-float vectors are packed, everything else goes to `_gemv_direct!`. The test comes first
+# and `_gemv_packed!` calls `_gemv_direct!`, not this function: through a call cycle inference gives up on
+# the inner call, and `juliac --trim` rejects it. No route is passed over, because the unit-stride kernels
+# in `_gemv_direct!` require what `_gemv_pack_ok` excludes (increments 1, x and y dense). α == 0 does not
+# pack: x is not referenced then.
+@inline function _gemv!(
+        trans::Bool, cj::Bool, m::Integer, n::Integer, α::Number, A, x, incx::Integer,
+        β::Number, y, incy::Integer
+    )
+    if _gemv_pack_ok(A, x, y, incx, incy) && !_exactzero(α)
+        return _gemv_packed!(trans, cj, Int(m), Int(n), α, A, x, incx, β, y, incy)
+    end
+    return _gemv_direct!(trans, cj, m, n, α, A, x, incx, β, y, incy)
+end
+
+# gemv without packing: the unit-stride kernels, or the scalar loop.
+function _gemv_direct!(
         trans::Bool, cj::Bool, m::Integer, n::Integer, α::Number, A, x, incx::Integer,
         β::Number, y, incy::Integer
     )
@@ -2175,9 +2191,6 @@ function _gemv!(
             αd = convert(eltype(A), α); βd = convert(eltype(A), β)
             return _exactzero(βd) ? _gemv_n_ri_cmplx!(Int(m), Int(n), αd, A, x, y, βd, Val(true)) :
                 _gemv_n_ri_cmplx!(Int(m), Int(n), αd, A, x, y, βd, Val(false))
-        end
-        if _gemv_pack_ok(A, x, y, incx, incy)
-            return _gemv_packed!(false, cj, Int(m), Int(n), α, A, x, incx, β, y, incy)
         end
         _scale_y!(Int(m), β, y, incy)
         ix = _start(n, incx)
@@ -2239,9 +2252,6 @@ function _gemv!(
         if _l2p_ok(A, x, y, incx, incy)                          # dual pairs: 'C' == 'T' (conj is the identity)
             αd = convert(eltype(A), α); βd = convert(eltype(A), β)
             return _gemv_tc_cmplx!(Int(m), Int(n), αd, A, x, βd, y, Val(false))
-        end
-        if _gemv_pack_ok(A, x, y, incx, incy)
-            return _gemv_packed!(true, cj, Int(m), Int(n), α, A, x, incx, β, y, incy)
         end
         s0 = zero(_et(A)) * zero(_et(x))
         iy = _start(n, incy)
