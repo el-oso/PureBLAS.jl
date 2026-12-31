@@ -47,8 +47,14 @@ default. Part of the **Pure Julia Ecosystem** (sibling of PureFFT.jl).
 - **Hardware-adaptive tuning.** Block sizes, base-case cutoffs, panel widths and unroll factors are
   derived when the package is precompiled, from the detected CPU (cache sizes, vector width, vendor and
   microarchitecture), so PureBLAS sizes itself to machines it was never benchmarked on. `Preferences`
-  can pin any of them. `PureBLAS.tune!()` measures the few that no formula predicts, and
+  can pin any of them. `PureBLAS.tune!(level; routines)` measures the few that no formula predicts, at
+  three levels (`:quick`, `:common`, `:full`) and optionally for chosen routines only, and
   `PureBLAS.tuning_status()` reports what is set.
+- **Tuning at install.** Installing the package runs `tune!(:quick)` once: about two minutes for the
+  `pbtrf!` kernel switches (per element type) and the `geqp3!` entry area, which have no acceptable
+  untuned value. The results are kept per machine in the package's scratch space and are ignored when
+  the hardware or the Julia version changes. `PUREBLAS_BUILD_TUNE=quick|common|full|skip` chooses the
+  level; a busy machine keeps the untuned values and the install still succeeds.
 - **Allocation-free `!` entry points.** Scratch comes from a per-thread arena, so a mutating call does
   not allocate after its first use at a given size.
 - **Quality gates.** Aqua.jl, StrictMode checks (type stability, no allocation, trim safety, no

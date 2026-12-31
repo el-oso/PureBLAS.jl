@@ -7,12 +7,12 @@ Every `@load_preference` key in `src/` — 172 of them.
 | Tier | Meaning |
 |---|---|
 | **Derived** | The default is a formula over detected hardware consts, or the detection itself. |
-| **Measured** | The optimum depends on something that cannot be detected, so it is set with a `tune!()` pin. |
+| **Measured** | The optimum depends on something that cannot be detected, so `tune!()` measures it on the machine. |
 | **Measured, orphaned** | A Measured knob that `bench/calibrate.jl` has no calibrator for; its `tune!()` cell reads `none`. |
 | **Literal** | The default is a fixed value. |
 
-**Tier:** 94 Derived · 25 Measured (16 calibrated · 9 orphaned) · 53 Literal.
-**Default form** (mechanical): 71 formula · 24 delegates · 9 sibling · 62 literal · 1 flag · 5 other.
+**Tier:** 94 Derived · 27 Measured (18 calibrated · 9 orphaned) · 51 Literal.
+**Default form** (mechanical): 71 formula · 25 delegates · 9 sibling · 61 literal · 1 flag · 5 other.
 
 
 ## BLAS-1 SIMD kernels
@@ -149,10 +149,10 @@ Every `@load_preference` key in `src/` — 172 of them.
 
 | Knob | Default | Tier | Why | `tune!()` |
 |---|---|---|---|---|
-| `pbtrf_cross_kd` | delegates | Literal | a crossover, not a width; no formula over lanes or byte budget places it. | candidate |
+| `pbtrf_cross_kd` | delegates | Measured | blocked BLAS-3 against an L1-resident rank-1 loop: a call-overhead crossover that no cache size or lane count places. | about 15 s |
 | `pbtrf_nb` | delegates | Derived | a panel width is counted in vector registers. | n/a |
 | `pbtrf_nb_small` | delegates | Derived | same unit; the F32 method is the pure formula _lanes(hw, Float32). | n/a |
-| `pbtrf_u_native_kd` | delegates | Literal | crossover; F64 breaks the l2/4096 rule its F32 sibling obeys. | candidate |
+| `pbtrf_u_native_kd` | delegates | Measured | the repack's copy against the ratio of the upper to the lower BLAS-3 rates, a property of the kernels. | about 40 s |
 
 ## LAPACK · bunchkaufman
 
@@ -173,7 +173,7 @@ Every `@load_preference` key in `src/` — 172 of them.
 
 | Knob | Default | Tier | Why | `tune!()` |
 |---|---|---|---|---|
-| `geqp3_blk_area` | literal | Measured | crossover where the trailing reads a panel saves cover its extra per-call cost, which no detected const sets | < 8 s |
+| `geqp3_blk_area` | delegates | Measured | crossover where the trailing reads a panel saves cover its extra per-call cost, which no detected const sets | < 8 s |
 
 ## LAPACK · lapack
 
@@ -298,7 +298,7 @@ Each row is identified by its knob key.
 
 ## Orphaned Measured knobs
 
-9 of the 25 Measured knobs have no entry in
+9 of the 27 Measured knobs have no entry in
 `bench/calibrate.jl`, so `tune!()` does not set them. Each row's `tune!()` cell reads
 `none`, followed by the handle to sweep by hand.
 
@@ -316,10 +316,10 @@ Each row is identified by its knob key.
 
 ## Tuning constants that are NOT knobs
 
-36 `const _X = <literal>` values in `src/` with no `@load_preference`.
+37 `const _X = <literal>` values in `src/` with no `@load_preference`.
 They are tuning constants that cannot be pinned or set by `tune!()`.
 
-**Tier:** 1 Measured · 32 Literal · 3 Unaudited.
+**Tier:** 1 Measured · 33 Literal · 3 Unaudited.
 
 
 ### BLAS-1 SIMD kernels
@@ -350,6 +350,12 @@ They are tuning constants that cannot be pinned or set by `tune!()`.
 |---|---|---|---|
 | `_GEMM_SPLIT_S` | 2 | Literal | split-reduction factor, measured crossover ~n=56 on Zen4. TUNABLE. |
 | `_ILP_TARGET` | 16 | Literal | 2 x FMA latency(4) x FMA ports(2); an architectural assumption, and neither latency nor port count is detectable. |
+
+### LAPACK · banded_chol
+
+| Const | Value | Tier | Why |
+|---|---|---|---|
+| `_PBTRF_BLOCK_MIN` | 2 | Literal | structural bound of the blocked algorithm (a panel wider than one column), the same on every machine. |
 
 ### LAPACK · eigen_dc
 

@@ -99,6 +99,26 @@ With the number Julia chooses by itself on that machine, the peak was about 16 G
 already set is kept. Later sessions load the saved result and need neither the memory
 nor the setting.
 
+## Tuning at install
+
+Installing PureBLAS measures a few switch points on the machine, which takes about two minutes and
+needs the machine to be idle. `PUREBLAS_BUILD_TUNE` controls it:
+
+```bash
+export PUREBLAS_BUILD_TUNE=skip     # measure nothing (containers, CI)
+export PUREBLAS_BUILD_TUNE=common   # measure in three processes and keep what two agree on
+```
+
+If the step was skipped, or the machine was busy, PureBLAS still works: `pbtrf!` is slower for narrow
+bands and a warning at load says so. Measure later with
+
+```julia
+using PureBLAS
+PureBLAS.tune!()
+```
+
+[Tuning Constants](tuning.md) describes the levels, the `routines` filter and where the values are kept.
+
 ## Building the shared library
 
 ```bash

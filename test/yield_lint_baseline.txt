@@ -7,6 +7,8 @@
 #   tune.jl  — the calibration driver: it sleeps while waiting for an idle machine and logs progress.
 #              It runs measurements through public entries; each of those opens and closes its own scope
 #              between the log lines, so no scope is ever live across one.
+#              It also writes the per-host store, and `__init__` calls it to warn once when pbtrf has
+#              no measured switch; neither runs inside a kernel.
 #
 #   gemm.jl  — the M4 thread pool, and these five lines are the ONLY yields in a kernel file, so read
 #              the reason carefully before adding a sixth.
@@ -47,16 +49,18 @@ lbt.jl:println(io, "  Some registered routines do not implement every LAPACK opt
 lbt.jl:println(io, "  eigenvectors in geev); they report info < 0 for those. The README lists them.")
 lbt.jl:println(io, "  least squares run PureBLAS. These symbols that LinearAlgebra can call are not")
 lbt.jl:println(io, "  registered and stay with the loaded library:")
+tune.jl:println(io, fingerprint)
+tune.jl:foreach(k -> println(io, k, "=", d[k]), sort!(collect(keys(d))))
+tune.jl:@warn "PureBLAS: pbtrf! has no measured kernel switch for this machine, so it runs its \
 tune.jl:sleep(5)
 tune.jl:@warn "tune!: machine still busy after $(maxsecs)s; the next run may refuse to measure."
-tune.jl:@info "PureBLAS.tune!: $(repeats) independent calibration runs (minutes each)." project
-tune.jl:@warn "tune!: calibration run $k failed ($why); skipping it."
-tune.jl:@warn "tune!: only $(length(results)) of $(repeats) calibration runs produced a result — a " *
-tune.jl:isempty(results) && (@warn "tune!: no calibration run produced a result; defaults retained"; return nothing)
-tune.jl:@info "tune!: `$k` did not agree across runs $(vals) — leaving the default in place."
-tune.jl:@info "tune!: nothing to pin (every knob tied or disagreed). The in-code defaults are adequate \
-tune.jl:@info "PureBLAS.tune!: pinned $(length(agreed)) knob(s)" agreed
-tune.jl:@info "Restart Julia to pick them up. They are read at RUNTIME, so this costs no recompile."
+tune.jl:@info "PureBLAS.tune!(:$level): $(plan.runs) process(es), one after the other, measuring \
+tune.jl:@warn "tune!: calibration run $k of $(plan.runs) gave no result ($r). Nothing is written; \
+tune.jl:isempty(undecided) || @info "tune!: no value reached $(plan.quorum) of $(plan.runs) processes for \
+tune.jl:@info "tune!: dry run, nothing written." agreed
+tune.jl:isempty(pins) || @info "tune!: values for knobs that are set by Preferences, not written here:" pins
+tune.jl:isempty(pins) || @info "tune!: wrote $(length(pins)) Preference(s); restart Julia to use them." pins
+tune.jl:@info "PureBLAS.tune!(:$level) done." agreed
 blas3/gemm.jl:wait(p.evs[i])
 blas3/gemm.jl:(@atomic p.done) < nwk && yield()
 blas3/gemm.jl:@lock _MT_SETUP_LOCK begin

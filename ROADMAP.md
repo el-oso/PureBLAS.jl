@@ -690,7 +690,7 @@ range rounds back onto 16. The design is the template for the remaining eight:
   loses no gate shape — a constrained maximum, not an arm-versus-arm duel.
 - **Do not decide inside one process.** The in-place arm's cost is DRAWN PER PROCESS and held for that
   process's life, so one process measures precisely but conditionally, and two disagree in sign.
-  `tune!()` already runs `repeats = 3` fresh processes and pins only unanimous agreement, which is the
+  `tune!(:full)` already runs three fresh processes and pins only unanimous agreement, which is the
   guard; the calibrator returns its own process's verdict and nothing more.
 - **Round to a coarse grid** — {8, 16, 24, 32} — or three continuous estimates never match and the knob
   can never pin.

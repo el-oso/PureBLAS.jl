@@ -167,15 +167,17 @@ end
 # shape by more than 6%, where (m − 2nb)·(n − nbmin) misroutes 16×128 by 13%.
 # The fixed cost is not a detected constant, and Float32 and Float64 cross along the same curve, so
 # neither matrix bytes against a cache size nor the SIMD lane count sets the area: it is measured on
-# the host by `tune!()` (`calibrate_geqp3_blk_area` in bench/calibrate.jl). Untuned, it is 0, and the
-# panels run wherever the layout has one.
+# the host by `tune!()` (`calibrate_geqp3_blk_area` in bench/quick_tune.jl) and resolves like the
+# pbtrf switches (`_tune_value`, cpuinfo.jl): force, Preference pin, the value measured on this host,
+# then 0, where the panels run wherever the layout has one.
 # Separate from `_QR_UNBLK_MAX`, which is geqrf's.
 # PDM: Measured — crossover where the trailing reads a panel saves cover its extra per-call cost, which no detected const sets | tune: < 8 s
-const _GEQP3_BLK_AREA = @load_preference("geqp3_blk_area", 0)::Int
+const _GEQP3_BLK_AREA = @load_preference("geqp3_blk_area", nothing)::Union{Nothing, Int}
 # `PUREBLAS_FORCE_geqp3_blk_area` replaces the area for one process, so the two paths can be timed
 # against each other through `geqp3!` itself: 0 takes the panels wherever the layout runs one, and an
 # area no shape reaches keeps the unblocked loop.
-@inline _geqp3_blk_area() = (f = _FKR_geqp3_blk_area[]; f >= 0 ? f : _GEQP3_BLK_AREA)
+@inline _geqp3_blk_area() =
+    _tune_value(_FKR_geqp3_blk_area[], _GEQP3_BLK_AREA, _TUNE_STORE.geqp3_blk_area[1][], 0)
 # The narrowest panel `_qr_nb` hands out: its ramp is nondecreasing in m·n.
 @inline _geqp3_nbmin() = _qr_nb(1, 1)
 @inline function _geqp3_blocked(m::Int, n::Int)
