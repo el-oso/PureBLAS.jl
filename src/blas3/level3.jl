@@ -5828,37 +5828,43 @@ const _L1_WAY_D = _way_doubles(_L1_BYTES, _L1D_ASSOC)
 # benchmark is not trim-safe); `@static if` then compiles the measure branch out entirely.
 # _l3_apad (po2-ld A-pad, ld=k+8) lives in the per-type L3Workspace (see src/workspace.jl).
 
-# Side-L triangular solve op(A)·X = B for k ≤ W rows (W = lanes of one vector), any number of columns.
-# B is taken W columns at a time and transposed in registers, so that row i of the block is one vector
-# across the right-hand sides. The substitution is then one multiply by 1/A[i,i] and one multiply-add
-# per row pair on whole rows, with A's entries as broadcast scalars, and B is read and written once.
+# Side-L triangular solve op(A)·X = B for k ≤ H·W rows (W = lanes of one vector), any number of columns.
+# B is taken W columns at a time and transposed in registers, W rows per transpose, so that row i of
+# the block is one vector across the right-hand sides. The substitution is then one multiply by
+# 1/A[i,i] and one multiply-add per row pair on whole rows, with A's entries as broadcast scalars, and
+# B is read and written once.
 # Solving B in place row by row instead stores every partial row and reloads it for the next one.
 # `FWD` is the substitution direction (rows 1 → k). `tr` reads A transposed. Rows ≥ k + 1 and columns
 # past n are loaded as zeros and never stored; nothing of A outside its k×k block is read.
 # Each column's arithmetic is independent of n and of the column's position.
 # Returns false, with B untouched, when the reciprocal of a diagonal entry is not a normal number
 # (`_rcp_ok`); the caller then divides.
-# PDM: Derived — the bound k ≤ `_vwidth(T)` is the W×W register transpose (W row vectors of W lanes).
+# PDM: Derived — W rows per register transpose (W row vectors of W lanes); H = 2 holds 2W row vectors,
+# which with the accumulator and one broadcast fit 16 registers at W = 4 and 32 at W = 8.
 # | tune: n/a
 @generated function _trsm_tiny_L!(
-        ::Val{FWD}, tr::Bool, unit::Bool, pA::Ptr{T}, lda::Int, pB::Ptr{T}, ldb::Int, k::Int, n::Int, ::Val{W}
-    ) where {FWD, T, W}
-    V = Vec{W, T}; sz = sizeof(T)
-    v = [Symbol(:v, i) for i in 1:W]; b = [Symbol(:b, i) for i in 1:W]; r = [Symbol(:r, i) for i in 1:W]
+        ::Val{FWD}, tr::Bool, unit::Bool, pA::Ptr{T}, lda::Int, pB::Ptr{T}, ldb::Int, k::Int, n::Int, ::Val{W}, ::Val{H}
+    ) where {FWD, T, W, H}
+    V = Vec{W, T}; sz = sizeof(T); R = H * W
+    v = [Symbol(:v, i) for i in 1:R]; b = [Symbol(:b, i) for i in 1:R]; r = [Symbol(:r, i) for i in 1:R]
+    mk = [Symbol(:mk, h) for h in 1:H]
     # op(A)[i, l] as a broadcast: A[i, l], or A[l, i] under `tr` (s1, s2 are the two strides in elements)
     co(i, l) = :($V(unsafe_load(pA, 1 + $(i - 1) * s1 + $(l - 1) * s2)))
     body = quote
         s1 = ifelse(tr, lda, 1); s2 = ifelse(tr, 1, lda)
-        iota = Vec{$W, Int}($(ntuple(identity, W))); mk = iota <= k; ok = true
+        iota = Vec{$W, Int}($(ntuple(identity, W))); ok = true
     end
-    for i in 1:W
+    for h in 1:H
+        push!(body.args, :($(mk[h]) = iota + $((h - 1) * W) <= k))
+    end
+    for i in 1:R
         push!(body.args, :($(r[i]) = (!unit && k >= $i) ? inv(unsafe_load(pA, 1 + $(i - 1) * (lda + 1))) : one($T)))
         push!(body.args, :(ok &= _rcp_ok($(r[i]))))
     end
     push!(body.args, :(ok || return false))
     solve = Expr(:block)
     if FWD
-        for i in 1:W
+        for i in 1:R
             st = Expr(:block, :(acc = $(b[i])))
             for l in 1:(i - 1)
                 push!(st.args, :(acc = muladd(-$(co(i, l)), $(b[l]), acc)))
@@ -5873,7 +5879,7 @@ const _L1_WAY_D = _way_doubles(_L1_BYTES, _L1D_ASSOC)
             )
         end
     else
-        for i in W:-1:1
+        for i in R:-1:1
             st = Expr(:block, :(unit || ($(b[i]) *= $V($(r[i])))))
             for l in 1:(i - 1)
                 push!(st.args, :($(b[l]) = muladd(-$(co(l, i)), $(b[i]), $(b[l]))))
@@ -5887,10 +5893,17 @@ const _L1_WAY_D = _way_doubles(_L1_BYTES, _L1D_ASSOC)
             )
         end
     end
-    loads = Expr(:block); stores = Expr(:block)
-    for j in 1:W
-        push!(loads.args, :($(v[j]) = vload($V, pc + $((j - 1) * sz) * ldb, mk & Vec{$W, Bool}(nc >= $j))))
-        push!(stores.args, :(vstore($(v[j]), pc + $((j - 1) * sz) * ldb, mk & Vec{$W, Bool}(nc >= $j))))
+    loads = Expr(:block); stores = Expr(:block); tin = Expr(:block); tout = Expr(:block)
+    for h in 1:H
+        o = (h - 1) * W
+        for j in 1:W
+            at = :(pc + $((j - 1) * sz) * ldb + $(o * sz)); m = :($(mk[h]) & Vec{$W, Bool}(nc >= $j))
+            push!(loads.args, :($(v[o + j]) = vload($V, $at, $m)))
+            push!(stores.args, :(vstore($(v[o + j]), $at, $m)))
+        end
+        vt = Expr(:tuple, v[(o + 1):(o + W)]...); bt = Expr(:tuple, b[(o + 1):(o + W)]...)
+        push!(tin.args, :($bt = _transpose_regs($vt)))
+        push!(tout.args, :($vt = _transpose_regs($bt)))
     end
     push!(
         body.args, quote
@@ -5898,9 +5911,9 @@ const _L1_WAY_D = _way_doubles(_L1_BYTES, _L1D_ASSOC)
             while c0 < n
                 nc = n - c0; pc = pB + c0 * ldb * $sz
                 $loads
-                $(Expr(:tuple, b...)) = _transpose_regs($(Expr(:tuple, v...)))
+                $tin
                 $solve
-                $(Expr(:tuple, v...)) = _transpose_regs($(Expr(:tuple, b...)))
+                $tout
                 $stores
                 c0 += $W
             end
@@ -6011,12 +6024,14 @@ function trsm!(
         # This was the whole nb=32→40 discontinuity in blocked gbtrf (0.91→1.20 vs OpenBLAS at kl≥256):
         # its panel trsm is exactly k=nb, n=ku, with ldb = 2kl+ku. Gate on the same _TRSM_NCUT the
         # narrow/wide split already uses below, so no new tuning constant appears.
-        if sl && k <= _vwidth(eltype(B))
-            W = _vwidth(eltype(B))
-            done = GC.@preserve A B if up == tr
-                _trsm_tiny_L!(Val(true), tr, unit, pointer(A), stride(A, 2), pointer(B), stride(B, 2), k, size(B, 2), Val(W))
+        if sl && k <= 2 * _vwidth(eltype(B))
+            W = _vwidth(eltype(B)); lda = stride(A, 2); ldb = stride(B, 2); n = size(B, 2)
+            done = GC.@preserve A B if k <= W
+                up == tr ? _trsm_tiny_L!(Val(true), tr, unit, pointer(A), lda, pointer(B), ldb, k, n, Val(W), Val(1)) :
+                    _trsm_tiny_L!(Val(false), tr, unit, pointer(A), lda, pointer(B), ldb, k, n, Val(W), Val(1))
             else
-                _trsm_tiny_L!(Val(false), tr, unit, pointer(A), stride(A, 2), pointer(B), stride(B, 2), k, size(B, 2), Val(W))
+                up == tr ? _trsm_tiny_L!(Val(true), tr, unit, pointer(A), lda, pointer(B), ldb, k, n, Val(W), Val(2)) :
+                    _trsm_tiny_L!(Val(false), tr, unit, pointer(A), lda, pointer(B), ldb, k, n, Val(W), Val(2))
             end
             if !done                                 # `trsv!` divides where a reciprocal is not normal
                 for j in axes(B, 2)
