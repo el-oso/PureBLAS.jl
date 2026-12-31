@@ -552,24 +552,19 @@ deleted. A new unfinished branch gets a row in the same change that creates it.
 
 | Branch | What it holds | What is left | Release |
 |---|---|---|---|
-| `release-0.1.0` | review repairs, faster eigenvalue, SVD, QR and triangular routines, loss index | timing on Zen3 and Zen5, then pull requests | 0.1.0 |
+| `release-0.1.0` | review repairs, faster eigenvalue, SVD, QR and triangular routines, loss index | timing on Zen3 and Zen5, also of the eigenvector back-transforms (`trevc!`, `tgevc!`), `trsyl!`, `stein!` and the condition estimates, which run on the BLAS kernels; a gate row for `geev!` with vectors; then pull requests | 0.1.0 |
 | `wip/tune-levels` | `tune!()` levels quick, common and full | measure each level, rebase | 0.1.0 |
-| `wip/blas-set-num-threads` | `BLAS.set_num_threads` reaches PureBLAS after `activate()` (#143) | conflict in `src/lbt.jl`, tests | 0.1.0 |
 | `wip/faer-comparison` | benchmark arm and documentation page for faer 0.24.4 | generate the page, rebase | 0.1.0 |
 | `wip/user-reports` | performance reports from users: clock check per cell, one readable file, a reader that sums up reports per CPU | run it on real machines, then merge | 0.1.0 |
 | `wip/overlap-memory-api` | error when an output overlaps an input; `scratch_bytes`, `reserve!`, `release!` | rebase, tests, speed | open |
-| `wip/strict-coverage` | proof of every registered StrictMode signature, more memory-safety checks | split the tests, x86-only names | open |
+| `wip/strict-coverage` | proof of every registered StrictMode signature, more memory-safety checks | split the tests, x86-only names; check the complex kernels at the tile shape they run with (the kernel table reads them at the real `_NR` and lists spills that belong to that shape) | open |
 | `wip/build-memory` | the LAPACK C entries compiled as two extensions of this package, for about half the build memory (one package, one `activate()`); wrapper for pool wait points | build and test the extensions, measure the wrapper's cost, rebase | open |
-| `lapack-blas-layering` | LAPACK routines on the BLAS kernels, one norm estimator | port three of five commits, time them | open |
-| `dot-neon`, `dot-neon-apple`, `dot-neon-rb` | chain count of `dot` on arm64 (#131) | resolve conflicts, time on Apple, keep one branch | open |
-| `gemvt-half-width-misaligned` | `pbtrf!` crossover at 128 and figures (#172) | the gemv part is in `release-0.1.0`; take the crossover, close #172 | open |
-| `gemvn-rb-tuner` | on-host choice of the aligned-stride cap for gemv-N | needs a pin, which is the maintainer's decision | open |
-| `mt-pin-restricted` | pin workers to cores on a restricted CPU set | #102 was closed; decide whether to keep it | open |
-| `arena-malloc-slabs` | arena memory from `malloc` instead of the GC heap | compare with today's arena, then merge or drop | open |
-| `strict-cov-alloc`, `strict-cov-package`, `strict-cov-safety`, `strict-cov-types` | StrictMode tests by topic | compare with `wip/strict-coverage`, take what it lacks | open |
-| `strict-findings-fixes` | four repairs found by those tests | check which ones master still needs | open |
-| `so-size` | smaller `libpureblas.so` | contained in `release-0.1.0`; delete after the merge | 0.1.0 |
-| `strict-cov-kernel`, `xover-rule-wip` | nothing that is not on master or in `release-0.1.0` | delete after the merge | 0.1.0 |
+| `dot-neon-rb` | chain count of `dot` and the sum of squares derived from the FMA latency: 8 on Zen3, Zen5 desktop and arm64, 4 on Zen4 (#131); `dot-neon` and `dot-neon-apple` hold the same change with old figures and can go | resolve one conflict in `src/simd_kernels.jl`; time `dot`, `nrm2`, gemv-T, trsv, `geqp3!` and `gesvd!` on Zen3, Zen5 and Apple; new Apple figures | open |
+| `gemvt-half-width-misaligned` | Float64 upper `pbtrf!`: native kernel from kd = 128 (1.26 times faster there on Zen3 and Zen4; the default is 192 and 256); its gemv part is in `release-0.1.0` (#172) | the maintainer decides: new default, or left to the `pbtrf_u_native_kd` step of `tune!()`; then close #172 | open |
+| `gemvn-rb-tuner` | on-host choice of the aligned-stride cap for gemv-N (Zen4 wants 448, Zen5 mobile 0, and no detected constant tells them apart) | the maintainer decides: a measurement at first use, which needs a pin in the trimmed build, or a `gemvn_rb` step in `tune!()`, which needs none | open |
+| `mt-pin-restricted` | pin workers to cores on a restricted CPU set (#102, closed): `getrf!` n = 1024 took 363 ms on Zen3 with six CPUs over two L3 groups, 5 ms pinned | time that case on the present scheduler; if it is slow, write a remedy that does not read `/proc` and `/sys`, else drop | open |
+| `arena-malloc-slabs` | arena memory from `malloc` instead of the GC heap, so that a static check finds no allocation in arena growth | drop: it changes no verdict of the checks, and arena growth is a declared exemption with a test that a warmed call allocates 0 bytes | open |
+| `strict-cov-alloc`, `strict-cov-package`, `strict-cov-safety`, `strict-cov-types` | StrictMode tests by topic | take into `wip/strict-coverage`: the 0-byte table of every entry and element type and the arena escape check (alloc), the unsafe-construct allow list and the Float32 conversion check (package), the read-only-operand check (safety), the effects and inlining checks (types); drop the rest | open |
 
 ## Release — 0.1.0, not yet tagged or registered
 
