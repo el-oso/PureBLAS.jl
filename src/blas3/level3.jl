@@ -8089,6 +8089,69 @@ end
 # the loop overhead dominates a tile, above 64 the tile stops fitting on any box in the fleet.
 @inline _symm_tile(::Type{T}) where {T} = clamp(isqrt(_L1_BYTES ÷ (4 * sizeof(T))), 4, 64)
 
+# Ad[ib:ihi, jb:jhi] := transpose of A[jb:jhi, ib:ihi], real elements, W×W blocks transposed in
+# registers: W vector loads down W columns of A and W vector stores down W columns of Ad per W² elements,
+# where the element loop loads each element from its own cache line. Rows and columns past the last
+# full block go one element at a time.
+@generated function _symm_mirror_tile!(
+        dp::Ptr{T}, ldd::Int, ap::Ptr{T}, lda::Int, ib::Int, ihi::Int, jb::Int, jhi::Int, ::Val{W}
+    ) where {T, W}
+    V = Vec{W, T}; sz = sizeof(T)
+    s = [Symbol(:s, q) for q in 1:W]; d = [Symbol(:d, q) for q in 1:W]
+    loads = [:($(s[q]) = vload($V, ap + ((i + $(q - 2)) * lda + (j - 1)) * $sz)) for q in 1:W]
+    stores = [:(vstore($(d[p]), dp + ((j + $(p - 2)) * ldd + (i - 1)) * $sz)) for p in 1:W]
+    return quote
+        j = jb
+        while j + $(W - 1) <= jhi
+            i = ib
+            while i + $(W - 1) <= ihi
+                $(loads...)
+                $(Expr(:tuple, d...)) = _transpose_regs($(Expr(:tuple, s...)))
+                $(stores...)
+                i += $W
+            end
+            while i <= ihi
+                for p in 0:$(W - 1)
+                    unsafe_store!(dp + (j + p - 1) * ldd * $sz, unsafe_load(ap + (i - 1) * lda * $sz, j + p), i)
+                end
+                i += 1
+            end
+            j += $W
+        end
+        while j <= jhi
+            for i in ib:ihi
+                unsafe_store!(dp + (j - 1) * ldd * $sz, unsafe_load(ap + (i - 1) * lda * $sz, j), i)
+            end
+            j += 1
+        end
+        return nothing
+    end
+end
+
+# The symmetric fill for real elements and unit-stride storage on both sides. Per NB columns: the
+# stored run of each column is one contiguous copy, the mirrored rows inside the diagonal tile go one
+# element at a time, and every tile in the other triangle is transposed by `_symm_mirror_tile!`.
+function _symm_materialize_real!(Ad, up::Bool, A, n::Int, NB::Int)
+    T = eltype(Ad); sz = sizeof(T); W = _vwidth(T)
+    GC.@preserve Ad A begin
+        dp = pointer(Ad); ap = pointer(A); ldd = stride(Ad, 2); lda = stride(A, 2)
+        for jb in 1:NB:n
+            jhi = min(jb + NB - 1, n)
+            for j in jb:jhi
+                s0, s1 = up ? (1, j) : (j, n)
+                unsafe_copyto!(dp + ((j - 1) * ldd + s0 - 1) * sz, ap + ((j - 1) * lda + s0 - 1) * sz, s1 - s0 + 1)
+                for i in (up ? ((j + 1):jhi) : (jb:(j - 1)))
+                    unsafe_store!(dp + (j - 1) * ldd * sz, unsafe_load(ap + (i - 1) * lda * sz, j), i)
+                end
+            end
+            for ib in (up ? ((jhi + 1):NB:n) : (1:NB:(jb - 1)))
+                _symm_mirror_tile!(dp, ldd, ap, lda, ib, min(ib + NB - 1, n), jb, jhi, Val(W))
+            end
+        end
+    end
+    return Ad
+end
+
 # Symmetric/Hermitian → dense fill, TILED.
 # The mirror half reads A[j,i] while writing Ad[i,j], i.e. a transpose, and a transpose done one column
 # at a time touches a new cache line per element: at n=256 complex the row walk has stride n·16 = 4096 B,
@@ -8180,6 +8243,9 @@ function _symm_materialize!(Ad, up::Bool, herm::Bool, A, n::Int)
             Ad[i, i] = real(Ad[i, i])
         end
         return Ad
+    end
+    if !herm && eltype(Ad) <: BlasReal && eltype(A) === eltype(Ad) && _strided1(Ad) && _strided1(A)
+        return _symm_materialize_real!(Ad, up, A, n, NB)
     end
     @inbounds for jb in 1:NB:n
         jhi = min(jb + NB - 1, n)

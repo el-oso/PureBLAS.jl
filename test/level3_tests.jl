@@ -734,6 +734,20 @@ end
     end
 end
 
+@testitem "symm: the real symmetric fill copies the stored triangle exactly, at any size and stride" begin
+    using PureBLAS, LinearAlgebra, Random
+    P = PureBLAS
+    Random.seed!(0x5f11)
+    for T in (Float64, Float32), n in (1, 7, 32, 33, 40, 67, 100, 129, 200), up in (true, false), pad in (0, 3)
+        Ap = randn(T, n + pad, n); A = view(Ap, 1:n, 1:n)
+        want = [(up ? i <= j : i >= j) ? A[i, j] : A[j, i] for i in 1:n, j in 1:n]
+        D = fill(T(NaN), n + 2, n + 1); Ad = view(D, 1:n, 1:n)
+        P._symm_materialize!(Ad, up, false, A, n)
+        @test Ad == want
+        @test all(isnan, D[(n + 1):end, :]) && all(isnan, D[:, n + 1])
+    end
+end
+
 # Regression: the complex `hemm!` PACKED path copied the Hermitian diagonal's imaginary part verbatim
 # into the packed panel. Reference zhemm never READS imag(A[i,i]) — the Hermitian convention says it is
 # zero — so a caller may legitimately leave anything there, and LinearAlgebra's own `Hermitian` wrapper
