@@ -2144,7 +2144,7 @@ route and produces the same bits, including at every thread count.
     lx, ly = trans ? (m, n) : (n, m)
     xd = incx == 1 && _dense1(x)
     yd = incy == 1 && _dense1(y)
-    # NOTHING ESCAPES: the handles go down into `_copy!` and `_gemv_direct!` and are dropped at block end.
+    # NOTHING ESCAPES: the handles go down into `_copy!` and `_gemv_unit!` and are dropped at block end.
     GC.@preserve x y begin
         @scope arn begin
             xb = borrow!(arn, T, xd ? 0 : lx)
@@ -2153,7 +2153,7 @@ route and produces the same bits, including at every thread count.
             (yd || _exactzero(β)) || _copy!(ly, y, incy, yb, 1)
             xv = xd ? PtrVector{T}(_ptr(x), lx) : xb
             yv = yd ? PtrVector{T}(_ptr(y), ly) : yb
-            _gemv_direct!(trans, cj, m, n, α, A, xv, 1, β, yv, 1)
+            _gemv_unit!(trans, cj, m, n, α, A, xv, β, yv)
             yd || _copy!(ly, yb, 1, y, incy)
             nothing
         end
@@ -2161,69 +2161,48 @@ route and produces the same bits, including at every thread count.
     return y
 end
 
-# gemv: strided BLAS-float vectors are packed, everything else goes to `_gemv_direct!`. The test comes first
-# and `_gemv_packed!` calls `_gemv_direct!`, not this function: through a call cycle inference gives up on
-# the inner call, and `juliac --trim` rejects it. No route is passed over, because the unit-stride kernels
-# in `_gemv_direct!` require what `_gemv_pack_ok` excludes (increments 1, x and y dense). α == 0 does not
-# pack: x is not referenced then.
-@inline function _gemv!(
-        trans::Bool, cj::Bool, m::Integer, n::Integer, α::Number, A, x, incx::Integer,
-        β::Number, y, incy::Integer
-    )
-    if _gemv_pack_ok(A, x, y, incx, incy) && !_exactzero(α)
-        return _gemv_packed!(trans, cj, Int(m), Int(n), α, A, x, incx, β, y, incy)
-    end
-    return _gemv_direct!(trans, cj, m, n, α, A, x, incx, β, y, incy)
-end
-
-# gemv without packing: the unit-stride kernels, or the scalar loop.
-function _gemv_direct!(
+# The routes of gemv that need no copy of x or y: α == 0, and the kernels for increments 1 with x and y
+# dense. Returns whether one of them computed y.
+@inline function _gemv_kernels!(
         trans::Bool, cj::Bool, m::Integer, n::Integer, α::Number, A, x, incx::Integer,
         β::Number, y, incy::Integer
     )
     if !trans
         if _exactzero(α)
-            _scale_y!(Int(m), β, y, incy); return y
+            _scale_y!(Int(m), β, y, incy); return true
         end
         # Apple SME, ahead of the SIMD path. `y` lives in ZA while the columns of A stream past, so
         # the matrix is traversed once rather than once per column: 1013 GB/s against the SIMD
         # path's 118 on an M6. The predicate declines every shape the kernel cannot read directly.
         if _sme_gemv_eligible(eltype(A), Int(m), Int(n), trans, cj, A, x, y, incx, incy, β)
-            return _sme_gemv!(Int(m), Int(n), Float64(α), A, x, Float64(β), y)
+            _sme_gemv!(Int(m), Int(n), Float64(α), A, x, Float64(β), y)
+            return true
         end
         if _l2_simd_ok(A, x, y, incx, incy)   # column-panel kernel handles all n; β folded in
             αT = convert(eltype(A), α); βT = convert(eltype(A), β)
-            return _gemv_n_simd!(Int(m), Int(n), αT, A, x, y, βT, _exactzero(β))
+            _gemv_n_simd!(Int(m), Int(n), αT, A, x, y, βT, _exactzero(β))
+            return true
         end
         if _l2c_ok(A, x, y, incx, incy)       # complex N → OB-structure ri kernel (column-streaming; measured
             αc = convert(eltype(A), α); βc = convert(eltype(A), β)   # ≥ the row-tile at every n on BOTH AVX2 and
             # AVX-512 — the row-tile's 8-col-panel restreaming of y is L3-hostile at mid-n, e.g. Zen4 n=1024
             # 0.77→1.00, n=512 1.11→1.31.
-            return _exactzero(β) ? _gemv_n_ri_cmplx!(Int(m), Int(n), αc, A, x, y, βc, Val(true)) :
+            _exactzero(β) ? _gemv_n_ri_cmplx!(Int(m), Int(n), αc, A, x, y, βc, Val(true)) :
                 _gemv_n_ri_cmplx!(Int(m), Int(n), αc, A, x, y, βc, Val(false))
+            return true
         end
         if _l2p_ok(A, x, y, incx, incy)       # dual pairs → the SAME ri kernel, tagged (docs/src/dual_l2.md)
             αd = convert(eltype(A), α); βd = convert(eltype(A), β)
-            return _exactzero(βd) ? _gemv_n_ri_cmplx!(Int(m), Int(n), αd, A, x, y, βd, Val(true)) :
+            _exactzero(βd) ? _gemv_n_ri_cmplx!(Int(m), Int(n), αd, A, x, y, βd, Val(true)) :
                 _gemv_n_ri_cmplx!(Int(m), Int(n), αd, A, x, y, βd, Val(false))
-        end
-        _scale_y!(Int(m), β, y, incy)
-        ix = _start(n, incx)
-        @inbounds for j in 1:n
-            # No skip for a zero x[j]: the SIMD kernels accumulate every column, and a NaN or Inf in
-            # A[:,j] has to reach y the same way on every route.
-            axj = α * _ld(x, ix); ix += incx
-            iy = _start(m, incy)
-            for i in 1:m
-                _st!(y, iy, _ld(y, iy) + axj * A[i, j]); iy += incy
-            end
+            return true
         end
     else
         # α==0 ⇒ y := βy with A and x NOT referenced (reference ?gemv). The !trans branch above has had
         # this since forever; the trans branch did not, so `gemv 'T'` with α=0 over an A holding Inf/NaN
         # produced NaN in y. Note the output length here is n, not m. Found 2026-08-01 by review.
         if _exactzero(α)
-            _scale_y!(Int(n), β, y, incy); return y
+            _scale_y!(Int(n), β, y, incy); return true
         end
         # Apple SME, ahead of the SIMD path — the mirror of the untransposed branch above. The
         # columns of A stream past exactly as they do there; what differs is that each column
@@ -2233,7 +2212,8 @@ function _gemv_direct!(
         # m=512 up, and the predicate declines the small m where the per-group fold does not
         # amortise.
         if _sme_gemvt_eligible(eltype(A), Int(m), Int(n), trans, cj, A, x, y, incx, incy)
-            return _sme_gemvt!(Int(m), Int(n), Float64(α), A, x, Float64(β), y)
+            _sme_gemvt!(Int(m), Int(n), Float64(α), A, x, Float64(β), y)
+            return true
         end
         if _l2_simd_ok(A, x, y, incx, incy)
             αT = convert(eltype(A), α); βT = convert(eltype(A), β)
@@ -2254,20 +2234,56 @@ function _gemv_direct!(
                     Int(m), Int(n), αT, pointer(A), stride(A, 2), _ptr(x), _ptr(y), βT, _exactzero(β), nw,
                     !_gemvt_perscan(Int(m), Int(n), eltype(A))
                 )
-                return y
+                return true
             end
-            return _exactzero(β) ? _gemv_t_simd!(Int(m), Int(n), αT, A, x, βT, y, Val(true)) :
+            _exactzero(β) ? _gemv_t_simd!(Int(m), Int(n), αT, A, x, βT, y, Val(true)) :
                 _gemv_t_simd!(Int(m), Int(n), αT, A, x, βT, y, Val(false))
+            return true
         end
         if _l2c_ok(A, x, y, incx, incy)                          # complex T/C → per-column SIMD dot
             αc = convert(eltype(A), α); βc = convert(eltype(A), β)
-            return cj ? _gemv_tc_cmplx!(Int(m), Int(n), αc, A, x, βc, y, Val(true)) :
+            cj ? _gemv_tc_cmplx!(Int(m), Int(n), αc, A, x, βc, y, Val(true)) :
                 _gemv_tc_cmplx!(Int(m), Int(n), αc, A, x, βc, y, Val(false))
+            return true
         end
         if _l2p_ok(A, x, y, incx, incy)                          # dual pairs: 'C' == 'T' (conj is the identity)
             αd = convert(eltype(A), α); βd = convert(eltype(A), β)
-            return _gemv_tc_cmplx!(Int(m), Int(n), αd, A, x, βd, y, Val(false))
+            _gemv_tc_cmplx!(Int(m), Int(n), αd, A, x, βd, y, Val(false))
+            return true
         end
+    end
+    return false
+end
+
+# gemv on x and y of increment 1, for `_gemv_packed!`. It calls the kernels and not `_gemv!`: `_gemv!` calls
+# `_gemv_packed!`, and through a call cycle inference gives up on the inner call, which `juliac --trim`
+# rejects.
+@noinline function _gemv_unit!(trans::Bool, cj::Bool, m::Int, n::Int, α::Number, A, x, β::Number, y)
+    _gemv_kernels!(trans, cj, m, n, α, A, x, 1, β, y, 1) || error("gemv: no kernel for packed operands")
+    return
+end
+
+function _gemv!(
+        trans::Bool, cj::Bool, m::Integer, n::Integer, α::Number, A, x, incx::Integer,
+        β::Number, y, incy::Integer
+    )
+    _gemv_kernels!(trans, cj, m, n, α, A, x, incx, β, y, incy) && return y
+    if _gemv_pack_ok(A, x, y, incx, incy)
+        return _gemv_packed!(trans, cj, Int(m), Int(n), α, A, x, incx, β, y, incy)
+    end
+    if !trans
+        _scale_y!(Int(m), β, y, incy)
+        ix = _start(n, incx)
+        @inbounds for j in 1:n
+            # No skip for a zero x[j]: the SIMD kernels accumulate every column, and a NaN or Inf in
+            # A[:,j] has to reach y the same way on every route.
+            axj = α * _ld(x, ix); ix += incx
+            iy = _start(m, incy)
+            for i in 1:m
+                _st!(y, iy, _ld(y, iy) + axj * A[i, j]); iy += incy
+            end
+        end
+    else
         s0 = zero(_et(A)) * zero(_et(x))
         iy = _start(n, incy)
         @inbounds for i in 1:n
