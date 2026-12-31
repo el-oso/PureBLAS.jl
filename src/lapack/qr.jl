@@ -253,6 +253,87 @@ end
     @inbounds unsafe_store!(p, unsafe_load(p, _clidx(col, j, ld)) - twc, _clidx(col, j, ld))
     return mt > 0 && _axpy_cmplx_simd!(mt, -real(twc), -imag(twc), vp, cjp)
 end
+# Complex unblocked QR of a matrix whose columns fit ONE `Vec{2W}` (m ≤ W complex rows, W = the real
+# vector width): zgeqr2 with each column processed as a whole vector, lane pair e holding row e.
+# At this size the routine is bound by the dependency between consecutive columns — reflector j+1 needs
+# column j+1 after reflector j has been applied to it — so that path is kept short:
+#   * β = −sign(re α)·√(|α|² + ‖x‖²) from one fused sum of squares and one square root;
+#   * Hᴴ is applied in the unscaled form Hᴴ·c = c + u·(uᴴ·c)/(β·(α−β)), u = (α−β; x), which needs β but
+#     neither τ nor the scaled vector x/(α−β); those two are computed for storage only;
+#   * the next column stays in a register between its update and its own reflector.
+# Stores the same τ, β and essential vectors as `_zqr_reflect!` up to rounding. A column whose
+# |α|² + ‖x‖² is outside [√floatmin, √floatmax/16] (the range in which every intermediate above stays
+# normal), or is NaN, takes `_zqr_reflect!`/`_zqr_apply1!`, which scale.
+# PDM: Derived — rows: one `Vec{2W}` per column; registers: eight live `Vec{2W}` (two registers each)
+# need `_NVREG` ≥ 32. | tune: n/a
+@inline _zqr_tiny_ok(::Type{R}, m::Int) where {R} = _NVREG >= 32 && m <= _vwidth(R)
+@inline _zq_ld(::Type{V}, q::Ptr, full::Bool, msk) where {V} = full ? vload(V, q) : vload(V, q, msk)
+@inline _zq_st!(v, q::Ptr, full::Bool, msk) = full ? vstore(v, q) : vstore(v, q, msk)
+@generated function _zqr_tiny!(p::Ptr{Complex{R}}, m::Int, n::Int, ld::Int, tau::AbstractVector{Complex{R}}, ::Val{W}) where {R, W}
+    L = 2W; V2 = Vec{L, R}
+    swp = Expr(:tuple, (isodd(l) ? l - 1 : l + 1 for l in 0:(L - 1))...)
+    clane_t = Expr(:tuple, ((l + 1) >> 1 for l in 1:L)...)        # row held by real lane l
+    re_t = Expr(:tuple, (isodd(l) for l in 1:L)...)               # the real slot of each pair
+    sg_t = Expr(:tuple, (isodd(l) ? -one(R) : one(R) for l in 1:L)...)
+    lo = sqrt(floatmin(R)); hi = sqrt(floatmax(R)) / 16
+    return quote
+        k = min(m, n)
+        k == 0 && return nothing
+        pr = Ptr{$R}(p); cb = ld * $(2 * sizeof(R)); csz = $(2 * sizeof(R))
+        clane = Vec{$L, Int}($clane_t); isre = Vec{$L, Bool}($re_t); sg = $V2($sg_t); z = zero($V2)
+        full = m == $W; mrow = clane <= m
+        cur = _zq_ld($V2, pr, full, mrow)                          # column `col`, rows 1:m
+        for col in 1:k
+            pc = pr + (col - 1) * cb
+            mt = (clane > col) & mrow                              # rows col+1:m
+            x = vifelse(mt, cur, z)
+            ar = cur[2col - 1]; ai = cur[2col]
+            f = _fold2_cmplx(x * x); ss = f[1] + f[2]
+            tot = muladd(ar, ar, muladd(ai, ai, ss))
+            nxt = col < n ? _zq_ld($V2, pc + cb, full, mrow) : z   # column col+1
+            if ss == 0 && ai == 0                                  # H = I, as zlarfg
+                tau[col] = zero(Complex{$R}); cur = nxt
+                continue
+            end
+            if !($lo <= tot <= $hi)
+                t0 = _zqr_reflect!(p, m, col, ld, csz); tau[col] = t0
+                if t0 != zero(Complex{$R})
+                    for j in (col + 1):n
+                        _zqr_apply1!(p, m, col, j, ld, csz, conj(t0))
+                    end
+                end
+                cur = col < n ? _zq_ld($V2, pc + cb, full, mrow) : z
+                continue
+            end
+            beta = -copysign(sqrt(tot), ar)
+            dr = ar - beta; di = ai                                # α − β; no cancellation in dr
+            r = inv(muladd(dr, dr, di * di)); rb = inv(beta)
+            xs = shufflevector(x, Val($swp))
+            v = muladd(x, $V2(dr * r), xs * ($V2(-di * r) * sg))   # x/(α−β)
+            dg = vifelse(isre, $V2(beta), z)
+            _zq_st!(vifelse(mt, v, vifelse(clane == col, dg, cur)), pc, full, mrow)   # rows < col keep R
+            tau[col] = complex((beta - ar) * rb, -ai * rb)
+            q = r * rb; cfr = dr * q; cfi = -di * q                # 1/(β·(α−β))
+            u = vifelse(clane == col, vifelse(isre, $V2(dr), $V2(di)), x)
+            us = shufflevector(u, Val($swp))
+            mh = (clane >= col) & mrow                             # rows col:m
+            for j in (col + 1):n
+                pj = pr + (j - 1) * cb
+                c = j == col + 1 ? nxt : _zq_ld($V2, pj, full, mrow)
+                ch = vifelse(mh, c, z)
+                pf = _fold2_cmplx(u * ch); qf = _fold2_cmplx(u * shufflevector(ch, Val($swp)))
+                wr = pf[1] + pf[2]; wi = qf[1] - qf[2]             # uᴴ·c
+                gr = wr * cfr - wi * cfi; gi = wr * cfi + wi * cfr
+                cn = muladd(us, $V2(gi) * sg, muladd(u, $V2(gr), ch))
+                cn = vifelse(mh, cn, c)
+                _zq_st!(cn, pj, full, mrow)
+                j == col + 1 && (nxt = cn)
+            end
+            cur = nxt
+        end
+        return nothing
+    end
+end
 # Complex unblocked QR panel — LAPACK zgeqr2 + zlarfg. RANK-2 (mirror of the real path): factor columns in
 # PAIRS. The two reflectors + the H0→col+1 cross-apply are rank-1; the BULK trailing columns (j≥col+2) get a
 # FUSED rank-2 apply (one c-read pass for both dotc's + one read/write pass for the rank-2 axpy) instead of
@@ -268,6 +349,15 @@ function qr_unblocked!(A::AbstractMatrix{T}, tau::AbstractVector{T}) where {T <:
         return true
     end
     m, n = size(A); R = real(T); ld = stride(A, 2); csz = sizeof(T); k = min(m, n)
+    if _zqr_tiny_ok(R, m)
+        GC.@preserve A _zqr_tiny!(pointer(A), m, n, ld, tau, Val(_vwidth(R)))
+        return true
+    end
+    return _zqr_pairs!(A, tau, m, n, ld, csz, k)
+end
+# The pair-wise panel described above `qr_unblocked!`, for a matrix with contiguous columns.
+function _zqr_pairs!(A::AbstractMatrix{T}, tau::AbstractVector{T}, m::Int, n::Int, ld::Int, csz::Int, k::Int) where {T <: BlasComplex}
+    R = real(T)
     GC.@preserve A begin
         p = pointer(A); col = 1                                   # Ptr{Complex{R}}; SIMD helpers take complex Ptr
         @inbounds while col <= k

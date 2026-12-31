@@ -278,6 +278,91 @@ end
 # Zen3's own optimum anyway (0.940 -> ~0.958). Changing it would be a per-µarch fit for cells that
 # already pass on two boxes. Left as `_lu_nb` until there is a reason and a rule.
 @inline _getri_nb(n::Int) = n >= 512 ? 192 : _lu_nb(n)
+# ── getri for a matrix whose columns fit two vectors ─────────────────────────────────────────────
+# Same three steps as the blocked form below, on whole columns held in at most two SIMD vectors
+# (rows 1:W and W+1:n), with no workspace: the L multipliers of column j are read from A before the
+# column is overwritten.
+#   1. inv(U): X[:,j] = −(Σ_{k<j} U[k,j]·X[1:k,k]) / U[j,j], ascending j
+#   2. X·L = inv(U): X[:,j] −= Σ_{i>j} L[i,j]·X[:,i], descending j
+#   3. undo the column pivots
+# In both sweeps the column finished one step earlier is taken from registers and added last, so the
+# dependency between consecutive columns is one multiply-add and not a store followed by a load.
+# PDM: Derived — two vectors of `_vwidth(T)` rows per column: an accumulator pair plus the previous
+# column pair stay in registers on every ISA. | tune: n/a
+@inline _getri_small_max(::Type{T}) where {T} = _vwidth(T) >= 2 ? 2 * _vwidth(T) : 0
+@noinline _throw_getri_pivot(j::Int, jp::Int, n::Int) =
+    throw(ArgumentError(lazy"getri!: ipiv[$j] = $jp is outside 1:$n"))
+@inline _gs_ld(::Type{V}, q::Ptr, full::Bool, m) where {V} = full ? vload(V, q) : vload(V, q, m)
+@inline _gs_st!(v, q::Ptr, full::Bool, m) = full ? vstore(v, q) : vstore(v, q, m)
+function _getri_small!(A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}, n::Int, ::Val{W}) where {T <: BlasReal, W}
+    V = Vec{W, T}
+    _throw_if_zero_diag(A, n)
+    for j in 1:(n - 1)
+        jp = Int(ipiv[j])
+        (1 <= jp <= n) || _throw_getri_pivot(j, jp, n)
+    end
+    iota = Vec{W, Int}(ntuple(identity, Val(W)))
+    two = n > W                                   # rows W+1:n exist
+    f0 = n >= W; f1 = n == 2W                     # the vector covers W rows of A, so it needs no mask
+    m0 = iota <= n; m1 = iota <= (n - W)
+    z = zero(V); hi = W * sizeof(T)
+    GC.@preserve A begin
+        p = pointer(A); cs = stride(A, 2) * sizeof(T)
+        # 1. inv(U). `v0`/`v1` hold the previous column of inv(U), zero below its diagonal.
+        v0 = z; v1 = z
+        for j in 1:n
+            pj = p + (j - 1) * cs
+            r = inv(unsafe_load(pj, j))
+            a0 = z; a1 = z
+            for k in 1:(j - 2)
+                u = V(unsafe_load(pj, k)); pk = p + (k - 1) * cs
+                a0 = muladd(u, vifelse(iota <= k, _gs_ld(V, pk, f0, m0), z), a0)
+                k > W && (a1 = muladd(u, vifelse(iota <= (k - W), _gs_ld(V, pk + hi, f1, m1), z), a1))
+            end
+            if j > 1
+                u = V(unsafe_load(pj, j - 1))
+                a0 = muladd(u, v0, a0); a1 = muladd(u, v1, a1)
+            end
+            nr = V(-r); vr = V(r)
+            v0 = vifelse(iota < j, a0 * nr, vifelse(iota == j, vr, z))
+            v1 = vifelse(iota < (j - W), a1 * nr, vifelse(iota == (j - W), vr, z))
+            # rows below the diagonal keep L
+            _gs_st!(vifelse(iota <= j, v0, _gs_ld(V, pj, f0, m0)), pj, f0, m0)
+            two && j > W && _gs_st!(vifelse(iota <= (j - W), v1, _gs_ld(V, pj + hi, f1, m1)), pj + hi, f1, m1)
+        end
+        # 2. X·L = inv(U). Column n is already final; `v0`/`v1` hold the column finished last.
+        pn = p + (n - 1) * cs
+        v0 = _gs_ld(V, pn, f0, m0); v1 = two ? _gs_ld(V, pn + hi, f1, m1) : z
+        for j in (n - 1):-1:1
+            pj = p + (j - 1) * cs
+            a0 = vifelse(iota <= j, _gs_ld(V, pj, f0, m0), z)
+            a1 = two ? vifelse(iota <= (j - W), _gs_ld(V, pj + hi, f1, m1), z) : z
+            for i in n:-1:(j + 2)
+                l = V(-unsafe_load(pj, i)); pi = p + (i - 1) * cs
+                a0 = muladd(l, _gs_ld(V, pi, f0, m0), a0)
+                two && (a1 = muladd(l, _gs_ld(V, pi + hi, f1, m1), a1))
+            end
+            l = V(-unsafe_load(pj, j + 1))
+            a0 = muladd(l, v0, a0); a1 = muladd(l, v1, a1)
+            _gs_st!(a0, pj, f0, m0)
+            two && _gs_st!(a1, pj + hi, f1, m1)
+            v0 = a0; v1 = a1
+        end
+        # 3. column pivots, in reverse
+        for j in (n - 1):-1:1
+            jp = Int(ipiv[j])
+            jp == j && continue
+            pj = p + (j - 1) * cs; pp = p + (jp - 1) * cs
+            x = _gs_ld(V, pj, f0, m0); y = _gs_ld(V, pp, f0, m0)
+            _gs_st!(y, pj, f0, m0); _gs_st!(x, pp, f0, m0)
+            if two
+                x = _gs_ld(V, pj + hi, f1, m1); y = _gs_ld(V, pp + hi, f1, m1)
+                _gs_st!(y, pj + hi, f1, m1); _gs_st!(x, pp + hi, f1, m1)
+            end
+        end
+    end
+    return A
+end
 # PUBLIC ENTRY: positional only. The block width hook lives on the internal `_getri!` below, NOT as a
 # keyword on this method — at n=8 the whole call is ~400 ns, so a keyword-sorting frame on the public
 # path is a measurable fraction of it, and `getri@8` is already the routine's worst cell (0.68-0.81
@@ -292,6 +377,10 @@ function _getri!(A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}, nb::Int)
     size(A, 2) == n || throw(DimensionMismatch("getri!: A must be square"))
     length(ipiv) >= n || throw(DimensionMismatch("getri!: ipiv shorter than n"))
     n == 0 && return A
+    # `nb == 0` is every caller but a probe: an explicit width keeps the blocked form reachable.
+    if nb == 0 && T <: BlasReal && n <= _getri_small_max(T) && _strided1(A)
+        return _getri_small!(A, ipiv, n, Val(_vwidth(T)))
+    end
     trtri!(A; uplo = 'U', diag = 'N')                       # 1. inv(U), in place
     # `nb` is a parameter ONLY so a probe can A/B the block width against the real routine in one
     # process; `nb = 0` means "use the default" and is what every caller passes. The default is
@@ -324,8 +413,8 @@ function _getri!(A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}, nb::Int)
     # n=32, where `_lu_nb(32)=48`, i.e. exactly in the rejected path's range). The arena `borrow!` it
     # was avoiding costs the same 40 ns, so the allocation bought nothing either.
     #
-    # THE REAL TARGET at n=8 is the 181 ns one-block body — zeroing an 8x8 W, copying 28 elements and
-    # one `trsm!` keyword entry — not the choice of algorithm.
+    # Real strided matrices with n <= `_getri_small_max` do not reach this body: `_getri_small!` inverts
+    # them in registers, with no scratch matrix, no arena scope and no `trsm!` entry.
     @scope arn begin
         W = borrow!(arn, T, n, nb)
         j = ((n - 1) ÷ nb) * nb + 1                             # start of the LAST block column

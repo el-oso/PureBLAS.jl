@@ -5684,6 +5684,84 @@ const _L1_WAY_D = _way_doubles(_L1_BYTES, _L1D_ASSOC)
 # benchmark is not trim-safe); `@static if` then compiles the measure branch out entirely.
 # _l3_apad (po2-ld A-pad, ld=k+8) lives in the per-type L3Workspace (see src/workspace.jl).
 
+# Side-L triangular solve op(A)·X = B for k ≤ W rows (W = lanes of one vector), any number of columns.
+# B is taken W columns at a time and transposed in registers, so that row i of the block is one vector
+# across the right-hand sides. The substitution is then one multiply by 1/A[i,i] and one multiply-add
+# per row pair on whole rows, with A's entries as broadcast scalars, and B is read and written once.
+# Solving B in place row by row instead stores every partial row and reloads it for the next one.
+# `FWD` is the substitution direction (rows 1 → k). `tr` reads A transposed. Rows ≥ k + 1 and columns
+# past n are loaded as zeros and never stored; nothing of A outside its k×k block is read.
+# Each column's arithmetic is independent of n and of the column's position.
+# PDM: Derived — the bound k ≤ `_vwidth(T)` is the W×W register transpose (W row vectors of W lanes).
+# | tune: n/a
+@generated function _trsm_tiny_L!(
+        ::Val{FWD}, tr::Bool, unit::Bool, pA::Ptr{T}, lda::Int, pB::Ptr{T}, ldb::Int, k::Int, n::Int, ::Val{W}
+    ) where {FWD, T, W}
+    V = Vec{W, T}; sz = sizeof(T)
+    v = [Symbol(:v, i) for i in 1:W]; b = [Symbol(:b, i) for i in 1:W]; r = [Symbol(:r, i) for i in 1:W]
+    # op(A)[i, l] as a broadcast: A[i, l], or A[l, i] under `tr` (s1, s2 are the two strides in elements)
+    co(i, l) = :($V(unsafe_load(pA, 1 + $(i - 1) * s1 + $(l - 1) * s2)))
+    body = quote
+        s1 = ifelse(tr, lda, 1); s2 = ifelse(tr, 1, lda)
+        iota = Vec{$W, Int}($(ntuple(identity, W))); mk = iota <= k
+    end
+    for i in 1:W
+        push!(body.args, :($(r[i]) = (!unit && k >= $i) ? inv(unsafe_load(pA, 1 + $(i - 1) * (lda + 1))) : one($T)))
+    end
+    solve = Expr(:block)
+    if FWD
+        for i in 1:W
+            st = Expr(:block, :(acc = $(b[i])))
+            for l in 1:(i - 1)
+                push!(st.args, :(acc = muladd(-$(co(i, l)), $(b[l]), acc)))
+            end
+            push!(st.args, :(unit || (acc *= $V($(r[i])))), :($(b[i]) = acc))
+            push!(
+                solve.args, :(
+                    if k >= $i
+                        $st
+                    end
+                )
+            )
+        end
+    else
+        for i in W:-1:1
+            st = Expr(:block, :(unit || ($(b[i]) *= $V($(r[i])))))
+            for l in 1:(i - 1)
+                push!(st.args, :($(b[l]) = muladd(-$(co(l, i)), $(b[i]), $(b[l]))))
+            end
+            push!(
+                solve.args, :(
+                    if k >= $i
+                        $st
+                    end
+                )
+            )
+        end
+    end
+    loads = Expr(:block); stores = Expr(:block)
+    for j in 1:W
+        push!(loads.args, :($(v[j]) = vload($V, pc + $((j - 1) * sz) * ldb, mk & Vec{$W, Bool}(nc >= $j))))
+        push!(stores.args, :(vstore($(v[j]), pc + $((j - 1) * sz) * ldb, mk & Vec{$W, Bool}(nc >= $j))))
+    end
+    push!(
+        body.args, quote
+            c0 = 0
+            while c0 < n
+                nc = n - c0; pc = pB + c0 * ldb * $sz
+                $loads
+                $(Expr(:tuple, b...)) = _transpose_regs($(Expr(:tuple, v...)))
+                $solve
+                $(Expr(:tuple, v...)) = _transpose_regs($(Expr(:tuple, b...)))
+                $stores
+                c0 += $W
+            end
+            return nothing
+        end
+    )
+    return body
+end
+
 # Public: B := α·op(A)⁻¹·B (side 'L') or α·B·op(A)⁻¹ (side 'R'); A k×k triangular (uplo/transA/diag).
 # A and B MUST agree in eltype before any BlasFloat fast path runs. Every such path — real and complex,
 # both sides — reinterprets A through `pointer(A)` at B's element width, so a mismatched A is read at the
@@ -5785,6 +5863,15 @@ function trsm!(
         # This was the whole nb=32→40 discontinuity in blocked gbtrf (0.91→1.20 vs OpenBLAS at kl≥256):
         # its panel trsm is exactly k=nb, n=ku, with ldb = 2kl+ku. Gate on the same _TRSM_NCUT the
         # narrow/wide split already uses below, so no new tuning constant appears.
+        if sl && k <= _vwidth(eltype(B))
+            W = _vwidth(eltype(B))
+            GC.@preserve A B if up == tr
+                _trsm_tiny_L!(Val(true), tr, unit, pointer(A), stride(A, 2), pointer(B), stride(B, 2), k, size(B, 2), Val(W))
+            else
+                _trsm_tiny_L!(Val(false), tr, unit, pointer(A), stride(A, 2), pointer(B), stride(B, 2), k, size(B, 2), Val(W))
+            end
+            return B
+        end
         sl && return _trsm_dense_L!(up, tr, unit, A, B)
         # Side-R: the dispatch-skip criterion above is m-DEPENDENT — skipping ~60ns of dispatch only pays
         # while the whole solve is itself O(100ns). For m > _TRSM_NCUT_R the fused f64 leaf (reachable ONLY
