@@ -1220,17 +1220,12 @@ function _syev!(jobz::Char, uplo::Char, A::AbstractMatrix{T}) where {T <: Real}
     if n == 0
         return T[], Matrix{T}(undef, 0, 0), 0
     end
-    if _pairT(T)                                      # dual pairs: planar, below
-        _strided1(A) && return _syev_pair!(jobz, uplo, A)
-        # The planar route reads A through a pointer; any other layout is copied to a dense matrix first.
-        Ad = Matrix{T}(undef, n, n)
-        @inbounds for j in 1:n, i in 1:n
-            Ad[i, j] = A[i, j]
-        end
-        return _syev_pair!(jobz, uplo, Ad)
-    end
     wantz = jobz == 'V'
     d = Vector{T}(undef, n)
+    if _pairT(T)                                      # dual pairs: planar, below
+        Zp = wantz ? Matrix{T}(undef, n, n) : Matrix{T}(undef, 0, 0)
+        return d, Zp, _syev_pair!(jobz, uplo, A, d, Zp)
+    end
     e = Vector{T}(undef, max(n - 1, 1))
     tau = Vector{T}(undef, max(n - 1, 1))
     Z = wantz ? Matrix{T}(undef, n, n) : Matrix{T}(undef, 0, 0)
@@ -1261,57 +1256,76 @@ end
 # 'V' inside a cluster: Q_c is rotated onto M's eigenvectors (the basis the branches actually converge to)
 # and S is zero within the cluster — a within-cluster vector derivative needs second-order data the
 # first-order formula does not carry; ForwardDiff's `_eigen` divides by zero there instead.
-function _syev_pair!(jobz::Char, uplo::Char, A::AbstractMatrix{T}) where {T}
+# Eigenvalues into `wout` and, for jobz = 'V', eigenvectors into `Z`; returns `info`. All scratch is
+# arena-borrowed and reaches only kernels that retain nothing.
+function _syev_pair!(jobz::Char, uplo::Char, A::AbstractMatrix{T}, wout::AbstractVector{T}, Z::AbstractMatrix{T}) where {T}
     R = _pairvT(T); n = size(A, 1)
     wantz = jobz == 'V'
-    Av = Matrix{R}(undef, n, n); Ap = Matrix{R}(undef, n, n)
-    _split2!(Av, Ap, A, n, n)
-    w, Q, info = _syev!('V', uplo, Av)                        # value plane: the real driver, vectors needed
-    B = Matrix{R}(undef, n, n)
-    symm!(B, Ap, Q; side = 'L', uplo)                        # B = A_p·Q — only the `uplo` triangle of A_p is read
-    wp = Vector{R}(undef, n)
-    @inbounds for i in 1:n
-        wp[i] = dot(view(Q, :, i), view(B, :, i))            # λ_p[i] = q_iᵀ A_p q_i (overwritten inside clusters)
-    end
-    cid = Vector{Int}(undef, n)                              # cluster id per eigenvalue (for S below)
-    tol = n * eps(R) * max(abs(w[1]), abs(w[n]))             # w ascending ⇒ max|λ| is an end
-    i = 1
-    @inbounds while i <= n
-        j = i
-        while j < n && w[j + 1] - w[j] <= tol
-            j += 1
-        end
-        cid[i:j] .= i
-        if j > i                                             # degenerate cluster i:j — projected block
-            k = j - i + 1
-            Qc = Q[:, i:j]; Bc = B[:, i:j]
-            M = Matrix{R}(undef, k, k)
-            gemm!(M, transpose(Qc), Bc)                      # M = Q_cᵀ A_p Q_c (symmetric up to rounding)
-            wM, ZM, _ = _syev!(wantz ? 'V' : 'N', 'L', M)
-            wp[i:j] .= wM
-            if wantz                                         # rotate the cluster basis onto M's eigvecs
-                gemm!(view(Q, :, i:j), Qc, ZM); gemm!(view(B, :, i:j), Bc, ZM)
+    @scope arn begin
+        Av = borrow!(arn, R, n, n); Ap = borrow!(arn, R, n, n)
+        if _strided1(A)
+            _split2!(Av, Ap, A, n, n)
+        else
+            @inbounds for j in 1:n, i in 1:n
+                Av[i, j], Ap[i, j] = pair_parts(A[i, j])
             end
         end
-        i = j + 1
+        w = borrow!(arn, R, n); Q = borrow!(arn, R, n, n)
+        e = borrow!(arn, R, max(n - 1, 1)); tau = borrow!(arn, R, max(n - 1, 1))
+        info = _syev_core!('V', uplo, Av, w, e, tau, Q)      # value plane: the real driver, vectors needed
+        B = borrow!(arn, R, n, n)
+        symm!(B, Ap, Q; side = 'L', uplo)                    # B = A_p·Q — only the `uplo` triangle of A_p is read
+        wp = borrow!(arn, R, n)
+        @inbounds for i in 1:n
+            wp[i] = dot(view(Q, :, i), view(B, :, i))        # λ_p[i] = q_iᵀ A_p q_i (overwritten inside clusters)
+        end
+        cid = borrow!(arn, Int, n)                           # cluster id per eigenvalue (for S below)
+        tol = n * eps(R) * max(abs(w[1]), abs(w[n]))         # w ascending ⇒ max|λ| is an end
+        i = 1
+        @inbounds while i <= n
+            j = i
+            while j < n && w[j + 1] - w[j] <= tol
+                j += 1
+            end
+            for l in i:j
+                cid[l] = i
+            end
+            j > i && _syev_pair_cluster!(wantz, view(Q, :, i:j), view(B, :, i:j), view(wp, i:j))
+            i = j + 1
+        end
+        @inbounds for i in 1:n
+            wout[i] = _mkpair(T, w[i], wp[i])
+        end
+        wantz || return info
+        S = borrow!(arn, R, n, n)
+        gemm!(S, Q, B; transA = 'T')                         # C = Qᵀ A_p Q, then S_ij = C_ij / (λ_j − λ_i)
+        @inbounds for j in 1:n, i in 1:n
+            S[i, j] = cid[i] == cid[j] ? zero(R) : S[i, j] / (w[j] - w[i])
+        end
+        Qp = borrow!(arn, R, n, n)
+        gemm!(Qp, Q, S)                                      # Q_p = Q·S
+        @inbounds for j in 1:n, i in 1:n
+            Z[i, j] = _mkpair(T, Q[i, j], Qp[i, j])
+        end
+        return info
     end
-    wout = Vector{T}(undef, n)
-    @inbounds for i in 1:n
-        wout[i] = _mkpair(T, w[i], wp[i])
+end
+# One degenerate cluster, given its columns of Q and B and its slice of wp: wp becomes the ascending
+# eigenvalues of the projected block M, and with `wantz` the columns are rotated onto M's eigenvectors.
+function _syev_pair_cluster!(wantz::Bool, Q::AbstractMatrix{R}, B::AbstractMatrix{R}, wp::AbstractVector{R}) where {R}
+    n, k = size(Q)
+    @scope arn begin
+        Qc = borrow!(arn, R, n, k); Bc = borrow!(arn, R, n, k)
+        copyto!(Qc, Q); copyto!(Bc, B)
+        M = borrow!(arn, R, k, k); ZM = borrow!(arn, R, k, k)
+        e = borrow!(arn, R, k - 1); tau = borrow!(arn, R, k - 1)
+        gemm!(M, Qc, Bc; transA = 'T')                       # M = Q_cᵀ A_p Q_c (symmetric up to rounding)
+        _syev_core!(wantz ? 'V' : 'N', 'L', M, wp, e, tau, ZM)
+        if wantz
+            gemm!(Q, Qc, ZM); gemm!(B, Bc, ZM)
+        end
     end
-    wantz || return wout, Matrix{T}(undef, 0, 0), info
-    S = Matrix{R}(undef, n, n)
-    gemm!(S, transpose(Q), B)                                # C = Qᵀ A_p Q, then S_ij = C_ij / (λ_j − λ_i)
-    @inbounds for j in 1:n, i in 1:n
-        S[i, j] = cid[i] == cid[j] ? zero(R) : S[i, j] / (w[j] - w[i])
-    end
-    Qp = Matrix{R}(undef, n, n)
-    gemm!(Qp, Q, S)                                          # Q_p = Q·S
-    Z = Matrix{T}(undef, n, n)
-    @inbounds for j in 1:n, i in 1:n
-        Z[i, j] = _mkpair(T, Q[i, j], Qp[i, j])
-    end
-    return wout, Z, info
+    return
 end
 
 # ── Engine: _heev!(jobz, uplo, A) → (w, Z, info). COMPLEX Hermitian eigensolver (native). ──────────────

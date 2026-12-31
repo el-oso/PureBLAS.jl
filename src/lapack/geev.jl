@@ -621,17 +621,6 @@ function _geev_core!(
     return ilo, ihi, abnrm, info
 end
 
-# Allocating form — returns (WR, WI, VL, VR, ilo, ihi, scale, abnrm, info).
-function _geev_info!(balanc::Char, jobvl::Char, jobvr::Char, A::AbstractMatrix{T}) where {T <: Real}
-    n = size(A, 1)
-    wr = zeros(T, n); wi = zeros(T, n)
-    VL = Matrix{T}(undef, n, 0)
-    VR = Matrix{T}(undef, n, jobvr === 'V' ? n : 0)
-    scale = Vector{T}(undef, n)
-    ilo, ihi, abnrm, info = _geev_info!(balanc, jobvl, jobvr, A, wr, wi, VL, VR, scale)
-    return wr, wi, VL, VR, ilo, ihi, scale, abnrm, info
-end
-
 # `_geev_run!` is `_geev_info!` for callers with no `info` to report: it throws `LAPACKException(info)`
 # when the QR iteration did not converge and returns the same values without the trailing `info`.
 function _geev_run!(
@@ -651,11 +640,6 @@ function _geev_run!(
     ilo, ihi, abnrm, info = _geev_info!(balanc, jobvl, jobvr, A, w, VL, VR, scale)
     info > 0 && throw(LAPACKException(info))
     return ilo, ihi, abnrm
-end
-function _geev_run!(balanc::Char, jobvl::Char, jobvr::Char, A::AbstractMatrix)
-    r = _geev_info!(balanc, jobvl, jobvr, A)
-    last(r) > 0 && throw(LAPACKException(last(r)))
-    return Base.front(r)
 end
 
 # ── geev core (COMPLEX), IN-PLACE — returns (ilo, ihi, abnrm, info). Same contract as the real method. ──
@@ -705,18 +689,6 @@ function _geev_info!(
     end
     _eig_unscale!(w, back)
     return ilo, ihi, abnrm, info
-end
-
-# Allocating form — returns (W, VL, VR, ilo, ihi, scale, abnrm, info).
-function _geev_info!(balanc::Char, jobvl::Char, jobvr::Char, A::AbstractMatrix{T}) where {T <: Complex}
-    R = real(T)
-    n = size(A, 1)
-    w = zeros(T, n)
-    VL = Matrix{T}(undef, n, 0)
-    VR = Matrix{T}(undef, n, jobvr === 'V' ? n : 0)
-    scale = Vector{R}(undef, n)
-    ilo, ihi, abnrm, info = _geev_info!(balanc, jobvl, jobvr, A, w, VL, VR, scale)
-    return w, VL, VR, ilo, ihi, scale, abnrm, info
 end
 
 # dgees, after a scale-up is undone: a 2×2 block of the Schur form whose subdiagonal entry underflowed
@@ -804,19 +776,6 @@ function _gees_info!(
     return info
 end
 
-# Allocating form — returns (wr, wi, VS, info).
-function _gees_info!(jobvs::Char, A::AbstractMatrix{T}) where {T <: Real}
-    n = size(A, 1)
-    w = Vector{Complex{T}}(undef, n)
-    VS = Matrix{T}(undef, n, jobvs === 'V' ? n : 0)
-    info = _gees_info!(jobvs, A, w, VS, Vector{T}(undef, n))
-    wr = zeros(T, n); wi = zeros(T, n)
-    @inbounds for i in 1:n
-        wr[i] = real(w[i]); wi[i] = imag(w[i])
-    end
-    return wr, wi, VS, info
-end
-
 function _gees_info!(
         jobvs::Char, A::AbstractMatrix{T}, w::AbstractVector{T},
         VS::AbstractMatrix{T}, scale::AbstractVector{<:Real}
@@ -855,27 +814,12 @@ function _gees_info!(
     return info
 end
 
-# Allocating form — returns (w, VS, info).
-function _gees_info!(jobvs::Char, A::AbstractMatrix{T}) where {T <: Complex}
-    n = size(A, 1)
-    w = zeros(T, n)
-    VS = Matrix{T}(undef, n, jobvs === 'V' ? n : 0)
-    info = _gees_info!(jobvs, A, w, VS, Vector{real(T)}(undef, n))
-    return w, VS, info
-end
-
 # `_gees_run!` is `_gees_info!` for callers with no `info` to report: it throws `LAPACKException(info)`
-# when the QR iteration did not converge. The in-place form returns `(w, VS)`, the allocating form the
-# values of `_gees_info!` without the trailing `info`.
+# when the QR iteration did not converge, and returns `(w, VS)`.
 function _gees_run!(jobvs::Char, A::AbstractMatrix, w::AbstractVector, VS::AbstractMatrix, scale::AbstractVector)
     info = _gees_info!(jobvs, A, w, VS, scale)
     info > 0 && throw(LAPACKException(info))
     return w, VS
-end
-function _gees_run!(jobvs::Char, A::AbstractMatrix)
-    r = _gees_info!(jobvs, A)
-    last(r) > 0 && throw(LAPACKException(last(r)))
-    return Base.front(r)
 end
 
 """
@@ -903,12 +847,20 @@ buffers are all zero after either failure.
 """
 function geev!(jobvl::AbstractChar, jobvr::AbstractChar, A::AbstractMatrix{T}) where {T <: Real}
     Base.require_one_based_indexing(A)
-    wr, wi, VL, VR = _geev_run!('B', Char(jobvl), Char(jobvr), A)
+    n = size(A, 1); wr = zeros(T, n); wi = zeros(T, n)
+    VL = Matrix{T}(undef, n, 0); VR = Matrix{T}(undef, n, jobvr == 'V' ? n : 0)
+    @scope arn begin
+        _geev_run!('B', Char(jobvl), Char(jobvr), A, wr, wi, VL, VR, borrow!(arn, T, n))
+    end
     return wr, wi, VL, VR
 end
 function geev!(jobvl::AbstractChar, jobvr::AbstractChar, A::AbstractMatrix{T}) where {T <: Complex}
     Base.require_one_based_indexing(A)
-    w, VL, VR = _geev_run!('B', Char(jobvl), Char(jobvr), A)
+    n = size(A, 1); w = zeros(T, n)
+    VL = Matrix{T}(undef, n, 0); VR = Matrix{T}(undef, n, jobvr == 'V' ? n : 0)
+    @scope arn begin
+        _geev_run!('B', Char(jobvl), Char(jobvr), A, w, VL, VR, borrow!(arn, real(T), n))
+    end
     return w, VL, VR
 end
 function geev!(
@@ -949,19 +901,19 @@ entries in value, not in the partials.
 """
 function gees!(jobvs::AbstractChar, A::AbstractMatrix{T}) where {T <: Real}
     Base.require_one_based_indexing(A)
-    n = size(A, 1)
-    return gees!(
-        jobvs, A, Vector{Complex{T}}(undef, n),
-        Matrix{T}(undef, n, Char(jobvs) === 'V' ? n : 0), Vector{T}(undef, n)
-    )
+    n = size(A, 1); w = Vector{Complex{T}}(undef, n); VS = Matrix{T}(undef, n, jobvs == 'V' ? n : 0)
+    @scope arn begin
+        gees!(jobvs, A, w, VS, borrow!(arn, T, n))
+    end
+    return A, VS, w
 end
 function gees!(jobvs::AbstractChar, A::AbstractMatrix{T}) where {T <: Complex}
     Base.require_one_based_indexing(A)
-    n = size(A, 1)
-    return gees!(
-        jobvs, A, zeros(T, n),
-        Matrix{T}(undef, n, Char(jobvs) === 'V' ? n : 0), Vector{real(T)}(undef, n)
-    )
+    n = size(A, 1); w = zeros(T, n); VS = Matrix{T}(undef, n, jobvs == 'V' ? n : 0)
+    @scope arn begin
+        gees!(jobvs, A, w, VS, borrow!(arn, real(T), n))
+    end
+    return A, VS, w
 end
 function gees!(
         jobvs::AbstractChar, A::AbstractMatrix{T}, w::AbstractVector{<:Complex},

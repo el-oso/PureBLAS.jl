@@ -178,23 +178,20 @@ end
         A0 = fill(T(NaN), n, n)
         @test_throws LAPACKException P.gees!('N', copy(A0))
         @test_throws LAPACKException P.gees!('V', copy(A0))
-        @test P._gees_info!('V', copy(A0))[end] > 0
+        @test P._gees_info!('V', copy(A0), zeros(Complex{real(T)}, n), zeros(T, n, n), zeros(real(T), n)) > 0
         H = triu(copy(A0), -1)
         w = zeros(Complex{real(T)}, n)
         @test P.hseqr!('E', 'N', H, 1, n, w, zeros(T, n, 0)) > 0
     end
     # geev balances with job = 'B', which rejects NaN before the iteration starts.
     @test_throws ArgumentError P.geev!('N', 'V', fill(NaN, n, n))
-    # The same internals report info = 0 for a healthy matrix, with the public tuple shapes in front.
-    A = [2.0 1.0; -1.0 3.0]
-    r = P._geev_info!('B', 'N', 'V', copy(A))
-    @test length(r) == 9 && iszero(r[end])
-    @test P._geev_run!('B', 'N', 'V', copy(A)) == Base.front(r)
-    g = P._gees_info!('V', copy(A))
-    @test length(g) == 4 && iszero(g[end])
-    rc = P._geev_info!('B', 'N', 'V', complex.(A))
-    @test length(rc) == 8 && iszero(rc[end])
-    @test length(P._gees_info!('V', complex.(A))) == 3
+    # The same internals report info = 0 for a healthy matrix.
+    A = [2.0 1.0; -1.0 3.0]; Z = zeros(2, 2); sc = zeros(2)
+    @test iszero(last(P._geev_info!('B', 'N', 'V', copy(A), zeros(2), zeros(2), Z, Z, sc)))
+    @test iszero(P._gees_info!('V', copy(A), zeros(ComplexF64, 2), Z, sc))
+    Zc = complex(Z); w = zeros(ComplexF64, 2)
+    @test iszero(last(P._geev_info!('B', 'N', 'V', complex(A), w, Zc, Zc, sc)))
+    @test iszero(P._gees_info!('V', complex(A), w, Zc, sc))
 end
 
 @testitem "nonsymmetric eigen routines: bad arguments throw before any write" begin
