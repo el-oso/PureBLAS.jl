@@ -76,6 +76,7 @@ module ReadReports
         foreach(sort!, values(ratios))
         slower = sort!([k => v for (k, v) in ratios if first(v) < 1 - MARGIN]; by = p -> (first(p[2]), p[1]))
         @printf(io, "  slower than the reference by more than %.0f%%, usable cells, worst first\n", 100MARGIN)
+        println(io, "  (one report alone is weak evidence: runs on one machine can differ by more than that)")
         isempty(slower) && println(io, "    none")
         for ((op, n, version, reference), v) in slower
             k = count(<(1 - MARGIN), v)

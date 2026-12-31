@@ -2202,7 +2202,10 @@ The file holds no personal data and nothing outside that list, and sending it is
 `diagnostics/report.jl` writes the file, users attach it to the "Performance report" issue form, and
 `diagnostics/read_reports.jl` summarizes a folder of them. The results inform Derive formulas and
 Measure candidates; they never write a pin and do not decide the gate (`docs/src/tuning.md`, section 7).
-Still to check on real unlocked machines: the run time, and how many cells the limits leave usable.
+The clock rule below applies to each round: a round whose arms ran at different clocks is discarded, and
+a cell with fewer than 6 clean rounds is unusable. Still to check on real unlocked machines: how many
+cells stay usable. Two runs on one machine can differ by 6–10 % in a cell whose spread within each run
+is under 2 %, so one report alone does not establish a small loss.
 
 **It must give usable numbers on an unlocked CPU,** because users cannot lock their clocks (no root,
 laptops, boost, thermal limits). The repo already measures this way in `tune!(unlocked = true)`; the

@@ -470,6 +470,10 @@ Users attach a report to a "Performance report" issue
    any wrong results, and the usable cells where PureBLAS is more than 5 % slower, worst first. A cell
    is "confirmed" when at least two reports with the same PureBLAS version and reference library show
    it. The script cannot tell whether two reports come from two machines; check that in the issues.
+
+   Do not act on an unconfirmed cell. One report is not accurate to 5 %: on an unlocked Apple M6, `trsm`
+   and `trmm` at n = 128 differed by 6 % and 10 % between two runs, while the quartiles within each run
+   were less than 2 % apart. The limit on the spread sees only the differences within one run.
 3. **Check the detection first.** Compare the detected cache sizes with the data sheet of the CPU. A
    wrong size makes every block size derived from it wrong, and the fix belongs in the detection.
 4. **Then the tuning.** With the right cache sizes, a confirmed slow cell is evidence that a Derive

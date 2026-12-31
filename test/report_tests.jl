@@ -16,16 +16,44 @@
     @test F.clock_drift([1.0, 1.1, 1.0]) ≈ 0.1
     @test F.clock_drift([1.1, 1.0, 1.0]) ≈ 0.1
 
-    calm = (correct = true, drift = 0.01, ratio = 0.8, q1 = 0.79, q3 = 0.81)
-    @test isempty(F.problem(; calm...))
-    @test F.problem(; calm..., drift = 0.04) == "clock moved 4.0%"
-    @test F.problem(; calm..., q3 = 0.87) == "rounds disagree by 10.0%"
-    @test F.problem(; calm..., correct = false) == "result differs from the reference"
-    @test F.problem(; calm..., correct = false, drift = 0.04) ==
-        "result differs from the reference; clock moved 4.0%"
-    # A number that is not finite never passes.
-    @test !isempty(F.problem(; calm..., drift = NaN))
-    @test !isempty(F.problem(; calm..., ratio = NaN))
+    median(v) = (s = sort(v); (s[(end + 1) ÷ 2] + s[end ÷ 2 + 1]) / 2)
+    why(cell; correct = true) = F.problem(; correct, cell.clean, cell.rounds, cell.ratio, cell.q1, cell.q3)
+
+    # One round at two clocks among good ones: its ratio enters neither the median nor the quartiles.
+    ratios = fill(0.8, 12); drifts = fill(0.01, 12)
+    ratios[5] = 40.0; drifts[5] = 0.06
+    c = F.reduce_rounds(median, ratios, drifts)
+    @test c == (ratio = 0.8, q1 = 0.8, q3 = 0.8, clean = 11, rounds = 12, drift = 0.06)
+    @test isempty(why(c))
+    @test why(c; correct = false) == "result differs from the reference"
+    @test !F.another_round(drifts)
+
+    # At most half of the rounds may be discarded; the clean ones alone give the ratio.
+    ratios = [fill(0.8, 6); fill(40.0, 6)]; drifts = [fill(0.01, 6); fill(0.06, 6)]
+    c = F.reduce_rounds(median, ratios, drifts)
+    @test (c.ratio, c.clean) == (0.8, 6)
+    @test isempty(why(c))
+    @test !F.another_round(drifts)
+
+    # Too few clean rounds: more rounds follow, until enough are clean or the limit is reached.
+    drifts = [fill(0.01, 5); fill(0.06, 7)]
+    @test F.another_round(drifts)
+    @test !F.another_round([drifts; 0.01])
+    @test F.another_round([drifts; fill(0.06, 5)])
+    @test !F.another_round([drifts; fill(0.06, 6)])
+    @test F.another_round(fill(0.01, 11))                  # steady rounds do not end a cell early
+    c = F.reduce_rounds(median, fill(0.8, 18), [drifts; fill(0.06, 6)])
+    @test why(c) == "clock steady in only 5 of 18 rounds"
+    @test why(c; correct = false) == "result differs from the reference; clock steady in only 5 of 18 rounds"
+
+    # No clean round at all, or a drift that is not a number, gives no ratio.
+    c = F.reduce_rounds(median, fill(0.8, 18), fill(NaN, 18))
+    @test isnan(c.ratio) && iszero(c.clean)
+    @test !isempty(why(c))
+
+    # Clean rounds that disagree.
+    c = F.reduce_rounds(median, repeat([0.7, 0.8, 0.9], 4), fill(0.01, 12))
+    @test startswith(why(c), "rounds disagree by")
 
     # The chain depends on its input and is not folded away.
     @test F.clock_chain(UInt64(1)) != F.clock_chain(UInt64(2))
@@ -40,8 +68,8 @@ end
     end
     F = ReportFormat
 
-    cell(op, n, ratio; drift = 0.01, correct = true) =
-        (; op, n, ratio, q1 = ratio - 0.01, q3 = ratio + 0.01, drift, correct)
+    cell(op, n, ratio; clean = 11, rounds = 12, correct = true) =
+        (; op, n, ratio, q1 = ratio - 0.01, q3 = ratio + 0.01, clean, rounds, drift = 0.06, correct)
     function report(cells; cpu = "Test CPU \"A\"", l2 = 1048576)
         return sprint() do io
             F.write_head(
@@ -57,16 +85,23 @@ end
         end
     end
 
-    first_report = report([cell("gemm", 64, 0.7), cell("gemv", 64, 0.6), cell("syrk", 64, 0.97), cell("trsm", 64, 0.5; drift = 0.2)])
+    first_report = report(
+        [
+            cell("gemm", 64, 0.7), cell("gemv", 64, 0.6), cell("syrk", 64, 0.97),
+            cell("trsm", 64, 0.5; clean = 5, rounds = 18), cell("trmm", 64, NaN; clean = 0, rounds = 18),
+        ]
+    )
     r = F.parse_report(first_report)
     @test r.cpu == "Test CPU \"A\""
     @test r.pureblas == "0.1.0"
     @test r.detected == ["_CPU_VENDOR" => "AMD", "_L1_BYTES" => "32768", "_L2_BYTES" => "1048576"]
     @test r.derived == ["_CHOL_BASE_SPLIT" => "false", "_KC" => "256"]
     @test r.tuning == ["tuned" => "true", "ger_panel_np" => "4"]
-    @test [c.usable for c in r.cells] == [true, true, true, false]
+    @test [c.usable for c in r.cells] == [true, true, true, false, false]
     @test r.cells[1].ratio == 0.7
-    @test r.cells[4].reason == "clock moved 20.0%"
+    @test (r.cells[1].clean, r.cells[1].rounds, r.cells[1].drift) == (11, 12, 0.06)
+    @test r.cells[4].reason == "clock steady in only 5 of 18 rounds"
+    @test isnan(r.cells[5].ratio)
 
     # Everything a stranger can put in a file is refused with a reason.
     function refused(text)
@@ -88,6 +123,9 @@ end
     @test occursin("number", refused(replace(first_report, "0.700" => "nan")))
     @test occursin("size", refused(replace(first_report, "64,  0.700" => "-1,  0.700")))
     @test occursin("problem", refused(replace(first_report, "false, \"clock" => "true, \"clock")))
+    # Marked usable without enough clean rounds, and more clean rounds than rounds.
+    @test occursin("problem", refused(replace(first_report, "   11,     12," => "    5,     12,")))
+    @test occursin("rounds", refused(replace(first_report, "   11,     12," => "   13,     12,")))
     @test occursin("invalid name", refused(replace(first_report, "_KC" => "\"a b\"")))
     @test refused(replace(first_report, "\"gemv\"" => "\"gemm\"")) == "a cell appears twice"
 
@@ -99,7 +137,7 @@ end
         write(joinpath(dir, "junk.txt"), "run(`touch owned`)")
         out = sprint(ReadReports.summarize, dir)
         a, b = split(out, "CPU: Test CPU B")
-        @test occursin("CPU: Test CPU \"A\" (znver4)\n  reports: 2   usable cells: 5 of 7", a)
+        @test occursin("CPU: Test CPU \"A\" (znver4)\n  reports: 2   usable cells: 5 of 8", a)
         @test occursin(r"_L2_BYTES +1048576 \(1\), 524288 \(1\)", a)
         @test occursin(r"_L1_BYTES +32768\n", a)
         @test occursin(r"gemm +64  2 of 2 reports, confirmed; ratios 0.70 0.75; PureBLAS 0.1.0 against libopenblas64_", a)

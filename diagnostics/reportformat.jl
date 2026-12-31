@@ -6,7 +6,7 @@
 
 module ReportFormat
 
-using Printf, TOML
+using Printf, Statistics, TOML
 
 const KIND = "PureBLAS performance report"
 const FORMAT = 1
@@ -15,7 +15,14 @@ const FORMAT = 1
 # larger margin than on a machine with a locked clock.
 const ROUNDS = 12
 const CLOCK_TOLERANCE = 0.03
-const MARGIN = 0.05      # a ratio must differ from 1 by more than this to count as a difference
+# The largest spread of a usable cell, and the difference from 1 at which the reader lists a ratio. It is
+# not the accuracy of one report: two runs on one machine can differ by more.
+const MARGIN = 0.05
+# A cell needs this many clean rounds: half of `ROUNDS`, and enough that each quartile lies between the
+# second and the third value from its end, so that one odd round cannot set it.
+const MIN_CLEAN = 6
+# Extra rounds stop here: a cell takes at most one and a half times as long as `ROUNDS` rounds.
+const MAX_ROUNDS = 18
 
 # ── judging a cell ───────────────────────────────────────────────────────────────────────────────
 """
@@ -41,18 +48,46 @@ function clock_drift(chain_times)
     return hi / lo - 1
 end
 
-"""
-    problem(; correct, drift, ratio, q1, q3) -> String
+"A round is clean when its two arms ran at the same clock, up to `CLOCK_TOLERANCE`."
+is_clean(drift) = drift <= CLOCK_TOLERANCE
 
-Why a cell must not be used, or `""` when it is usable. `drift` is the largest clock drift within any
-one round, `q1` and `q3` are the quartiles of the per-round ratio.
 """
-function problem(; correct, drift, ratio, q1, q3)
+    another_round(drifts) -> Bool
+
+Whether a cell needs a further round, given the clock drift of each round so far: `ROUNDS` rounds
+always, then more until `MIN_CLEAN` are clean, up to `MAX_ROUNDS`. The ratios play no part in it.
+"""
+function another_round(drifts)
+    done = length(drifts)
+    return done < ROUNDS || (done < MAX_ROUNDS && count(is_clean, drifts) < MIN_CLEAN)
+end
+
+"""
+    reduce_rounds(estimator, ratios, drifts) -> (; ratio, q1, q3, clean, rounds, drift)
+
+The ratio of a cell and its quartiles, from the clean rounds only; `NaN` when no round is clean.
+`drift` is the largest clock drift of all rounds, the discarded ones included.
+"""
+function reduce_rounds(estimator, ratios, drifts)
+    kept = ratios[is_clean.(drifts)]
+    ratio, q1, q3 = isempty(kept) ? (NaN, NaN, NaN) : (estimator(kept), quantile(kept, [0.25, 0.75])...)
+    return (; ratio, q1, q3, clean = length(kept), rounds = length(ratios), drift = maximum(drifts))
+end
+
+"""
+    problem(; correct, clean, rounds, ratio, q1, q3) -> String
+
+Why a cell must not be used, or `""` when it is usable.
+"""
+function problem(; correct, clean, rounds, ratio, q1, q3)
     why = String[]
     correct || push!(why, "result differs from the reference")
-    drift <= CLOCK_TOLERANCE || push!(why, @sprintf("clock moved %.1f%%", 100drift))
-    spread = (q3 - q1) / ratio
-    spread <= MARGIN || push!(why, @sprintf("rounds disagree by %.1f%%", 100spread))
+    if clean < MIN_CLEAN
+        push!(why, "clock steady in only $clean of $rounds rounds")
+    else
+        spread = (q3 - q1) / ratio
+        spread <= MARGIN || push!(why, @sprintf("rounds disagree by %.1f%%", 100spread))
+    end
     return join(why, "; ")
 end
 
@@ -78,24 +113,31 @@ function write_head(io; machine, software, detected, derived, tuned, pins)
     end
     println(io)
     println(io, "# ratio = reference time / PureBLAS time in clock cycles; above 1 PureBLAS is faster.")
-    println(io, "# q1, q3 = quartiles of the ratio over the rounds; drift = largest clock change in a round.")
+    println(io, "# A round is clean when the clock moved by at most clock_tolerance in it; the others are discarded.")
+    println(io, "# ratio, q1, q3 = median and quartiles over the clean rounds; nan when there is none.")
+    println(io, "# drift = largest clock change in any round, the discarded ones included.")
     println(io, "# A cell with usable = false must not be used, for the reason given.")
+    println(io, "# Another run on the same machine can differ by more than q1 and q3 suggest.")
     section(
         io, "timing", [
             "clock" => "unlocked", "element_type" => "Float64", "threads" => 1, "estimator" => "median",
-            "rounds" => ROUNDS, "clock_tolerance" => CLOCK_TOLERANCE, "margin" => MARGIN,
+            "rounds" => ROUNDS, "max_rounds" => MAX_ROUNDS, "min_clean" => MIN_CLEAN,
+            "clock_tolerance" => CLOCK_TOLERANCE, "margin" => MARGIN,
         ]
     )
     println(io, "cells = [")
-    println(io, "  # op          n   ratio      q1      q3   drift  correct  usable  reason")
+    println(io, "  # op          n   ratio      q1      q3  clean  rounds   drift  correct  usable  reason")
     return nothing
 end
 
+_number(x) = isnan(x) ? "nan" : @sprintf("%.3f", x)      # TOML spells it in lower case
+
 function write_cell(io, c)
-    why = problem(; c.correct, c.drift, c.ratio, c.q1, c.q3)
+    why = problem(; c.correct, c.clean, c.rounds, c.ratio, c.q1, c.q3)
     @printf(
-        io, "  [%-9s %5d, %6.3f, %6.3f, %6.3f, %6.3f, %7s, %7s, \"%s\"],\n", "\"$(c.op)\",", c.n,
-        c.ratio, c.q1, c.q3, c.drift, c.correct, isempty(why), why
+        io, "  [%-9s %5d, %6s, %6s, %6s, %5d, %6d, %6s, %7s, %7s, \"%s\"],\n", "\"$(c.op)\",", c.n,
+        _number(c.ratio), _number(c.q1), _number(c.q3), c.clean, c.rounds, _number(c.drift),
+        c.correct, isempty(why), why
     )
     return nothing
 end
@@ -140,15 +182,21 @@ function _constants(d, key)
 end
 
 function _cell(row)
-    _check(row isa Vector && length(row) == 9, "a cell does not have 9 columns")
-    op, n, ratio, q1, q3, drift, correct, usable, reason = row
+    _check(row isa Vector && length(row) == 11, "a cell does not have 11 columns")
+    op, n, ratio, q1, q3, clean, rounds, drift, correct, usable, reason = row
     _check(op isa String && _isname(op), "a cell has an invalid operation name")
     _check(n isa Int && 1 <= n <= 1_000_000, "a cell has an invalid size")
-    _check(all(v -> v isa Float64 && isfinite(v) && v >= 0, (ratio, q1, q3, drift)), "a cell has an invalid number")
+    _check(clean isa Int && rounds isa Int && 0 <= clean <= rounds <= MAX_ROUNDS, "a cell has an invalid number of rounds")
+    number(v) = v isa Float64 && isfinite(v) && v >= 0
+    _check(number(drift), "a cell has an invalid number")
+    _check(all(v -> number(v) || (iszero(clean) && v isa Float64 && isnan(v)), (ratio, q1, q3)), "a cell has an invalid number")
     _check(correct isa Bool && usable isa Bool, "a cell has an invalid flag")
     _check(reason isa String && length(reason) <= 200 && all(isprint, reason), "a cell has an invalid reason")
-    _check(!usable || (correct && isempty(reason) && ratio > 0), "a cell is marked usable and has a problem")
-    return (; op, n, ratio, q1, q3, drift, correct, usable, reason)
+    _check(
+        !usable || (correct && isempty(reason) && ratio > 0 && clean >= MIN_CLEAN),
+        "a cell is marked usable and has a problem"
+    )
+    return (; op, n, ratio, q1, q3, clean, rounds, drift, correct, usable, reason)
 end
 
 """
