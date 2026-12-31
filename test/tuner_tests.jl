@@ -423,6 +423,10 @@ end
     @test a != b && dirname(a) == dirname(b)
     @test basename(a) == "knobs-GenuineIntel-6-jl1.12.txt"
     @test PureBLAS.tuning_status().store_file == _tune_store_file()
+    # The fingerprint names the core, every cache size, the register count and the toolchain.
+    fp = PureBLAS._tuning_fingerprint()
+    @test occursin(r"^\w[^/]*/\d+/simd\d+/l1:\d+/l2:\d+/l3:\d+/nvreg\d+/jl\d+\.\d+/llvm\d+\.\d+$", fp)
+    @test occursin("/l2:$(PureBLAS._L2_BYTES)/", fp)
     # The load limit is one setting, read by tune! and by the scripts it starts.
     @test withenv(_tune_maxload, "PUREBLAS_TUNE_MAXLOAD" => nothing) == 1.5
     @test withenv(_tune_maxload, "PUREBLAS_TUNE_MAXLOAD" => "3") == 3.0

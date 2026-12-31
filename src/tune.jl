@@ -16,7 +16,7 @@ function _tuning_fingerprint()
     # Vendor and family come from CPUID, which only x86 has; elsewhere LLVM's name of the core.
     cpu = string(_CPU_VENDOR === :Unknown ? Sys.CPU_NAME : String(_CPU_VENDOR), "/", _CPU_FAMILY, "/simd", _SIMD_BYTES)
     caches = string("/l1:", _L1_BYTES, "/l2:", _L2_BYTES, "/l3:", _L3_BYTES, "/nvreg", _NVREG)
-    return toolchain = string(
+    toolchain = string(
         # THE TOOLCHAIN IS PART OF THE MACHINE, for tuning purposes. Every pinned value is a
         # MEASURED crossover, and a crossover is a property of the emitted code as much as of
         # the silicon — change the compiler and the value can move while the hardware has not.
