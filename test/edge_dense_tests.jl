@@ -244,6 +244,35 @@ end
     end
     _, _, info = PureBLAS.getrf!([0.0 1.0; 0.0 1.0], zeros(Int, 2))
     @test info == 1
+    # A tie in value keeps the first row, as Float64 does, whatever the partials say.
+    for p in (1.0, -1.0), q in (0.0, 3.0)
+        A = [D(1.0, 0.0, q) D(2.0, 0.0, 0.0); D(-1.0, p, -q) D(3.0, 0.0, 0.0)]
+        ip = PureBLAS.getrf!(A, zeros(Int, 2))[2]
+        @test ip == PureBLAS.getrf!([1.0 2.0; -1.0 3.0], zeros(Int, 2))[2] == [1, 2]
+    end
+end
+
+@testitem "edge dense: a driver checks the right-hand side before it factors" begin
+    using PureBLAS, LinearAlgebra
+    for T in (Float64, ComplexF64), f in (PureBLAS.sysv!, PureBLAS.hesv!)
+        A0 = Matrix{T}(4I, 3, 3) + ones(T, 3, 3); A = copy(A0)
+        @test_throws "size(B,1) = 2" f('L', A, ones(T, 2))
+        @test A == A0
+    end
+    d = fill(4.0, 3); e = ones(2)
+    @test_throws "size(B,1) = 2" PureBLAS.ptsv!(d, e, ones(2))
+    @test d == fill(4.0, 3) && e == ones(2)
+end
+
+@testitem "edge dense: trcon! ignores the stored diagonal for diag = 'U'" begin
+    using PureBLAS
+    # The unit triangle is so close to singular that the estimate overflows; rcond is then 0.
+    n = 400
+    A = [i == j ? NaN : i < j ? -1.0e10 : 0.0 for i in 1:n, j in 1:n]
+    B = copy(A); foreach(i -> B[i, i] = 1.0, 1:n)
+    r = PureBLAS.trcon!(copy(B); uplo = 'U', diag = 'U')
+    @test iszero(r)
+    @test isequal(PureBLAS.trcon!(copy(A); uplo = 'U', diag = 'U'), r)
 end
 
 @testitem "edge dense: Dual factorizations, solves and inverses with zero-valued entries" begin

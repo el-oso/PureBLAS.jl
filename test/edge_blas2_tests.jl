@@ -53,6 +53,39 @@ end
         PureBLAS.trsv!(A, x; uplo = ul, trans = tr, diag = 'U')
         @test x == want
     end
+    # Small integers times a power of two, so every step is exact and a wrong solve direction or a
+    # swapped index changes the answer. `s` scales the rows of op(A), so the solution stays `want`.
+    @testset "dense $T n=$n $ul$tr $mode" for T in (Float32, Float64), n in (2, 7, 8, 16, 17, 40, 70, 130),
+            ul in ('U', 'L'), tr in ('N', 'T'), mode in (:all, :first, :last)
+
+        tiny = ldexp(one(T), exponent(floatmin(T)) - 10)
+        s = mode === :all ? fill(tiny, n) : ones(T, n)
+        mode === :first && (s[1] = tiny)
+        mode === :last && (s[n] = tiny)
+        M = T[i == j ? 1 + i % 2 : (3i + 5j) % 7 - 3 for i in 1:n, j in 1:n]
+        ul == 'U' ? triu!(M) : tril!(M)
+        want = T.(1:n)
+        b = s .* (tr == 'N' ? M * want : transpose(M) * want)
+        A = tr == 'N' ? s .* M : M .* transpose(s)
+        x = copy(b)
+        PureBLAS.trsv!(A, x; uplo = ul, trans = tr, diag = 'N')
+        @test x == want
+    end
+    # The special entry is the last one solved, so it cannot spread to the other elements.
+    @testset "diagonal $d, $T n=$n $ul$tr" for T in (Float32, Float64), d in (NaN, Inf, -Inf, 0.0, -0.0),
+            n in (1, 8, 17, 70), ul in ('U', 'L'), tr in ('N', 'T')
+
+        A = T[i == j ? 2 : (3i + 5j) % 7 - 3 for i in 1:n, j in 1:n]
+        ul == 'U' ? triu!(A) : tril!(A)
+        want = T.(1:n)
+        b = tr == 'N' ? A * want : transpose(A) * want
+        p = (ul == 'U') == (tr == 'N') ? 1 : n
+        A[p, p] = T(d)
+        x = copy(b)
+        PureBLAS.trsv!(A, x; uplo = ul, trans = tr, diag = 'N')
+        @test isequal(x[p], 2 * want[p] / T(d))
+        @test all(x[i] == want[i] for i in 1:n if i != p)
+    end
     @testset "huge diagonal $T n=$n $ul$tr" for T in (Float32, Float64), n in (1, 8, 17, 70),
             ul in ('U', 'L'), tr in ('N', 'T')
 

@@ -8,11 +8,15 @@
 # (the factorization is symmetric — sytrf — for real AND complex; no Hermitian syconv exists).
 # `{s,d,c,z}syconv_64_(uplo, way, n, A, lda, ipiv, work, info, len_uplo, len_way)` — 2 chars.
 for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF64))
-    @eval Base.@ccallable function $(Symbol(p, "syconv_64_"))(
+    @eval @_cabi_lapack function $(Symbol(p, "syconv_64_"))(
             uplo::Ptr{UInt8}, way::Ptr{UInt8},
             n::Ptr{Int64}, A::Ptr{$T}, lda::Ptr{Int64}, ipiv::Ptr{Int64}, work::Ptr{$T},
             info::Ptr{Int64}, lu::Clong, lw::Clong
         )::Cvoid
+        _cabi_bad!(
+            info, !_cabi_uplo_ok(_cabi_char(uplo)) ? -1 : _cabi_char(way) != 'C' ? -2 : _ival(n) < 0 ? -3 :
+                _ival(lda) < max(1, _ival(n)) ? -5 : 0
+        ) && return
         N = Int(unsafe_load(n))
         Am = PtrMatrix(A, N, N, Int(unsafe_load(lda)))
         ip = PtrVector(ipiv, N)
@@ -28,12 +32,17 @@ end
 # ── trrfs: triangular-solve error bounds (LAPACK d/z/c/strrfs). `trrfs!(uplo,trans,diag,A,B,X,Ferr,Berr)`.
 # REAL: `{s,d}trrfs_64_(uplo,trans,diag,n,nrhs,A,lda,B,ldb,X,ldx,Ferr,Berr,work,iwork,info, 3 lens)`.
 for (p, T) in (("s", Float32), ("d", Float64))
-    @eval Base.@ccallable function $(Symbol(p, "trrfs_64_"))(
+    @eval @_cabi_lapack function $(Symbol(p, "trrfs_64_"))(
             uplo::Ptr{UInt8}, trans::Ptr{UInt8},
             diag::Ptr{UInt8}, n::Ptr{Int64}, nrhs::Ptr{Int64}, A::Ptr{$T}, lda::Ptr{Int64},
             B::Ptr{$T}, ldb::Ptr{Int64}, X::Ptr{$T}, ldx::Ptr{Int64}, Ferr::Ptr{$T}, Berr::Ptr{$T},
             work::Ptr{$T}, iwork::Ptr{Int64}, info::Ptr{Int64}, lu::Clong, lt::Clong, ld::Clong
         )::Cvoid
+        _cabi_bad!(
+            info, !_cabi_uplo_ok(_cabi_char(uplo)) ? -1 : !_cabi_trans_ok(_cabi_char(trans)) ? -2 :
+                !_cabi_diag_ok(_cabi_char(diag)) ? -3 : _ival(n) < 0 ? -4 : _ival(nrhs) < 0 ? -5 : _ival(lda) < max(1, _ival(n)) ? -7 :
+                _ival(ldb) < max(1, _ival(n)) ? -9 : _ival(ldx) < max(1, _ival(n)) ? -11 : 0
+        ) && return
         N = Int(unsafe_load(n)); R = Int(unsafe_load(nrhs))
         Am = PtrMatrix(A, N, N, Int(unsafe_load(lda)))
         Bm = PtrMatrix(B, N, R, Int(unsafe_load(ldb)))
@@ -47,12 +56,17 @@ for (p, T) in (("s", Float32), ("d", Float64))
 end
 # COMPLEX: Ferr/Berr are REAL; `rwork` (real) replaces `iwork`.
 for (p, T, Tr) in (("c", ComplexF32, Float32), ("z", ComplexF64, Float64))
-    @eval Base.@ccallable function $(Symbol(p, "trrfs_64_"))(
+    @eval @_cabi_lapack function $(Symbol(p, "trrfs_64_"))(
             uplo::Ptr{UInt8}, trans::Ptr{UInt8},
             diag::Ptr{UInt8}, n::Ptr{Int64}, nrhs::Ptr{Int64}, A::Ptr{$T}, lda::Ptr{Int64},
             B::Ptr{$T}, ldb::Ptr{Int64}, X::Ptr{$T}, ldx::Ptr{Int64}, Ferr::Ptr{$Tr}, Berr::Ptr{$Tr},
             work::Ptr{$T}, rwork::Ptr{$Tr}, info::Ptr{Int64}, lu::Clong, lt::Clong, ld::Clong
         )::Cvoid
+        _cabi_bad!(
+            info, !_cabi_uplo_ok(_cabi_char(uplo)) ? -1 : !_cabi_trans_ok(_cabi_char(trans)) ? -2 :
+                !_cabi_diag_ok(_cabi_char(diag)) ? -3 : _ival(n) < 0 ? -4 : _ival(nrhs) < 0 ? -5 : _ival(lda) < max(1, _ival(n)) ? -7 :
+                _ival(ldb) < max(1, _ival(n)) ? -9 : _ival(ldx) < max(1, _ival(n)) ? -11 : 0
+        ) && return
         N = Int(unsafe_load(n)); R = Int(unsafe_load(nrhs))
         Am = PtrMatrix(A, N, N, Int(unsafe_load(lda)))
         Bm = PtrMatrix(B, N, R, Int(unsafe_load(ldb)))
@@ -92,10 +106,12 @@ function _tgsen_cabi!(
 end
 # dtgsen's checks on ijob, n, lda, ldb, in its numbering. Only ijob = 0 (no condition estimates) is
 # implemented, so any other value is reported as an invalid first argument.
-@inline _tgsen_cabi_argcheck(ijob::Int64, N::Int, lda::Int64, ldb::Int64) =
-    !iszero(ijob) ? -1 : N < 0 ? -5 : lda < max(1, N) ? -7 : ldb < max(1, N) ? -9 : 0
+# `pq` is the position of ldq (14 real, 13 complex); ldz is two places after it.
+@inline _tgsen_cabi_argcheck(ijob::Int64, N::Int, lda::Int64, ldb::Int64, wq::Bool, ldq::Int, wz::Bool, ldz::Int, pq::Int) =
+    !iszero(ijob) ? -1 : N < 0 ? -5 : lda < max(1, N) ? -7 : ldb < max(1, N) ? -9 :
+    (ldq < 1 || (wq && ldq < N)) ? -pq : (ldz < 1 || (wz && ldz < N)) ? -(pq + 2) : 0
 for (p, T) in (("c", ComplexF32), ("z", ComplexF64))
-    @eval Base.@ccallable function $(Symbol(p, "tgsen_64_"))(
+    @eval @_cabi_lapack function $(Symbol(p, "tgsen_64_"))(
             ijob::Ptr{Int64}, wantq::Ptr{Int64},
             wantz::Ptr{Int64}, select::Ptr{Int64}, n::Ptr{Int64}, A::Ptr{$T}, lda::Ptr{Int64},
             B::Ptr{$T}, ldb::Ptr{Int64}, alpha::Ptr{$T}, beta::Ptr{$T}, Q::Ptr{$T}, ldq::Ptr{Int64},
@@ -108,7 +124,10 @@ for (p, T) in (("c", ComplexF32), ("z", ComplexF64))
             unsafe_store!(work, $T(1)); unsafe_store!(iwork, Int64(1))
             unsafe_store!(info, Int64(0)); return
         end
-        bad = _tgsen_cabi_argcheck(unsafe_load(ijob), N, unsafe_load(lda), unsafe_load(ldb))
+        bad = _tgsen_cabi_argcheck(
+            unsafe_load(ijob), N, unsafe_load(lda), unsafe_load(ldb), !iszero(unsafe_load(wantq)), _ival(ldq),
+            !iszero(unsafe_load(wantz)), _ival(ldz), 13
+        )
         iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         S = PtrMatrix(A, N, N, Int(unsafe_load(lda)))
         Tm = PtrMatrix(B, N, N, Int(unsafe_load(ldb)))
@@ -124,7 +143,7 @@ end
 # Real tgsen (dtgsen/stgsen): separate alphar/alphai/beta where the complex routines have alpha/beta.
 # `{d,s}tgsen_64_(ijob,wantq,wantz,select,n,A,lda,B,ldb,alphar,alphai,beta,Q,ldq,Z,ldz,m,pl,pr,dif,work,lwork,iwork,liwork,info)`.
 for (p, T) in (("s", Float32), ("d", Float64))
-    @eval Base.@ccallable function $(Symbol(p, "tgsen_64_"))(
+    @eval @_cabi_lapack function $(Symbol(p, "tgsen_64_"))(
             ijob::Ptr{Int64}, wantq::Ptr{Int64},
             wantz::Ptr{Int64}, select::Ptr{Int64}, n::Ptr{Int64}, A::Ptr{$T}, lda::Ptr{Int64},
             B::Ptr{$T}, ldb::Ptr{Int64}, alphar::Ptr{$T}, alphai::Ptr{$T}, beta::Ptr{$T},
@@ -137,7 +156,10 @@ for (p, T) in (("s", Float32), ("d", Float64))
             unsafe_store!(work, $T(1)); unsafe_store!(iwork, Int64(1))
             unsafe_store!(info, Int64(0)); return
         end
-        bad = _tgsen_cabi_argcheck(unsafe_load(ijob), N, unsafe_load(lda), unsafe_load(ldb))
+        bad = _tgsen_cabi_argcheck(
+            unsafe_load(ijob), N, unsafe_load(lda), unsafe_load(ldb), !iszero(unsafe_load(wantq)), _ival(ldq),
+            !iszero(unsafe_load(wantz)), _ival(ldz), 14
+        )
         iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         S = PtrMatrix(A, N, N, Int(unsafe_load(lda)))
         Tm = PtrMatrix(B, N, N, Int(unsafe_load(ldb)))
@@ -156,7 +178,7 @@ end
 # rcond/ferr/berr for complex. d/c/z are native (getrf! exists); s is mixed-precision (no native F32 getrf!).
 # REAL: `{d}gesvx_64_(fact,trans,n,nrhs,A,lda,AF,ldaf,ipiv,equed,R,C,B,ldb,X,ldx,rcond,ferr,berr,work,iwork,info, 3 len)`.
 let  # dgesvx (native Float64) + sgesvx (mixed-precision) share the REAL ABI (rpgf→work[1], trailing iwork).
-    @eval Base.@ccallable function dgesvx_64_(
+    @eval @_cabi_lapack function dgesvx_64_(
             fact::Ptr{UInt8}, trans::Ptr{UInt8}, n::Ptr{Int64},
             nrhs::Ptr{Int64}, A::Ptr{Float64}, lda::Ptr{Int64}, AF::Ptr{Float64}, ldaf::Ptr{Int64},
             ipiv::Ptr{Int64}, equed::Ptr{UInt8}, R::Ptr{Float64}, C::Ptr{Float64}, B::Ptr{Float64},
@@ -164,13 +186,19 @@ let  # dgesvx (native Float64) + sgesvx (mixed-precision) share the REAL ABI (rp
             berr::Ptr{Float64}, work::Ptr{Float64}, iwork::Ptr{Int64}, info::Ptr{Int64},
             lf::Clong, lt::Clong, le::Clong
         )::Cvoid
+        _cabi_bad!(
+            info, _cabi_gesvx_chk(
+                _cabi_char(fact), _cabi_char(trans), _ival(n), _ival(nrhs), _ival(lda), _ival(ldaf), _cabi_char(equed), _ival(ldb),
+                _ival(ldx)
+            )
+        ) && return
         _gesvx_real!(
             Float64, fact, trans, n, nrhs, A, lda, AF, ldaf, ipiv, equed, R, C, B, ldb, X, ldx,
             rcond, ferr, berr, work, info
         )
         return
     end
-    @eval Base.@ccallable function sgesvx_64_(
+    @eval @_cabi_lapack function sgesvx_64_(
             fact::Ptr{UInt8}, trans::Ptr{UInt8}, n::Ptr{Int64},
             nrhs::Ptr{Int64}, A::Ptr{Float32}, lda::Ptr{Int64}, AF::Ptr{Float32}, ldaf::Ptr{Int64},
             ipiv::Ptr{Int64}, equed::Ptr{UInt8}, R::Ptr{Float32}, C::Ptr{Float32}, B::Ptr{Float32},
@@ -178,6 +206,12 @@ let  # dgesvx (native Float64) + sgesvx (mixed-precision) share the REAL ABI (rp
             berr::Ptr{Float32}, work::Ptr{Float32}, iwork::Ptr{Int64}, info::Ptr{Int64},
             lf::Clong, lt::Clong, le::Clong
         )::Cvoid
+        _cabi_bad!(
+            info, _cabi_gesvx_chk(
+                _cabi_char(fact), _cabi_char(trans), _ival(n), _ival(nrhs), _ival(lda), _ival(ldaf), _cabi_char(equed), _ival(ldb),
+                _ival(ldx)
+            )
+        ) && return
         _gesvx_f32_mixed!(
             fact, trans, n, nrhs, A, lda, AF, ldaf, ipiv, equed, R, C, B, ldb, X, ldx,
             rcond, ferr, berr, work, info
@@ -187,13 +221,19 @@ let  # dgesvx (native Float64) + sgesvx (mixed-precision) share the REAL ABI (rp
 end
 # COMPLEX: R/C/rcond/ferr/berr REAL; rpgf → rwork[1]; trailing rwork (not iwork).
 for (p, T, Tr) in (("c", ComplexF32, Float32), ("z", ComplexF64, Float64))
-    @eval Base.@ccallable function $(Symbol(p, "gesvx_64_"))(
+    @eval @_cabi_lapack function $(Symbol(p, "gesvx_64_"))(
             fact::Ptr{UInt8}, trans::Ptr{UInt8},
             n::Ptr{Int64}, nrhs::Ptr{Int64}, A::Ptr{$T}, lda::Ptr{Int64}, AF::Ptr{$T}, ldaf::Ptr{Int64},
             ipiv::Ptr{Int64}, equed::Ptr{UInt8}, R::Ptr{$Tr}, C::Ptr{$Tr}, B::Ptr{$T}, ldb::Ptr{Int64},
             X::Ptr{$T}, ldx::Ptr{Int64}, rcond::Ptr{$Tr}, ferr::Ptr{$Tr}, berr::Ptr{$Tr},
             work::Ptr{$T}, rwork::Ptr{$Tr}, info::Ptr{Int64}, lf::Clong, lt::Clong, le::Clong
         )::Cvoid
+        _cabi_bad!(
+            info, _cabi_gesvx_chk(
+                _cabi_char(fact), _cabi_char(trans), _ival(n), _ival(nrhs), _ival(lda), _ival(ldaf), _cabi_char(equed), _ival(ldb),
+                _ival(ldx)
+            )
+        ) && return
         _gesvx_cplx!(
             $T, $Tr, fact, trans, n, nrhs, A, lda, AF, ldaf, ipiv, equed, R, C, B, ldb, X, ldx,
             rcond, ferr, berr, rwork, info
@@ -255,7 +295,7 @@ end
 # real workspace (unused — the kernel needs none). `{c,z}bdsqr_64_(uplo,n,ncvt,nru,ncc,d,e,Vt,ldvt,U,ldu,
 # C,ldc,rwork,info, len_uplo)`. Empty Vt/U/C (0 cols/rows) are handled by the kernel (isempty guards).
 for (p, T, Tr) in (("c", ComplexF32, Float32), ("z", ComplexF64, Float64))
-    @eval Base.@ccallable function $(Symbol(p, "bdsqr_64_"))(
+    @eval @_cabi_lapack function $(Symbol(p, "bdsqr_64_"))(
             uplo::Ptr{UInt8}, n::Ptr{Int64},
             ncvt::Ptr{Int64}, nru::Ptr{Int64}, ncc::Ptr{Int64}, d::Ptr{$Tr}, e::Ptr{$Tr}, Vt::Ptr{$T},
             ldvt::Ptr{Int64}, U::Ptr{$T}, ldu::Ptr{Int64}, C::Ptr{$T}, ldc::Ptr{Int64},
@@ -268,7 +308,9 @@ for (p, T, Tr) in (("c", ComplexF32, Float32), ("z", ComplexF64, Float64))
         Um = PtrMatrix(U, NRU, N, Int(unsafe_load(ldu)))
         Cm = PtrMatrix(C, N, NCC, Int(unsafe_load(ldc)))
         ul = _cabi_char(uplo)
-        bad = !_cabi_uplo_ok(ul) ? -1 : N < 0 ? -2 : NCVT < 0 ? -3 : NRU < 0 ? -4 : NCC < 0 ? -5 : 0
+        bad = !_cabi_uplo_ok(ul) ? -1 : N < 0 ? -2 : NCVT < 0 ? -3 : NRU < 0 ? -4 : NCC < 0 ? -5 :
+            _ival(ldvt) < (NCVT > 0 ? max(1, N) : 1) ? -9 : _ival(ldu) < max(1, NRU) ? -11 :
+            _ival(ldc) < (NCC > 0 ? max(1, N) : 1) ? -13 : 0
         iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         unsafe_store!(info, Int64(_bdsqr_info!(ul, dv, ev, Vtm, Um, Cm))); return
     end

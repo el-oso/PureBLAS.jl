@@ -238,6 +238,11 @@ end
             @test L3Edge.near(C, L3Edge.rk_ref(C0, A, uplo, ts, α, β, false)) && L3Edge.untouched(P)
             C, P = mkC(); PureBLAS.herk!(C, Ax; uplo, trans = th, alpha = αr, beta = βr)
             @test L3Edge.near(C, L3Edge.rk_ref(C0, A, uplo, th, αr, βr, true)) && L3Edge.untouched(P)
+            # The imaginary part of a stored Hermitian diagonal is ignored on input and zero on output.
+            Ci = T <: Complex ? C0 + T(0, 3) * I : C0
+            C, P = sc ? L3Edge.stepped(Ci) : (copy(Ci), fill(T(7), 2, 1))
+            PureBLAS.herk!(C, Ax; uplo, trans = th, alpha = αr, beta = βr)
+            @test L3Edge.near(C, L3Edge.rk_ref(C0, A, uplo, th, αr, βr, true)) && L3Edge.untouched(P)
             C, P = mkC(); PureBLAS.syr2k!(C, Ax, Bx; uplo, trans = ts, alpha = α, beta = β)
             @test L3Edge.near(C, L3Edge.r2k_ref(C0, A, Bm, uplo, ts, α, β, false)) && L3Edge.untouched(P)
             C, P = mkC(); PureBLAS.her2k!(C, Ax, Bx; uplo, trans = th, alpha = α, beta = βr)

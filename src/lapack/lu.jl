@@ -124,9 +124,11 @@ function _getf2!(A, mp::Int, pb::Int, roff::Int, ipiv, ioff::Int)
     end
     info = 0
     @inbounds for jl in 1:pb
-        piv = jl; pmax = abs(A[jl, jl])                  # partial pivot: max |·| in column jl, rows jl:mp
+        # The largest magnitude in column jl, rows jl:mp, by value: comparing Dual numbers would let the
+        # partials break a tie, and the pivots would depend on the seed.
+        piv = jl; pmax = _l1v(A[jl, jl])
         for il in (jl + 1):mp
-            a = abs(A[il, jl]); a > pmax && (pmax = a; piv = il)
+            a = _l1v(A[il, jl]); a > pmax && (pmax = a; piv = il)
         end
         ipiv[ioff + jl] = roff + piv
         if !_valzero(A[piv, jl])                          # judged on the value: see `_valzero` (core.jl)

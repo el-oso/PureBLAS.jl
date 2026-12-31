@@ -375,3 +375,21 @@ end
         @test all(x -> isnan(value(x)), M[2:2:(2n), :])             # the view's gaps are not written
     end
 end
+
+@testitem "edge qr: owned workspaces keep the largest extent of each dimension" begin
+    using PureBLAS
+    # A tall and a wide request in turn: after one of each, both are served by the same buffers.
+    for ws in (PureBLAS._qr_ws, PureBLAS._qr_ws_c)
+        ws(300, 40, 8); ws(40, 300, 8)
+        tall = ws(300, 40, 8); wide = ws(40, 300, 8)
+        @test all(tall .=== wide)
+        V, Tm, G, Wb = wide
+        @test size(V, 1) >= 300 && size(V, 2) >= 8 && size(Tm, 1) >= 8 && size(G, 1) >= 8 && size(Wb, 2) >= 300
+    end
+    w = PureBLAS._TRDWork{Float64, Float64}()
+    PureBLAS._trd_grow!(w, 100, 4); PureBLAS._trd_grow!(w, 50, 8)
+    W = w.W
+    @test size(W) == (100, 8) && length(w.tmp) == 8
+    PureBLAS._trd_grow!(w, 100, 4); PureBLAS._trd_grow!(w, 50, 8)
+    @test w.W === W
+end

@@ -148,11 +148,12 @@ end
 @inline _cond_check_uplo(uplo::Char) =
     (uplo == 'U' || uplo == 'L') || throw(ArgumentError("uplo must be 'U' or 'L'"))
 
-# true when every entry of the lower (`lo`) and/or upper (`up`) triangle of A, diagonal included, is finite.
-function _cond_finite(A::AbstractMatrix, lo::Bool, up::Bool)
+# true when every entry of the lower (`lo`) and/or upper (`up`) triangle of A is finite. The diagonal is
+# included unless `unit`: a unit diagonal is not stored, and what the array holds there means nothing.
+function _cond_finite(A::AbstractMatrix, lo::Bool, up::Bool, unit::Bool)
     n = size(A, 1); ok = true
     for j in 1:n, i in (up ? 1 : j):(lo ? n : j)
-        ok &= isfinite(A[i, j])
+        ok &= (unit & (i == j)) | isfinite(A[i, j])
     end
     return ok
 end
@@ -160,8 +161,8 @@ end
 # rcond from the estimate `ainv` of ‖A⁻¹‖. The solves behind the estimate are unscaled, so on a nearly
 # singular factor it can overflow to Inf, or to NaN through Inf − Inf. With finite factors both mean
 # ‖A⁻¹‖ is beyond the floating-point range, and rcond is 0. A NaN already in the factors stays a NaN.
-@inline function _cond_rcond(ainv::R, anorm, A::AbstractMatrix, lo::Bool, up::Bool) where {R}
-    isnan(ainv) && _cond_finite(A, lo, up) && return zero(R)
+@inline function _cond_rcond(ainv::R, anorm, A::AbstractMatrix, lo::Bool, up::Bool, unit::Bool = false) where {R}
+    isnan(ainv) && _cond_finite(A, lo, up, unit) && return zero(R)
     return iszero(ainv) ? zero(R) : (one(R) / ainv) / anorm
 end
 
@@ -275,7 +276,7 @@ function trcon!(A::AbstractMatrix{T}; uplo::Char = 'U', diag::Char = 'N', norm::
     applyop!(x, adj) = ((one1 ? !adj : adj) ? solveA!(x) : solveAH!(x))
 
     ainv = _lacn2!(applyop!, T, n)
-    return _cond_rcond(ainv, anorm, A, uplo == 'L', uplo == 'U')
+    return _cond_rcond(ainv, anorm, A, uplo == 'L', uplo == 'U', diag == 'U')
 end
 
 """

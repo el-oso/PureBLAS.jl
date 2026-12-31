@@ -126,6 +126,9 @@ function ptsv!(
         B::AbstractVecOrMat{T}; uplo::AbstractChar = 'L'
     ) where {T <: Number}
     Base.require_one_based_indexing(D, E, B)
+    # Checked before the factorization overwrites D and E.
+    size(B, 1) == length(D) ||
+        throw(DimensionMismatch(lazy"ptsv!: size(B,1) = $(size(B, 1)) must equal length(D) = $(length(D))"))
     _, _, info = pttrf!(D, E)
     info == 0 && pttrs!(D, E, B; uplo = uplo)
     return D, E, B, info

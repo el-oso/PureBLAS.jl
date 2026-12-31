@@ -346,6 +346,9 @@ and B is untouched.
 """
 function sysv!(uplo::Char, A::AbstractMatrix, B::AbstractVecOrMat, ipiv::AbstractVector{<:Integer})
     Base.require_one_based_indexing(A, B, ipiv)
+    # Checked before the factorization overwrites A.
+    size(B, 1) == size(A, 1) ||
+        throw(DimensionMismatch(lazy"sysv!: size(B,1) = $(size(B, 1)) must equal size(A,1) = $(size(A, 1))"))
     info = sytrf!(A, ipiv; uplo = uplo)
     info > 0 && throw(SingularException(info))      # dsysv: A holds the factors, B is untouched
     sytrs!(A, ipiv, B; uplo = uplo)
@@ -365,6 +368,9 @@ holds the factors and B is untouched.
 """
 function hesv!(uplo::Char, A::AbstractMatrix, B::AbstractVecOrMat, ipiv::AbstractVector{<:Integer})
     Base.require_one_based_indexing(A, B, ipiv)
+    # Checked before the factorization overwrites A.
+    size(B, 1) == size(A, 1) ||
+        throw(DimensionMismatch(lazy"hesv!: size(B,1) = $(size(B, 1)) must equal size(A,1) = $(size(A, 1))"))
     info = hetrf!(A, ipiv; uplo = uplo)
     info > 0 && throw(SingularException(info))      # zhesv: A holds the factors, B is untouched
     hetrs!(A, ipiv, B; uplo = uplo)

@@ -104,17 +104,59 @@ for (p, T) in (("c", ComplexF32), ("z", ComplexF64)), (nm, kern) in (("dotu", :_
     end
 end
 
-# axpby: y := α·x + β·y, as scal followed by axpy. `_scal!` walks |incy|, which covers the same n
-# elements of y as a negative increment does. incy = 0 is not a defined call and does nothing.
+# axpby: y := α·x + β·y in one pass over the elements, so the result is right when x and y are the
+# same memory (each y[i] is read before it is written, and x[i] with it). This is OpenBLAS's
+# extension, and its conventions are kept: with α = 0, x is not read (y := β·y); with β = 0, y is
+# not read (y := α·x); with both zero, y := 0. A negative increment starts at the far end.
+# incy = 0 is not a defined call and does nothing.
+#
+# The loops carry no `@simd ivdep`: LLVM vectorizes the unit-stride form behind a runtime overlap
+# test, which keeps the element order of the scalar loop when x and y overlap at an offset.
+@inline function _axpby_loop!(n::Int, a::T, x::Ptr{T}, incx::Int, b::T, y::Ptr{T}, incy::Int) where {T}
+    ix = _start(n, incx); iy = _start(n, incy)
+    if _exactzero(b)
+        for _ in 1:n
+            unsafe_store!(y, a * unsafe_load(x, ix), iy); ix += incx; iy += incy
+        end
+    else
+        for _ in 1:n
+            unsafe_store!(y, muladd(a, unsafe_load(x, ix), b * unsafe_load(y, iy)), iy); ix += incx; iy += incy
+        end
+    end
+    return
+end
+@inline function _axpby!(n::Int, a::T, x::Ptr{T}, incx::Int, b::T, y::Ptr{T}, incy::Int) where {T}
+    (n <= 0 || iszero(incy)) && return
+    if _exactzero(a)
+        if _exactzero(b)
+            iy = _start(n, incy)
+            for _ in 1:n
+                unsafe_store!(y, zero(T), iy); iy += incy
+            end
+        else
+            _scal!(n, b, y, abs(incy))      # the same n elements of y as a negative increment covers
+        end
+        return
+    end
+    # The unit-stride call is spelled with literal increments so that the loop is compiled with
+    # constant strides and vectorizes.
+    if incx == 1 && incy == 1
+        # x and y the same vector: one pointer, so no overlap test stands before the vector loop.
+        x == y ? _axpby_loop!(n, a, y, 1, b, y, 1) : _axpby_loop!(n, a, x, 1, b, y, 1)
+    else
+        _axpby_loop!(n, a, x, incx, b, y, incy)
+    end
+    return
+end
 for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF64))
     @eval Base.@ccallable function $(Symbol(p, "axpby_64_"))(
             n::Ptr{Int64}, a::Ptr{$T}, x::Ptr{$T}, incx::Ptr{Int64},
             b::Ptr{$T}, y::Ptr{$T}, incy::Ptr{Int64}
         )::Cvoid
-        N = unsafe_load(n); iy = unsafe_load(incy)
-        (N <= 0 || iszero(iy)) && return
-        _scal!(N, unsafe_load(b), y, abs(iy))
-        _axpy!(N, unsafe_load(a), x, unsafe_load(incx), y, iy)
+        _axpby!(
+            Int(unsafe_load(n)), unsafe_load(a), x, Int(unsafe_load(incx)),
+            unsafe_load(b), y, Int(unsafe_load(incy))
+        )
         return
     end
 end
@@ -144,6 +186,37 @@ end
 @inline _cabi_query(a::Ptr{Int64}) = unsafe_load(a) == Int64(-1)
 @inline _cabi_query(a::Ptr{Int64}, b::Ptr{Int64}) = _cabi_query(a) || _cabi_query(b)
 @inline _cabi_query(a::Ptr{Int64}, b::Ptr{Int64}, c::Ptr{Int64}) = _cabi_query(a) || _cabi_query(b) || _cabi_query(c)
+
+# Argument checks of the LAPACK entries. `_ival` loads a by-reference integer. `_cabi_bad!` takes
+# the negative position of the first invalid argument, or 0 when all are valid; a nonzero value is
+# stored in `info` and the result is `true`, on which the entry returns without computing.
+@inline _ival(p::Ptr{Int64}) = Int(unsafe_load(p))
+@inline _cabi_bad!(info::Ptr{Int64}, bad::Int) = iszero(bad) ? false : (unsafe_store!(info, Int64(bad)); true)
+@inline _cabi_jobv_ok(c::Char) = c == 'N' || c == 'V'
+
+# `info` of a LAPACK entry whose body threw an exception it does not translate itself. Negative, so
+# a caller that tests `info < 0` treats the call as failed; larger in magnitude than any argument
+# position, so it cannot be read as one.
+const _CABI_INFO_THROWN = Int64(-1000)
+
+# `@_cabi_lapack function name(args..., info::Ptr{Int64}, ...)::Cvoid ... end` defines the
+# `@ccallable` entry with its body inside a handler: no Julia exception leaves the function. An
+# exception that reaches the handler stores `_CABI_INFO_THROWN` in `info`. The argument checks at
+# the top of each entry are what report an invalid argument by its position; the handler is for
+# what they do not cover.
+macro _cabi_lapack(fdef)
+    (fdef isa Expr && fdef.head === :function) || error("@_cabi_lapack: expected a function definition")
+    body = fdef.args[2]
+    fdef.args[2] = quote
+        try
+            $body
+        catch
+            unsafe_store!(info, _CABI_INFO_THROWN)
+        end
+        return
+    end
+    return esc(:(Base.@ccallable $fdef))
+end
 
 # Pointer→matrix bridge: wrap each operand as an isbits `PtrMatrix` (ptr, rows, cols, ld) — a
 # stride(1)==1, stride(2)==ld dense-column operand, exactly what gemm!'s `_strided1` fast path wants.

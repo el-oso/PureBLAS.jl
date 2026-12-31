@@ -3550,18 +3550,27 @@ end
 # the division's result.
 @inline _rcp_ok(r::T) where {T <: AbstractFloat} = (a = abs(r); (a >= floatmin(T)) & (a <= floatmax(T)))
 
-# rcp[j] = 1/A[j,j] for j in 1:n; true when every one of them passes `_rcp_ok`. The test is a second
-# pass over the buffer so that the divide loop keeps its vector form.
+# The same question for a whole set of real diagonal entries `d`, answered from their exponent bits
+# with integer operations only, so the test takes nothing from the floating-point ports the solve
+# runs on and has no compare per entry. `acc` starts as all ones; each entry costs one add and one
+# and; one bit of `acc` is read at the end. The add maps the top two exponent bits 01 and 10 to a
+# set upper bit and 00 and 11 to a clear one, so the result is true exactly when every |d| lies in
+# [2^-511, 2^513) for Float64 and [2^-63, 2^65) for Float32. Every reciprocal is then a normal
+# number. A zero, subnormal, infinite or NaN entry fails, and so does a normal entry outside that
+# range: such a diagonal divides, which costs speed there and no accuracy.
+@inline _rcp_screen(acc::U, d::T) where {U <: Unsigned, T <: BlasReal} =
+    acc & (reinterpret(U, d) + (one(U) << (8 * sizeof(T) - 3)))
+@inline _rcp_screen_ok(acc::U) where {U <: Unsigned} = !iszero(acc & (one(U) << (8 * sizeof(U) - 2)))
+
+# rcp[j] = 1/A[j,j] for j in 1:n; true when the reciprocals may be used (`_rcp_screen_ok`).
 @inline function _trsv_rcp_fill!(rcp::Vector{T}, Ap::Ptr{T}, lda::Int, n::Int) where {T}
-    sz = sizeof(T)
+    sz = sizeof(T); acc = typemax(Base.uinttype(T))
     @inbounds @simd ivdep for j in 1:n
-        rcp[j] = inv(unsafe_load(Ap + (j - 1) * (lda + 1) * sz))
+        d = unsafe_load(Ap + (j - 1) * (lda + 1) * sz)
+        rcp[j] = inv(d)
+        acc = _rcp_screen(acc, d)
     end
-    ok = true
-    @inbounds for j in 1:n
-        ok &= _rcp_ok(rcp[j])
-    end
-    return ok
+    return _rcp_screen_ok(acc)
 end
 
 @inline function _trsv_simd!(up::Bool, tr::Bool, unit::Bool, n::Int, A, x)
@@ -3572,7 +3581,7 @@ end
         # Take the divide OFF the sequential substitution critical path (see _TRSV_RRCP64 above): the
         # reciprocals are independent of each other, so they pipeline. `userc` is decided once per
         # call and is loop-invariant, so the in-loop ternary predicts perfectly / unswitches. It is
-        # false, and every column divides, when a reciprocal is not a normal number (`_rcp_ok`).
+        # false, and every column divides, when `_rcp_screen_ok` rejects the diagonal.
         userc = !unit && n <= length(rcp) && _trsv_rcp_fill!(rcp, Ap, lda, n)
         if !tr                                  # solve A·x = b  (column axpy, subtract)
             if up                                # U,N: back-substitution, j descending
@@ -3648,7 +3657,7 @@ const _TRI_T_UNB = @load_preference("tri_t_unb", 512)::Int
 # Zen4/AOCL split has the same shape (trmv 0.95 worst, trsv 0.88, identical blocking and identical axpy).
 # Multiplying by a reciprocal costs one rounding more than the division reference `dtrsv` performs.
 # That is accepted for a diagonal whose reciprocals are all normal numbers; a call or diagonal block
-# with any other reciprocal divides instead (`_rcp_ok`, tested once per call in `_trsv_rcp_fill!`).
+# with any other reciprocal divides instead (`_rcp_screen_ok`, tested once per call in `_trsv_rcp_fill!`).
 # Size DERIVED, not a literal: `_trsv_blk!` hands the per-column kernel at most max(_TRI_NB, _TRI_T_UNB)
 # columns (its unblocked dispatch; diagonal blocks ≤ _TRI_NB elsewhere), and `_trsv!` at most _TRI_NB.
 # The `n <= length` guard in `_trsv_simd!` keeps a pinned-larger `tri_t_unb` correct rather than
@@ -4462,15 +4471,10 @@ end
 #
 # The reciprocals are computed UP FRONT and mutually independent, so the divides pipeline instead of
 # sitting on the substitution chain — the same fix that turned fused8's U/non-unit shape from 0.69 to
-# 1.10. A diagonal with a reciprocal that is not a normal number takes `_trsv_divide!` instead.
+# 1.10. A diagonal that `_rcp_screen_ok` rejects is solved by division instead.
 # `Expr(:meta, :inline)` is emitted into the body because `@inline` does NOT propagate into a
 # `@generated` CodeInfo on Julia 1.12+ (recorded hazard: without it, args pass BY POINTER and the
 # caller's accumulators get stack-demoted).
-# The non-unit solve by division, out of line: `_trsv_simd!` finds the same reciprocal unusable and
-# divides in every column. Pointer arguments, so it compiles once per element type.
-@noinline _trsv_divide!(up::Bool, tr::Bool, n::Int, A::PtrMatrix{T}, x::Ptr{T}) where {T} =
-    (_trsv_simd!(up, tr, false, n, A, x); nothing)
-
 @generated function _trsv_reg!(::Val{N}, ::Val{UP}, ::Val{TR}, ::Val{UNIT}, A, x) where {N, UP, TR, UNIT}
     T = eltype(A)
     sz = sizeof(T)
@@ -4486,19 +4490,28 @@ end
         push!(body.args, :($(xs[i]) = unsafe_load(xp, $i)))
     end
     if !UNIT                                       # all reciprocals first: independent ⇒ pipelined
+        # One test per call, off the substitution chain and before the first store: `scr` is the
+        # `_rcp_screen` word, and a diagonal it rejects is solved by the dividing loop below instead.
+        # That loop is in line and works in memory: a call here would sit inside the panel loop of
+        # every kernel this body is inlined into.
+        push!(body.args, :(scr = $(typemax(Base.uinttype(T)))))
         for j in 1:N
-            push!(body.args, :($(rs[j]) = inv(unsafe_load($(cs[j]), $j))))
+            push!(body.args, :(dg = unsafe_load($(cs[j]), $j)), :($(rs[j]) = inv(dg)))
+            push!(body.args, :(scr = _rcp_screen(scr, dg)))
         end
-        # One test per call, off the substitution chain and before the first store: a reciprocal that
-        # is not a normal number sends the whole solve to the dividing kernel.
-        ok = :(_rcp_ok($(rs[1])))
-        for j in 2:N
-            ok = :($ok & _rcp_ok($(rs[j])))
-        end
+        eu = TR ? !UP : UP
         push!(
             body.args, quote
-                if !($ok)
-                    _trsv_divide!($UP, $TR, $N, PtrMatrix{$T}(Ap, $N, $N, lda), xp)
+                if !_rcp_screen_ok(scr)
+                    for jj in 1:$N
+                        j = $(eu ? :($(N + 1) - jj) : :jj)
+                        xj = unsafe_load(xp, j) / unsafe_load(Ap + (j - 1) * $sz * lda, j)
+                        unsafe_store!(xp, xj, j)
+                        for i in $(eu ? :(1:(j - 1)) : :((j + 1):$N))
+                            a = $(TR ? :(unsafe_load(Ap + (i - 1) * $sz * lda, j)) : :(unsafe_load(Ap + (j - 1) * $sz * lda, i)))
+                            unsafe_store!(xp, unsafe_load(xp, i) - xj * a, i)
+                        end
+                    end
                     return x
                 end
             end
@@ -5056,10 +5069,10 @@ const _TRSV_RCP32 = Base.OncePerThread{Vector{ComplexF32}}(() -> Vector{ComplexF
 @inline _trsv_rcpbuf(::Type{Float64}) = _TRSV_RCP64()
 @inline _trsv_rcpbuf(::Type{Float32}) = _TRSV_RCP32()
 # 1/d as conj(d)/|d|². |d|² underflows or overflows long before 1/d does (ComplexF32: |d| < 1e-19 or
-# > 1e19), and 0·Inf then gives NaN, so outside the normal range of |d|² this falls back to Julia's
-# scaled `inv`. One compare pair per diagonal element; the multiply-only solve loop is unchanged.
+# > 1e19), and 0·Inf then gives NaN, so where |d|² or 1/|d|² is not a normal number this falls back to
+# Julia's scaled `inv`. One compare pair per diagonal element; the multiply-only solve loop is unchanged.
 @inline _crecip_fast(d::Complex) = (r = real(d); i = imag(d); s = inv(muladd(r, r, i * i)); Complex(r * s, -i * s))
-@inline _crecip_inrange(d::Complex) = (r = real(d); i = imag(d); t = muladd(r, r, i * i); floatmin(t) <= t <= floatmax(t))
+@inline _crecip_inrange(d::Complex) = (r = real(d); i = imag(d); t = muladd(r, r, i * i); floatmin(t) <= t <= inv(floatmin(t)))
 @inline _crecip(d::Complex) = _crecip_inrange(d) ? _crecip_fast(d) : inv(d)
 # May the reciprocal `z` stand in for a division? It must be finite and not subnormal: 1/d overflows
 # for a subnormal `d` and is short of bits for a huge one. False for `d == 0`.

@@ -5598,9 +5598,8 @@ end
 # performance concern rather than a correctness one.
 #
 # THE BAND GRANULARITY, HOWEVER, IS req#11. The panel arm's NP-column panels run unguarded `muladd`s
-# while its `len mod NP` remainder goes to `_axpy_simd!`, which SKIPS a column whose `α·y[j]` is zero
-# — so the two disagree on `-0.0` destinations and non-finite `x`. Rounding the bands to whole panels
-# keeps every column on the side the undivided sweep put it on. `lcm` because the band must satisfy
+# while its `len mod NP` remainder goes to `_axpy_simd!`, a different sequence of operations. Rounding
+# the bands to whole panels keeps every column on the side the undivided sweep put it on. `lcm` because the band must satisfy
 # the microkernel width too; both are powers of two in practice, so this is a `max`.
 @noinline function _ger_run_chunk(p::GemmPool{T}, nw::Int, i::Int)::Nothing where {T}
     j0, len = _gemm_chunk(p.n, nw, i, lcm(_NR, _ger_np()))

@@ -77,9 +77,11 @@ end
     safmin = _qz_safmin(R); safmax = one(R) / safmin
     rtmin = sqrt(safmin); rtmax = sqrt(safmax / 2)
     f1 = abs(f); g1 = abs(g)
-    if g == zero(R)
+    # Both shortcuts skip a term, so they need an exact zero: a dual zero with live partials takes the
+    # general formula, where its partials reach c, s and r.
+    if _exactzero(g)
         return one(R), zero(R), f
-    elseif f == zero(R)
+    elseif _exactzero(f)
         return zero(R), copysign(one(R), g), g1
     elseif f1 > rtmin && f1 < rtmax && g1 > rtmin && g1 < rtmax
         d = sqrt(f * f + g * g)
@@ -431,7 +433,9 @@ function _lasv2(f::R, g::R, h::R) where {R <: Real}
     end
     gt = g; ga = abs(gt)
     local ssmin, ssmax, clt, crt, slt, srt
-    if ga == ZERO
+    # Zero tests: `_exactzero` where a term is skipped (the partials of a dual zero must not be),
+    # `_valzero` where a division or a square root at zero is avoided.
+    if _exactzero(ga)
         ssmin = ha; ssmax = fa; clt = ONE; crt = ONE; slt = ZERO; srt = ZERO
     else
         gasmal = true
@@ -446,16 +450,16 @@ function _lasv2(f::R, g::R, h::R) where {R <: Real}
         end
         if gasmal
             d = fa - ha
-            l = d == fa ? ONE : d / fa
+            l = (_valzero(fa) || _exactzero(d - fa)) ? ONE : d / fa
             m = gt / ft
             t = TWO - l
             mm = m * m; tt = t * t
             s = sqrt(tt + mm)
-            r = l == ZERO ? abs(m) : sqrt(l * l + mm)
+            r = _valzero(l) ? abs(m) : sqrt(l * l + mm)
             a = HALF * (s + r)
             ssmin = ha / a; ssmax = fa * a
-            if mm == ZERO
-                if l == ZERO
+            if _valzero(mm)
+                if _valzero(l)
                     t = copysign(TWO, ft) * copysign(ONE, gt)
                 else
                     t = gt / copysign(d, ft) + m / t
@@ -1020,7 +1024,8 @@ QZ iteration on a generalized Hessenberg-triangular pair `(H,T)` (`H` upper Hess
 triangular) → generalized Schur form (LAPACK dhgeqz/zhgeqz). `job='E'` eigenvalues only, `'S'` full
 Schur (`H→S`, `T→P`). `compq`/`compz` ∈ `'N'`/`'I'`/`'V'` accumulate `Q`/`Z`. Eigenvalues are
 `α[i]/β[i]`. Returns `info` (0 = success; `1≤info≤n` = the QZ iteration did not converge, and only
-`α[i]/β[i]` for `i > info` are eigenvalues). The caller must test it: `H`, `T` are not in Schur form
+`α[i]/β[i]` for `i > info` are eigenvalues; `n+1` for real and `2n+1`
+for complex element types = the search for a negligible entry found no place to stop, as with NaN input). The caller must test it: `H`, `T` are not in Schur form
 when it is nonzero.
 
 Throws `ArgumentError` for a `job`/`compq`/`compz` letter other than the uppercase ones above or an

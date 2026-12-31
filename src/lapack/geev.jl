@@ -12,8 +12,13 @@
 # real A). Generic over T<:Number, scalar loops, trim-safe. Left eigenvectors are not implemented:
 # the native `geev!` throws `ArgumentError` for jobvl='V', and the C-ABI shims return info = -1.
 #
-# Convergence: `_geev_info!`/`_gees_info!` return hseqr!'s `info` (LAPACK meaning) for the C-ABI;
-# `_geev_run!`/`_gees_run!` and the public `geev!`/`gees!` throw `LAPACKException(info)` when it is > 0.
+# A real dual element type replaces gehrd → orghr → hseqr by `_schur_firstorder!` (below): the same three
+# steps on the float values, then a first-order correction in dual arithmetic.
+#
+# `info`: `_geev_info!`/`_gees_info!` return it for the C-ABI; `_geev_run!`/`_gees_run!` and the public
+# `geev!`/`gees!` throw `LAPACKException(info)` when it is > 0. For a float type it is hseqr!'s (the QR
+# iteration did not converge; eigenvalues info+1:n are valid). For a dual type it is also positive when
+# an eigenvalue is repeated and has no derivative, and the eigenvalue buffers are then all zero.
 
 # ── DGEBAK / ZGEBAK — undo gebal's permutation + diagonal scaling on the eigen/Schur vectors ──────────
 # `job` matches the gebal! job used ('N'/'P'/'S'/'B'); `side='R'` (right vectors). `scale` is gebal!'s
@@ -298,8 +303,9 @@ end
 #      I + (X − Xᵀ) to B and Z. It is orthogonal to first order, which in dual arithmetic is exact, and
 #      it clears B[I,J].
 # B is then quasi-triangular in value and partials, and A = Z·B·Zᵀ to first order. The equation in 3 is
-# singular when I shares an eigenvalue with an earlier block; with nonzero partials in B[I,J] the
-# eigenvalues then have no derivative and the positive `info` says so.
+# singular when I shares an eigenvalue with an earlier block. If the partials of B that couple the two
+# are at rounding level the eigenvalue still has a derivative and X is zero there; otherwise it has none
+# and `info` is positive. `_schur_firstorder_strip!` states both tolerances.
 # The 2×2 blocks of B are standardized in value only (see `_dlanv2`).
 #
 # `_eig_firstorder(T)`: is `T` a dual number whose value is a plain float? True for every type of the pair
@@ -309,8 +315,9 @@ end
 @inline _eig_fval(x::Real) = signbit(x) ? -_l1v(x) : _l1v(x)
 
 # A := the Schur form, w := its eigenvalues, Z := the Schur vectors when `wantz`. Returns `info`: zero,
-# or hseqr!'s positive value when the QR iteration on the values failed, or the last row of the block
-# whose equation in step 3 was singular. A holds no Schur form when `info > 0`.
+# or hseqr!'s positive value when the QR iteration on the values failed, or the last row of a block that
+# shares an eigenvalue with an earlier block and is coupled to it. When `info > 0`, A holds no Schur form
+# and w is all zero.
 function _schur_firstorder!(
         A::AbstractMatrix{T}, ilo::Int, ihi::Int, w::AbstractVector{<:Complex},
         Z::AbstractMatrix{T}, wantz::Bool
@@ -338,26 +345,29 @@ function _schur_firstorder!(
             end
             gemm!(W, A, ZD; alpha = one(T), beta = zero(T))
             gemm!(A, ZD, W; transA = 'T', alpha = one(T), beta = zero(T))
+            tn = _geev_lange1(A0)
+            pn = zero(F)                                # 1-norm of the partials of B
+            for j in 1:n
+                c = zero(F)
+                for i in 1:n
+                    c += _eig_fval(_dpart(A[i, j]))
+                end
+                pn = max(pn, c)
+            end
             e = n
             while e >= 1
                 s = (e > 1 && !iszero(A0[e, e - 1])) ? e - 1 : e
                 m = s - 1
                 # X, in place of B[I,J]. The values of B[I,J] are rounding noise and are removed.
-                live = false
                 for j in 1:m, r in s:e
                     x = A[r, j]
-                    x -= convert(T, _eig_fval(x))
-                    live |= !_exactzero(x)
-                    A[r, j] = -x
+                    A[r, j] = convert(T, _eig_fval(x)) - x
                 end
-                if live
-                    _, scale, sinfo = _trsyl_info!('N', 'N', -1, view(Tv, s:e, s:e), view(Tv, 1:m, 1:m), view(A, s:e, 1:m))
-                    if !iszero(sinfo) || !_exactone(scale)
-                        info = e
-                        break
-                    end
-                    _schur_firstorder_rot!(A, ZD, s, e, wantz)
+                if !_schur_firstorder_strip!(A, Tv, A0, w0, s, e, pn, tn)
+                    info = e
+                    break
                 end
+                _schur_firstorder_rot!(A, ZD, s, e, wantz)
                 for j in 1:m, r in s:e
                     A[r, j] = zero(T)
                 end
@@ -373,6 +383,52 @@ function _schur_firstorder!(
     end
     info > 0 && fill!(w, zero(eltype(w)))
     return info
+end
+
+# X := the solution of T0[I,I]·X − X·T0[J,J] = C, for I = s:e and J = 1:s-1, in place of C = B[I,J], one
+# diagonal block Jb of T0[J,J] at a time (the equation is triangular in J). Returns false when I and
+# some Jb share an eigenvalue and are coupled.
+#
+# Two blocks share an eigenvalue when their eigenvalues are within `tol·‖T0‖₁`, tol = 16·n·ε: the float
+# Schur form has a backward error of that order, so closer eigenvalues cannot be told from equal ones.
+# Their right-hand side is then compared with `tol·(pn + xmax·‖T0‖₁)`, the rounding error of the partials
+# of B = Z0ᵀ·A·Z0 (`pn` = their 1-norm) and of the sums over the blocks already solved (`xmax` = their
+# largest partial). At or below it the blocks are not coupled: X[I,Jb] = 0, and the eigenvalue's
+# derivatives are the partials of the diagonal. Above it the eigenvalue has no derivative.
+function _schur_firstorder_strip!(
+        A::AbstractMatrix{T}, Tv::AbstractMatrix{T}, A0::AbstractMatrix{F}, w0::AbstractVector,
+        s::Int, e::Int, pn::F, tn::F
+    ) where {T, F}
+    m = s - 1
+    tol = 16 * size(A, 1) * eps(F)                      # req8-ok: rounding-error bound, not hardware tuning
+    xmax = zero(F)
+    jb = 1
+    while jb <= m
+        je = (jb < m && !iszero(A0[jb + 1, jb])) ? jb + 1 : jb
+        gap = F(Inf)
+        for j in jb:je, r in s:e
+            acc = A[r, j]
+            for k in 1:(jb - 1)
+                acc += A[r, k] * Tv[k, j]
+            end
+            A[r, j] = acc
+            gap = min(gap, abs(w0[r] - w0[j]))
+        end
+        if gap <= tol * tn
+            for j in jb:je, r in s:e
+                _eig_fval(_dpart(A[r, j])) <= tol * (pn + xmax * tn) || return false
+                A[r, j] = zero(T)
+            end
+        else
+            _, scale, sinfo = _trsyl_info!('N', 'N', -1, view(Tv, s:e, s:e), view(Tv, jb:je, jb:je), view(A, s:e, jb:je))
+            (iszero(sinfo) && _exactone(scale)) || return false
+            for j in jb:je, r in s:e
+                xmax = max(xmax, _eig_fval(_dpart(A[r, j])))
+            end
+        end
+        jb = je + 1
+    end
+    return true
 end
 
 # hseqr! for a dual H. Entries below the subdiagonal are not part of H. `accum`: Z := Z·(Schur vectors)
@@ -454,8 +510,9 @@ end
 
 # ── geev core (REAL), IN-PLACE — every output is the caller's buffer. Returns (ilo, ihi, abnrm, info). ──
 # `info` is hseqr!'s: 0, or i > 0 when the QR iteration did not converge; then wr/wi[i+1:n] hold the
-# converged eigenvalues and no eigenvectors are computed (dgeev's contract). The C-ABI shims report this
-# `info`; `_geev_run!` below throws on it.
+# converged eigenvalues and no eigenvectors are computed (dgeev's contract). For a dual T it is
+# `_schur_firstorder!`'s, and wr/wi are all zero when it is positive. The C-ABI shims report this `info`;
+# `_geev_run!` below throws on it.
 # A is overwritten (Schur form). `VR` MUST NOT alias `A`: the reflectors are read out of A into VR and A is
 # then destructively reduced (the orgtr!('L',A,tau,A) failure class). Nothing here allocates: `tau`, the
 # complex eigenvalue staging `w` and the empty `Z` placeholder are ARENA BORROWS (arena.jl), taken once at
@@ -664,7 +721,8 @@ end
 # ── gees core, IN-PLACE — Schur form (A overwritten) + Schur vectors. Returns hseqr!'s `info`. ─────────
 # Permute-only balance keeps Z orthogonal. `w` is COMPLEX for both real and complex `T`: the real engine's
 # hseqr! produces one complex vector. `VS` must not alias `A` (same reason as geev!'s VR). When `info > 0`
-# the QR iteration did not converge: A is not a Schur form and w[1:info] are not eigenvalues. The C-ABI
+# the QR iteration did not converge: A is not a Schur form and w[1:info] are not eigenvalues (for a dual
+# T see `_schur_firstorder!`: w is then all zero). The C-ABI
 # shims report this `info`; `_gees_run!` below throws on it.
 function _gees_info!(
         jobvs::Char, A::AbstractMatrix{T}, w::AbstractVector{<:Complex},
@@ -801,6 +859,11 @@ MUST NOT be `A`. A buffer that is too small throws `DimensionMismatch` before `A
 Throws `LAPACKException(i)` if the QR iteration does not converge (dgeev's `info = i > 0`); the
 eigenvalue buffers then hold the converged eigenvalues in `i+1:n` and no eigenvectors. Throws
 `ArgumentError` if balancing meets a NaN.
+
+For a real dual element type (ForwardDiff) the values go through the same computation and the partials
+are obtained from it to first order. `LAPACKException` is then also thrown when a repeated eigenvalue
+has no derivative (its partials couple the repeated blocks beyond rounding error), and the eigenvalue
+buffers are all zero after either failure.
 """
 function geev!(jobvl::AbstractChar, jobvr::AbstractChar, A::AbstractMatrix{T}) where {T <: Real}
     Base.require_one_based_indexing(A)
@@ -844,7 +907,9 @@ unreferenced) and `scale` (real, length ≥ n) and allocates nothing. `VS` MUST 
 is too small throws `DimensionMismatch` before `A` is written.
 
 Throws `LAPACKException(i)` if the QR iteration does not converge (dgees's `info = i > 0`); `A` is then
-not a Schur form.
+not a Schur form. For a real dual element type it is also thrown when a repeated eigenvalue has no
+derivative, and `w` is all zero after either failure. The 2×2 blocks of a dual `T` have equal diagonal
+entries in value, not in the partials.
 """
 function gees!(jobvs::AbstractChar, A::AbstractMatrix{T}) where {T <: Real}
     Base.require_one_based_indexing(A)

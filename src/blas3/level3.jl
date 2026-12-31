@@ -1521,15 +1521,30 @@ end
         lazy"$op: an operand of eltype $TA cannot be represented in the output eltype $TB; convert the operands explicitly"
     )
 )
-@inline _l3_side(op::Symbol, c::Char) =
-    (c == 'L' || c == 'l') ? 'L' : (c == 'R' || c == 'r') ? 'R' : _throw_side_lr(op, c)
-@inline _l3_uplo(op::Symbol, c::Char) =
-    (c == 'U' || c == 'u') ? 'U' : (c == 'L' || c == 'l') ? 'L' : _throw_l3_uplo(op, c)
-@inline _l3_diag(op::Symbol, c::Char) =
-    (c == 'N' || c == 'n') ? 'N' : (c == 'U' || c == 'u') ? 'U' : _throw_l3_diag(op, c)
-@inline _l3_trans(op::Symbol, c::Char) =
-    (c == 'N' || c == 'n') ? 'N' : (c == 'T' || c == 't') ? 'T' :
-    (c == 'C' || c == 'c') ? 'C' : _throw_trans_ntc(op, c)
+# One fold and one branch per letter. `_l3_fold` sets the ASCII case bit, which maps exactly the two
+# cases of a letter to its lower-case code; `_l3_letter` clears it again.
+@inline _l3_fold(c::Char) = reinterpret(UInt32, c) | 0x20000000
+@inline _l3_letter(u::UInt32) = reinterpret(Char, u & ~0x20000000)
+@inline function _l3_side(op::Symbol, c::Char)
+    u = _l3_fold(c)
+    (u == _l3_fold('L')) | (u == _l3_fold('R')) || _throw_side_lr(op, c)
+    return _l3_letter(u)
+end
+@inline function _l3_uplo(op::Symbol, c::Char)
+    u = _l3_fold(c)
+    (u == _l3_fold('U')) | (u == _l3_fold('L')) || _throw_l3_uplo(op, c)
+    return _l3_letter(u)
+end
+@inline function _l3_diag(op::Symbol, c::Char)
+    u = _l3_fold(c)
+    (u == _l3_fold('N')) | (u == _l3_fold('U')) || _throw_l3_diag(op, c)
+    return _l3_letter(u)
+end
+@inline function _l3_trans(op::Symbol, c::Char)
+    u = _l3_fold(c)
+    (u == _l3_fold('N')) | (u == _l3_fold('T')) | (u == _l3_fold('C')) || _throw_trans_ntc(op, c)
+    return _l3_letter(u)
+end
 
 # ── Staging through arena scratch ───────────────────────────────────────────────────────────────
 # The BLAS-float kernels take raw pointers typed by the output's element type and step rows by one
@@ -1552,7 +1567,7 @@ end
 
 # `f` is `trmm!` or `trsm!`; `B` has a BLAS-float element type. The staged operands are
 # `PtrMatrix{eltype(B)}`, so the inner call takes the ordinary routing.
-function _tr_staged!(f::F, B, A, side::Char, uplo::Char, transA::Char, diag::Char, alpha, k::Int) where {F}
+@noinline function _tr_staged!(f::F, B, A, side::Char, uplo::Char, transA::Char, diag::Char, alpha, k::Int) where {F}
     T = eltype(B)
     sA = !(_strided1(A) && eltype(A) === T)
     sB = !_strided1(B)
@@ -1578,7 +1593,7 @@ end
 
 # `f` is `syrk!` or `herk!`; `C` has a BLAS-float element type. Only the `uplo` triangle of `C` is
 # copied in and out, so nothing outside it is written.
-function _rk_staged!(f::F, C, A, uplo::Char, trans::Char, alpha, beta) where {F}
+@noinline function _rk_staged!(f::F, C, A, uplo::Char, trans::Char, alpha, beta) where {F}
     T = eltype(C); n = size(C, 1); up = uplo == 'U'
     sC = !_strided1(C)
     sA = !(_strided1(A) && eltype(A) === T)
@@ -1603,7 +1618,7 @@ function _rk_staged!(f::F, C, A, uplo::Char, trans::Char, alpha, beta) where {F}
 end
 
 # The two-operand form, for `syr2k!` and `her2k!`.
-function _r2k_staged!(f::F, C, A, B, uplo::Char, trans::Char, alpha, beta) where {F}
+@noinline function _r2k_staged!(f::F, C, A, B, uplo::Char, trans::Char, alpha, beta) where {F}
     T = eltype(C); n = size(C, 1); up = uplo == 'U'
     sC = !_strided1(C)
     sA = !(_strided1(A) && eltype(A) === T)
@@ -1626,6 +1641,19 @@ function _r2k_staged!(f::F, C, A, B, uplo::Char, trans::Char, alpha, beta) where
             sB && _stage_full!(Bs, B)
             f(Cu, Au, Bu; uplo, trans, alpha, beta)
             sC && _stage_tri!(C, Cs, up, n)
+        end
+    end
+    return C
+end
+
+# The Hermitian rank-k entries with nothing to add: C := β·C on the stored triangle with a real
+# diagonal, and C untouched when β is exactly 1 (reference ?herk, ?her2k).
+@noinline function _herk_scale_only!(C, up::Bool, β)
+    _exactone(β) && return C
+    _syrk_scaleC!(C, up, β)
+    if eltype(C) <: Complex
+        for i in axes(C, 1)
+            C[i, i] = real(C[i, i])
         end
     end
     return C
@@ -7718,17 +7746,7 @@ function herk!(
     T = eltype(C)
     # α==0 or k==0 ⇒ C := β·C on the stored triangle with a real diagonal, A not referenced; with
     # β==1 as well C is left untouched (reference ?herk).
-    if iszero(k) || _exactzero(alpha)
-        if !_exactone(beta)
-            _syrk_scaleC!(C, up, beta)
-            if T <: Complex
-                for i in 1:n
-                    C[i, i] = real(C[i, i])
-                end
-            end
-        end
-        return C
-    end
+    (iszero(k) || _exactzero(alpha)) && return _herk_scale_only!(C, up, beta)
     # The BLAS-float kernels write C and read A through raw pointers at eltype(C); see `_rk_staged!`.
     if T <: BlasFloat && !(_strided1(C) && eltype(A) === T)
         promote_type(eltype(A), T) === T || _throw_l3_eltype(:herk!, eltype(A), T)
@@ -8553,17 +8571,7 @@ function her2k!(
     iszero(n) && return C
     # α==0 or k==0 ⇒ C := β·C on the stored triangle with a real diagonal, A and B not referenced;
     # with β==1 as well C is left untouched (reference ?her2k).
-    if iszero(k) || _exactzero(alpha)
-        if !_exactone(beta)
-            _syrk_scaleC!(C, up, beta)
-            if eltype(C) <: Complex
-                for i in 1:n
-                    C[i, i] = real(C[i, i])
-                end
-            end
-        end
-        return C
-    end
+    (iszero(k) || _exactzero(alpha)) && return _herk_scale_only!(C, up, beta)
     # The BLAS-float kernels write C and read A, B through raw pointers at eltype(C); see `_r2k_staged!`.
     if eltype(C) <: BlasFloat && !(_strided1(C) && _all_eltype(eltype(C), A, Bm))
         promote_type(eltype(A), eltype(Bm), eltype(C)) === eltype(C) ||

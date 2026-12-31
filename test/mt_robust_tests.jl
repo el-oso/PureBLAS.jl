@@ -124,7 +124,11 @@ end
         end
         nw1, measured1 = results[one_per_core]
         nw2, measured2 = results[siblings]
-        if !iszero(measured1) && !iszero(measured2) && measured2 < length(siblings)
+        # The host may run two of a guest's cores on one real core, so on a virtual machine one CPU per
+        # listed core must also measure as that many cores before the lists count as confirmed.
+        virtual = occursin(r"^flags.*\bhypervisor\b"m, read("/proc/cpuinfo", String))
+        if !iszero(measured1) && !iszero(measured2) && measured2 < length(siblings) &&
+                (!virtual || measured1 == nc)
             # The measurement saw cores shared, which confirms the sibling lists: both siblings of
             # each core collapse to that core, and one CPU per core keeps every core, where the
             # formula gives half of them.

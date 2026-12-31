@@ -570,3 +570,27 @@ end
     @test bytes(k) > 0
     @test bytes(k) == 0
 end
+
+@testitem "arena: sibling scopes that grow do not add up" begin
+    using PureBLAS
+    const P = PureBLAS
+    # Each inner scope overflows the first slab. The demand is that of one inner scope, however many run.
+    function siblings(a, outer, inner, times)
+        P._arena_exit!(P._arena_enter!(a))
+        s = P._arena_enter!(a)
+        P.borrow!(s, UInt8, outer)
+        for _ in 1:times
+            t = P._arena_enter!(a)
+            P.borrow!(t, UInt8, inner)
+            P._arena_exit!(t)
+        end
+        P._arena_exit!(s)
+        return a
+    end
+    a1 = siblings(P.Arena(), 10_000, 50_000, 1)
+    a9 = siblings(P.Arena(), 10_000, 50_000, 9)
+    @test a9.high == a1.high
+    @test length(a9.slabs) == 1 && length(a9.slabs[1]) == length(a1.slabs[1])
+    @test a9.high < 2 * (10_000 + 50_000)
+    @test iszero(a9.carried) && iszero(a9.off) && iszero(a9.depth)
+end
