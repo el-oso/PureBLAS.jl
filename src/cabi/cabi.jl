@@ -261,3 +261,20 @@ for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF
         return
     end
 end
+
+# Thread-count interface, the shape of `openblas_get_num_threads64_`/`openblas_set_num_threads64_`.
+# libblastrampoline finds these by name in each library it has loaded and calls them from
+# `LinearAlgebra.BLAS.get_num_threads`/`set_num_threads`; `activate` registers the names (lbt.jl).
+#
+# The setter calls `set_num_threads` through `_SET_THREADS_FN`, which only `activate` fills, so no
+# `@ccallable` reaches the pool-creation path and a trimmed library never compiles it. While the
+# pointer is null — always, in a trimmed library — the setter does nothing.
+const _SET_THREADS_FN = Ref{Ptr{Cvoid}}(C_NULL)
+Base.@ccallable function pureblas_get_num_threads64_()::Cint
+    return Cint(get_num_threads())
+end
+Base.@ccallable function pureblas_set_num_threads64_(n::Cint)::Cvoid
+    f = _SET_THREADS_FN[]
+    f == C_NULL || ccall(f, Cvoid, (Cint,), n)
+    return
+end
