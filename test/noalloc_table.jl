@@ -1107,7 +1107,8 @@ function run!(parts = PARTS; log = false)
     asyncmap(parts; ntasks = 3) do part
         out = tempname()
         code = "include($(repr(@__FILE__))); NoallocTable.child($(repr(part)), $(repr(out)))"
-        cmd = `$(Base.julia_cmd()) --startup-file=no -t 4 --project=$(Base.active_project()) -e $code`
+        # Under coverage Julia ignores the native code of the package image and compiles every function again.
+        cmd = `$(Base.julia_cmd()) --code-coverage=none --startup-file=no -t 4 --project=$(Base.active_project()) -e $code`
         t = @elapsed run(pipeline(addenv(cmd, "PUREBLAS_MT_ALL_THREADS" => "1"); stderr = log ? stderr : devnull))
         rows = Row[]
         for l in eachline(out)

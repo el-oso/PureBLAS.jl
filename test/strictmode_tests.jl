@@ -1114,7 +1114,7 @@ end
     foreach(f -> println("OVER ", f), over(1024))
     println("CONTROL ", length(over(16)))
     """
-    out = read(`$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -e $script`, String)
+    out = read(`$(Base.julia_cmd()) --code-coverage=none --startup-file=no --project=$(Base.active_project()) -e $script`, String)
 
     # BUDGET. Every `Val` combination of a kernel is one compiled copy, and those are the design. What the
     # limit catches is a type multiplier on top of them. The largest count is `_trsv_reg!`: 128 `Val`

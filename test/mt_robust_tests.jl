@@ -21,7 +21,7 @@
     # Four CPUs where `taskset` can restrict to them, so the child has exactly one more Julia thread
     # than CPUs whatever the host's size; otherwise every CPU, which still leaves one too many.
     cpus = Sys.islinux() && !isnothing(Sys.which("taskset")) && Sys.EFFECTIVE_CPU_THREADS >= 4
-    jl = `$(Base.julia_cmd()) -t auto --project=$(Base.active_project()) -e $script`
+    jl = `$(Base.julia_cmd()) --code-coverage=none -t auto --project=$(Base.active_project()) -e $script`
     # The child runs PureBLAS's defaults: the suite-wide override that lifts the core cap is removed.
     env = filter(kv -> kv.first != "PUREBLAS_MT_ALL_THREADS", ENV)
     out = ""
@@ -106,7 +106,7 @@ end
         """
         env = filter(kv -> kv.first != "PUREBLAS_MT_ALL_THREADS", ENV)
         function child(cpus)
-            jl = `$(Base.julia_cmd()) -t $(length(cpus)),0 --project=$(Base.active_project()) -e $script`
+            jl = `$(Base.julia_cmd()) --code-coverage=none -t $(length(cpus)),0 --project=$(Base.active_project()) -e $script`
             cmd = setenv(`taskset -c $(join(cpus, ',')) $jl`, merge(env, Dict("PB_PIN" => join(cpus, ','))))
             line = only(l for l in split(read(cmd, String), '\n') if startswith(l, "RESULT "))
             return parse.(Int, split(line)[2:end])
@@ -189,7 +189,7 @@ end
         env = copy(ENV)
         env["JULIA_DEPOT_PATH"] = join([depot; DEPOT_PATH], Sys.iswindows() ? ';' : ':')
         env["PUREBLAS_MT_ALL_THREADS"] = "1"
-        out = read(setenv(`$(Base.julia_cmd()) -t 2 --project=$(Base.active_project()) -e $script`, env), String)
+        out = read(setenv(`$(Base.julia_cmd()) --code-coverage=none -t 2 --project=$(Base.active_project()) -e $script`, env), String)
         line = only(l for l in split(out, '\n') if startswith(l, "WINDOW "))
         @test parse(Int, split(line)[2]) == _MT_KEEPAWAKE_GAP_NS - onset
     end
@@ -219,7 +219,7 @@ end
     """
     env = copy(ENV)
     env["PUREBLAS_MT_ALL_THREADS"] = "1"     # four workers even on a host with fewer cores
-    proc = open(pipeline(setenv(`$(Base.julia_cmd()) -t 4 --project=$(Base.active_project()) -e $script`, env); stderr = devnull))
+    proc = open(pipeline(setenv(`$(Base.julia_cmd()) --code-coverage=none -t 4 --project=$(Base.active_project()) -e $script`, env); stderr = devnull))
     lines = String[]
     lastline = Ref(time())
     reader = @async for l in eachline(proc)
@@ -280,7 +280,7 @@ end
     """
     env = copy(ENV)
     env["PUREBLAS_MT_ALL_THREADS"] = "1"
-    proc = open(pipeline(setenv(`$(Base.julia_cmd()) -t 4 --project=$(Base.active_project()) -e $script`, env); stderr = devnull))
+    proc = open(pipeline(setenv(`$(Base.julia_cmd()) --code-coverage=none -t 4 --project=$(Base.active_project()) -e $script`, env); stderr = devnull))
     lines = String[]
     reader = @async for l in eachline(proc)
         push!(lines, l)

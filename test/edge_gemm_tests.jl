@@ -11,7 +11,7 @@
     function run_child(script::String; threads::Int = 4, stall::Int = 180)
         env = copy(ENV)
         env["PUREBLAS_MT_ALL_THREADS"] = "1"     # every Julia thread may be a worker, whatever the core count
-        cmd = `$(Base.julia_cmd()) -t $threads --project=$(Base.active_project()) -e $script`
+        cmd = `$(Base.julia_cmd()) --code-coverage=none -t $threads --project=$(Base.active_project()) -e $script`
         proc = open(pipeline(setenv(cmd, env); stderr = devnull))
         lines = String[]
         lastline = Ref(time())
