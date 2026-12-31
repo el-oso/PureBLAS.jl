@@ -382,6 +382,15 @@ end
         @test_throws "read-only" quiet(() -> _tune(:full; runner = fake([C, C, C]), store, pin! = broken, fingerprint = "fp"))
         @test _tune_store_read(store, "fp") == kept
 
+        # With no earlier value, a stored knob without the votes takes the middle of the reports: the
+        # untuned kernels would be further off. A Preference knob still needs all three.
+        x(v) = Dict("pbtrf_cross_kd.Float64" => v, "ger_panel_np" => v)
+        fresh = joinpath(dir, "fresh.txt")
+        empty!(pins)
+        r = quiet(() -> _tune(:full; runner = fake([x(48), x(64), x(40)]), store = fresh, pin!, fingerprint = "fp"))
+        @test r == Dict("pbtrf_cross_kd.Float64" => 48) == _tune_store_read(fresh, "fp")
+        @test pins == ["tuned_for" => "fp"]
+
         # A store written under another fingerprint is not merged into.
         quiet(() -> _tune(:quick; runner = fake([Dict("geqp3_blk_area" => 64)]), store, pin!, fingerprint = "new", routines = [:geqp3]))
         @test _tune_store_read(store, "new") == Dict("geqp3_blk_area" => 64)

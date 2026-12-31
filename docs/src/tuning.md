@@ -8,9 +8,9 @@ switch, which means that the install skipped the step or found the machine busy.
 
 | level | when | what it measures | processes | time on an idle machine |
 |---|---|---|---|---|
-| `tune!()` or `tune!(:quick)` | after that warning | the switches of `pbtrf!` and `geqp3!` | 1 | about 2 min |
-| `tune!(:common)` | you factor banded matrices a lot | the same, kept when 2 of 3 processes agree | 3 | under 10 min |
-| `tune!(:full; unlocked = true)` | you want the last few percent | every value that has a calibrator, kept when all 3 agree | 3 | about 20 min |
+| `tune!()` or `tune!(:quick)` | after that warning | the switches of `pbtrf!` and `geqp3!` | 1 | 1 to 2 min |
+| `tune!(:common)` | you factor banded matrices a lot | the same, kept when 2 of 3 processes agree | 3 | 3 to 6 min |
+| `tune!(:full; unlocked = true)` | you want the last few percent | every value that has a calibrator, kept when all 3 agree | 3 | 10 to 20 min |
 
 **How do I run it?** Add Chairmarks to your environment, close other programs, then
 
@@ -20,7 +20,7 @@ PureBLAS.tune!()              # prints the expected time first; dryrun = true wr
 PureBLAS.tuning_status()      # what is in effect, and where it is stored
 ```
 
-**How do I undo it?** Delete the measured values and restart Julia:
+**How do I undo it?** Delete the measured values (Preferences is a package to add) and restart Julia:
 
 ```julia
 using PureBLAS, Preferences
@@ -55,7 +55,8 @@ there too. The `gemm` threading value needs threads in the processes: set
 `JULIA_NUM_THREADS` before starting Julia.
 
 If a run fails, is interrupted, or cannot write its results, the values in use stay as they
-were. A value on which the processes do not agree also stays.
+were. A value on which the processes do not agree also stays; a `pbtrf!` or `geqp3!` value
+that was never measured takes the middle of what they reported.
 
 ### At install
 

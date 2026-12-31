@@ -419,13 +419,22 @@ function _tune(
         end
         push!(results, r)
     end
+    isstored(key) = !isnothing(_tune_store_slots(key))
     agreed, undecided = _tune_vote(results, plan.quorum)
+    # A stored knob without the votes keeps its earlier value. Without one it takes the middle of the
+    # reported values: they are neighbors around a tie, and the untuned kernels are much further off.
+    earlier = _tune_store_read(store, fingerprint)
+    filter!(undecided) do k
+        isstored(k) && !haskey(earlier, k) || return true
+        vals = sort!([r[k] for r in results if haskey(r, k)])
+        agreed[k] = vals[cld(length(vals), 2)]
+        return false
+    end
     isempty(undecided) || @info "tune!: no value reached $(plan.quorum) of $(plan.runs) processes for \
         $(join(undecided, ", ")); the value in use stays."
     # Printed before anything is written, so that a failed write does not lose the measurement.
     @info "PureBLAS.tune!(:$level): measured$(dryrun ? "; dry run, nothing written" : "")." agreed
     dryrun && return agreed
-    isstored(key) = !isnothing(_tune_store_slots(key))
     pins = filter(!isstored ∘ first, agreed)
     if isnothing(pin!)
         isempty(pins) || @info "tune!: values for knobs that are set by Preferences, not written here:" pins
@@ -438,12 +447,10 @@ function _tune(
         isempty(new) || pin!(new...)
         isempty(pins) || @info "tune!: wrote $(length(pins)) Preference(s); restart Julia to use them." pins
     end
-    # Stored knobs go to the per-host store and take effect in this process at once. One that this run
-    # did not decide keeps its earlier value: losing it would fall back to the untuned kernels, which
-    # are further from the optimum than any measured value.
+    # Stored knobs go to the per-host store and take effect in this process at once.
     measured = Dict(k => Int(v) for (k, v) in agreed if isstored(k))
     if !isempty(measured)
-        d = merge(_tune_store_read(store, fingerprint), measured)
+        d = merge(earlier, measured)
         _tune_store_write(store, fingerprint, d)
         store == _tune_store_file() && _tune_store_apply!(d)
     end
@@ -500,9 +507,9 @@ Prints the expected time before it starts.
 
 | `level`   | measures                                    | processes | a value is kept when        | time                  |
 |:----------|:--------------------------------------------|:----------|:----------------------------|:----------------------|
-| `:quick`  | the knobs with no acceptable untuned value  | 1         | it was measured             | at most about 2 min   |
-| `:common` | the same knobs                              | 3         | 2 of the 3 processes agree  | under 10 min          |
-| `:full`   | every knob that has a calibrator            | 3         | all 3 processes agree       | about 18 min on Zen4  |
+| `:quick`  | the knobs with no acceptable untuned value  | 1         | it was measured             | 1 to 2 min            |
+| `:common` | the same knobs                              | 3         | 2 of the 3 processes agree  | 3 to 6 min            |
+| `:full`   | every knob that has a calibrator            | 3         | all 3 processes agree       | 10 to 20 min          |
 
 The knobs with no acceptable untuned value are the two `pbtrf!` kernel switches, one value per element
 type, and `geqp3!`'s blocked-entry area. Installing PureBLAS runs the `:quick` level once
@@ -515,9 +522,10 @@ time: `tune!(:common; routines = [:pbtrf])`. The names are $(join(("`:$k`" for k
 The processes run one after the other. Each one needs an idle machine and waits up to ten minutes for
 it; one that finds the 1-minute load average above 1.5 measures nothing, and then nothing is written.
 The environment variable `PUREBLAS_TUNE_MAXLOAD` raises that limit, for a machine whose background
-services keep it above. A value on which the processes do not agree stays as it was. Operands are
-seeded and start on a page boundary, so two runs time the same bytes; `:quick` can still differ
-between runs where two kernels tie, which is what the votes of `:common` and `:full` remove.
+services keep it above. A value on which the processes do not agree stays as it was; a `pbtrf!` or
+`geqp3!` value that was never measured takes the middle of what they reported. Operands are seeded and
+start on a page boundary, so two runs time the same bytes; `:quick` can still differ between runs where
+two kernels tie, which is what the votes of `:common` and `:full` remove.
 
 # Where the values go
 
