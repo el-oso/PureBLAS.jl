@@ -292,9 +292,26 @@ const _DO_PB_MT = !isnothing(_ARMS_SEL) && (_ARM_PB_MT in _ARMS_SEL)
 # explicit per-run authorisation; measuring one THREADED is a second, larger ask (it doubles the sweep).
 const _REF_MT_ARMS = isnothing(_ARMS_SEL) ? String[] :
     [a for a in ("openblas_mt", "aocl_mt", "accelerate_mt") if a in _ARMS_SEL]
+# ── THE faer ARM: A COMPARISON, NEVER A REFERENCE ────────────────────────────────────────────────────
+# `faer` times the Rust library faer through the C wrappers in bench/faer (see bench/faer_arm.jl and
+# docs/src/performance_faer.md). It is not a member of `_REF_ALL`, `_is_vendor_ref` or gatecrit.jl's
+# `REF_ARMS`, so no view, table or verdict divides by it, and a run that asks for it writes its own
+# cache file (see `CACHE`), which is outside the `plots_data_*` glob the gate tools read.
+# test/faerarm_lint.jl checks each of those statements.
+const _ARM_FAER = "faer"
+const _DO_FAER = !isnothing(_ARMS_SEL) && (_ARM_FAER in _ARMS_SEL)
+# A run over the faer rows that reads and writes the faer cache. The word `faer-rows` selects it without
+# timing faer: `arms=pb faer-rows` replaces the PureBLAS times and keeps the cached faer times.
+const _FAER_RUN = _DO_FAER || "faer-rows" in ARGS
+# (lvl, op) => closure over the op's own operand tuple. Filled by bench/faer_arm.jl; an op without an
+# entry is not measured in a faer run.
+const _FAER_OPS = Dict{Tuple{String, String}, Any}()
+_faer_op(lvl, nm) = get(_FAER_OPS, (lvl, nm), nothing)
+# faer runs on the calling thread only (`Par::Seq`); this quiets the other libraries, as `_use_pb!` does.
+_use_faer!() = (BLAS.set_num_threads(1); PureBLAS.set_num_threads(1); _ARM_FAER)
 const _ACTIVE_ARMS = vcat(
     _DO_PB ? [_ARM_PB] : String[], _DO_PB_MT ? [_ARM_PB_MT] : String[],
-    _REF_ARMS, _REF_MT_ARMS
+    _REF_ARMS, _REF_MT_ARMS, _DO_FAER ? [_ARM_FAER] : String[]
 )
 # ANY threaded arm puts this run in the mt family, and that has to be true for the REFERENCE arms too,
 # not just `pb_mt`. Keying the cache on `_DO_PB_MT` alone meant `arms=openblas_mt,aocl_mt` — a run with
@@ -478,6 +495,11 @@ isempty(_ACTIVE_ARMS) && error(
     "arms=$(join(something(_ARMS_SEL, []), ",")) selected nothing; valid: " *
         "$_ARM_PB,$_ARM_PB_MT,$(join(_REF_ALL, ",")),$(join((r * "_mt" for r in _REF_ALL if r != "mkl"), ","))"
 )
+# The faer arm is serial, and its cache must not receive threaded arms.
+_FAER_RUN && _ANY_MT && error("a faer run cannot be combined with a threaded arm (pb_mt, *_mt): run them separately")
+# Loads the library, checks every wrapper against LinearAlgebra, and fills `_FAER_OPS`. It throws
+# before anything is timed when the library is missing or a wrapper returns a wrong result.
+_FAER_RUN && include(joinpath(@__DIR__, "faer_arm.jl"))
 if _DO_PB_MT
     Threads.nthreads() >= _MT_NT || error(
         "arms=…,$_ARM_PB_MT needs at least $_MT_NT julia threads, got $(Threads.nthreads()). " *
@@ -583,7 +605,9 @@ function _stamp(acc::ArmData)
             # Julia patch release can carry a new LLVM, and a locally built Julia can carry a different
             # one at the same version. Same two values the header records, now attached to the arm that
             # was actually compiled by them.
-            "$(VERSION)/$(Base.libllvm_version)", q
+            # The faer arm is compiled by rustc, not by this Julia: it carries the faer version, the
+            # rustc version and the SIMD width faer's runtime dispatch selected (`_FAER_STAMP`).
+            a == _ARM_FAER ? _FAER_STAMP : "$(VERSION)/$(Base.libllvm_version)", q
         )
     end
     _arm_khz_reset!()
@@ -776,7 +800,7 @@ end
 # `arms=pb` there IS no reference in this round (that is the point of the mode), so fall back to pb's
 # median time in µs — a bare NaN told you nothing, and the per-round time is exactly what you want to
 # eyeball for stability when iterating on the kernel. `_ROUNDLBL` says which you are looking at.
-const _ROUNDLBL = !isempty(_REF_ARMS) ? "rounds" :
+const _ROUNDLBL = !isempty(_REF_ARMS) ? "rounds" : _DO_FAER ? "rounds (faer time / pb time)" :
     _DO_PB_MT ? "rounds (pb/pb_mt speedup)" : "rounds (pb µs)"
 function _round_med(qs::ArmData)
     haskey(qs, _ARM_PB) || return NaN
@@ -787,6 +811,7 @@ function _round_med(qs::ArmData)
     # pb_mt arm would be INVISIBLE for the whole sweep — ~86 min of flying blind, with no way to notice
     # that the arm had silently degenerated to 1.00. Report the SPEEDUP instead: pb / pb_mt, so >1 means
     # threading paid. Same orientation as the reference ratio above (bigger is better for PureBLAS).
+    haskey(qs, _ARM_FAER) && return median(_ratio(qs[_ARM_FAER], qs[_ARM_PB]))
     (_DO_PB_MT && haskey(qs, _ARM_PB_MT)) && return median(_ratio(qs[_ARM_PB], qs[_ARM_PB_MT]))
     return median(qs[_ARM_PB]) * 1.0e6
 end
@@ -932,7 +957,8 @@ end
 #   bench op=gemm    → measure ONLY that op, full methodology, MERGE into the (v2) cache
 #   bench group=L3   → measure ONLY that level, merge
 const _LITE = "lite" in ARGS
-const _NODRAW = "nodraw" in ARGS   # fleet boxes: measure + cache only, skip SVG/table render (so their
+# A faer run never renders: the gate figures do not depend on its cache (bench/gen_faer.jl draws from it).
+const _NODRAW = "nodraw" in ARGS || _FAER_RUN   # fleet boxes: measure + cache only, skip SVG/table render (so their
 # working tree stays clean → `git pull` never blocks). Render centrally.
 # `outdir=<dir>` redirects BOTH render outputs (the SVGs and gen_table*.md) into one directory instead of
 # docs/src/assets + bench/. Only bench/check_artifacts_current.sh uses it: it re-renders from the current
@@ -956,7 +982,9 @@ end
 const _MAXSZ = let i = findfirst(a -> startswith(a, "maxsize="), ARGS)
     isnothing(i) ? nothing : parse(Int, ARGS[i][9:end])
 end
-_want(lvl, nm) = (isnothing(_SELOP) && isnothing(_SELGRP)) || _SELOP == nm || _SELGRP == lvl
+# In a faer run only the ops faer has a wrapper for are measured (`_FAER_OPS`).
+_want(lvl, nm) = ((isnothing(_SELOP) && isnothing(_SELGRP)) || _SELOP == nm || _SELGRP == lvl) &&
+    (!_FAER_RUN || haskey(_FAER_OPS, (lvl, nm)))
 _cap(szs, maxn) = Tuple(s for s in szs if s <= maxn)   # per-op size cap (e.g. skip 4096 for slow ops)
 # lite caps sizes at 1024 (drops the expensive 2048/4096 tail) — keeps the meaningful mid-n range while
 # skipping the O(n³) large-n sink that dominates wall time. Guarded so a cap never yields an empty tuple.
@@ -1149,7 +1177,9 @@ _ctx_restore!(w::AbstractArray, m::AbstractArray) = (copyto!(w, m); w)
 _ctx_restore!(w::Tuple, m::Tuple) = (foreach(_ctx_restore!, w, m); w)
 _ctx_restore!(w::Union{Number, AbstractChar, Symbol}, ::Union{Number, AbstractChar, Symbol}) = w
 
-function sweep_heavy(mk, ob1, pb1, sizes; samples = 64, seconds = 4.0, repsof = _reps_cubic, refs = nothing)
+# `faer1` is the faer arm's closure for this op (`_faer_op`), or `nothing` when the op has none; it is
+# timed in the same windows, on the same restored operands, as `ob1` and `pb1`.
+function sweep_heavy(mk, ob1, pb1, sizes; samples = 64, seconds = 4.0, repsof = _reps_cubic, refs = nothing, faer1 = nothing)
     # Both PB arms belong in an explicit list — see the note in `sweep`.
     armlist = isnothing(refs) ? nothing :
         vcat(
@@ -1194,7 +1224,8 @@ function sweep_heavy(mk, ob1, pb1, sizes; samples = 64, seconds = 4.0, repsof = 
         for r in 1:rounds
             qs = ArmData()
             for a in (isnothing(armlist) ? _round_arms(r) : circshift(armlist, r - 1))  # rotated (generalised ABBA); reference switch is outside the window
-                f = _is_pb_arm(a) ? (_use_pb!(a); pb1) : (_use_ref!(a); ob1)   # see the note in `sweep`
+                f = _is_pb_arm(a) ? (_use_pb!(a); pb1) : a == _ARM_FAER ? (_use_faer!(); faer1) :
+                    (_use_ref!(a); ob1)   # see the note in `sweep`
                 # Bracket each arm's window with a clock sample. One sample AFTER the fact (what
                 # `_cell_khz()` alone gives) records the clock when we finished, not the clock the work
                 # actually ran at — fine while the box is pinned, wrong the moment it is not. Keeping
@@ -1618,7 +1649,7 @@ function run_benchmarks()
                 A[i, i] = 1 + abs(A[i, i])
             end; A
         )
-        addh(nm, mk, ob, pb) = _meas!(l3, "L3", nm, () -> sweep_heavy(mk, ob, pb, _sizes(L3SZ)))
+        addh(nm, mk, ob, pb) = _meas!(l3, "L3", nm, () -> sweep_heavy(mk, ob, pb, _sizes(L3SZ); faer1 = _faer_op("L3", nm)))
         addh(
             "gemm", s -> (randn(s, s), randn(s, s), zeros(s, s)),
             c -> (B.gemm!(NN, NN, 1.0, c[1], c[2], 0.0, c[3]); c[3][1]),
@@ -1701,7 +1732,7 @@ function run_benchmarks()
     let
         LP = Char(76); UP = Char(85)
         addh(nm, mk, ob, pb; sizes = LPSZ, repsof = _reps_cubic) =
-            _meas!(lp, "LP", nm, () -> sweep_heavy(mk, ob, pb, _sizes(sizes); samples = 40, repsof = repsof))
+            _meas!(lp, "LP", nm, () -> sweep_heavy(mk, ob, pb, _sizes(sizes); samples = 40, repsof = repsof, faer1 = _faer_op("LP", nm)))
         addh(
             "potrf", s -> _hpd(Float64, s),
             c -> (LinearAlgebra.LAPACK.potrf!(LP, c); c[1, 1]),
@@ -1937,6 +1968,12 @@ function run_benchmarks()
             "gesvd", s -> randn(s, s),
             c -> (LinearAlgebra.LAPACK.gesdd!(Char(65), c); c[1, 1]),
             c -> (PureBLAS.gesvd!(c; want_vectors = true); 0.0); sizes = _cap(LPSZ, 2048)
+        )
+        # Singular values only. Measured in a faer comparison run only; the gated row is the one above.
+        _FAER_RUN && addh(
+            "gesvdN", s -> randn(s, s),
+            c -> (LinearAlgebra.LAPACK.gesdd!(Char(78), c); c[1, 1]),
+            c -> (PureBLAS.gesvd!(c; want_vectors = false); 0.0); sizes = _cap(LPSZ, 2048)
         )
         # Symmetric eigensolver, blocked sytrd + D&C stedc + blocked ormtr. Baseline = OB `dsyevd` (D&C — the
         # faster of Julia's two default drivers; syevr is ~15% slower), the conservative gate target. Two rows:
@@ -2647,7 +2684,7 @@ function run_cmplx_benchmarks()
                 A[i, i] = real(A[i, i])
             end; A
         )
-        addh(nm, mk, ob, pb) = _meas!(cl3, "CL3", nm, () -> sweep_heavy(mk, ob, pb, _sizes(_cap(L3SZ, 2048))))  # complex 4096 is a ~10min sink for little signal → cap at 2048 (real L3 keeps 4096)
+        addh(nm, mk, ob, pb) = _meas!(cl3, "CL3", nm, () -> sweep_heavy(mk, ob, pb, _sizes(_cap(L3SZ, 2048)); faer1 = _faer_op("CL3", nm)))  # complex 4096 is a ~10min sink for little signal → cap at 2048 (real L3 keeps 4096)
         addh(
             "zgemm", s -> (randn(T, s, s), randn(T, s, s), zeros(T, s, s)),
             c -> (B.gemm!(NN, NN, ca, c[1], c[2], cb, c[3]); real(c[3][1])),
@@ -2710,7 +2747,7 @@ function run_cmplx_benchmarks()
     clp = OpData[]
     let
         LP = Char(76); UP = Char(85)  # 'L' / 'U'
-        addh(nm, mk, ob, pb; sizes = LPSZ) = _meas!(clp, "CLP", nm, () -> sweep_heavy(mk, ob, pb, _sizes(_cap(sizes, 2048)); samples = 40))  # cap complex LAPACK at 2048 (zgesvd's 1024 cap survives via nested _cap)
+        addh(nm, mk, ob, pb; sizes = LPSZ) = _meas!(clp, "CLP", nm, () -> sweep_heavy(mk, ob, pb, _sizes(_cap(sizes, 2048)); samples = 40, faer1 = _faer_op("CLP", nm)))  # cap complex LAPACK at 2048 (zgesvd's 1024 cap survives via nested _cap)
         addh(
             "zpotrf", s -> _hpd(T, s),
             c -> (LinearAlgebra.LAPACK.potrf!(LP, c); real(c[1, 1])),
@@ -2778,10 +2815,12 @@ end
 #
 # Derived from `_DO_PB_MT` rather than taken as a `cache=` path: a path argument can be typo'd into the
 # gate cache, and the one thing this must guarantee is that asking for pb_mt can never overwrite the gate.
+# A faer run gets its own file for the same reason, and by the same derivation: it re-measures `pb`
+# for every op it compares, and merging that into the gate cache would change published gate cells as
+# a side effect of a comparison. `faer_data_*` is outside the `plots_data_*` glob too.
 const CACHE = joinpath(
-    @__DIR__, _ANY_MT ?
-        "mt_data_$(SLUG)_$(gethostname())$(_LITE ? "_lite" : "").txt" :
-        "plots_data_$(SLUG)_$(gethostname())$(_LITE ? "_lite" : "").txt"
+    @__DIR__, (_ANY_MT ? "mt_data_" : _FAER_RUN ? "faer_data_" : "plots_data_") *
+        "$(SLUG)_$(gethostname())$(_LITE ? "_lite" : "").txt"
 )
 # ── MACHINE-STATE PROVENANCE: `anchor=` and `freq=` ────────────────────────────────────────────────
 # WHY. A cached reference is compared against a PB arm measured in a DIFFERENT process, possibly days
@@ -3605,7 +3644,7 @@ else
     # pb/pb_mt arms already in it — the exact 2026-08-06 shape the refusal below was written for, just
     # aimed at the other cache. The comment there said "the mt cache has none by design"; that was true
     # when only pb/pb_mt existed and is not true any more.
-    subset = !isnothing(_SELOP) || !isnothing(_SELGRP) || (_ANY_MT && isfile(CACHE))
+    subset = !isnothing(_SELOP) || !isnothing(_SELGRP) || ((_ANY_MT || _FAER_RUN) && isfile(CACHE))   # the faer cache accumulates the same way
     # A scoped run (op=/group=) against a SLUG that has never been cached at all is not a merge — there is
     # nothing to merge into and nothing previously-measured to lose. Fall through to the full-run branch
     # below, which just writes `measured` as-is; `_want` already restricted it to the requested op/group,
@@ -3662,7 +3701,7 @@ else
         # `_ANY_MT` is exempt, and ONLY reaches here when the mt cache does NOT yet exist — once it
         # does, the merge branch above takes the run instead, so nothing can be destroyed. A first mt
         # sweep writing a fresh file has nothing to lose, which is the case this exemption covers.
-        if !_ANY_MT && !issubset(_REF_ALL, _ACTIVE_ARMS) && !("force-arms" in ARGS)
+        if !_ANY_MT && !_FAER_RUN && !issubset(_REF_ALL, _ACTIVE_ARMS) && !("force-arms" in ARGS)
             error(
                 """
                 REFUSING to overwrite $CACHE with a partial arm set.

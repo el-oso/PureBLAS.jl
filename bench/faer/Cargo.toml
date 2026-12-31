@@ -1,0 +1,29 @@
+# C wrappers around faer for the comparison arm `faer` of bench/plots.jl.
+# See docs/src/performance_faer.md. Not part of PureBLAS itself: nothing in src/ links to it.
+[package]
+name = "pbfaer"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# Exact pins: a comparison names the version it measured. Cargo.lock fixes the rest.
+# No `rayon`: every wrapper passes `Par::Seq`, and without the feature no thread pool is linked.
+faer = { version = "=0.24.4", default-features = false, features = ["std", "linalg"] }
+pulp = { version = "=0.22.3", default-features = false }
+
+[features]
+default = ["avx512"]
+# faer's `nightly` feature turns on the AVX-512 code paths of pulp, gemm and nano-gemm
+# (`x86-v4`). With faer 0.24.4 it builds on stable Rust >= 1.89.
+avx512 = ["faer/nightly"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
