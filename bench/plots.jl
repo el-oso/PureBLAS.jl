@@ -956,7 +956,24 @@ end
 const _MAXSZ = let i = findfirst(a -> startswith(a, "maxsize="), ARGS)
     isnothing(i) ? nothing : parse(Int, ARGS[i][9:end])
 end
-_want(lvl, nm) = (isnothing(_SELOP) && isnothing(_SELGRP)) || _SELOP == nm || _SELGRP == lvl
+# `cells=<op>:<n>,<n>;<op>:<n>;...` measures any mix of cells in ONE process. Starting this file costs far
+# more than a small cell does (about 40 s against 2 s), so a comparison of scattered cells belongs in one
+# run per round. An op without sizes takes its whole ladder.
+const _SELCELLS = let i = findfirst(a -> startswith(a, "cells="), ARGS)
+    isnothing(i) ? nothing :
+        Dict(
+            let (op, ns...) = split(c, ':')
+                String(op) => isempty(ns) ? nothing : Set(parse.(Int, split(only(ns), ',')))
+        end for c in split(ARGS[i][7:end], ';'; keepempty = false)
+        )
+end
+const _CUROP = Ref("")          # the op `_meas!` is running, for the sizes `cells=` gives it
+_want(lvl, nm) = isnothing(_SELCELLS) ?
+    (isnothing(_SELOP) && isnothing(_SELGRP)) || _SELOP == nm || _SELGRP == lvl : haskey(_SELCELLS, nm)
+function _skip_size(n)
+    ns = isnothing(_SELCELLS) ? _SELSIZE : get(_SELCELLS, _CUROP[], nothing)
+    return !isnothing(ns) && n ∉ ns
+end
 _cap(szs, maxn) = Tuple(s for s in szs if s <= maxn)   # per-op size cap (e.g. skip 4096 for slow ops)
 # lite caps sizes at 1024 (drops the expensive 2048/4096 tail) — keeps the meaningful mid-n range while
 # skipping the O(n³) large-n sink that dominates wall time. Guarded so a cap never yields an empty tuple.
@@ -982,6 +999,7 @@ _rounds_heavy(sz) = _LITE ? 1 : (sz <= 1024 ? 8 : 4)   # n≥2048 was 2 → unde
 const _MISSING = String[]   # ops that threw during measurement (surfaced at the end, not just scrolled past)
 function _meas!(vec, lvl, nm, sweeper)
     _want(lvl, nm) || return
+    _CUROP[] = nm
     print(stderr, "  [$lvl $nm] "); flush(stderr)
     try
         push!(vec, nm => sweeper()); println(stderr, "done"); flush(stderr)
@@ -1040,7 +1058,7 @@ function sweep(mk, sizes, work_ob, work_pb, repfn; samples = 400, seconds = 0.15
             [a for a in refs if isnothing(_ARMS_SEL) || a in _ARMS_SEL]
         )
     for s in sizes
-        !isnothing(_SELSIZE) && s ∉ _SELSIZE && continue     # `size=` selects the listed cells
+        _skip_size(s) && continue                            # `size=` or `cells=` selects
         reps = repfn(s)
         rounds = _rounds_light(s); rmeds = Float64[]
         # Accumulate per arm. Every arm is measured inside the SAME round, so the quantile vectors that
@@ -1158,7 +1176,7 @@ function sweep_heavy(mk, ob1, pb1, sizes; samples = 64, seconds = 4.0, repsof = 
         )
     out = Tuple{Int, CellData}[]
     for s in sizes
-        !isnothing(_SELSIZE) && s ∉ _SELSIZE && continue     # `size=` selects the listed cells
+        _skip_size(s) && continue                            # `size=` or `cells=` selects
         # reps contexts per sample, RESTORED rather than reallocated: setup (EXCLUDED from timing)
         # `copyto!`s each working context back from a pristine master, so the destructive op still gets
         # untouched input on every sample while nothing is allocated or freed in the loop.
@@ -3605,7 +3623,7 @@ else
     # pb/pb_mt arms already in it — the exact 2026-08-06 shape the refusal below was written for, just
     # aimed at the other cache. The comment there said "the mt cache has none by design"; that was true
     # when only pb/pb_mt existed and is not true any more.
-    subset = !isnothing(_SELOP) || !isnothing(_SELGRP) || (_ANY_MT && isfile(CACHE))
+    subset = !isnothing(_SELOP) || !isnothing(_SELGRP) || !isnothing(_SELCELLS) || (_ANY_MT && isfile(CACHE))
     # A scoped run (op=/group=) against a SLUG that has never been cached at all is not a merge — there is
     # nothing to merge into and nothing previously-measured to lose. Fall through to the full-run branch
     # below, which just writes `measured` as-is; `_want` already restricted it to the requested op/group,
