@@ -161,11 +161,14 @@ set_preferences!(PUREBLAS_UUID, "gbtrf_cross" => 16; force = true)         # ban
 const STRICTMODE_UUID = Base.UUID("0e98b4f4-d0e6-42ac-af0a-707c24852f32")
 const _prev_checks = load_preference(STRICTMODE_UUID, "checks_enabled")
 set_preferences!(STRICTMODE_UUID, "checks_enabled" => false; force = true)
+# The package's Project.toml, active here, turns on the checks its developers run; the library is for users.
+set_preferences!(PUREBLAS_UUID, "strict_checks" => false; force = true)
 
 @info "PureBLAS: building trimmed library" OUT
 try
     run(cmd)
 finally
+    delete_preferences!(PUREBLAS_UUID, "strict_checks"; force = true)     # back to the Project.toml value
     if _prev_ger === nothing
         delete_preferences!(PUREBLAS_UUID, "ger_panel_np"; force = true)
     else

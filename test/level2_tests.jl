@@ -744,7 +744,15 @@ end
             # 505 rows: columns start mid-line, which selects `_gemvt_half` where the part qualifies.
             m_hw = 505
             n_hw = max(2 * P._GEMVT_BAND, 512)
-            cases = (("perscan flip", m_ps, n_ps), ("deep flip", m_dp, n_dp), ("deep, misaligned", m_hw, n_hw))
+            # Rows for which 4 columns and x fit L1 and 8 do not, with A on either side of L2: the
+            # column count of the deep shape changes there (`_gemvt_deep_wide`).
+            m_c4 = (P._L1_BYTES - P._L1_WAY_BYTES) ÷ (7 * sz)
+            n_lo = max(2 * P._GEMVT_BAND, P._L2_BYTES ÷ (m_c4 * sz) - 3)
+            n_hi = max(2 * P._GEMVT_BAND, P._L2_BYTES ÷ (m_c4 * sz) + 5)
+            cases = (
+                ("perscan flip", m_ps, n_ps), ("deep flip", m_dp, n_dp), ("deep, misaligned", m_hw, n_hw),
+                ("4 columns, A in L2", m_c4, n_lo), ("4-column rows, A past L2", m_c4, n_hi),
+            )
             @testset "$nm m=$m n=$n" for (nm, m, n) in cases
                 A = randn(T, m, n)
                 x = randn(T, m)            # gemv-T consumes m and produces n
@@ -753,6 +761,7 @@ end
                 @testset "beta=$β" for β in (zero(T), one(T), T(2.5))
                     P.set_num_threads(1)
                     want = (t = copy(y0); P.gemv!(t, A, x; alpha = α, beta = β, trans = 'T'); t)
+                    @test want ≈ α * (transpose(A) * x) + β * y0
                     for nw in (2, nt)
                         P.set_num_threads(nw)
                         @test bitsame((t = copy(y0); P.gemv!(t, A, x; alpha = α, beta = β, trans = 'T'); t), want)

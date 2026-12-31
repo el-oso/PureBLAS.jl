@@ -103,13 +103,14 @@ interface makes the call return without doing anything (the reference library wo
 For speed the bar is `max(OpenBLAS, AOCL-BLIS)`, so beating one of them and losing to the other counts
 as a loss. About 88% of benchmarked cells clear it, single-threaded, on frequency-locked Zen3, Zen4 and
 Zen5 machines. The ones that do not are listed in [Performance Notes](docs/src/notes.md). To report
-how PureBLAS performs on your machine, run `julia path/to/PureBLAS/diagnostics/report.jl` and paste
-its output into the "Performance report" issue form; see
+how PureBLAS performs on your machine, run `julia path/to/PureBLAS/diagnostics/report.jl` and attach
+the file it writes to the "Performance report" issue form; see
 [Sending a performance report](docs/src/guide.md).
 
-Threading is off until you call `PureBLAS.set_num_threads(n)`, which turns on a worker pool for
-BLAS-2, BLAS-3, LAPACK and the `dot`, `asum`, `nrm2` and `iamax` reductions. Results are bit-identical
-for every thread count on one machine. See [Threading](docs/src/threading.md).
+Threading is off until you call `PureBLAS.set_num_threads(n)` (or, after `PureBLAS.activate()`,
+`LinearAlgebra.BLAS.set_num_threads(n)`), which turns on a worker pool for BLAS-2, BLAS-3, LAPACK and
+the `dot`, `asum`, `nrm2` and `iamax` reductions. Results are bit-identical for every thread count on
+one machine. See [Threading](docs/src/threading.md).
 
 BLAS levels 1–3 work for any `T<:Number`, so `Float32`, `Float64` and complex are all covered. Of the
 factorizations, Cholesky, LU, QR and SVD singular values take any real element type; singular *vectors*
@@ -176,9 +177,6 @@ error rather than quietly handing back less than you asked for.
 
 Precompiling PureBLAS peaks at about 7 GB of memory (x86-64 with AVX-512); see "Installing on a machine
 with little memory" in the guide.
-
-After `activate()`, `LinearAlgebra.BLAS.set_num_threads` does not control PureBLAS; use
-`PureBLAS.set_num_threads` instead ([#143](https://github.com/el-oso/PureBLAS.jl/issues/143)).
 
 ## Developing
 

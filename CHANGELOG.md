@@ -43,12 +43,16 @@ default. Part of the **Pure Julia Ecosystem** (sibling of PureFFT.jl).
   shared library that C, C++ or Rust can link. CI builds it on every push and calls it from C.
 - **Multithreading.** `PureBLAS.set_num_threads(n)` enables a worker pool for BLAS-2, BLAS-3,
   LAPACK, and the `dot`, `asum`, `nrm2` and `iamax` reductions ([Threading](docs/src/threading.md)). Threading is off
-  until it is called. Results are bit-identical for every thread count on one machine.
+  until it is called. After `activate()`, `LinearAlgebra.BLAS.set_num_threads(n)` sets PureBLAS's
+thread count too. Results are bit-identical for every thread count on one machine.
 - **Hardware-adaptive tuning.** Block sizes, base-case cutoffs, panel widths and unroll factors are
   derived when the package is precompiled, from the detected CPU (cache sizes, vector width, vendor and
   microarchitecture), so PureBLAS sizes itself to machines it was never benchmarked on. `Preferences`
   can pin any of them. `PureBLAS.tune!()` measures the few that no formula predicts, and
   `PureBLAS.tuning_status()` reports what is set.
+- **Performance reports.** `diagnostics/report.jl` compares PureBLAS with the BLAS that Julia ships on
+  your machine, without a locked clock, and writes one file you can read and attach to an issue
+  ([Guide](docs/src/guide.md)).
 - **Allocation-free `!` entry points.** A `!` function that writes into the arrays you pass allocates
   nothing from the second call on, at a size not larger than one already seen, for the four BLAS types
   and for `ForwardDiff.Dual`; so do the C entries behind `activate()`. The first call in a new task, on
@@ -128,8 +132,6 @@ The cells that do not are listed in the [Performance Notes](docs/src/notes.md).
 
 - Singular vectors work for `Float64` and complex only. The generic path raises an error when asked
   for vectors.
-- `LinearAlgebra.BLAS.set_num_threads` does not control PureBLAS after `activate()`; use
-  `PureBLAS.set_num_threads` (#143).
 - Do not load `libpureblas.so` into a running Julia process. It embeds its own libjulia, which
   initializes twice and aborts. Inside Julia, use `PureBLAS.activate()`.
 - `juliac --trim` is experimental, so the shared library is not yet for production use.

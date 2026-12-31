@@ -788,8 +788,8 @@ end
     # The solver is called directly, so that the tile shapes of every register file run on every machine.
     # k covers ragged columns (k % NR) and a triangle narrower than one tile;
     # m covers full tiles and masked ones of 1 to 3 vectors.
-    solve!(B, A, tr, unit, w, nr, cp) = P._trsmr_tiles!(tr, unit, A, B, Val(w), Val(nr), Val(cp))
-    for (w, nr) in ((8, 8), (4, 4), (2, 8)), cp in (false, true), tr in (false, true), unit in (false, true)
+    solve!(B, A, tr, unit, w, nr) = P._trsmr_tiles!(tr, unit, A, B, Val(w), Val(nr))
+    for (w, nr) in ((8, 8), (4, 4), (2, 8)), tr in (false, true), unit in (false, true)
         for k in (1, nr - 1, nr, 2nr + 3, 133), m in (1, w, 2w + 1, 3w, 7w - 1)
             G = randn(k, k) ./ k + 2I
             T = tr ? (unit ? UnitLowerTriangular(G) : LowerTriangular(G)) : (unit ? UnitUpperTriangular(G) : UpperTriangular(G))
@@ -800,15 +800,15 @@ end
             end
             parent = randn(m + 5, k); B0 = parent[3:(m + 2), :]; keep = copy(parent)
             B = view(parent, 3:(m + 2), :)
-            solve!(B, view(A, 1:k, :), tr, unit, w, nr, cp)
+            solve!(B, view(A, 1:k, :), tr, unit, w, nr)
             R = tr ? B0 / transpose(T) : B0 / T
             @test norm(B - R) <= 1.0e-13 * k * norm(R)
             @test parent[[1, 2, m + 3, m + 4, m + 5], :] == keep[[1, 2, m + 3, m + 4, m + 5], :]
             for cut in unique((1, m ÷ 2, m - 1))
                 0 < cut < m || continue
                 C = copy(B0)
-                solve!(view(C, 1:cut, :), view(A, 1:k, :), tr, unit, w, nr, cp)
-                solve!(view(C, (cut + 1):m, :), view(A, 1:k, :), tr, unit, w, nr, cp)
+                solve!(view(C, 1:cut, :), view(A, 1:k, :), tr, unit, w, nr)
+                solve!(view(C, (cut + 1):m, :), view(A, 1:k, :), tr, unit, w, nr)
                 @test bits(C) == bits(B)
             end
         end
@@ -816,9 +816,7 @@ end
     # More rows than one L2 row block, and the public entry at a routed shape.
     k = 300; m = 3 * (P._L2_BYTES ÷ 2) ÷ (8 * k) + 1; m = min(m, 6000)
     A = triu(randn(k, k)) ./ k + 2I; B0 = randn(m, k); R = B0 / UpperTriangular(A)
-    for cp in (false, true)
-        @test norm(solve!(copy(B0), A, false, false, 8, 8, cp) - R) <= 1.0e-11 * norm(R)
-    end
+    @test norm(solve!(copy(B0), A, false, false, 8, 8) - R) <= 1.0e-11 * norm(R)
     f(B, A) = P.trsm!(B, A; side = 'R', uplo = 'U')
     @test norm(f(copy(B0), A) - R) <= 1.0e-11 * norm(R)
     B = copy(B0); f(B, A)

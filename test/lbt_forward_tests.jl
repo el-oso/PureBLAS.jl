@@ -41,6 +41,66 @@
     end
 end
 
+@testitem "LBT: BLAS.set_num_threads/get_num_threads reach PureBLAS while active" tags = [:lbt] begin
+    # See #143. Counts above one need a second Julia thread; this fails rather than skips below it.
+    using PureBLAS, LinearAlgebra
+    import LinearAlgebra.BLAS as B
+    @test Threads.nthreads() >= 2
+    pb0, ob0 = PureBLAS.get_num_threads(), B.get_num_threads()
+    try
+        PureBLAS.set_num_threads(1)
+        B.set_num_threads(2)
+        PureBLAS.activate()
+        @test PureBLAS.get_num_threads() == 1   # activate() alone leaves threading off
+        @test B.get_num_threads() == 2          # OpenBLAS's count is still reported
+        B.set_num_threads(2)
+        @test PureBLAS.get_num_threads() == 2   # the setter reached PureBLAS
+        B.set_num_threads(1)
+        @test PureBLAS.get_num_threads() == 1
+        @test B.get_num_threads() == 1
+        PureBLAS.set_num_threads(2)
+        @test B.get_num_threads() == 2          # the getter reports PureBLAS's count (OpenBLAS is at 1)
+        PureBLAS.deactivate()
+        @test B.get_num_threads() == 1          # back to OpenBLAS alone
+        B.set_num_threads(1)
+        @test PureBLAS.get_num_threads() == 2   # no longer reached
+
+        # The same cap as `PureBLAS.set_num_threads`, and the same lower bound.
+        PureBLAS.activate()
+        top = PureBLAS.set_num_threads(10_000)
+        PureBLAS.set_num_threads(1)
+        B.set_num_threads(10_000)
+        @test PureBLAS.get_num_threads() == top <= Threads.nthreads()
+        B.set_num_threads(0)
+        @test PureBLAS.get_num_threads() == 1
+
+        # Another library loaded over an active PureBLAS, then a second `activate()`: the package image
+        # is not taken for a library to restore, so `deactivate()` still disconnects PureBLAS.
+        image = PureBLAS._loaded_pkgimage()
+        @test !isnothing(image)
+        libs = B.get_config().loaded_libs
+        B.lbt_forward(first(libs).libname; clear = false, suffix_hint = first(libs).suffix)
+        @test !PureBLAS.is_active()
+        @test any(l -> l.libname == image, B.get_config().loaded_libs)
+        PureBLAS.activate()
+        @test PureBLAS.is_active()
+        B.set_num_threads(2)
+        @test PureBLAS.get_num_threads() == 2
+        PureBLAS.deactivate()
+        B.set_num_threads(1)
+        @test PureBLAS.get_num_threads() == 2
+        A = [1.0 2.0; 3.0 4.0]
+        @test all(l -> l.libname != image, B.get_config().loaded_libs)
+        @test A * A == [7.0 10.0; 15.0 22.0]
+        # Without a package image the setter cannot be connected, and `activate()` says so.
+        @test_logs (:warn, r"no package image") PureBLAS._forward_thread_interface(nothing)
+    finally
+        PureBLAS.is_active() && PureBLAS.deactivate()
+        PureBLAS.set_num_threads(pb0)
+        B.set_num_threads(ob0)
+    end
+end
+
 @testitem "LBT in-process forward: activate reroutes BLAS/LAPACK to PureBLAS" tags = [:lbt] begin
     using PureBLAS, LinearAlgebra, Random
     import LinearAlgebra.BLAS as B

@@ -5123,9 +5123,12 @@ end
 
 # ── Side-R tile solve: X·U = B with U = op(A) upper triangular, B solved in place ───────────────────
 # Left-looking over columns. A tile is MR = 3 vectors of rows by NR columns. It is first updated with
-# every solved column to its left, then solved against its own NR×NR triangle, and stored once. So the
-# solved part of B is read where it lies and is never packed, and each element of B is loaded and
-# stored once; the recursion in `_trsm_right!` packs the solved half again at every level.
+# every solved column to its left, then solved against its own NR×NR triangle, and stored twice: in B,
+# and in `X`, which keeps the solved columns of each group of MR rows next to each other. The tiles to
+# its right read them there, so each element of B is loaded once and copied once; the recursion in
+# `_trsm_right!` packs the solved half again at every level. Reading the solved columns in B instead
+# costs Zen3 up to 19 % (B 256×512: 0.81 to 0.94 of the recursion, against 1.00 to 1.01 with the copy)
+# and gains Zen4 at most 1.5 %.
 #
 # Rows go in blocks of `mc` with `mc·k` elements in half of L2, so the solved columns a tile reads are
 # L2-resident. The coefficients of the whole triangle are packed once, NR columns side by side, and are
@@ -5144,12 +5147,12 @@ const _TRSMR_KMAX = (_L2_BYTES ÷ 2) ÷ (sizeof(Float64) * 4 * 3 * _vwidth(Float
 # One tile: VR vectors of rows (the last one masked to `mre` rows in total if MASK) by NR columns.
 # `pB` is the tile in B, `pX` row 1 of the tile in the solved columns (column stride `ldx`), `co` the
 # packed coefficients: K rows of NR, then the NR×NR triangle with negated off-diagonal elements and
-# inverted diagonal. With COPY the solution is also written behind the K solved columns of `pX`.
+# inverted diagonal. The solution is also written behind the K solved columns of `pX`.
 # PF: how many columns ahead the solved columns are prefetched (0 = not at all).
 @generated function _trsmr_tile!(
-        ::Val{W}, ::Val{VR}, ::Val{NR}, ::Val{MASK}, ::Val{COPY}, ::Val{PF},
+        ::Val{W}, ::Val{VR}, ::Val{NR}, ::Val{MASK}, ::Val{PF},
         pB::Ptr{T}, ldb::Int, pX::Ptr{T}, ldx::Int, co::Ptr{T}, K::Int, mre::Int
-    ) where {W, VR, NR, MASK, COPY, PF, T}
+    ) where {W, VR, NR, MASK, PF, T}
     V = Vec{W, T}; sz = sizeof(T)
     a(v, c) = Symbol(:a, v, :_, c); x(v) = Symbol(:x, v)
     ld(p, v) = MASK && v == VR ? :(vload($V, $p + $((v - 1) * W * sz), msk)) : :(vload($V, $p + $((v - 1) * W * sz)))
@@ -5204,10 +5207,8 @@ const _TRSMR_KMAX = (_L2_BYTES ÷ 2) ÷ (sizeof(Float64) * 4 * 3 * _vwidth(Float
             push!(body.args, :($(a(v, c)) = $(a(v, c)) * u))
             push!(body.args, st(a(v, c), Symbol(:b, c), v))
         end
-        if COPY
-            for v in 1:VR
-                push!(body.args, st(a(v, c), :(p + $((c - 1) * sz) * ldx), v))
-            end
+        for v in 1:VR
+            push!(body.args, st(a(v, c), :(p + $((c - 1) * sz) * ldx), v))
         end
     end
     push!(body.args, :(return nothing))
@@ -5228,15 +5229,15 @@ end
 
 function _trsmr_tiles!(
         tr::Bool, unit::Bool, A, B, ::Val{W} = Val(_vwidth(eltype(B))), ::Val{NR} = Val(_TRSMR_NR),
-        ::Val{COPY} = Val(false), ::Val{PF} = Val(4)  # req8-ok: columns of prefetch distance, compared in bench/probes/trsm_right_tiles.jl
-    ) where {W, NR, COPY, PF}
+        ::Val{PF} = Val(4)  # req8-ok: columns of prefetch distance, compared in bench/probes/trsm_right_tiles.jl
+    ) where {W, NR, PF}
     T = eltype(B); sz = sizeof(T); m, k = size(B); MR = 3W
     nb1 = k % NR; q = k ÷ NR
     mc0 = _round_dn((_L2_BYTES ÷ 2) ÷ (k * sz), MR)
-    vw = Val(W); vc = Val(COPY); vp = Val(PF)
+    vw = Val(W); vp = Val(PF)
     @scope arn begin
         co = borrow!(arn, T, nb1 * (nb1 + 1) ÷ 2 + NR * (q * (nb1 + NR) + NR * (q * (q - 1) ÷ 2)))
-        X = borrow!(arn, T, COPY ? min(mc0, cld(m, MR) * MR) * k : 0)
+        X = borrow!(arn, T, min(mc0, cld(m, MR) * MR) * k)
         K = 0; off = 0
         while K < k
             w = K < nb1 ? 1 : NR
@@ -5251,13 +5252,12 @@ function _trsmr_tiles!(
                     w = K < nb1 ? 1 : NR
                     for r in 0:MR:(mc - 1)
                         bt = pB + (i0 + r + K * ldb) * sz
-                        xt = COPY ? pX + r * k * sz : pB + (i0 + r) * sz
-                        lx = COPY ? MR : ldb
+                        xt = pX + r * k * sz
                         mre = min(MR, mc - r)
                         if w == 1
-                            _trsmr_tile_rows!(vw, Val(1), vc, vp, bt, ldb, xt, lx, c, K, mre)
+                            _trsmr_tile_rows!(vw, Val(1), vp, bt, ldb, xt, MR, c, K, mre)
                         else
-                            _trsmr_tile_rows!(vw, Val(NR), vc, vp, bt, ldb, xt, lx, c, K, mre)
+                            _trsmr_tile_rows!(vw, Val(NR), vp, bt, ldb, xt, MR, c, K, mre)
                         end
                     end
                     c += (K + w) * w * sz; K += w
@@ -5268,11 +5268,11 @@ function _trsmr_tiles!(
     end
     return B
 end
-@inline function _trsmr_tile_rows!(vw::Val{W}, vn, vc, vp, bt, ldb, xt, lx, c, K, mre) where {W}
-    mre == 3W && return _trsmr_tile!(vw, Val(3), vn, Val(false), vc, vp, bt, ldb, xt, lx, c, K, mre)  # req8-ok: 1 to 3 vectors of the 3-vector tile
-    mre > 2W && return _trsmr_tile!(vw, Val(3), vn, Val(true), vc, vp, bt, ldb, xt, lx, c, K, mre)  # req8-ok: 1 to 3 vectors of the 3-vector tile
-    mre > W && return _trsmr_tile!(vw, Val(2), vn, Val(true), vc, vp, bt, ldb, xt, lx, c, K, mre)  # req8-ok: 1 to 3 vectors of the 3-vector tile
-    return _trsmr_tile!(vw, Val(1), vn, Val(true), vc, vp, bt, ldb, xt, lx, c, K, mre)
+@inline function _trsmr_tile_rows!(vw::Val{W}, vn, vp, bt, ldb, xt, lx, c, K, mre) where {W}
+    mre == 3W && return _trsmr_tile!(vw, Val(3), vn, Val(false), vp, bt, ldb, xt, lx, c, K, mre)  # req8-ok: 1 to 3 vectors of the 3-vector tile
+    mre > 2W && return _trsmr_tile!(vw, Val(3), vn, Val(true), vp, bt, ldb, xt, lx, c, K, mre)  # req8-ok: 1 to 3 vectors of the 3-vector tile
+    mre > W && return _trsmr_tile!(vw, Val(2), vn, Val(true), vp, bt, ldb, xt, lx, c, K, mre)  # req8-ok: 1 to 3 vectors of the 3-vector tile
+    return _trsmr_tile!(vw, Val(1), vn, Val(true), vp, bt, ldb, xt, lx, c, K, mre)
 end
 
 # side 'R': B := B·op(A)⁻¹, A k×k (k=size(B,2)), unscaled.
@@ -5343,9 +5343,7 @@ function _trsm_right!(up::Bool, tr::Bool, cj::Bool, unit::Bool, A, B, nroute::In
     # coprocessor machine keeps the recursion, whose products run on the coprocessor.
     if !_SME_F64 && up != tr && eltype(B) === Float64 && _strided1(A) && _strided1(B) &&
             mrt > _trsm_ncut_r() && _trsm_r_fuse() < k <= _TRSMR_KMAX
-        return _alias_ld(stride(B, 2)) ?
-            _trsmr_tiles!(tr, unit, A, B, Val(_vwidth(Float64)), Val(_TRSMR_NR), Val(true)) :
-            _trsmr_tiles!(tr, unit, A, B, Val(_vwidth(Float64)), Val(_TRSMR_NR), Val(false))
+        return _trsmr_tiles!(tr, unit, A, B, Val(_vwidth(Float64)), Val(_TRSMR_NR))
     end
     if !unit && !cj && !sme_recur && k <= _trsm_r_fuse() && eltype(B) === Float64 && _strided1(B) &&
             (!needcopy || k * k * sizeof(Float64) <= _L1_BYTES || mrt > _trsm_ncut_r()) &&
