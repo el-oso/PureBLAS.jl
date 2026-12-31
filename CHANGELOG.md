@@ -50,6 +50,9 @@ thread count too. Results are bit-identical for every thread count on one machin
   microarchitecture), so PureBLAS sizes itself to machines it was never benchmarked on. `Preferences`
   can pin any of them. `PureBLAS.tune!()` measures the few that no formula predicts, and
   `PureBLAS.tuning_status()` reports what is set.
+- **Performance reports.** `diagnostics/report.jl` compares PureBLAS with the BLAS that Julia ships on
+  your machine, without a locked clock, and writes one file you can read and attach to an issue
+  ([Guide](docs/src/guide.md)).
 - **Allocation-free `!` entry points.** Scratch comes from a per-thread arena, so a mutating call does
   not allocate after its first use at a given size.
 - **Quality gates.** Aqua.jl, StrictMode checks (type stability, no allocation, trim safety, no

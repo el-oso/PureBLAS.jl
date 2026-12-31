@@ -1,5 +1,5 @@
 name: Performance report
-description: Report a case where PureBLAS is slower than expected.
+description: Report how PureBLAS performs on your machine, or a case where it is slower than expected.
 body:
   - type: markdown
     attributes:
@@ -10,12 +10,13 @@ body:
         julia path/to/PureBLAS/diagnostics/report.jl
         ```
 
-        It prints a report and writes it to `pureblas_report_<date>.txt` in the current directory.
+        It prints a report and writes it to `pureblas_report_<date>.txt` in the current directory. Read the
+        file before you attach it. It holds no hostname, username or file paths.
   - type: textarea
     id: report
     attributes:
-      label: Diagnostics report
-      description: Paste the report here, or drag and drop the `pureblas_report_<date>.txt` file.
+      label: Performance report
+      description: Drag and drop the `pureblas_report_<date>.txt` file here. A file is easier to use than pasted text.
     validations:
       required: true
   - type: textarea
