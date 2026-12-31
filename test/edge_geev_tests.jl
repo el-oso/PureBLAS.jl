@@ -780,3 +780,64 @@ end
         @test complex(r[k].p, i[k].p) ≈ want[j] rtol = 1.0e-10
     end
 end
+
+@testitem "trevc! and tgevc!: the back-transform is Z times the eigenvectors of the triangular matrix" setup = [EdgeGeev] begin
+    using PureBLAS, LinearAlgebra, ForwardDiff, Random
+    P = PureBLAS
+    rng = MersenneTwister(71)
+    D1 = ForwardDiff.Dual{Nothing, Float64, 1}
+    # The columns of 'B' and of Z·('A') differ by the normalization: one real factor for each
+    # eigenvector. `pair` marks the first column of a complex pair, which shares its factor.
+    function sameup(VB, W, pair, tol)
+        j = 1; n = size(W, 2)
+        while j <= n
+            js = pair(j) ? (j:(j + 1)) : (j:j)
+            w = vec(W[:, js]); b = vec(VB[:, js])
+            k = argmax(abs.(w))
+            isapprox(w .* (b[k] / w[k]), b; rtol = tol) || return false
+            j = last(js) + 1
+        end
+        return true
+    end
+    for T in (Float32, Float64, ComplexF32, ComplexF64, D1), n in (1, 2, 3, 24, 67)
+        blocks = T <: Real && n > 3 ? (2, 7, n - 1) : ()
+        S = T <: Real ? T.(quasitri(rng, n, blocks)) : T.(triu(randn(rng, ComplexF64, n, n), 1) + Diagonal(1:n))
+        Z = T.(randn(rng, T <: Real ? Float64 : ComplexF64, n, n))
+        VA = zeros(T, n, n); VB = copy(Z); tol = T in (Float32, ComplexF32) ? 1.0e-3 : 1.0e-9
+        P.trevc!('R', 'A', S, nothing, VA); P.trevc!('R', 'B', S, nothing, VB)
+        @test sameup(VB, Z * VA, in(blocks), tol)
+        T === D1 && continue
+        # The pencil (S, I) has the eigenvectors of S.
+        E = Matrix{T}(I, n, n); VA = zeros(T, n, n); VB = copy(Z)
+        @test iszero(P.tgevc!('R', 'A', S, E, E, VA)) && iszero(P.tgevc!('R', 'B', S, E, E, VB))
+        @test sameup(VB, Z * VA, in(blocks), tol)
+    end
+end
+
+@testitem "trevc!: bit-identical at every thread count" tags = [:checks] setup = [EdgeGeev] begin
+    using PureBLAS, Random
+    const P = PureBLAS
+    if Threads.nthreads() < 2
+        @test_skip "needs >= 2 julia threads"
+    else
+        # The last back-transform reads an n × (n - 1) block, here about 1.5 times the threading floor.
+        n = isqrt(3 * P._L1_MT_MIN ÷ (2 * sizeof(Float64)))
+        rng = MersenneTwister(72)
+        S = quasitri(rng, n, (2, 9, n - 1)) + 10.0n * [i == j for i in 1:n, j in 1:n]
+        Z = randn(rng, n, n)
+        old = P.get_num_threads()
+        try
+            P.set_num_threads(1)
+            V1 = copy(Z); P.trevc!('R', 'B', S, nothing, V1)
+            for nw in 2:Threads.nthreads()
+                P.set_num_threads(nw)
+                pool = P._gemm_pool(Float64); g0 = @atomic pool.gen
+                V = copy(Z); P.trevc!('R', 'B', S, nothing, V)
+                @test (@atomic pool.gen) != g0 || P._SME_F64        # the pool ran
+                @test reinterpret(UInt64, V) == reinterpret(UInt64, V1)
+            end
+        finally
+            P.set_num_threads(old)
+        end
+    end
+end
