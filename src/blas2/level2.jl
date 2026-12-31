@@ -4355,6 +4355,32 @@ const _TRMV_F_SWITCH = @load_preference("trmv_f_switch", 2)::Int      # req8-ok:
         (:(s = muladd(unsafe_load(x0p, lo + $k), unsafe_load($(cs[k + 1]) + i * sz), s)) for k in 0:(F - 1))...,
         :(unsafe_store!(xp, s, i + 1); i += 1)
     )
+    # Rows [a, b) of one panel. A row count above W that is not a multiple of W ends in one vector over
+    # the last W rows: its inputs are loaded before the sweep stores anything and it is stored after the
+    # sweep. A lane of it is the chain of `fused`, so a row it shares with the last full step receives
+    # the same bits twice. The scalar remainder runs W - 1 dependent chains of F multiply-adds per panel
+    # instead; Zen4, upper/N, n = 100: 0.674 cycles per element of the triangle with it, 0.611 without.
+    over = Expr(
+        :block, :(ot = (b - W) * sz; acct = vload(V, xp + ot)),
+        (:(acct = muladd($(bs[k + 1]), vload(V, $(cs[k + 1]) + ot), acct)) for k in 0:(F - 1))...
+    )
+    sweep = quote
+        i = a
+        if b - a > W && !iszero((b - a) % W)
+            $over
+            while i + W <= b
+                $fused
+            end
+            vstore(acct, xp + ot)
+        else
+            while i + W <= b
+                $fused
+            end
+            while i < b
+                $tail
+            end
+        end
+    end
     return quote
         T = eltype(A); W = _vwidth(T); V = Vec{W, T}; sz = sizeof(T)
         GC.@preserve A x x0 begin
@@ -4368,13 +4394,7 @@ const _TRMV_F_SWITCH = @load_preference("trmv_f_switch", 2)::Int      # req8-ok:
                     if a < b
                         $mkc
                         $mkb
-                        i = a
-                        while i + W <= b
-                            $fused
-                        end
-                        while i < b
-                            $tail
-                        end
+                        $sweep
                     end
                     # F×F triangle, in registers; only the columns that reach a row of the range
                     for j in max(lo, r0 + 1):(lo <= r1 ? hi : 0)
@@ -4396,13 +4416,7 @@ const _TRMV_F_SWITCH = @load_preference("trmv_f_switch", 2)::Int      # req8-ok:
                     if a < b
                         $mkc
                         $mkb
-                        i = a
-                        while i + W <= b
-                            $fused
-                        end
-                        while i < b
-                            $tail
-                        end
+                        $sweep
                     end
                     for j in (hi > r0 ? min(hi, r1) : lo - 1):-1:lo
                         cp = Ap + (j - 1) * lda * sz; t = unsafe_load(x0p, j)
