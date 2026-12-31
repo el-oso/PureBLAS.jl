@@ -545,11 +545,15 @@ const _NARROW_SIMD = _W64 == 4      # AVX2-class complex path — NOT "3M is ena
 @inline _zqr_unblk_max(::Type{T}) where {T} = _NARROW_SIMD ? 2 * _L2_BYTES : _L3_BYTES ÷ 2
 # Blocked panel width (COMPLEX), derived: the trailing gemm C−=V·W contracts over pb=nb, and once the matrix
 # spills cache each panel re-streams the trailing matrix from DRAM (total sweep traffic ∝ k/nb). Grow nb with
-# how many times the matrix exceeds ¼L3 so DRAM-sweep bytes stay bounded, capped at 4× where the BLAS-2 panel
+# how many times the matrix exceeds ¼L3 so DRAM-sweep bytes stay bounded, capped where the BLAS-2 panel
 # share (≈0.75·nb/n) starts to bite. Measured Zen3: 32 (n≤512) → 64 (768) → 96 (1024) → 128 (≥1280), gating
 # the whole range (nb=32 dips at n≥896, nb=64 dips at n≈320). Overridable base "qr_nb_c".
+# With 8 lanes the cap is 2×: time at nb = 128 over time at nb = 64, one thread, on Zen4 1.06 (n = 1000 and
+# 1024) and 1.02 (2048), on Zen5 1.05, 1.05 and 1.03.
+# PDM: Literal — the cap is measured per lane count; 2 lanes (Apple) are unmeasured and keep 4×. | tune: candidate
+const _QR_NB_C_CAP = _W64 == 8 ? 2 : 4 # req8-ok: measured, see the table above
 @inline _zqr_nb(::Type{T}, m::Int, n::Int) where {T} =
-    clamp(_fh_qr_nb_c() * cld(m * n * sizeof(T), _L3_BYTES ÷ 4), _fh_qr_nb_c(), 4 * _fh_qr_nb_c())
+    clamp(_fh_qr_nb_c() * cld(m * n * sizeof(T), _L3_BYTES ÷ 4), _fh_qr_nb_c(), _QR_NB_C_CAP * _fh_qr_nb_c())
 # Complex blocked-QR workspace: an owned per-task pool (V m×nb, Tm/G nb×nb, Wb nb×n) for ComplexF64 ONLY.
 # The pool's element type is fixed, so every other complex type borrows from the arena in `geqrf!`.
 const _QR_WS_C = Base.OncePerTask{Base.RefValue{NTuple{4, Matrix{ComplexF64}}}}(
