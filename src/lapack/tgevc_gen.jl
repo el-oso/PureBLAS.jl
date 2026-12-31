@@ -180,6 +180,12 @@ end
 # ═══════════════════════════════════════════════════════════════════════════════════════════════════════
 #  tgevc (REAL) — right generalized eigenvectors (dtgevc, SIDE='R')
 # ═══════════════════════════════════════════════════════════════════════════════════════════════════════
+# y[1:n] := VR[:, 1:nk]·x[1:nk], out of line as trevc.jl's method for a column of VR.
+@noinline function _backtransform!(y::AbstractVector, VR::AbstractMatrix{T}, n::Int, nk::Int, x) where {T}
+    _gemv!(false, false, n, nk, one(T), view(VR, :, 1:nk), x, 1, zero(T), y, 1)
+    return
+end
+
 function _tgevc_right!(
         ilback::Bool, S::AbstractMatrix{R}, P::AbstractMatrix{R},
         VR::AbstractMatrix{R}
@@ -195,9 +201,9 @@ function _tgevc_right!(
     # in live argument slots (dead there for na==1, but an undef borrow would feed uninitialised memory
     # into an argument). Cols 1–2 and 5–6 are written before every read. Exact ld (no anti-aliasing ld:
     # the field it replaces was a plain n×6 `_wsgrow`).
-    # ESCAPE AUDIT: `W` never leaves this frame. The only callees below are `_laln2`, `_lag2`, `_ladiv`
-    # and `_qz_safmin`, and every one of them takes and returns SCALARS (`W[j,3]`, `W[j+1,4]`, …) — no
-    # callee receives the handle, there is no closure or `do` block here, and the result reaches the
+    # ESCAPE AUDIT: `W` never leaves this frame. `_laln2`, `_lag2`, `_ladiv` and `_qz_safmin` take and
+    # return SCALARS (`W[j,3]`, `W[j+1,4]`, …). `_backtransform!` receives views of two columns, reads one, writes
+    # the other and keeps neither. There is no closure or `do` block here, and the result reaches the
     # caller by element-wise stores into `VR`, never by aliasing `W`. The two `return`s inside the scope
     # (`je - 1` and `0`) are `Int`s. So no handle outlives the block.
     @scope arn begin
@@ -370,12 +376,19 @@ function _tgevc_right!(
             # Copy eigenvector to VR (back-transform if ilback)
             ieig -= nw
             if ilback
-                for jw in 0:(nw - 1)
-                    for jr in 1:n
-                        W[jr, 5 + jw] = W[1, 3 + jw] * VR[jr, 1]
+                # W[:, 5+jw] := VR[:, 1:je]·W[1:je, 3+jw]
+                if n > _ROWSUM_MAX
+                    for jw in 0:(nw - 1)
+                        _backtransform!(view(W, :, 5 + jw), VR, n, je, view(W, :, 3 + jw))
                     end
-                    for jc in 2:je, jr in 1:n
-                        W[jr, 5 + jw] += W[jc, 3 + jw] * VR[jr, jc]
+                else
+                    for jw in 0:(nw - 1)
+                        for jr in 1:n
+                            W[jr, 5 + jw] = W[1, 3 + jw] * VR[jr, 1]
+                        end
+                        for jc in 2:je, jr in 1:n
+                            W[jr, 5 + jw] += W[jc, 3 + jw] * VR[jr, jc]
+                        end
                     end
                 end
                 for jw in 0:(nw - 1), jr in 1:n
@@ -433,8 +446,9 @@ function _tgevc_right!(
     # rwork[n+1] are never read. Exact lds — the fields they replace were plain 2n `_wsgrow`s.
     # `rwork` is REAL-typed and `work` element-typed; two separate borrows can no more alias than the two
     # owner objects they replace did.
-    # ESCAPE AUDIT: neither handle leaves this frame. The only callees reached from the loops below are
-    # `_zladiv` and `_qz_safmin`, both scalar-in/scalar-out; `cabs1` is a local closure defined ABOVE
+    # ESCAPE AUDIT: neither handle leaves this frame. The callees reached from the loops below are
+    # `_zladiv` and `_qz_safmin`, both scalar-in/scalar-out, and `_backtransform!`, which reads the first half of
+    # `work`, writes the second and keeps no handle; `cabs1` is a local closure defined ABOVE
     # this scope over no borrow (it takes its argument by value); nothing is stored in a field or global,
     # and the eigenvectors reach the caller by element-wise stores into `VR`. The single `return 0` is an
     # `Int`. So no handle outlives the block.
@@ -514,13 +528,17 @@ function _tgevc_right!(
                     end
                 end
             end
-            if ilback
-                for jr in 1:n
-                    acc = CZERO
-                    for jc in 1:je
-                        acc += VR[jr, jc] * work[jc]
+            if ilback                                # work[n+1:2n] := VR[:, 1:je]·work[1:je]
+                if n > _ROWSUM_MAX
+                    _backtransform!(view(work, (n + 1):(2n)), VR, n, je, work)
+                else
+                    for jr in 1:n
+                        acc = CZERO
+                        for jc in 1:je
+                            acc += VR[jr, jc] * work[jc]
+                        end
+                        work[n + jr] = acc
                     end
-                    work[n + jr] = acc
                 end
                 isrc = n; iend = n
             else

@@ -552,13 +552,10 @@ deleted. A new unfinished branch gets a row in the same change that creates it.
 
 | Branch | What it holds | What is left | Release |
 |---|---|---|---|
-| `release-0.1.0` | review repairs, faster eigenvalue, SVD, QR and triangular routines, loss index | timing on Zen3 and Zen5, then pull requests | 0.1.0 |
-| `wip/faer-comparison` | benchmark arm and documentation page for faer 0.24.4 | generate the page, rebase | 0.1.0 |
-| `wip/build-split` | the LAPACK C entries compiled as two extensions of this package: half the build memory | the maintainer's decision | 0.1.0 |
-| `wip/small-branches` | `trevc!`, `tgevc!`, `trsyl!`, `stein!` and the condition estimators on the BLAS kernels | time on x86, above all n = 2 to 12 | 0.1.0 |
+| `release-0.1.0` | everything finished for 0.1.0 so far; draft pull request #176 | CI, final speed run on every machine, the faer cells timed before the release code, approval | 0.1.0 |
+| `wip/build-split` | the LAPACK C entries compiled as two extensions of this package: half the build memory; tests pass on Zen5 and Apple. Replaces `wip/build-memory` | the maintainer's decision | 0.1.0 |
 | `wip/overlap-memory-api` | error when an output overlaps an input; `scratch_bytes`, `reserve!`, `release!` | rebase, tests, speed | open |
 | `wip/strict-coverage` | proof of every registered StrictMode signature, more memory-safety checks | split the tests, x86-only names | open |
-| `wip/build-memory` | the LAPACK C entries compiled as two extensions of this package, for about half the build memory (one package, one `activate()`) | build and test the extensions, rebase | open |
 | `dot-neon`, `dot-neon-apple`, `dot-neon-rb` | chain count of `dot` on arm64 (#131) | resolve conflicts, time on Apple, keep one branch | open |
 | `gemvt-half-width-misaligned` | `pbtrf!` crossover at 128 and figures (#172) | the gemv part is in `release-0.1.0`; take the crossover, close #172 | open |
 | `gemvn-rb-tuner` | on-host choice of the aligned-stride cap for gemv-N | needs a pin, which is the maintainer's decision | open |

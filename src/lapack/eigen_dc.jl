@@ -7,17 +7,6 @@
 # The zhat Löwner product and the merge z/rho setup follow Reference-LAPACK dlaed1.f/dlaed2.f/dlaed3.f/
 # dlaed4.f. The deflation tolerance is 8× dlaed2's (see the merge).
 
-# --- generic column rotation (BLAS DROT convention: x←c·x+s·y, y←−s·x+c·y). Kept LOCAL to
-# this D&C (deflation rotations), distinct from svd.jl's _rot_cols! (different sign convention).
-@inline function _drot_cols!(M::AbstractMatrix{T}, j1::Int, j2::Int, c::T, s::T) where {T <: Real}
-    @inbounds @simd for i in 1:size(M, 1)
-        a = M[i, j1]; b = M[i, j2]
-        M[i, j1] = c * a + s * b
-        M[i, j2] = -s * a + c * b
-    end
-    return M
-end
-
 # ── Secular equation of the symmetric rank-one update (LAPACK dlaed4, dlaed5; dlaed6 is `_laed6` in
 # svd_dc.jl): the roots λ of 1 + rho·Σ z_j²/(d_j − λ) = 0 for d[1] < … < d[n] and rho > 0.
 
@@ -494,7 +483,7 @@ function _dc_eigen!(
             if abs(tdiff * cc * ss) <= tol
                 # rule (b): near-equal poles ⇒ Givens-zero pj's z, chain nj forward carrying τ
                 zsort[nj] = tau; zsort[pj] = zero(T)
-                _drot_cols!(Zsort, pj, nj, cc, ss)
+                _rot_cols!(Zsort, pj, nj, cc, ss)
                 if coltyp[pj] != coltyp[nj]
                     coltyp[nj] = 2       # cross-block mix ⇒ survivor nj now dense (dlaed2 type 2)
                 end

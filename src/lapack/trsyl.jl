@@ -1,8 +1,9 @@
 # LAPACK triangular Sylvester solver (backs `sylvester`/`lyap`):
 #   trsyl — solve  op(A)·X ± X·op(B) = scale·C  for the (quasi-)upper-triangular Schur factors A, B.
-# CORRECTNESS-FIRST port of Reference-LAPACK dtrsyl (real) / ztrsyl (complex). The real path drives the
-# block back-substitution with the dlaln2 (1×1 / 2×1 / 1×2) and dlasy2 (2×2) small-block solves verbatim;
-# the complex path is purely 1×1 (A, B are fully triangular) with a guarded scalar divide.
+# Port of Reference-LAPACK dtrsyl (real) / ztrsyl (complex): the same block order and overflow scaling,
+# with each right-hand side's sums applied along columns (gemv, axpy) rather than as dots along rows. The
+# real path solves its blocks with the dlaln2 (1×1 / 2×1 / 1×2) and dlasy2 (2×2) small-block solves
+# verbatim; the complex path is purely 1×1 (A, B are fully triangular) with a guarded scalar divide.
 #
 # Self-contained (local dlaln2 / dlasy2 / safmin ports under `_syl_*` names; hseqr.jl and trevc.jl carry
 # their own dlanv2/dlaln2 copies). Included by PureBLAS.jl ahead of trsen.jl, which calls `_dtrsyl!` /
@@ -289,7 +290,7 @@ function _syl_dlasy2(
     end
 end
 
-# ── DTRSYL (Reference-LAPACK verbatim), REAL quasi-triangular A (m×m), B (n×n) ─────────────────────────
+# ── DTRSYL, REAL quasi-triangular A (m×m), B (n×n) ────────────────────────────────────────────────────
 function _dtrsyl!(
         trana::AbstractChar, tranb::AbstractChar, isgn::Int,
         A::AbstractMatrix{R}, B::AbstractMatrix{R}, C::AbstractMatrix{R}
@@ -297,9 +298,7 @@ function _dtrsyl!(
     ZERO = zero(R); ONE = one(R)
     m = size(A, 1); n = size(B, 1)
     notrna = trana === 'N'; notrnb = tranb === 'N'
-    scale = Ref(ONE)   # Ref{R}, concrete: closure-mutated locals must not be plain captured-and-reassigned (Core.Box, trim-unsafe)
-    info = 0
-    (m == 0 || n == 0) && return C, scale[], info
+    (m == 0 || n == 0) && return C, ONE, 0
     eps_p = eps(R)
     smlnum = _syl_safmin(R)
     bignum = ONE / smlnum
@@ -313,29 +312,54 @@ function _dtrsyl!(
         bmax = max(bmax, abs(B[i, j]))
     end
     smin = max(smlnum, eps_p * amax, eps_p * bmax)
-    sgn = R(isgn)
+    # By rows, each of the four kinds gets its own copy of the loop: the tests on `notrna` and `notrnb`
+    # would otherwise run once for every small sum.
+    if m <= _ROWSUM_MAX
+        s, info = notrna ?
+            (notrnb ? _dtrsyl_loop!(true, true, true, isgn, A, B, C, smin, bignum) : _dtrsyl_loop!(true, false, true, isgn, A, B, C, smin, bignum)) :
+            (notrnb ? _dtrsyl_loop!(false, true, true, isgn, A, B, C, smin, bignum) : _dtrsyl_loop!(false, false, true, isgn, A, B, C, smin, bignum))
+    else
+        s, info = @noinline _dtrsyl_loop!(notrna, notrnb, false, isgn, A, B, C, smin, bignum)
+    end
+    return C, s, info
+end
 
-    # DDOT helpers (explicit, trim-safe)
-    @inline sarow(k, lo, hi, l) = begin
-        s = ZERO; @inbounds for i in lo:hi
-            s += A[k, i] * C[i, l]
-        end; s
-    end   # Σ A[k,i]C[i,l]
-    @inline sacol(k, lo, hi, l) = begin
-        s = ZERO; @inbounds for i in lo:hi
-            s += A[i, k] * C[i, l]
-        end; s
-    end   # Σ A[i,k]C[i,l]
-    @inline sbcol(k, lo, hi, l) = begin
-        s = ZERO; @inbounds for j in lo:hi
-            s += C[k, j] * B[j, l]
-        end; s
-    end   # Σ C[k,j]B[j,l]
-    @inline sbrow(k, l, lo, hi) = begin
-        s = ZERO; @inbounds for j in lo:hi
-            s += C[k, j] * B[l, j]
-        end; s
-    end   # Σ C[k,j]B[l,j]
+@inline function _dtrsyl_loop!(
+        notrna::Bool, notrnb::Bool, byrow::Bool, isgn::Int, A, B, C::AbstractMatrix{R}, smin::R, bignum::R
+    ) where {R <: Real}
+    ZERO = zero(R); ONE = one(R)
+    m = size(A, 1); n = size(B, 1)
+    sgn = R(isgn); info = 0
+    scale = Ref(ONE)   # Ref{R}, concrete: closure-mutated locals must not be plain captured-and-reassigned (Core.Box, trim-unsafe)
+    # `byrow` forms each right-hand side as dtrsyl does, with two dots (`rhs`), and is the faster way for
+    # few rows (`_ROWSUM_MAX`).
+    # Most of those dots walk a row of A, B or C. With more rows every sum is applied along columns:
+    #   * the B-side term of a column block uses only finished columns of X, so it is subtracted from the
+    #     whole block, one gemv per column, before the block is solved;
+    #   * for op(A) = A the A-side term walks a row of A, so after each block is solved the rows still to
+    #     be solved are updated, C[1:k1-1, l] -= A[1:k1-1, k1:k2]·X[k1:k2, l];
+    #   * for op(A) = Aᵀ it is already a dot of two columns, A[1:k1-1, k] and C[1:k1-1, l] (`rhs`).
+    # Every update is linear in C, so rescaling all of C against overflow (`scaleC!`) keeps them
+    # consistent. The 1×1 / 2×2 block solves and the order they run in are dtrsyl's.
+    # C[k, l] less the sums not yet subtracted from it, for row k of the block k1:k2 and column l of l1:l2.
+    @inline function rhs(k, k1, k2, l, l1, l2)
+        if byrow
+            sa = ZERO; sb = ZERO
+            @inbounds for i in (notrna ? ((k2 + 1):m) : (1:(k1 - 1)))
+                sa += (notrna ? A[k, i] : A[i, k]) * C[i, l]
+            end
+            @inbounds for j in (notrnb ? (1:(l1 - 1)) : ((l2 + 1):n))
+                sb += C[k, j] * (notrnb ? B[j, l] : B[l, j])
+            end
+            return @inbounds C[k, l] - (sa + sgn * sb)
+        end
+        notrna && return @inbounds C[k, l]
+        s = ZERO
+        @inbounds @simd for i in 1:(k1 - 1)
+            s = muladd(A[i, k], C[i, l], s)
+        end
+        return @inbounds C[k, l] - s
+    end
     @inline function scaleC!(sc)
         return if sc != ONE
             @inbounds for jj in 1:n, ii in 1:m
@@ -348,264 +372,77 @@ function _dtrsyl!(
     Ablk(k1, k2) = view(A, k1:k2, k1:k2)
     Bblk(l1, l2) = view(B, l1:l2, l1:l2)
 
-    @inbounds if notrna && notrnb
-        lnext = 1
-        L = 1
-        while L <= n
-            if L < lnext
-                L += 1; continue
-            end
-            if L == n
-                l1 = L; l2 = L
-            elseif B[L + 1, L] != ZERO
-                l1 = L; l2 = L + 1; lnext = L + 2
-            else
-                l1 = L; l2 = L; lnext = L + 1
-            end
-            knext = m
-            K = m
-            while K >= 1
-                if K > knext
-                    K -= 1; continue
-                end
-                if K == 1
-                    k1 = K; k2 = K
-                elseif A[K, K - 1] != ZERO
-                    k1 = K - 1; k2 = K; knext = K - 2
-                else
-                    k1 = K; k2 = K; knext = K - 1
-                end
-                if l1 == l2 && k1 == k2
-                    suml = sarow(k1, k1 + 1, m, l1); sumr = sbcol(k1, 1, l1 - 1, l1)
-                    vec = C[k1, l1] - (suml + sgn * sumr)
-                    scaloc = ONE; a11 = A[k1, k1] + sgn * B[l1, l1]; da11 = abs(a11)
-                    if da11 <= smin
-                        a11 = smin; da11 = smin; info = 1
-                    end
-                    db = abs(vec)
-                    da11 < ONE && db > ONE && db > bignum * da11 && (scaloc = ONE / db)
-                    x = (vec * scaloc) / a11; scaleC!(scaloc); C[k1, l1] = x
-                elseif l1 == l2 && k1 != k2
-                    suml = sarow(k1, k2 + 1, m, l1); sumr = sbcol(k1, 1, l1 - 1, l1)
-                    v1 = C[k1, l1] - (suml + sgn * sumr)
-                    suml = sarow(k2, k2 + 1, m, l1); sumr = sbcol(k2, 1, l1 - 1, l1)
-                    v2 = C[k2, l1] - (suml + sgn * sumr)
-                    x1, x2, scaloc, ie = _syl_dlaln2(false, smin, A[k1, k1], A[k1, k2], A[k2, k1], A[k2, k2], v1, v2, -sgn * B[l1, l1])
-                    ie != 0 && (info = 1); scaleC!(scaloc); C[k1, l1] = x1; C[k2, l1] = x2
-                elseif l1 != l2 && k1 == k2
-                    suml = sarow(k1, k1 + 1, m, l1); sumr = sbcol(k1, 1, l1 - 1, l1)
-                    v1 = sgn * (C[k1, l1] - (suml + sgn * sumr))
-                    suml = sarow(k1, k1 + 1, m, l2); sumr = sbcol(k1, 1, l1 - 1, l2)
-                    v2 = sgn * (C[k1, l2] - (suml + sgn * sumr))
-                    x1, x2, scaloc, ie = _syl_dlaln2(true, smin, B[l1, l1], B[l1, l2], B[l2, l1], B[l2, l2], v1, v2, -sgn * A[k1, k1])
-                    ie != 0 && (info = 1); scaleC!(scaloc); C[k1, l1] = x1; C[k1, l2] = x2
-                else
-                    v11 = C[k1, l1] - (sarow(k1, k2 + 1, m, l1) + sgn * sbcol(k1, 1, l1 - 1, l1))
-                    v12 = C[k1, l2] - (sarow(k1, k2 + 1, m, l2) + sgn * sbcol(k1, 1, l1 - 1, l2))
-                    v21 = C[k2, l1] - (sarow(k2, k2 + 1, m, l1) + sgn * sbcol(k2, 1, l1 - 1, l1))
-                    v22 = C[k2, l2] - (sarow(k2, k2 + 1, m, l2) + sgn * sbcol(k2, 1, l1 - 1, l2))
-                    x11, x21, x12, x22, scaloc, _, ie = _syl_dlasy2(false, false, isgn, 2, 2, Ablk(k1, k2), Bblk(l1, l2), v11, v21, v12, v22)
-                    ie != 0 && (info = 1); scaleC!(scaloc)
-                    C[k1, l1] = x11; C[k1, l2] = x12; C[k2, l1] = x21; C[k2, l2] = x22
-                end
-                K = k1 - 1
-            end
-            L = l2 + 1
+    # Column blocks run left to right for op(B) = B and right to left for Bᵀ; row blocks bottom to top
+    # for op(A) = A and top to bottom for Aᵀ. A block is 2 wide where the quasi-triangular factor has a
+    # nonzero subdiagonal entry.
+    L = notrnb ? 1 : n
+    @inbounds while notrnb ? L <= n : L >= 1
+        if notrnb
+            l1 = L; l2 = (L < n && B[L + 1, L] != ZERO) ? L + 1 : L; L = l2 + 1
+        else
+            l2 = L; l1 = (L > 1 && B[L, L - 1] != ZERO) ? L - 1 : L; L = l1 - 1
         end
-    elseif !notrna && notrnb
-        lnext = 1
-        L = 1
-        while L <= n
-            if L < lnext
-                L += 1; continue
-            end
-            if L == n
-                l1 = L; l2 = L
-            elseif B[L + 1, L] != ZERO
-                l1 = L; l2 = L + 1; lnext = L + 2
+        for l in l1:l2                                          # B-side term, from the finished columns
+            byrow && break
+            if notrnb
+                l1 > 1 && _gemv!(false, false, m, l1 - 1, -sgn, view(C, :, 1:(l1 - 1)), view(B, 1:(l1 - 1), l), 1, ONE, view(C, :, l), 1)
             else
-                l1 = L; l2 = L; lnext = L + 1
+                l2 < n && _gemv!(false, false, m, n - l2, -sgn, view(C, :, (l2 + 1):n), view(B, l, (l2 + 1):n), 1, ONE, view(C, :, l), 1)
             end
-            knext = 1
-            K = 1
-            while K <= m
-                if K < knext
-                    K += 1; continue
-                end
-                if K == m
-                    k1 = K; k2 = K
-                elseif A[K + 1, K] != ZERO
-                    k1 = K; k2 = K + 1; knext = K + 2
-                else
-                    k1 = K; k2 = K; knext = K + 1
-                end
-                if l1 == l2 && k1 == k2
-                    suml = sacol(k1, 1, k1 - 1, l1); sumr = sbcol(k1, 1, l1 - 1, l1)
-                    vec = C[k1, l1] - (suml + sgn * sumr)
-                    scaloc = ONE; a11 = A[k1, k1] + sgn * B[l1, l1]; da11 = abs(a11)
-                    if da11 <= smin
-                        a11 = smin; da11 = smin; info = 1
-                    end
-                    db = abs(vec); da11 < ONE && db > ONE && db > bignum * da11 && (scaloc = ONE / db)
-                    x = (vec * scaloc) / a11; scaleC!(scaloc); C[k1, l1] = x
-                elseif l1 == l2 && k1 != k2
-                    suml = sacol(k1, 1, k1 - 1, l1); sumr = sbcol(k1, 1, l1 - 1, l1)
-                    v1 = C[k1, l1] - (suml + sgn * sumr)
-                    suml = sacol(k2, 1, k1 - 1, l1); sumr = sbcol(k2, 1, l1 - 1, l1)
-                    v2 = C[k2, l1] - (suml + sgn * sumr)
-                    x1, x2, scaloc, ie = _syl_dlaln2(true, smin, A[k1, k1], A[k1, k2], A[k2, k1], A[k2, k2], v1, v2, -sgn * B[l1, l1])
-                    ie != 0 && (info = 1); scaleC!(scaloc); C[k1, l1] = x1; C[k2, l1] = x2
-                elseif l1 != l2 && k1 == k2
-                    suml = sacol(k1, 1, k1 - 1, l1); sumr = sbcol(k1, 1, l1 - 1, l1)
-                    v1 = sgn * (C[k1, l1] - (suml + sgn * sumr))
-                    suml = sacol(k1, 1, k1 - 1, l2); sumr = sbcol(k1, 1, l1 - 1, l2)
-                    v2 = sgn * (C[k1, l2] - (suml + sgn * sumr))
-                    x1, x2, scaloc, ie = _syl_dlaln2(true, smin, B[l1, l1], B[l1, l2], B[l2, l1], B[l2, l2], v1, v2, -sgn * A[k1, k1])
-                    ie != 0 && (info = 1); scaleC!(scaloc); C[k1, l1] = x1; C[k1, l2] = x2
-                else
-                    v11 = C[k1, l1] - (sacol(k1, 1, k1 - 1, l1) + sgn * sbcol(k1, 1, l1 - 1, l1))
-                    v12 = C[k1, l2] - (sacol(k1, 1, k1 - 1, l2) + sgn * sbcol(k1, 1, l1 - 1, l2))
-                    v21 = C[k2, l1] - (sacol(k2, 1, k1 - 1, l1) + sgn * sbcol(k2, 1, l1 - 1, l1))
-                    v22 = C[k2, l2] - (sacol(k2, 1, k1 - 1, l2) + sgn * sbcol(k2, 1, l1 - 1, l2))
-                    x11, x21, x12, x22, scaloc, _, ie = _syl_dlasy2(true, false, isgn, 2, 2, Ablk(k1, k2), Bblk(l1, l2), v11, v21, v12, v22)
-                    ie != 0 && (info = 1); scaleC!(scaloc)
-                    C[k1, l1] = x11; C[k1, l2] = x12; C[k2, l1] = x21; C[k2, l2] = x22
-                end
-                K = k2 + 1
-            end
-            L = l2 + 1
         end
-    elseif !notrna && !notrnb
-        lnext = n
-        L = n
-        while L >= 1
-            if L > lnext
-                L -= 1; continue
-            end
-            if L == 1
-                l1 = L; l2 = L
-            elseif B[L, L - 1] != ZERO
-                l1 = L - 1; l2 = L; lnext = L - 2
+        K = notrna ? m : 1
+        while notrna ? K >= 1 : K <= m
+            if notrna
+                k2 = K; k1 = (K > 1 && A[K, K - 1] != ZERO) ? K - 1 : K; K = k1 - 1
             else
-                l1 = L; l2 = L; lnext = L - 1
+                k1 = K; k2 = (K < m && A[K + 1, K] != ZERO) ? K + 1 : K; K = k2 + 1
             end
-            knext = 1
-            K = 1
-            while K <= m
-                if K < knext
-                    K += 1; continue
+            if l1 == l2 && k1 == k2
+                vec = rhs(k1, k1, k2, l1, l1, l2)
+                scaloc = ONE; a11 = A[k1, k1] + sgn * B[l1, l1]; da11 = abs(a11)
+                if da11 <= smin
+                    a11 = smin; da11 = smin; info = 1
                 end
-                if K == m
-                    k1 = K; k2 = K
-                elseif A[K + 1, K] != ZERO
-                    k1 = K; k2 = K + 1; knext = K + 2
-                else
-                    k1 = K; k2 = K; knext = K + 1
-                end
-                if l1 == l2 && k1 == k2
-                    suml = sacol(k1, 1, k1 - 1, l1); sumr = sbrow(k1, l1, l1 + 1, n)
-                    vec = C[k1, l1] - (suml + sgn * sumr)
-                    scaloc = ONE; a11 = A[k1, k1] + sgn * B[l1, l1]; da11 = abs(a11)
-                    if da11 <= smin
-                        a11 = smin; da11 = smin; info = 1
-                    end
-                    db = abs(vec); da11 < ONE && db > ONE && db > bignum * da11 && (scaloc = ONE / db)
-                    x = (vec * scaloc) / a11; scaleC!(scaloc); C[k1, l1] = x
-                elseif l1 == l2 && k1 != k2
-                    suml = sacol(k1, 1, k1 - 1, l1); sumr = sbrow(k1, l1, l2 + 1, n)
-                    v1 = C[k1, l1] - (suml + sgn * sumr)
-                    suml = sacol(k2, 1, k1 - 1, l1); sumr = sbrow(k2, l1, l2 + 1, n)
-                    v2 = C[k2, l1] - (suml + sgn * sumr)
-                    x1, x2, scaloc, ie = _syl_dlaln2(true, smin, A[k1, k1], A[k1, k2], A[k2, k1], A[k2, k2], v1, v2, -sgn * B[l1, l1])
-                    ie != 0 && (info = 1); scaleC!(scaloc); C[k1, l1] = x1; C[k2, l1] = x2
-                elseif l1 != l2 && k1 == k2
-                    suml = sacol(k1, 1, k1 - 1, l1); sumr = sbrow(k1, l1, l2 + 1, n)
-                    v1 = sgn * (C[k1, l1] - (suml + sgn * sumr))
-                    suml = sacol(k1, 1, k1 - 1, l2); sumr = sbrow(k1, l2, l2 + 1, n)
-                    v2 = sgn * (C[k1, l2] - (suml + sgn * sumr))
-                    x1, x2, scaloc, ie = _syl_dlaln2(false, smin, B[l1, l1], B[l1, l2], B[l2, l1], B[l2, l2], v1, v2, -sgn * A[k1, k1])
-                    ie != 0 && (info = 1); scaleC!(scaloc); C[k1, l1] = x1; C[k1, l2] = x2
-                else
-                    v11 = C[k1, l1] - (sacol(k1, 1, k1 - 1, l1) + sgn * sbrow(k1, l1, l2 + 1, n))
-                    v12 = C[k1, l2] - (sacol(k1, 1, k1 - 1, l2) + sgn * sbrow(k1, l2, l2 + 1, n))
-                    v21 = C[k2, l1] - (sacol(k2, 1, k1 - 1, l1) + sgn * sbrow(k2, l1, l2 + 1, n))
-                    v22 = C[k2, l2] - (sacol(k2, 1, k1 - 1, l2) + sgn * sbrow(k2, l2, l2 + 1, n))
-                    x11, x21, x12, x22, scaloc, _, ie = _syl_dlasy2(true, true, isgn, 2, 2, Ablk(k1, k2), Bblk(l1, l2), v11, v21, v12, v22)
-                    ie != 0 && (info = 1); scaleC!(scaloc)
-                    C[k1, l1] = x11; C[k1, l2] = x12; C[k2, l1] = x21; C[k2, l2] = x22
-                end
-                K = k2 + 1
-            end
-            L = l1 - 1
-        end
-    else  # notrna && !notrnb
-        lnext = n
-        L = n
-        while L >= 1
-            if L > lnext
-                L -= 1; continue
-            end
-            if L == 1
-                l1 = L; l2 = L
-            elseif B[L, L - 1] != ZERO
-                l1 = L - 1; l2 = L; lnext = L - 2
+                db = abs(vec)
+                da11 < ONE && db > ONE && db > bignum * da11 && (scaloc = ONE / db)
+                x = (vec * scaloc) / a11; scaleC!(scaloc); C[k1, l1] = x
+            elseif l1 == l2
+                v1 = rhs(k1, k1, k2, l1, l1, l2); v2 = rhs(k2, k1, k2, l1, l1, l2)
+                x1, x2, scaloc, ie = _syl_dlaln2(!notrna, smin, A[k1, k1], A[k1, k2], A[k2, k1], A[k2, k2], v1, v2, -sgn * B[l1, l1])
+                ie != 0 && (info = 1); scaleC!(scaloc); C[k1, l1] = x1; C[k2, l1] = x2
+            elseif k1 == k2
+                v1 = sgn * rhs(k1, k1, k2, l1, l1, l2); v2 = sgn * rhs(k1, k1, k2, l2, l1, l2)
+                x1, x2, scaloc, ie = _syl_dlaln2(notrnb, smin, B[l1, l1], B[l1, l2], B[l2, l1], B[l2, l2], v1, v2, -sgn * A[k1, k1])
+                ie != 0 && (info = 1); scaleC!(scaloc); C[k1, l1] = x1; C[k1, l2] = x2
             else
-                l1 = L; l2 = L; lnext = L - 1
+                v11 = rhs(k1, k1, k2, l1, l1, l2); v12 = rhs(k1, k1, k2, l2, l1, l2)
+                v21 = rhs(k2, k1, k2, l1, l1, l2); v22 = rhs(k2, k1, k2, l2, l1, l2)
+                x11, x21, x12, x22, scaloc, _, ie = _syl_dlasy2(!notrna, !notrnb, isgn, 2, 2, Ablk(k1, k2), Bblk(l1, l2), v11, v21, v12, v22)
+                ie != 0 && (info = 1); scaleC!(scaloc)
+                C[k1, l1] = x11; C[k1, l2] = x12; C[k2, l1] = x21; C[k2, l2] = x22
             end
-            knext = m
-            K = m
-            while K >= 1
-                if K > knext
-                    K -= 1; continue
-                end
-                if K == 1
-                    k1 = K; k2 = K
-                elseif A[K, K - 1] != ZERO
-                    k1 = K - 1; k2 = K; knext = K - 2
-                else
-                    k1 = K; k2 = K; knext = K - 1
-                end
-                if l1 == l2 && k1 == k2
-                    suml = sarow(k1, k1 + 1, m, l1); sumr = sbrow(k1, l1, l1 + 1, n)
-                    vec = C[k1, l1] - (suml + sgn * sumr)
-                    scaloc = ONE; a11 = A[k1, k1] + sgn * B[l1, l1]; da11 = abs(a11)
-                    if da11 <= smin
-                        a11 = smin; da11 = smin; info = 1
+            if notrna && !byrow && k1 > 1                       # A-side term, for the rows above
+                # Plain loops: a gemv call on one or two columns costs more than the sum at small m.
+                for l in l1:l2
+                    if k1 == k2
+                        t = C[k1, l]
+                        @simd for i in 1:(k1 - 1)
+                            C[i, l] = muladd(-t, A[i, k1], C[i, l])
+                        end
+                    else
+                        t1 = C[k1, l]; t2 = C[k2, l]
+                        @simd for i in 1:(k1 - 1)
+                            C[i, l] = muladd(-t2, A[i, k2], muladd(-t1, A[i, k1], C[i, l]))
+                        end
                     end
-                    db = abs(vec); da11 < ONE && db > ONE && db > bignum * da11 && (scaloc = ONE / db)
-                    x = (vec * scaloc) / a11; scaleC!(scaloc); C[k1, l1] = x
-                elseif l1 == l2 && k1 != k2
-                    suml = sarow(k1, k2 + 1, m, l1); sumr = sbrow(k1, l1, l2 + 1, n)
-                    v1 = C[k1, l1] - (suml + sgn * sumr)
-                    suml = sarow(k2, k2 + 1, m, l1); sumr = sbrow(k2, l1, l2 + 1, n)
-                    v2 = C[k2, l1] - (suml + sgn * sumr)
-                    x1, x2, scaloc, ie = _syl_dlaln2(false, smin, A[k1, k1], A[k1, k2], A[k2, k1], A[k2, k2], v1, v2, -sgn * B[l1, l1])
-                    ie != 0 && (info = 1); scaleC!(scaloc); C[k1, l1] = x1; C[k2, l1] = x2
-                elseif l1 != l2 && k1 == k2
-                    suml = sarow(k1, k1 + 1, m, l1); sumr = sbrow(k1, l1, l2 + 1, n)
-                    v1 = sgn * (C[k1, l1] - (suml + sgn * sumr))
-                    suml = sarow(k1, k1 + 1, m, l2); sumr = sbrow(k1, l2, l2 + 1, n)
-                    v2 = sgn * (C[k1, l2] - (suml + sgn * sumr))
-                    x1, x2, scaloc, ie = _syl_dlaln2(false, smin, B[l1, l1], B[l1, l2], B[l2, l1], B[l2, l2], v1, v2, -sgn * A[k1, k1])
-                    ie != 0 && (info = 1); scaleC!(scaloc); C[k1, l1] = x1; C[k1, l2] = x2
-                else
-                    v11 = C[k1, l1] - (sarow(k1, k2 + 1, m, l1) + sgn * sbrow(k1, l1, l2 + 1, n))
-                    v12 = C[k1, l2] - (sarow(k1, k2 + 1, m, l2) + sgn * sbrow(k1, l2, l2 + 1, n))
-                    v21 = C[k2, l1] - (sarow(k2, k2 + 1, m, l1) + sgn * sbrow(k2, l1, l2 + 1, n))
-                    v22 = C[k2, l2] - (sarow(k2, k2 + 1, m, l2) + sgn * sbrow(k2, l2, l2 + 1, n))
-                    x11, x21, x12, x22, scaloc, _, ie = _syl_dlasy2(false, true, isgn, 2, 2, Ablk(k1, k2), Bblk(l1, l2), v11, v21, v12, v22)
-                    ie != 0 && (info = 1); scaleC!(scaloc)
-                    C[k1, l1] = x11; C[k1, l2] = x12; C[k2, l1] = x21; C[k2, l2] = x22
                 end
-                K = k1 - 1
             end
-            L = l1 - 1
         end
     end
-    return C, scale[], info
+    return scale[], info
 end
 
-# ── ZTRSYL (Reference-LAPACK verbatim), COMPLEX triangular A (m×m), B (n×n) ────────────────────────────
+# ── ZTRSYL, COMPLEX triangular A (m×m), B (n×n) ────────────────────────────────────────────────────────
 function _ztrsyl!(
         trana::AbstractChar, tranb::AbstractChar, isgn::Int,
         A::AbstractMatrix{TC}, B::AbstractMatrix{TC}, C::AbstractMatrix{TC}
@@ -615,8 +452,7 @@ function _ztrsyl!(
     m = size(A, 1); n = size(B, 1)
     notrna = trana === 'N'; notrnb = tranb === 'N'
     cabs1(z) = abs(real(z)) + abs(imag(z))
-    scale = Ref(ONE); info = 0   # Ref{R}, concrete: closure-mutated capture must not be a plain reassigned local (Core.Box)
-    (m == 0 || n == 0) && return C, scale[], info
+    (m == 0 || n == 0) && return C, ONE, 0
     eps_p = eps(R)
     smlnum = _syl_safmin(R)
     bignum = ONE / smlnum
@@ -629,28 +465,50 @@ function _ztrsyl!(
         bmax = max(bmax, cabs1(B[i, j]))
     end
     smin = max(smlnum, eps_p * amax, eps_p * bmax)
-    sgn = TC(isgn)
+    if m <= _ROWSUM_MAX            # as in `_dtrsyl!`
+        s, info = notrna ?
+            (notrnb ? _ztrsyl_loop!(true, true, true, isgn, A, B, C, smin, bignum) : _ztrsyl_loop!(true, false, true, isgn, A, B, C, smin, bignum)) :
+            (notrnb ? _ztrsyl_loop!(false, true, true, isgn, A, B, C, smin, bignum) : _ztrsyl_loop!(false, false, true, isgn, A, B, C, smin, bignum))
+    else
+        s, info = _ztrsyl_cols!(notrna, notrnb, isgn, A, B, C, smin, bignum)
+    end
+    return C, s, info
+end
 
-    # ZDOTU: Σ x_i y_i ; ZDOTC: Σ conj(x_i) y_i
-    @inline dotu_arow(k, lo, hi, l) = begin
-        s = zero(TC); @inbounds for i in lo:hi
-            s += A[k, i] * C[i, l]
-        end; s
+# ESCAPE AUDIT (@scope arn): `w` goes to `_ztrsyl_loop!`, which writes it and hands it to `_gemv!` as the
+# vector x; neither keeps it. What returns is two numbers.
+@noinline function _ztrsyl_cols!(notrna::Bool, notrnb::Bool, isgn::Int, A, B, C::AbstractMatrix{TC}, smin, bignum) where {TC}
+    @scope arn begin
+        w = borrow!(arn, TC, size(B, 1))
+        return _ztrsyl_loop!(notrna, notrnb, false, isgn, A, B, C, smin, bignum, w)
     end
-    @inline dotc_acol(k, lo, hi, l) = begin
-        s = zero(TC); @inbounds for i in lo:hi
-            s += conj(A[i, k]) * C[i, l]
-        end; s
-    end
-    @inline dotu_bcol(k, lo, hi, l) = begin
-        s = zero(TC); @inbounds for j in lo:hi
-            s += C[k, j] * B[j, l]
-        end; s
-    end
-    @inline dotc_brow(k, l, lo, hi) = begin
-        s = zero(TC); @inbounds for j in lo:hi
-            s += conj(C[k, j]) * B[l, j]
-        end; s
+end
+
+@inline function _ztrsyl_loop!(
+        notrna::Bool, notrnb::Bool, byrow::Bool, isgn::Int, A, B, C::AbstractMatrix{TC}, smin::R, bignum::R, w = nothing
+    ) where {R <: Real, TC <: Complex{R}}
+    ONE = one(R)
+    m = size(A, 1); n = size(B, 1)
+    cabs1(z) = abs(real(z)) + abs(imag(z))
+    sgn = TC(isgn); info = 0
+    scale = Ref(ONE)                   # as in `_dtrsyl_loop!`
+
+    # The sums are applied along columns, as in `_dtrsyl!`: the B-side term of column l before it is
+    # solved with gemv, the A-side term for op(A) = A added to
+    # the rows above after each solve, and for Aᴴ as a ZDOTC of two columns.
+    @inline function rhs(k, l)
+        if byrow
+            sa = zero(TC); sb = zero(TC)
+            @inbounds for i in (notrna ? ((k + 1):m) : (1:(k - 1)))
+                sa += (notrna ? A[k, i] : conj(A[i, k])) * C[i, l]
+            end
+            @inbounds for j in (notrnb ? (1:(l - 1)) : ((l + 1):n))
+                sb += notrnb ? C[k, j] * B[j, l] : conj(C[k, j]) * B[l, j]
+            end
+            return @inbounds C[k, l] - (sa + sgn * (notrnb ? sb : conj(sb)))
+        end
+        (notrna || k == 1) && return @inbounds C[k, l]
+        return @inbounds C[k, l] - _dotc(k - 1, view(A, 1:(k - 1), k), 1, view(C, 1:(k - 1), l), 1)
     end
     @inline function scaleC!(sc)
         return if sc != ONE
@@ -661,56 +519,35 @@ function _ztrsyl!(
         end
     end
 
-    @inbounds if notrna && notrnb
-        for l in 1:n, k in m:-1:1
-            suml = dotu_arow(k, k + 1, m, l)
-            sumr = dotu_bcol(k, 1, l - 1, l)
-            vec = C[k, l] - (suml + sgn * sumr)
-            scaloc = ONE; a11 = A[k, k] + sgn * B[l, l]; da11 = cabs1(a11)
-            if da11 <= smin
-                a11 = TC(smin); da11 = smin; info = 1
+    @inbounds for l in (notrnb ? (1:n) : (n:-1:1))
+        if byrow
+            # `rhs` takes both sums
+        elseif notrnb                                            # B-side term, from the finished columns
+            l > 1 && _gemv!(false, false, m, l - 1, -sgn, view(C, :, 1:(l - 1)), view(B, 1:(l - 1), l), 1, one(TC), view(C, :, l), 1)
+        elseif l < n                                             # the same with w = conj(B[l, l+1:n])
+            for j in (l + 1):n
+                w[j] = conj(B[l, j])
             end
-            db = cabs1(vec); da11 < ONE && db > ONE && db > bignum * da11 && (scaloc = ONE / db)
-            x = (vec * scaloc) / a11; scaleC!(scaloc); C[k, l] = x
+            _gemv!(false, false, m, n - l, -sgn, view(C, :, (l + 1):n), view(w, (l + 1):n), 1, one(TC), view(C, :, l), 1)
         end
-    elseif !notrna && notrnb
-        for l in 1:n, k in 1:m
-            suml = dotc_acol(k, 1, k - 1, l)
-            sumr = dotu_bcol(k, 1, l - 1, l)
-            vec = C[k, l] - (suml + sgn * sumr)
-            scaloc = ONE; a11 = conj(A[k, k]) + sgn * B[l, l]; da11 = cabs1(a11)
+        for k in (notrna ? (m:-1:1) : (1:m))
+            vec = rhs(k, l)
+            a11 = notrna ? (notrnb ? A[k, k] + sgn * B[l, l] : A[k, k] + sgn * conj(B[l, l])) :
+                (notrnb ? conj(A[k, k]) + sgn * B[l, l] : conj(A[k, k] + sgn * B[l, l]))
+            scaloc = ONE; da11 = cabs1(a11)
             if da11 <= smin
                 a11 = TC(smin); da11 = smin; info = 1
             end
             db = cabs1(vec); da11 < ONE && db > ONE && db > bignum * da11 && (scaloc = ONE / db)
             x = (vec * scaloc) / a11; scaleC!(scaloc); C[k, l] = x
-        end
-    elseif !notrna && !notrnb
-        for l in n:-1:1, k in 1:m
-            suml = dotc_acol(k, 1, k - 1, l)
-            sumr = dotc_brow(k, l, l + 1, n)
-            vec = C[k, l] - (suml + sgn * conj(sumr))
-            scaloc = ONE; a11 = conj(A[k, k] + sgn * B[l, l]); da11 = cabs1(a11)
-            if da11 <= smin
-                a11 = TC(smin); da11 = smin; info = 1
+            if notrna && !byrow
+                @simd for i in 1:(k - 1)
+                    C[i, l] = muladd(-x, A[i, k], C[i, l])
+                end
             end
-            db = cabs1(vec); da11 < ONE && db > ONE && db > bignum * da11 && (scaloc = ONE / db)
-            x = (vec * scaloc) / a11; scaleC!(scaloc); C[k, l] = x
-        end
-    else  # notrna && !notrnb
-        for l in n:-1:1, k in m:-1:1
-            suml = dotu_arow(k, k + 1, m, l)
-            sumr = dotc_brow(k, l, l + 1, n)
-            vec = C[k, l] - (suml + sgn * conj(sumr))
-            scaloc = ONE; a11 = A[k, k] + sgn * conj(B[l, l]); da11 = cabs1(a11)
-            if da11 <= smin
-                a11 = TC(smin); da11 = smin; info = 1
-            end
-            db = cabs1(vec); da11 < ONE && db > ONE && db > bignum * da11 && (scaloc = ONE / db)
-            x = (vec * scaloc) / a11; scaleC!(scaloc); C[k, l] = x
         end
     end
-    return C, scale[], info
+    return scale[], info
 end
 
 """

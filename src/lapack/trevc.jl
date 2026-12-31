@@ -262,6 +262,21 @@ end
     return ii
 end
 
+# Up to this many rows the LAPACK drivers form a matrix-vector product with one scalar sum per row, and
+# with gemv above. gemv's entry is a fixed cost and what it saves per row grows with the vector width, up
+# to about 4 lanes at so few rows, so the bound falls with the width. First n from which gemv is no slower
+# in trevc!, tgevc! and trsyl!, one thread: Zen3 (4 lanes) 12 to 17, Apple (2 lanes) 12 to 33; not
+# measured with 8 lanes.
+# PDM: Derived — inverse in the lanes of the vector; the numerator is fitted to the two machines above.
+const _ROWSUM_MAX = 64 ÷ min(_W64, 4)
+
+# VR[:, c] := VR[:, 1:nk]·x[1:nk] + β·VR[:, c]. Out of line so that the row loops beside its calls compile
+# as if it were not there: with the views built in the caller they are up to 10% slower.
+@noinline function _backtransform!(VR::AbstractMatrix{T}, n::Int, nk::Int, x, β, c::Int) where {T}
+    _gemv!(false, false, n, nk, one(T), view(VR, :, 1:nk), x, 1, β, view(VR, :, c), 1)
+    return
+end
+
 # ── DTREVC right eigenvectors (Reference-LAPACK verbatim), REAL quasi-triangular T ────────────────────
 # dtrevc reads a 2×2 block [a b; c d] as standardized: a = d, eigenvalues a ± i·√|b|·√|c|. A dual block
 # is standardized in value only (see `_dlanv2`), so for a non-float element type (`gen`) the pair is
@@ -286,9 +301,10 @@ function _dtrevc_right!(over::Bool, T::AbstractMatrix{R}, VR::AbstractMatrix{R})
     # tests. xr/xi need no zeroing — every branch writes them down to 1:ki before any read.
     # Exact `ld` (no `_odd_ld`/`_offway_ld`): these are vectors, and the fields they replace carried no
     # anti-aliasing stride requirement.
-    # NOTHING ESCAPES this scope. cnorm/xr/xi are read and written only by the loop below; the single
-    # callee that sees their contents is `_dlaln2`, which takes SCALARS (`xr[j]`, `xi[j-1]`, …) and
-    # returns scalars — no handle crosses the call. `_iamax` is passed a `view(VR, …)`, never a borrow.
+    # NOTHING ESCAPES this scope. cnorm/xr/xi are read and written only by the loop below. The
+    # callees that see their contents are `_dlaln2`, which takes SCALARS (`xr[j]`, `xi[j-1]`, …) and
+    # returns scalars — no handle crosses the call; `_backtransform!`, which reads xr and xi and keeps neither;
+    # and `_iamax`, which is passed a `view(VR, …)`, never a borrow.
     # The function's return value is `VR`, the caller's own matrix. No closure, field or global here.
     @scope arn begin
         cnorm = borrow!(arn, R, n)                  # WORK(1+N..) column 1-norms
@@ -393,7 +409,10 @@ function _dtrevc_right!(over::Bool, T::AbstractMatrix{R}, VR::AbstractMatrix{R})
                             VR[k, is] = ZERO
                         end
                     else
-                        if ki > 1
+                        # VR[:, ki] := VR[:, 1:ki-1]·x[1:ki-1] + x[ki]·VR[:, ki]
+                        if n > _ROWSUM_MAX
+                            ki > 1 && _backtransform!(VR, n, ki - 1, xr, xr[ki], ki)
+                        elseif ki > 1
                             for row in 1:n
                                 acc = xr[ki] * VR[row, ki]
                                 for k in 1:(ki - 1)
@@ -512,32 +531,25 @@ function _dtrevc_right!(over::Bool, T::AbstractMatrix{R}, VR::AbstractMatrix{R})
                             VR[k, is - 1] = ZERO; VR[k, is] = ZERO
                         end
                     else
-                        if gen
-                            for row in 1:n
-                                v1 = VR[row, ki - 1]; v2 = VR[row, ki]
-                                accr = xr[ki - 1] * v1 + xr[ki] * v2
-                                acci = xi[ki - 1] * v1 + xi[ki] * v2
-                                for k in 1:(ki - 2)
-                                    accr += VR[row, k] * xr[k]
-                                    acci += VR[row, k] * xi[k]
-                                end
-                                VR[row, ki - 1] = accr; VR[row, ki] = acci
+                        # The two columns of the block and the sum over the columns before it.
+                        bygemv = n > _ROWSUM_MAX
+                        nk = bygemv ? 0 : ki - 2
+                        for row in 1:n
+                            v1 = VR[row, ki - 1]; v2 = VR[row, ki]
+                            accr = xr[ki - 1] * v1
+                            acci = xi[ki] * v2
+                            if gen
+                                accr += xr[ki] * v2; acci += xi[ki - 1] * v1
                             end
-                        elseif ki > 2
-                            for row in 1:n
-                                accr = xr[ki - 1] * VR[row, ki - 1]
-                                acci = xi[ki] * VR[row, ki]
-                                for k in 1:(ki - 2)
-                                    accr += VR[row, k] * xr[k]
-                                    acci += VR[row, k] * xi[k]
-                                end
-                                VR[row, ki - 1] = accr; VR[row, ki] = acci
+                            for k in 1:nk
+                                accr += VR[row, k] * xr[k]
+                                acci += VR[row, k] * xi[k]
                             end
-                        else
-                            for row in 1:n
-                                VR[row, ki - 1] *= xr[ki - 1]
-                                VR[row, ki] *= xi[ki]
-                            end
+                            VR[row, ki - 1] = accr; VR[row, ki] = acci
+                        end
+                        if bygemv && ki > 2
+                            _backtransform!(VR, n, ki - 2, xr, ONE, ki - 1)
+                            _backtransform!(VR, n, ki - 2, xi, ONE, ki)
                         end
                         emax = ZERO
                         for k in 1:n
@@ -655,7 +667,10 @@ function _ztrevc_right!(over::Bool, T::AbstractMatrix{C}, VR::AbstractMatrix{C})
                 end
                 is -= 1
             else
-                if ki > 1
+                # VR[:, ki] := VR[:, 1:ki-1]·x[1:ki-1] + x[ki]·VR[:, ki]
+                if n > _ROWSUM_MAX
+                    ki > 1 && _backtransform!(VR, n, ki - 1, x, x[ki], ki)
+                elseif ki > 1
                     for row in 1:n
                         acc = x[ki] * VR[row, ki]
                         for k in 1:(ki - 1)
