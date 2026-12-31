@@ -103,8 +103,8 @@ interface makes the call return without doing anything (the reference library wo
 For speed the bar is `max(OpenBLAS, AOCL-BLIS)`, so beating one of them and losing to the other counts
 as a loss. About 88% of benchmarked cells clear it, single-threaded, on frequency-locked Zen3, Zen4 and
 Zen5 machines. The ones that do not are listed in [Performance Notes](docs/src/notes.md). To report
-how PureBLAS performs on your machine, run `julia path/to/PureBLAS/diagnostics/report.jl` and paste
-its output into the "Performance report" issue form; see
+how PureBLAS performs on your machine, run `julia path/to/PureBLAS/diagnostics/report.jl` and attach
+the file it writes to the "Performance report" issue form; see
 [Sending a performance report](docs/src/guide.md).
 
 Threading is off until you call `PureBLAS.set_num_threads(n)`, which turns on a worker pool for

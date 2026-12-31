@@ -176,14 +176,29 @@ the system setting, and is a no-op where transparent huge pages are set to `neve
 
 ## Sending a performance report
 
-If PureBLAS is slower than expected on your machine, run
+A report shows how PureBLAS performs on a processor we may not own. It is useful whether PureBLAS is
+slow or fast there. Close other programs, connect a laptop to its charger, and run
 
 ```bash
 julia path/to/PureBLAS/diagnostics/report.jl
 ```
 
-It runs in a temporary environment, takes a few minutes at most, and writes `pureblas_report_<date>.txt` in
-the current directory. The file holds your Julia and PureBLAS versions, the CPU model, the cache sizes
-and block sizes PureBLAS derived for it, and a table of single-threaded Float64 timings of `gemm`,
-`gemv`, `syrk`, `trsm`, `trmm`, `potrf` and `getrf` against OpenBLAS. It contains no hostname,
-username or file paths. Attach it to a GitHub issue using the "Performance report" issue form.
+It runs in a temporary environment. The measurement is planned to take about five minutes; building
+PureBLAS first can take several more. It writes `pureblas_report_<date>.txt` in the current directory.
+Read the file, then attach it to a GitHub issue using the "Performance report" issue form. Nothing is
+sent automatically.
+
+The file holds:
+- the CPU model, its instruction-set extensions, the number of cores and the operating system;
+- the versions of Julia and PureBLAS, and the name of the BLAS library it was compared with;
+- the cache sizes PureBLAS detected and the block sizes it derived or that were tuned;
+- a table that compares the single-threaded Float64 speed of `gemm`, `gemv`, `syrk`, `trsm`, `trmm`,
+  `potrf` and `getrf` with the BLAS that Julia ships, at three sizes.
+
+It contains no hostname, username or file paths.
+
+The processor's clock does not have to be locked. The script measures the clock before, between and
+after the two libraries in every round, and compares cycles instead of seconds. When the clock moves by more
+than 3 % within a round, or the rounds disagree by more than 5 %, the row says `false` in the column
+`usable`, with the reason. A few such rows are normal; if most rows are unusable, run the script again
+when the machine is idle.

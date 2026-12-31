@@ -2198,9 +2198,11 @@ send the result back, so that we see CPUs we do not own. The function:
 - writes one file the user can inspect before sending.
 
 The file holds no personal data and nothing outside that list, and sending it is the user's choice.
-Still to decide:
-- the submission channel (for example a GitHub issue template the file is attached to);
-- how submitted results feed the gate and the tuning.
+
+`diagnostics/report.jl` writes the file, users attach it to the "Performance report" issue form, and
+`diagnostics/read_reports.jl` summarizes a folder of them. The results inform Derive formulas and
+Measure candidates; they never write a pin and do not decide the gate (`docs/src/tuning.md`, section 7).
+Still to check on real unlocked machines: the run time, and how many cells the limits leave usable.
 
 **It must give usable numbers on an unlocked CPU,** because users cannot lock their clocks (no root,
 laptops, boost, thermal limits). The repo already measures this way in `tune!(unlocked = true)`; the
