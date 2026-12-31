@@ -25,6 +25,9 @@
         PureBLAS.dznrm2_64_(Ptr{Int64}, Ptr{ComplexF64}, Ptr{Int64}),
         PureBLAS.dzasum_64_(Ptr{Int64}, Ptr{ComplexF64}, Ptr{Int64}),
         PureBLAS.idamax_64_(Ptr{Int64}, Ptr{Float64}, Ptr{Int64}),
+        # thread-count interface libblastrampoline calls
+        PureBLAS.pureblas_get_num_threads64_(),
+        PureBLAS.pureblas_set_num_threads64_(Cint),
         # Level-3 GEMM: char args (2× Ptr{UInt8}) + trailing Fortran string-length Clongs. Exercises the
         # full blocked/unpacked/complex-split-pack path + the L3 workspace scratch (all const-dispatched
         # for s/d/c/z, so the workspace IdDict fallback is never reached).

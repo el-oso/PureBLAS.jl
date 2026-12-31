@@ -653,6 +653,12 @@ end
 # for a SCALAR multiplier, one swap-adjacent-pairs shuffle suffices — result = v·alr + swap(v)·[−ali,+ali…]
 # (= [r·alr − i·ali, i·alr + r·ali, …] on the interleaved [r i r i…] buffer). One shuffle/vector (vs 3 for
 # deinterleave+interleave), 4× unrolled to saturate memory bandwidth. `n` counts COMPLEX elements.
+#
+# With vectors of a whole cache line and x within L2, a step loads its 8 lines first and stores them
+# last. Measured on Zen4, time with 2 lines per step over time with 8: 1.015 at n = 1000, 1.019 at
+# 3000, 1.022 at 10000 and 30000. 4 lines per step equal 2, 12 and 16 lines are within 1 % of 8, 24
+# lines are 0.93 of 2. Past L2 (n = 1000000) 8 lines are 0.98 of 2, so the pairwise loop stays there.
+# PDM: Literal — 8 lines per step, measured as above; applied only where 8 lines are 8 registers.
 # `ALG` is the multiply-rule tag (`_pair_shuf`/`_pair_sgn`): the same body serves the dual scal
 # x .*= (ar + ε·ai) — only the shuffle, the sign vector and the scalar tail's `− ai·x_i` term change.
 @inline _scal_cmplx_simd!(n::Int, alr::T, ali::T, x) where {T <: BlasReal} = _scal_pair_simd!(Val(:cplx), n, alr, ali, x)
@@ -660,10 +666,23 @@ end
     W = _vwidth(T); V2 = Vec{2W, T}; sz = sizeof(T); Wc = 2 * W          # reals per Vec = 2W; W complex
     crs = _pair_oddsel(ALG, V2, 2W, :v); sgn = _pair_sgn(ALG, 2W, V2, T)  # swap-adjacent·[−ali,ali,…] / [0,x_v,…]·[−0,ali,…]
     tr = ALG === :cplx ? :(alr * re - ali * im) : :(alr * re)
+    vs = [Symbol(:v, u) for u in 0:3]
+    ld = [:($(vs[u + 1]) = vload($V2, px + o + $(u * 2W * sz))) for u in 0:3]
+    cp = [:($(vs[u + 1]) = muladd($(_pair_oddsel(ALG, V2, 2W, vs[u + 1])), sv, $(vs[u + 1]) * arv)) for u in 0:3]
+    st = [:(vstore($(vs[u + 1]), px + o + $(u * 2W * sz))) for u in 0:3]
     return quote
         px = _pairreal(x); arv = $V2(alr); sv = $sgn; step = 4 * $W       # 4 vectors = 4W complex/step
         GC.@preserve x begin
             i = 0
+            if $(_SIMD_BYTES == _CACHELINE) && n * 2 * $sz <= _L2_BYTES
+                while i + step <= n
+                    o = i * 2 * $sz
+                    $(ld...)
+                    $(cp...)
+                    $(st...)
+                    i += step
+                end
+            end
             while i + step <= n
                 @inbounds for u in 0:3
                     o = (i + u * $W) * 2 * $sz; v = vload($V2, px + o)

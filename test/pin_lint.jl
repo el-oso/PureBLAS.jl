@@ -115,6 +115,7 @@ end
 _build_pins() = Set{String}(
     m.captures[1] for ln in (isfile(_BUILD) ? readlines(_BUILD) : String[])
         for m in eachmatch(r"set_preferences!\(\s*PUREBLAS_UUID\s*,\s*\"([A-Za-z0-9_]+)\"\s*=>", split(ln, '#')[1])
+        if !(m.captures[1] in _BUILD_SWITCHES)
 )
 
 # Preferences that select what a build contains instead of a tuning value. `strict_checks` runs the checks

@@ -106,6 +106,39 @@ end
 #   Zen3 (W=4):  best 12 = 3W; 2W within 1%
 @inline _sytri_inline_max(::Type{T}) where {T} = 2 * _vwidth(real(T))
 
+# y := -S·w for the trailing block S = A[lo:hi, lo:hi] of a lower factor, real SIMD operands.
+#
+# The block starts `lo - 1` rows into A, so its columns start at a vector boundary of A only when
+# `lo - 1` is a multiple of the vector width. Elsewhere every full-width load of S and every load and
+# store of y (a column of A) would cross a cache line. The first p columns therefore go one at a
+# time, and symv takes the block that starts at the next multiple of the vector width.
+# Derive tier: p = rows up to the next multiple of `_vwidth(T)`. It follows from `lo` alone, so the
+# result does not depend on an address or on the thread count.
+# Zen4, sytri 'L', time with one symv on the whole block over time with this form: 1.06 at n = 100,
+# 1.15 at 128, 1.12 at 256, 1.16 at 512, 1.10 at 1000, 1.16 at 1024.
+function _sytri_symv_lower!(S, w, y, lo::Int)
+    T = eltype(S); m = length(w); sz = sizeof(T)
+    p = min(m, mod(1 - lo, _vwidth(T)))
+    fill!(y, zero(T))
+    GC.@preserve S w y begin
+        Sp = pointer(S); wp = pointer(w); yp = pointer(y); lds = stride(S, 2)
+        for j in 0:(p - 1)
+            axj = -unsafe_load(wp, j + 1); colp = Sp + j * (lds + 1) * sz      # S[j, j], zero-based
+            s = _symv_col!(m - 1 - j, axj, colp + sz, wp + (j + 1) * sz, yp + (j + 1) * sz)
+            unsafe_store!(yp, unsafe_load(yp, j + 1) + axj * unsafe_load(colp) - s, j + 1)
+        end
+    end
+    p < m || return nothing
+    # Where symv has no block grid and no other route, it is this one kernel call on columns p+1:m.
+    if _symv_nblk(m - p, T) == 1 && m - p < _SYMV_SME_MIN
+        _symv_simd_cols!(false, m, -one(T), S, w, y, p, m)
+    else
+        r = (p + 1):m
+        _symv!(false, m - p, -one(T), view(S, r, r), view(w, r), 1, one(T), view(y, r), 1)
+    end
+    return nothing
+end
+
 @inline function _sytri_col!(
         A::AbstractMatrix{T}, c::Int, lo::Int, hi::Int, work, herm::Bool,
         up::Bool
@@ -114,8 +147,12 @@ end
     if m > _sytri_inline_max(T)
         wv = view(work, 1:m); yv = view(A, lo:hi, c); S = view(A, lo:hi, lo:hi)
         copyto!(wv, yv)
-        herm ? _hemv!(up, m, -one(T), S, wv, 1, zero(T), yv, 1) :
-            _symv!(up, m, -one(T), S, wv, 1, zero(T), yv, 1)
+        if !up && !herm && _l2_simd_ok(S, wv, yv, 1, 1)
+            _sytri_symv_lower!(S, wv, yv, lo)
+        else
+            herm ? _hemv!(up, m, -one(T), S, wv, 1, zero(T), yv, 1) :
+                _symv!(up, m, -one(T), S, wv, 1, zero(T), yv, 1)
+        end
         return herm ? _dotc(m, wv, 1, yv, 1) : _dotu(m, wv, 1, yv, 1)
     end
     @inbounds begin

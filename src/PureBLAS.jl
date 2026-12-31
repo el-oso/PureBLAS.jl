@@ -154,10 +154,11 @@ using PrecompileTools: @setup_workload, @compile_workload
 end
 
 # The precompile-time StrictMode checks (`@verify_strict SIMDBackend` and the policies in verify.jl) are
-# for developing PureBLAS, so they are off unless this preference turns them on, as test/Project.toml does.
-# StrictMode's own switch cannot do this: its default is on, and Julia reads preferences only from the
-# environment a user works in, never from a dependency's Project.toml. The checks need every op and C-ABI
-# entry defined first, and run after the workload so that they reuse the code it inferred.
+# for developing PureBLAS: on when this repository or its test environment is the active project, which
+# set this preference in their Project.toml, and off for users. StrictMode's own switch cannot do this:
+# its default is on, and Julia reads preferences only from the environment a user works in, never from a
+# dependency's Project.toml. The checks need every op and C-ABI entry defined first, and run after the
+# workload so that they reuse the code it inferred.
 # PDM: Literal — a build switch, not a tuning value. | tune: n/a
 const _STRICT_CHECKS = @load_preference("strict_checks", false)::Bool
 @static if _STRICT_CHECKS

@@ -32,3 +32,8 @@ Scratch = "1.2"
 StrictMode = "0.5.20"
 TypeContracts = "0.14.6"
 julia = "1.13"
+
+# Read only when this repository is the active project, so by its developers and never by a user of the
+# package: run the checks of src/verify.jl while PureBLAS precompiles.
+[preferences.PureBLAS]
+strict_checks = true

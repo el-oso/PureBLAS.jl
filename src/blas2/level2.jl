@@ -1288,6 +1288,21 @@ end
     return m * sizeof(T) <= _L1_BYTES &&
         (lda * sizeof(T)) % _L1_WAY_BYTES != 0
 end
+# Columns per pass of the deep shape: `_GEMVT_NC_DEEP` (true) or half of it.
+# A pass over NC columns reads NC·m elements of A and the m of x, and the next pass reads x again. x
+# is still in L1 then only if a pass fits L1 with one way to spare. Where 8 columns do not fit and 4
+# do, 4 columns save the reload of x from L2 in every pass; where neither fits, 8 columns reload it
+# half as often. With A past L2 the columns come from L3 and 8 of them per pass are the faster shape.
+# PDM: Derived — (NC + 1)·m·sizeof(T) against `_L1_BYTES - _L1_WAY_BYTES`, and A against `_L2_BYTES`.
+# `n` is the column count of the whole problem, so every band of a column split makes one choice.
+# Zen4 (32 KiB, 8 ways: 8 columns up to m = 398, 4 up to 716), A of 0.5 MiB, time with 8 columns /
+# time with 4: m = 128 1.01, 256 1.01, 448 1.01, 480 1.04, 505 1.07, 640 1.06, 800 1.00, 1000 0.92,
+# 1400 0.91; m = 505 with A of 1 MiB 1.04, of 1.5 MiB 0.98, of 1.8 MiB 0.97.
+@inline function _gemvt_deep_wide(::Type{T}, m::Int, n::Int) where {T}
+    room = _L1_BYTES - _L1_WAY_BYTES
+    return (_GEMVT_NC_DEEP + 1) * m * sizeof(T) <= room || (_GEMVT_NC_DEEP ÷ 2 + 1) * m * sizeof(T) > room ||
+        m * n * sizeof(T) > _L2_BYTES
+end
 # PDM: Literal — one x-load per 8 FMAs, the load:FMA ratio clearing the MLP plateau; _NVREG-guarded.
 const _GEMVT_NC_DEEP = 8      # one x-load per 8 FMAs: the load:FMA ratio that clears the plateau
 # PDM: Literal — 4 lines per stream, so NC*U = 32 lines named — enough to cover L2.
@@ -1425,10 +1440,10 @@ end
         # to the non-deep kernel below (bench/probes: zen5_gemvt_pf.jl).
         # `nroute`, NOT `n`: the deep shape changes the accumulator count, hence the fold tree.
         if _gemvt_deep(T, m, nroute, lda) && nc0 == 4 && u0 == 1
-            jd = !blk ? 0 : _gemvt_cols!(
-                    Val(_GEMVT_NC_DEEP), Val(B0), _GEMVT_U_DEEP, 0, _gemvt_half(T, m, nroute, lda),
-                    yptr, Aptr, xptr, lda, m, n, α, β, sz
-                )
+            half = _gemvt_half(T, m, nroute, lda)
+            jd = !blk ? 0 : _gemvt_deep_wide(T, m, nroute) ?
+                _gemvt_cols!(Val(_GEMVT_NC_DEEP), Val(B0), _GEMVT_U_DEEP, 0, half, yptr, Aptr, xptr, lda, m, n, α, β, sz) :
+                _gemvt_cols!(Val(_GEMVT_NC_DEEP ÷ 2), Val(B0), _GEMVT_U_DEEP, 0, half, yptr, Aptr, xptr, lda, m, n, α, β, sz)
             @inbounds while jd < n
                 sd = _dot_simd(m, Aptr + jd * lda * sz, xptr, T)
                 yjd = unsafe_load(yptr, jd + 1)
@@ -2108,7 +2123,7 @@ end
 @inline function _gemv_pack_ok(A, x, y, incx::Integer, incy::Integer)
     T = eltype(A)
     return T <: BlasFloat && eltype(x) === T && eltype(y) === T && _strided1(A) &&
-        !iszero(incx) && !iszero(incy) && !(incx == 1 && _dense1(x) && incy == 1 && _dense1(y))
+        !(incx == 1 && _dense1(x) && incy == 1 && _dense1(y)) && !iszero(incx) && !iszero(incy)
 end
 
 """
@@ -2129,7 +2144,7 @@ route and produces the same bits, including at every thread count.
     lx, ly = trans ? (m, n) : (n, m)
     xd = incx == 1 && _dense1(x)
     yd = incy == 1 && _dense1(y)
-    # NOTHING ESCAPES: the handles go down into `_copy!` and `_gemv!` and are dropped at block end.
+    # NOTHING ESCAPES: the handles go down into `_copy!` and `_gemv_direct!` and are dropped at block end.
     GC.@preserve x y begin
         @scope arn begin
             xb = borrow!(arn, T, xd ? 0 : lx)
@@ -2138,7 +2153,7 @@ route and produces the same bits, including at every thread count.
             (yd || _exactzero(β)) || _copy!(ly, y, incy, yb, 1)
             xv = xd ? PtrVector{T}(_ptr(x), lx) : xb
             yv = yd ? PtrVector{T}(_ptr(y), ly) : yb
-            _gemv!(trans, cj, m, n, α, A, xv, 1, β, yv, 1)
+            _gemv_direct!(trans, cj, m, n, α, A, xv, 1, β, yv, 1)
             yd || _copy!(ly, yb, 1, y, incy)
             nothing
         end
@@ -2146,7 +2161,23 @@ route and produces the same bits, including at every thread count.
     return y
 end
 
-function _gemv!(
+# gemv: strided BLAS-float vectors are packed, everything else goes to `_gemv_direct!`. The test comes first
+# and `_gemv_packed!` calls `_gemv_direct!`, not this function: through a call cycle inference gives up on
+# the inner call, and `juliac --trim` rejects it. No route is passed over, because the unit-stride kernels
+# in `_gemv_direct!` require what `_gemv_pack_ok` excludes (increments 1, x and y dense). α == 0 does not
+# pack: x is not referenced then.
+@inline function _gemv!(
+        trans::Bool, cj::Bool, m::Integer, n::Integer, α::Number, A, x, incx::Integer,
+        β::Number, y, incy::Integer
+    )
+    if _gemv_pack_ok(A, x, y, incx, incy) && !_exactzero(α)
+        return _gemv_packed!(trans, cj, Int(m), Int(n), α, A, x, incx, β, y, incy)
+    end
+    return _gemv_direct!(trans, cj, m, n, α, A, x, incx, β, y, incy)
+end
+
+# gemv without packing: the unit-stride kernels, or the scalar loop.
+function _gemv_direct!(
         trans::Bool, cj::Bool, m::Integer, n::Integer, α::Number, A, x, incx::Integer,
         β::Number, y, incy::Integer
     )
@@ -2175,9 +2206,6 @@ function _gemv!(
             αd = convert(eltype(A), α); βd = convert(eltype(A), β)
             return _exactzero(βd) ? _gemv_n_ri_cmplx!(Int(m), Int(n), αd, A, x, y, βd, Val(true)) :
                 _gemv_n_ri_cmplx!(Int(m), Int(n), αd, A, x, y, βd, Val(false))
-        end
-        if _gemv_pack_ok(A, x, y, incx, incy)
-            return _gemv_packed!(false, cj, Int(m), Int(n), α, A, x, incx, β, y, incy)
         end
         _scale_y!(Int(m), β, y, incy)
         ix = _start(n, incx)
@@ -2239,9 +2267,6 @@ function _gemv!(
         if _l2p_ok(A, x, y, incx, incy)                          # dual pairs: 'C' == 'T' (conj is the identity)
             αd = convert(eltype(A), α); βd = convert(eltype(A), β)
             return _gemv_tc_cmplx!(Int(m), Int(n), αd, A, x, βd, y, Val(false))
-        end
-        if _gemv_pack_ok(A, x, y, incx, incy)
-            return _gemv_packed!(true, cj, Int(m), Int(n), α, A, x, incx, β, y, incy)
         end
         s0 = zero(_et(A)) * zero(_et(x))
         iy = _start(n, incy)

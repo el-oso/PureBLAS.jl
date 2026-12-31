@@ -77,7 +77,9 @@ PureBLAS.deactivate()
 ```
 
 `BLAS.get_config()` still lists `libopenblas` after `activate()`. `activate()` overlays per-symbol `@cfunction` forwards on top of the loaded OpenBLAS rather
-than swapping the loaded library, and `get_config()` reports libraries, so it cannot show PureBLAS.
+than swapping the loaded library. `get_config()` also lists PureBLAS's package image under its
+cache-file name, loaded so that `BLAS.set_num_threads` reaches PureBLAS, but it reports libraries,
+not which one handles a call.
 Use `PureBLAS.is_active()` or `PureBLAS.status()` to check, or compare `BLAS.lbt_get_forward(sym, …)`
 before and after — a changed pointer means PureBLAS is handling it.
 
@@ -198,14 +200,41 @@ the system setting, and is a no-op where transparent huge pages are set to `neve
 
 ## Sending a performance report
 
-If PureBLAS is slower than expected on your machine, run
+A report shows how PureBLAS performs on a processor we may not own. It is useful whether PureBLAS is
+slow or fast there. Close other programs, connect a laptop to its charger, and run
 
 ```bash
 julia path/to/PureBLAS/diagnostics/report.jl
 ```
 
-It runs in a temporary environment, takes a few minutes at most, and writes `pureblas_report_<date>.txt` in
-the current directory. The file holds your Julia and PureBLAS versions, the CPU model, the cache sizes
-and block sizes PureBLAS derived for it, and a table of single-threaded Float64 timings of `gemm`,
-`gemv`, `syrk`, `trsm`, `trmm`, `potrf` and `getrf` against OpenBLAS. It contains no hostname,
-username or file paths. Attach it to a GitHub issue using the "Performance report" issue form.
+It runs in a temporary environment. On an Apple M6 it takes about four to five minutes, most of it for
+building PureBLAS; a slower processor takes longer. It writes `pureblas_report_<date>.txt` in the current directory.
+Read the file, then attach it to a GitHub issue using the "Performance report" issue form. Nothing is
+sent automatically.
+
+The file holds:
+- the CPU model, its instruction-set extensions, the number of cores and the operating system;
+- the versions of Julia and PureBLAS, and the name of the BLAS library it was compared with;
+- the cache sizes PureBLAS detected and the block sizes it derived or that were tuned;
+- a table that compares the single-threaded Float64 speed of `gemm`, `gemv`, `syrk`, `trsm`, `trmm`,
+  `potrf` and `getrf` with the BLAS that Julia ships, at three sizes.
+
+It contains no hostname, username or file paths.
+
+The processor's clock does not have to be locked. The script measures the clock before, between and
+after the two libraries in every round, and compares cycles instead of seconds. A round in which the
+clock moves by more than 3 % is discarded and does not enter the ratio. Each row of the table is based on
+12 rounds; when fewer than 6 of them are clean, up to 6 more follow. The columns are:
+
+| column | meaning |
+|---|---|
+| `ratio` | time of the reference library divided by the time of PureBLAS, in clock cycles: the median over the clean rounds. Above 1, PureBLAS is faster |
+| `q1`, `q3` | quartiles of the ratio over the clean rounds |
+| `clean`, `rounds` | number of clean rounds, and of all rounds |
+| `drift` | largest clock change in any round, the discarded ones included |
+| `correct` | whether both libraries give the same result, up to rounding |
+| `usable`, `reason` | `false` with a reason when the results differ, fewer than 6 rounds are clean, or `q1` and `q3` are more than 5 % of the ratio apart |
+
+A few unusable rows are normal; if most rows are unusable, run the script again when the machine is
+idle. A usable row is not exact either: another run on the same machine can give a ratio that differs by
+more than `q1` and `q3` suggest, so a single report does not settle a difference of a few percent.

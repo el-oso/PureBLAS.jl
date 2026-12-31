@@ -554,3 +554,31 @@ take two knobs.
    measurements. A validated literal with a clear comment beats an elegant formula that
    adds spurious variation — but only once the derivation has been tried and measured,
    never instead of trying.
+
+## 7. Using the performance reports that users send
+
+Users attach a report to a "Performance report" issue
+([how they make one](guide.md#sending-a-performance-report)). To use the reports:
+
+1. **Collect.** Download the attached file of each issue into one folder that holds nothing else, and
+   name it after the issue, for example `123.txt`. If the text is pasted into the issue, copy it from
+   the issue's source, not from the rendered page, which changes characters.
+2. **Summarize.** Run `julia diagnostics/read_reports.jl <folder>`. It needs only Julia and does not
+   load PureBLAS. For each CPU model it prints the detected cache sizes, the derived and tuned values,
+   any wrong results, and the usable cells where PureBLAS is more than 5 % slower, worst first. A cell
+   is "confirmed" when at least two reports with the same PureBLAS version and reference library show
+   it. The script cannot tell whether two reports come from two machines; check that in the issues.
+
+   Do not act on an unconfirmed cell. One report is not accurate to 5 %: on an unlocked Apple M6, `trsm`
+   and `trmm` at n = 128 differed by 6 % and 10 % between two runs, while the quartiles within each run
+   were less than 2 % apart. The limit on the spread sees only the differences within one run.
+3. **Check the detection first.** Compare the detected cache sizes with the data sheet of the CPU. A
+   wrong size makes every block size derived from it wrong, and the fix belongs in the detection.
+4. **Then the tuning.** With the right cache sizes, a confirmed slow cell is evidence that a Derive
+   formula does not fit that CPU, or that a Measure knob needs another candidate. Correct the formula or
+   the candidate set so that it still gives the measured values on the machines we have.
+
+A report never writes a pin: a pin describes one machine, and it would hide the wrong formula. A report
+does not decide the speed gate either, because the clocks are not locked; the gate is measured on
+locked machines only. The files come from strangers: the script treats them as data and checks every
+value, but it cannot tell whether the numbers are true.
