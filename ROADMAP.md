@@ -559,7 +559,7 @@ deleted. A new unfinished branch gets a row in the same change that creates it.
 | `wip/user-reports` | performance reports from users: clock check per cell, one readable file, a reader that sums up reports per CPU | run it on real machines, then merge | 0.1.0 |
 | `wip/overlap-memory-api` | error when an output overlaps an input; `scratch_bytes`, `reserve!`, `release!` | rebase, tests, speed | open |
 | `wip/strict-coverage` | proof of every registered StrictMode signature, more memory-safety checks | split the tests, x86-only names | open |
-| `wip/build-memory` | the LAPACK C entries compiled as two extensions of this package, for about half the build memory (one package, one `activate()`); wrapper for pool wait points | build and test the extensions, measure the wrapper's cost, rebase | open |
+| `wip/build-memory` | the LAPACK C entries compiled as two extensions of this package, for about half the build memory (one package, one `activate()`) | build and test the extensions, rebase. Its wrapper for pool wait points is not taken: it only shortens the list of warnings the tests accept | open |
 | `lapack-blas-layering` | LAPACK routines on the BLAS kernels, one norm estimator | port three of five commits, time them | open |
 | `dot-neon`, `dot-neon-apple`, `dot-neon-rb` | chain count of `dot` on arm64 (#131) | resolve conflicts, time on Apple, keep one branch | open |
 | `gemvt-half-width-misaligned` | `pbtrf!` crossover at 128 and figures (#172) | the gemv part is in `release-0.1.0`; take the crossover, close #172 | open |
