@@ -52,7 +52,7 @@ function _shard_of(nm::AbstractString)
 end
 _in_shard(ti) = _NSHARDS <= 1 || _shard_of(ti.name) == _SHARD
 _group_filter =
-    _GROUP == "checks" ? (ti -> :checks in ti.tags) :
+    _GROUP == "checks" ? (ti -> :checks in ti.tags && _in_shard(ti)) :
     _GROUP == "main" ? (ti -> !(:checks in ti.tags) && _in_shard(ti)) :
     (ti -> true)
 
