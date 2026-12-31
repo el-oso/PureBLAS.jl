@@ -831,9 +831,10 @@ const _CHOL_BASE_SPLIT = @load_preference("chol_base_split", _INTEL_AVX2)::Bool
 @inline _cvptr(p::Ptr{T}, i, k, ld) where {T} = p + (((k - 1) * ld + (i - 1)) * sizeof(T))   # byte Ptr to [i,k]
 
 # base case (n ≤ threshold): left-looking SIMD panel Cholesky, ascending-k FMA, scale by 1/√diag.
-function _chol_base_f64!(p::Ptr{T}, n::Int, ld::Int) where {T}
+# Columns before `j0` are taken as already factored.
+function _chol_base_f64!(p::Ptr{T}, n::Int, ld::Int, j0::Int = 1) where {T}
     W = _vwidth(T); V = Vec{W, T}
-    @inbounds for j in 1:n
+    @inbounds for j in j0:n
         i = j
         while i + 3W - 1 <= n                              # MR=3 row-vectors
             b0 = _cvptr(p, i, j, ld); b1 = _cvptr(p, i + W, j, ld); b2 = _cvptr(p, i + 2W, j, ld)
@@ -898,6 +899,73 @@ function _chol_base_f64!(p::Ptr{T}, n::Int, ld::Int) where {T}
         end
     end
     return 0
+end
+
+# Cholesky of a matrix whose columns fit ONE vector (n ≤ `_chol_tiny_max`), with the whole lower
+# triangle held in registers; lane l of every vector is row l. Left-looking like `_chol_base_f64!`, in
+# the form A = L·D·Lᵀ: column j is kept unscaled as x_j with pivot d_j, and later columns subtract
+# x_k[j]·(x_k / d_k). The pivots run on a scalar chain, d_{j+1} = t − x_j[j+1]²/d_j with t the earlier
+# terms, so consecutive pivots are linked by one division and one multiply-add. The square root and the
+# scaling L[:,j] = x_j / √d_j depend on d_j but nothing depends on them, which is why this form is used:
+# scaling each column before it is reused puts the square root between every pair of pivots as well.
+# Every column is loaded before the first store and stored once, when it is final: a masked store
+# followed by a load that overlaps its window waits for the store, which would put the scaling back
+# between the pivots.
+# Failure is reported like the base kernel: the first j with a pivot that is not positive (NaN
+# included), with columns < j factored, column j downdated but not scaled, and the rest untouched.
+# A subnormal pivot, whose reciprocal can overflow, hands the remaining columns to the base kernel.
+# PDM: Derived — one vector of `_vwidth(T)` rows per column, and two live vectors (x_k, x_k/d_k) per
+# column plus the accumulator and a broadcast within `_NVREG`. | tune: n/a
+@inline _chol_tiny_max(::Type{T}) where {T} = min(_vwidth(T), (_NVREG - 2) ÷ 2)
+@generated function _chol_tiny_f64!(p::Ptr{T}, n::Int, ld::Int, ::Val{W}, ::Val{N}) where {T, W, N}
+    V = Vec{W, T}
+    a = [Symbol(:a, j) for j in 1:N]; x = [Symbol(:x, j) for j in 1:N]
+    y = [Symbol(:y, j) for j in 1:N]; r = [Symbol(:r, j) for j in 1:N]
+    row(k, j) = :(shufflevector($(x[k]), Val($(ntuple(_ -> j - 1, W)))))       # x_k[j] in every lane
+    b = Expr(:block)
+    push!(b.args, :(iota = Vec{$W, Int}($(ntuple(identity, W)))), :(mn = iota <= n), :(cs = ld * $(sizeof(T))))
+    for j in 1:N
+        # rows j:n of column j; other lanes load as zero, and a column past n loads nothing
+        push!(b.args, :($(a[j]) = vload($V, p + $(j - 1) * cs, mn & (iota >= $j))))
+    end
+    for j in 1:N
+        push!(b.args, :(acc = $(a[j])))
+        for k in 1:(j - 2)
+            push!(b.args, :(acc = muladd(-$(row(k, j)), $(y[k]), acc)))
+        end
+        if j == 1
+            push!(b.args, :(d = acc[1]))
+        else
+            push!(
+                b.args, quote
+                    g = $(x[j - 1])[$j]
+                    d = muladd(-(g * g), $(r[j - 1]), acc[$j])
+                    acc = muladd(-$(row(j - 1, j)), $(y[j - 1]), acc)
+                    acc = vifelse(iota == $j, $V(d), acc)                    # the pivot the chain decided on
+                end
+            )
+        end
+        push!(
+            b.args, quote
+                mk = mn & (iota >= $j); pj = p + $(j - 1) * cs
+                if !(d > 0)
+                    vstore(acc, pj, mk)
+                    return $j
+                end
+                if n == $j
+                    vstore(acc * inv(sqrt(d)), pj, mk)
+                    return 0
+                end
+                d >= floatmin($T) || return _chol_base_f64!(p, n, ld, $j)
+                $(r[j]) = inv(d)
+                $(x[j]) = acc
+                $(y[j]) = acc * $(r[j])
+                vstore(acc * inv(sqrt(d)), pj, mk)
+            end
+        )
+    end
+    push!(b.args, :(return 0))
+    return b
 end
 
 # panel solve: L10 (m×bs) from L10·L00ᵀ = A10, in place on A10. FUSED — each NB=4 column panel downdates
@@ -1021,6 +1089,7 @@ end
 # right-looking recursive driver (faer cholesky_recursion_right_looking).
 function _chol_rl_f64!(p::Ptr{T}, n::Int, ld::Int, block_size::Int, threshold::Int) where {T}
     W = _vwidth(T); V = Vec{W, T}
+    1 <= n <= _chol_tiny_max(T) && return _chol_tiny_f64!(p, n, ld, Val(W), Val(_chol_tiny_max(T)))
     n <= threshold && return _chol_base_f64!(p, n, ld)
     bs_outer = min(nextpow(2, n) ÷ 2, block_size)
     j = 0

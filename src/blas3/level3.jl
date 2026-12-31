@@ -1521,15 +1521,30 @@ end
         lazy"$op: an operand of eltype $TA cannot be represented in the output eltype $TB; convert the operands explicitly"
     )
 )
-@inline _l3_side(op::Symbol, c::Char) =
-    (c == 'L' || c == 'l') ? 'L' : (c == 'R' || c == 'r') ? 'R' : _throw_side_lr(op, c)
-@inline _l3_uplo(op::Symbol, c::Char) =
-    (c == 'U' || c == 'u') ? 'U' : (c == 'L' || c == 'l') ? 'L' : _throw_l3_uplo(op, c)
-@inline _l3_diag(op::Symbol, c::Char) =
-    (c == 'N' || c == 'n') ? 'N' : (c == 'U' || c == 'u') ? 'U' : _throw_l3_diag(op, c)
-@inline _l3_trans(op::Symbol, c::Char) =
-    (c == 'N' || c == 'n') ? 'N' : (c == 'T' || c == 't') ? 'T' :
-    (c == 'C' || c == 'c') ? 'C' : _throw_trans_ntc(op, c)
+# One fold and one branch per letter. `_l3_fold` sets the ASCII case bit, which maps exactly the two
+# cases of a letter to its lower-case code; `_l3_letter` clears it again.
+@inline _l3_fold(c::Char) = reinterpret(UInt32, c) | 0x20000000
+@inline _l3_letter(u::UInt32) = reinterpret(Char, u & ~0x20000000)
+@inline function _l3_side(op::Symbol, c::Char)
+    u = _l3_fold(c)
+    (u == _l3_fold('L')) | (u == _l3_fold('R')) || _throw_side_lr(op, c)
+    return _l3_letter(u)
+end
+@inline function _l3_uplo(op::Symbol, c::Char)
+    u = _l3_fold(c)
+    (u == _l3_fold('U')) | (u == _l3_fold('L')) || _throw_l3_uplo(op, c)
+    return _l3_letter(u)
+end
+@inline function _l3_diag(op::Symbol, c::Char)
+    u = _l3_fold(c)
+    (u == _l3_fold('N')) | (u == _l3_fold('U')) || _throw_l3_diag(op, c)
+    return _l3_letter(u)
+end
+@inline function _l3_trans(op::Symbol, c::Char)
+    u = _l3_fold(c)
+    (u == _l3_fold('N')) | (u == _l3_fold('T')) | (u == _l3_fold('C')) || _throw_trans_ntc(op, c)
+    return _l3_letter(u)
+end
 
 # ── Staging through arena scratch ───────────────────────────────────────────────────────────────
 # The BLAS-float kernels take raw pointers typed by the output's element type and step rows by one
@@ -1552,7 +1567,7 @@ end
 
 # `f` is `trmm!` or `trsm!`; `B` has a BLAS-float element type. The staged operands are
 # `PtrMatrix{eltype(B)}`, so the inner call takes the ordinary routing.
-function _tr_staged!(f::F, B, A, side::Char, uplo::Char, transA::Char, diag::Char, alpha, k::Int) where {F}
+@noinline function _tr_staged!(f::F, B, A, side::Char, uplo::Char, transA::Char, diag::Char, alpha, k::Int) where {F}
     T = eltype(B)
     sA = !(_strided1(A) && eltype(A) === T)
     sB = !_strided1(B)
@@ -1578,7 +1593,7 @@ end
 
 # `f` is `syrk!` or `herk!`; `C` has a BLAS-float element type. Only the `uplo` triangle of `C` is
 # copied in and out, so nothing outside it is written.
-function _rk_staged!(f::F, C, A, uplo::Char, trans::Char, alpha, beta) where {F}
+@noinline function _rk_staged!(f::F, C, A, uplo::Char, trans::Char, alpha, beta) where {F}
     T = eltype(C); n = size(C, 1); up = uplo == 'U'
     sC = !_strided1(C)
     sA = !(_strided1(A) && eltype(A) === T)
@@ -1603,7 +1618,7 @@ function _rk_staged!(f::F, C, A, uplo::Char, trans::Char, alpha, beta) where {F}
 end
 
 # The two-operand form, for `syr2k!` and `her2k!`.
-function _r2k_staged!(f::F, C, A, B, uplo::Char, trans::Char, alpha, beta) where {F}
+@noinline function _r2k_staged!(f::F, C, A, B, uplo::Char, trans::Char, alpha, beta) where {F}
     T = eltype(C); n = size(C, 1); up = uplo == 'U'
     sC = !_strided1(C)
     sA = !(_strided1(A) && eltype(A) === T)
@@ -1626,6 +1641,19 @@ function _r2k_staged!(f::F, C, A, B, uplo::Char, trans::Char, alpha, beta) where
             sB && _stage_full!(Bs, B)
             f(Cu, Au, Bu; uplo, trans, alpha, beta)
             sC && _stage_tri!(C, Cs, up, n)
+        end
+    end
+    return C
+end
+
+# The Hermitian rank-k entries with nothing to add: C := β·C on the stored triangle with a real
+# diagonal, and C untouched when β is exactly 1 (reference ?herk, ?her2k).
+@noinline function _herk_scale_only!(C, up::Bool, β)
+    _exactone(β) && return C
+    _syrk_scaleC!(C, up, β)
+    if eltype(C) <: Complex
+        for i in axes(C, 1)
+            C[i, i] = real(C[i, i])
         end
     end
     return C
@@ -5649,6 +5677,84 @@ const _L1_WAY_D = _way_doubles(_L1_BYTES, _L1D_ASSOC)
 # benchmark is not trim-safe); `@static if` then compiles the measure branch out entirely.
 # _l3_apad (po2-ld A-pad, ld=k+8) lives in the per-type L3Workspace (see src/workspace.jl).
 
+# Side-L triangular solve op(A)·X = B for k ≤ W rows (W = lanes of one vector), any number of columns.
+# B is taken W columns at a time and transposed in registers, so that row i of the block is one vector
+# across the right-hand sides. The substitution is then one multiply by 1/A[i,i] and one multiply-add
+# per row pair on whole rows, with A's entries as broadcast scalars, and B is read and written once.
+# Solving B in place row by row instead stores every partial row and reloads it for the next one.
+# `FWD` is the substitution direction (rows 1 → k). `tr` reads A transposed. Rows ≥ k + 1 and columns
+# past n are loaded as zeros and never stored; nothing of A outside its k×k block is read.
+# Each column's arithmetic is independent of n and of the column's position.
+# PDM: Derived — the bound k ≤ `_vwidth(T)` is the W×W register transpose (W row vectors of W lanes).
+# | tune: n/a
+@generated function _trsm_tiny_L!(
+        ::Val{FWD}, tr::Bool, unit::Bool, pA::Ptr{T}, lda::Int, pB::Ptr{T}, ldb::Int, k::Int, n::Int, ::Val{W}
+    ) where {FWD, T, W}
+    V = Vec{W, T}; sz = sizeof(T)
+    v = [Symbol(:v, i) for i in 1:W]; b = [Symbol(:b, i) for i in 1:W]; r = [Symbol(:r, i) for i in 1:W]
+    # op(A)[i, l] as a broadcast: A[i, l], or A[l, i] under `tr` (s1, s2 are the two strides in elements)
+    co(i, l) = :($V(unsafe_load(pA, 1 + $(i - 1) * s1 + $(l - 1) * s2)))
+    body = quote
+        s1 = ifelse(tr, lda, 1); s2 = ifelse(tr, 1, lda)
+        iota = Vec{$W, Int}($(ntuple(identity, W))); mk = iota <= k
+    end
+    for i in 1:W
+        push!(body.args, :($(r[i]) = (!unit && k >= $i) ? inv(unsafe_load(pA, 1 + $(i - 1) * (lda + 1))) : one($T)))
+    end
+    solve = Expr(:block)
+    if FWD
+        for i in 1:W
+            st = Expr(:block, :(acc = $(b[i])))
+            for l in 1:(i - 1)
+                push!(st.args, :(acc = muladd(-$(co(i, l)), $(b[l]), acc)))
+            end
+            push!(st.args, :(unit || (acc *= $V($(r[i])))), :($(b[i]) = acc))
+            push!(
+                solve.args, :(
+                    if k >= $i
+                        $st
+                    end
+                )
+            )
+        end
+    else
+        for i in W:-1:1
+            st = Expr(:block, :(unit || ($(b[i]) *= $V($(r[i])))))
+            for l in 1:(i - 1)
+                push!(st.args, :($(b[l]) = muladd(-$(co(l, i)), $(b[i]), $(b[l]))))
+            end
+            push!(
+                solve.args, :(
+                    if k >= $i
+                        $st
+                    end
+                )
+            )
+        end
+    end
+    loads = Expr(:block); stores = Expr(:block)
+    for j in 1:W
+        push!(loads.args, :($(v[j]) = vload($V, pc + $((j - 1) * sz) * ldb, mk & Vec{$W, Bool}(nc >= $j))))
+        push!(stores.args, :(vstore($(v[j]), pc + $((j - 1) * sz) * ldb, mk & Vec{$W, Bool}(nc >= $j))))
+    end
+    push!(
+        body.args, quote
+            c0 = 0
+            while c0 < n
+                nc = n - c0; pc = pB + c0 * ldb * $sz
+                $loads
+                $(Expr(:tuple, b...)) = _transpose_regs($(Expr(:tuple, v...)))
+                $solve
+                $(Expr(:tuple, v...)) = _transpose_regs($(Expr(:tuple, b...)))
+                $stores
+                c0 += $W
+            end
+            return nothing
+        end
+    )
+    return body
+end
+
 # Public: B := α·op(A)⁻¹·B (side 'L') or α·B·op(A)⁻¹ (side 'R'); A k×k triangular (uplo/transA/diag).
 # A and B MUST agree in eltype before any BlasFloat fast path runs. Every such path — real and complex,
 # both sides — reinterprets A through `pointer(A)` at B's element width, so a mismatched A is read at the
@@ -5750,6 +5856,15 @@ function trsm!(
         # This was the whole nb=32→40 discontinuity in blocked gbtrf (0.91→1.20 vs OpenBLAS at kl≥256):
         # its panel trsm is exactly k=nb, n=ku, with ldb = 2kl+ku. Gate on the same _TRSM_NCUT the
         # narrow/wide split already uses below, so no new tuning constant appears.
+        if sl && k <= _vwidth(eltype(B))
+            W = _vwidth(eltype(B))
+            GC.@preserve A B if up == tr
+                _trsm_tiny_L!(Val(true), tr, unit, pointer(A), stride(A, 2), pointer(B), stride(B, 2), k, size(B, 2), Val(W))
+            else
+                _trsm_tiny_L!(Val(false), tr, unit, pointer(A), stride(A, 2), pointer(B), stride(B, 2), k, size(B, 2), Val(W))
+            end
+            return B
+        end
         sl && return _trsm_dense_L!(up, tr, unit, A, B)
         # Side-R: the dispatch-skip criterion above is m-DEPENDENT — skipping ~60ns of dispatch only pays
         # while the whole solve is itself O(100ns). For m > _TRSM_NCUT_R the fused f64 leaf (reachable ONLY
@@ -7718,17 +7833,7 @@ function herk!(
     T = eltype(C)
     # α==0 or k==0 ⇒ C := β·C on the stored triangle with a real diagonal, A not referenced; with
     # β==1 as well C is left untouched (reference ?herk).
-    if iszero(k) || _exactzero(alpha)
-        if !_exactone(beta)
-            _syrk_scaleC!(C, up, beta)
-            if T <: Complex
-                for i in 1:n
-                    C[i, i] = real(C[i, i])
-                end
-            end
-        end
-        return C
-    end
+    (iszero(k) || _exactzero(alpha)) && return _herk_scale_only!(C, up, beta)
     # The BLAS-float kernels write C and read A through raw pointers at eltype(C); see `_rk_staged!`.
     if T <: BlasFloat && !(_strided1(C) && eltype(A) === T)
         promote_type(eltype(A), T) === T || _throw_l3_eltype(:herk!, eltype(A), T)
@@ -8553,17 +8658,7 @@ function her2k!(
     iszero(n) && return C
     # α==0 or k==0 ⇒ C := β·C on the stored triangle with a real diagonal, A and B not referenced;
     # with β==1 as well C is left untouched (reference ?her2k).
-    if iszero(k) || _exactzero(alpha)
-        if !_exactone(beta)
-            _syrk_scaleC!(C, up, beta)
-            if eltype(C) <: Complex
-                for i in 1:n
-                    C[i, i] = real(C[i, i])
-                end
-            end
-        end
-        return C
-    end
+    (iszero(k) || _exactzero(alpha)) && return _herk_scale_only!(C, up, beta)
     # The BLAS-float kernels write C and read A, B through raw pointers at eltype(C); see `_r2k_staged!`.
     if eltype(C) <: BlasFloat && !(_strided1(C) && _all_eltype(eltype(C), A, Bm))
         promote_type(eltype(A), eltype(Bm), eltype(C)) === eltype(C) ||

@@ -2495,3 +2495,102 @@ end
         end
     end
 end
+
+@testitem "small-n register kernels (potrf, getri, complex geqrf) agree with the general-size paths" begin
+    using PureBLAS, LinearAlgebra, Random
+    P = PureBLAS
+    Random.seed!(2912)
+    # Cholesky: every n the one-vector kernel accepts, against the vector base kernel — factor, failing
+    # column, and the state left behind on failure (columns < j factored, the rest of the triangle
+    # as the base kernel leaves it, the upper triangle never written).
+    for T in (Float64, Float32)
+        N = P._chol_tiny_max(T); W = P._vwidth(T)
+        for n in 1:N, bad in 0:n
+            G = randn(T, n, n); A0 = G * G' + n * I
+            bad > 0 && (A0[bad, bad] = isodd(bad) ? -one(T) : T(NaN))
+            ld = n + 3; Pa = randn(T, ld, n); Pb = copy(Pa)
+            Pa[1:n, :] .= A0; Pb[1:n, :] .= A0
+            fa = GC.@preserve Pa P._chol_tiny_f64!(pointer(Pa), n, ld, Val(W), Val(N))
+            fb = GC.@preserve Pb P._chol_base_f64!(pointer(Pb), n, ld)
+            @test fa == fb == bad
+            @test triu(Pa[1:n, :], 1) == triu(A0, 1) && Pa[(n + 1):ld, :] == Pb[(n + 1):ld, :]
+            La = tril(Pa[1:n, :]); Lb = tril(Pb[1:n, :])
+            @test isequal(isnan.(La), isnan.(Lb))
+            if bad == 0
+                @test norm(La - Lb) <= 100 * eps(T) * norm(Lb)
+                @test norm(La * La' - A0) <= 100 * eps(T) * norm(A0)
+                @test tril(P.potrf!(copy(A0))) == La                  # the entry reaches this kernel
+            end
+        end
+    end
+    # getri: the two-vector kernel against the blocked form (explicit width), plus a strided view.
+    for T in (Float64, Float32)
+        for n in 1:(P._getri_small_max(T) + 2), piv in (false, true)
+            A = piv ? randn(T, n, n) : Matrix{T}(randn(T, n, n) + n * I)
+            F = copy(A); ip = zeros(Int, n); P.getrf!(F, ip)
+            X = P.getri!(copy(F), ip); B = P._getri!(copy(F), ip, n)
+            @test norm(X - B) <= 2000 * eps(T) * cond(A) * norm(B)
+            Pv = randn(T, n + 2, n + 1); P0 = copy(Pv); V = view(Pv, 2:(n + 1), 1:n); V .= F
+            @test P.getri!(V, ip) == X
+            Pv[2:(n + 1), 1:n] .= P0[2:(n + 1), 1:n]
+            @test Pv == P0
+        end
+        F = Matrix{T}(randn(T, 6, 6) + 6I); ip = zeros(Int, 6); P.getrf!(F, ip)
+        Z = copy(F); Z[4, 4] = 0
+        @test_throws SingularException(4) P.getri!(Z, ip)
+        ip[2] = 7; G = copy(F)
+        @test_throws "outside 1:6" P.getri!(G, ip)
+        @test G == F                                                  # rejected before A is touched
+    end
+    # complex QR: the one-vector column kernel against the pair-wise panel, including columns outside
+    # the range the unscaled form accepts, trivial reflectors, and wide/tall shapes.
+    for T in (ComplexF64, ComplexF32)
+        R = real(T); W = P._vwidth(R)
+        P._zqr_tiny_ok(R, 1) || continue
+        for m in 1:W, n in (1, m, m + 3), kind in 1:6
+            A = randn(T, m, n)
+            kind == 2 && (A[:, 1] .= 0)
+            kind == 3 && m > 1 && (A[2:end, 1] .= 0)
+            kind == 4 && m > 1 && (A[2:end, 1] .= 0; A[1, 1] = real(A[1, 1]))
+            kind == 5 && (A .*= sqrt(floatmin(R)))
+            kind == 6 && (A .*= sqrt(floatmax(R)) / 4)
+            k = min(m, n)
+            X = copy(A); tx = zeros(T, k); P.qr_unblocked!(X, tx)
+            Y = copy(A); ty = zeros(T, k); P._zqr_pairs!(Y, ty, m, n, m, sizeof(T), k)
+            @test norm(X - Y) <= 200 * eps(R) * norm(Y)
+            @test norm(tx - ty) <= 200 * eps(R) * max(norm(ty), one(R))
+        end
+    end
+end
+
+@testitem "trsm side L with k ≤ vector width: register kernel agrees with the dense base" begin
+    using PureBLAS, LinearAlgebra, Random
+    P = PureBLAS
+    Random.seed!(3112)
+    for T in (Float64, Float32)
+        W = P._vwidth(T)
+        for k in 1:W, n in (2, 3, W - 1, W, W + 1, 2W + 3), up in (true, false), tr in (true, false), unit in (true, false)
+            n >= 2 || continue
+            A = Matrix{T}(randn(T, k, k) / 2k + I); B0 = randn(T, k, n)
+            kw = (; side = 'L', uplo = up ? 'U' : 'L', transA = tr ? 'T' : 'N', diag = unit ? 'U' : 'N')
+            X = copy(B0); P.trsm!(X, A; kw...)
+            R = copy(B0); P._trsm_dense_L!(up, tr, unit, A, R)
+            @test norm(X - R) <= 100 * k * eps(T) * norm(R)
+            # one column's result does not depend on n or on where the column sits
+            Y = hcat(B0[:, n], B0[:, n]); P.trsm!(Y, A; kw...)
+            @test Y[:, 1] == Y[:, 2] == X[:, n]
+            # views with larger leading dimensions: same bits, nothing outside written
+            P0 = randn(T, k + 3, n + 2); Pv = copy(P0); Bv = view(Pv, 2:(k + 1), 2:(n + 1)); Bv .= B0
+            Ap = randn(T, k + 2, k + 1); Av = view(Ap, 2:(k + 1), 1:k); Av .= A
+            P.trsm!(Bv, Av; kw...)
+            @test Bv == X
+            Pv[2:(k + 1), 2:(n + 1)] .= P0[2:(k + 1), 2:(n + 1)]
+            @test Pv == P0
+        end
+        A = Matrix{T}(randn(T, W, W) + W * I); A[2, 2] = 0; B0 = randn(T, W, W)
+        X = copy(B0); P.trsm!(X, A); R = copy(B0); P._trsm_dense_L!(true, false, false, A, R)
+        @test isequal(isfinite.(X), isfinite.(R))
+        C = randn(T, W, W); A[2, 2] = W; P.trsm!(C, A)
+        @test (@allocated P.trsm!(C, A)) == 0
+    end
+end
