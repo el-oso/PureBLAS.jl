@@ -402,11 +402,15 @@ end
             for t in ('N', 'T')
                 @test_throws "getrs!: ipiv" PureBLAS.getrs!(F, bad(ip), B; trans = t)
                 @test_throws "gbtrs!: ipiv" PureBLAS.gbtrs!(t, 1, 1, n, AB, bad(ib), B)
-                k < n && @test_throws "gttrs!: ipiv" PureBLAS.gttrs!(t, dl, d, du, du2, bad(it), B)
             end
             @test_throws "sytrs!: ipiv" PureBLAS.sytrs!(FS, bad(is), B; uplo = 'L')
             @test_throws "hetrs!: ipiv" PureBLAS.hetrs!(FH, bad(ih), B; uplo = 'L')
             @test B == B0
+            if k < n                                              # any value other than k means k + 1
+                G = fill(T(7), n + 4, 2); V = view(G, 3:(n + 2), :); V .= B0
+                PureBLAS.gttrs!('N', dl, d, du, du2, bad(it), V)
+                @test all(==(T(7)), G[[1, 2, n + 3, n + 4], :])
+            end
             @test_throws "getri!: ipiv" PureBLAS.getri!(X, bad(ip))
             @test X == F
             Y = copy(FS)

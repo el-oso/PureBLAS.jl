@@ -234,6 +234,8 @@ end
 
 # ── gttrs!: solve using the gttrf! factorization (dgtts2.f), trans ∈ {'N','T','C'} ─────────────────
 # Overwrites B with the solution. 'N': A·X=B, 'T': Aᵀ·X=B, 'C': Aᴴ·X=B (conjugates the factor).
+# Row i is exchanged with row i + 1 or not at all, so ipiv[i] is only compared with i, as in dgtts2: no
+# value in ipiv can address memory outside B, and no pass over ipiv is needed to check it.
 function gttrs!(
         trans::AbstractChar, dl::AbstractVector, d::AbstractVector, du::AbstractVector,
         du2::AbstractVector, ipiv::AbstractVector{<:Integer}, B::AbstractVecOrMat
@@ -247,18 +249,13 @@ function gttrs!(
     conjtr = trans == 'C' || trans == 'c'
     (notran || conjtr || trans == 'T' || trans == 't') ||
         throw(ArgumentError(lazy"gttrs!: trans must be 'N', 'T' or 'C', got '$trans'"))
-    bad = false                                           # row i can only be exchanged with row i + 1
-    for i in 1:(n - 1)
-        bad |= (ipiv[i] != i) & (ipiv[i] != i + 1)
-    end
-    bad && throw(ArgumentError("gttrs!: ipiv[i] must be i or i+1"))
     Bm = B                                                # a vector is indexed as Bm[i, 1], not reshaped
     nrhs = size(Bm, 2)
     iszero(n) && return B
     if notran
         @inbounds for j in 1:nrhs
             for i in 1:(n - 1)                                 # L·x = b (forward, applying pivots)
-                ip = ipiv[i]
+                ip = i + (ipiv[i] != i)
                 temp = Bm[i + 1 - ip + i, j] - dl[i] * Bm[ip, j]
                 Bm[i, j] = Bm[ip, j]
                 Bm[i + 1, j] = temp
@@ -278,7 +275,7 @@ function gttrs!(
                 Bm[i, j] = (Bm[i, j] - cj(du[i - 1]) * Bm[i - 1, j] - cj(du2[i - 2]) * Bm[i - 2, j]) / cj(d[i])
             end
             for i in (n - 1):-1:1                              # Lᵀ·x = b (backward, applying pivots)
-                ip = ipiv[i]
+                ip = i + (ipiv[i] != i)
                 temp = Bm[i, j] - cj(dl[i]) * Bm[i + 1, j]
                 Bm[i, j] = Bm[ip, j]
                 Bm[ip, j] = temp
