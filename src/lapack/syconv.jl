@@ -46,6 +46,7 @@ function syconv!(
     Base.mightalias(work, A) && throw(ArgumentError("syconv!: `work` must not alias `A`"))
     ZERO = zero(T)
     n == 0 && return A, work
+    _check_ipiv_bk(:syconv!, ipiv, n)
     @inbounds if uplo == 'U'
         i = n
         work[1] = ZERO

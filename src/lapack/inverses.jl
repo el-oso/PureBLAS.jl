@@ -376,6 +376,7 @@ function _getri!(A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}, nb::Int)
     n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("getri!: A must be square"))
     length(ipiv) >= n || throw(DimensionMismatch("getri!: ipiv shorter than n"))
+    _check_ipiv(:getri!, ipiv, n, n)
     n == 0 && return A
     # `nb == 0` is every caller but a probe: an explicit width keeps the blocked form reachable.
     if nb == 0 && T <: BlasReal && n <= _getri_small_max(T) && _strided1(A)

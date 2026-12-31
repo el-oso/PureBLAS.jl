@@ -395,6 +395,16 @@ function _check_ipiv(routine::Symbol, ipiv::AbstractVector{<:Integer}, n::Int, m
     bad && throw(ArgumentError(lazy"$routine: ipiv holds a row index outside 1:$m"))
     return nothing
 end
+# The same for the Bunch-Kaufman pivots of an n×n matrix, where a negative entry marks a 2×2 block.
+function _check_ipiv_bk(routine::Symbol, ipiv::AbstractVector{<:Integer}, n::Int)
+    bad = false
+    for i in 1:n
+        p = ipiv[i]
+        bad |= iszero(p) | (p > n) | (p < -n)
+    end
+    bad && throw(ArgumentError(lazy"$routine: ipiv holds a row index outside 1:$n"))
+    return nothing
+end
 
 # Reusable padded scratch (like Cholesky): a po2 / stride%512==0 leading dim aliases cache sets, slowing
 # the panel + laswp at large n; factor in an ld=m+8 buffer and copy back.

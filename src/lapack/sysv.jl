@@ -291,6 +291,7 @@ function sytri!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer}; uplo::Char =
     size(A, 2) == n || throw(DimensionMismatch("sytri!: A must be square"))
     length(ipiv) == n || throw(DimensionMismatch("sytri!: length(ipiv) must equal size(A,1)"))
     (uplo == 'L' || uplo == 'U') || throw(ArgumentError("sytri!: uplo must be 'L' or 'U'"))
+    _check_ipiv_bk(:sytri!, ipiv, n)
     _sytri_check_singular(A, ipiv, uplo == 'L')
     # One arena borrow of length n, threaded down as an explicit argument (both engines take `work`),
     # so the only handle that leaves this scope is `A` — the matrix the caller owns.
@@ -314,6 +315,7 @@ function hetri!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer}; uplo::Char =
     size(A, 2) == n || throw(DimensionMismatch("hetri!: A must be square"))
     length(ipiv) == n || throw(DimensionMismatch("hetri!: length(ipiv) must equal size(A,1)"))
     (uplo == 'L' || uplo == 'U') || throw(ArgumentError("hetri!: uplo must be 'L' or 'U'"))
+    _check_ipiv_bk(:hetri!, ipiv, n)
     _sytri_check_singular(A, ipiv, uplo == 'L')
     herm = eltype(A) <: Complex
     @scope arn begin                       # same single borrow as sytri! — one field, one role, two entries

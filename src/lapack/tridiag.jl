@@ -247,6 +247,11 @@ function gttrs!(
     conjtr = trans == 'C' || trans == 'c'
     (notran || conjtr || trans == 'T' || trans == 't') ||
         throw(ArgumentError(lazy"gttrs!: trans must be 'N', 'T' or 'C', got '$trans'"))
+    bad = false                                           # row i can only be exchanged with row i + 1
+    for i in 1:(n - 1)
+        bad |= (ipiv[i] != i) & (ipiv[i] != i + 1)
+    end
+    bad && throw(ArgumentError("gttrs!: ipiv[i] must be i or i+1"))
     Bm = B                                                # a vector is indexed as Bm[i, 1], not reshaped
     nrhs = size(Bm, 2)
     iszero(n) && return B

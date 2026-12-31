@@ -380,3 +380,42 @@ end
         @test L * U ≈ PA rtol = 1.0e-10
     end
 end
+
+@testitem "edge dense: a pivot outside the matrix throws and nothing is written" begin
+    using PureBLAS, LinearAlgebra
+    n = 5
+    for T in (Float32, Float64, ComplexF32, ComplexF64)
+        A = randn(T, n, n) + 5I; F = copy(A); ip = zeros(Int, n); PureBLAS.getrf!(F, ip)
+        S = A + transpose(A); H = A + A'
+        FS = copy(S); is = zeros(Int, n); PureBLAS.sytrf!(FS, is; uplo = 'L')
+        FH = copy(H); ih = zeros(Int, n); PureBLAS.hetrf!(FH, ih; uplo = 'L')
+        AB = zeros(T, 4, n)                                       # kl = ku = 1
+        for j in 1:n, i in max(1, j - 1):min(n, j + 1)
+            AB[3 + i - j, j] = A[i, j]
+        end
+        ib = zeros(Int, n); PureBLAS.gbtrf!(1, 1, n, AB, ib)
+        dl = ones(T, n - 1); d = fill(T(4), n); du = ones(T, n - 1); du2 = zeros(T, n - 2); it = zeros(Int, n)
+        PureBLAS.gttrf!(dl, d, du, du2, it)
+        for p in (0, n + 1, 2n + 5, -(n + 1)), k in (1, n)
+            bad(v) = (w = copy(v); w[k] = p; w)
+            B0 = randn(T, n, 2); B = copy(B0); X = copy(F)
+            for t in ('N', 'T')
+                @test_throws "getrs!: ipiv" PureBLAS.getrs!(F, bad(ip), B; trans = t)
+                @test_throws "gbtrs!: ipiv" PureBLAS.gbtrs!(t, 1, 1, n, AB, bad(ib), B)
+                k < n && @test_throws "gttrs!: ipiv" PureBLAS.gttrs!(t, dl, d, du, du2, bad(it), B)
+            end
+            @test_throws "sytrs!: ipiv" PureBLAS.sytrs!(FS, bad(is), B; uplo = 'L')
+            @test_throws "hetrs!: ipiv" PureBLAS.hetrs!(FH, bad(ih), B; uplo = 'L')
+            @test B == B0
+            @test_throws "getri!: ipiv" PureBLAS.getri!(X, bad(ip))
+            @test X == F
+            Y = copy(FS)
+            @test_throws "sytri!: ipiv" PureBLAS.sytri!(Y, bad(is); uplo = 'L')
+            @test_throws "syconv!: ipiv" PureBLAS.syconv!('L', Y, bad(is))
+            @test Y == FS
+        end
+        B = randn(T, n, 2)
+        @test A * PureBLAS.getrs!(F, ip, copy(B)) ≈ B
+        @test S * PureBLAS.sytrs!(FS, is, copy(B); uplo = 'L') ≈ B
+    end
+end

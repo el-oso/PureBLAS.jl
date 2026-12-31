@@ -302,31 +302,35 @@ end
         end
         return threw, info[1]
     end
-    wrong = String[]; ncalled = 0
-    for name in names(PureBLAS; all = true)
-        fname = string(name)
-        (endswith(fname, "_64_") && !occursin("gelsd", fname)) || continue
-        f = getfield(PureBLAS, name)
-        f isa Function || continue
-        m = only(methods(f))
-        argnames = Base.method_argnames(m)[2:end]
-        argtypes = collect(m.sig.parameters)[2:end]
-        :info in argnames || continue
-        ncalled += 1
-        isint(i) = argtypes[i] === Ptr{Int64} && argnames[i] !== :info && !isworklen(argnames[i])
-        # Every size -1.
-        firstsize = findfirst(i -> isint(i) && !(argnames[i] in notasize), eachindex(argnames))
-        threw, inf = run_entry(f, argnames, argtypes, -1, -1)
-        (!threw && inf == -firstsize) || push!(wrong, "$fname sizes -1: threw = $threw, info = $inf, expected $(-firstsize)")
-        # Every size 3, every leading dimension 1.
-        firstld = findfirst(i -> isint(i) && startswith(string(argnames[i]), "ld"), eachindex(argnames))
-        key = findfirst(k -> occursin(k, fname), collect(keys(small_ld)))
-        want = !isnothing(key) ? small_ld[collect(keys(small_ld))[key]] : isnothing(firstld) ? nothing : -firstld
-        threw, inf = run_entry(f, argnames, argtypes, 3, 1)
-        ok = !threw && (isnothing(want) ? inf >= 0 : inf == want)
-        ok || push!(wrong, "$fname sizes 3, ld 1: threw = $threw, info = $inf, expected $(isnothing(want) ? "≥ 0" : want)")
+    function survey()
+        wrong = String[]; ncalled = 0
+        for name in names(PureBLAS; all = true)
+            fname = string(name)
+            (endswith(fname, "_64_") && !occursin("gelsd", fname)) || continue
+            f = getfield(PureBLAS, name)
+            f isa Function || continue
+            m = only(methods(f))
+            argnames = Base.method_argnames(m)[2:end]
+            argtypes = collect(m.sig.parameters)[2:end]
+            :info in argnames || continue
+            ncalled += 1
+            isint(i) = argtypes[i] === Ptr{Int64} && argnames[i] !== :info && !isworklen(argnames[i])
+            # Every size -1.
+            firstsize = findfirst(i -> isint(i) && !(argnames[i] in notasize), eachindex(argnames))
+            threw, inf = run_entry(f, argnames, argtypes, -1, -1)
+            (!threw && inf == -firstsize) || push!(wrong, "$fname sizes -1: threw = $threw, info = $inf, expected $(-firstsize)")
+            # Every size 3, every leading dimension 1.
+            firstld = findfirst(i -> isint(i) && startswith(string(argnames[i]), "ld"), eachindex(argnames))
+            key = findfirst(k -> occursin(k, fname), collect(keys(small_ld)))
+            want = !isnothing(key) ? small_ld[collect(keys(small_ld))[key]] : isnothing(firstld) ? nothing : -firstld
+            threw, inf = run_entry(f, argnames, argtypes, 3, 1)
+            ok = !threw && (isnothing(want) ? inf >= 0 : inf == want)
+            ok || push!(wrong, "$fname sizes 3, ld 1: threw = $threw, info = $inf, expected $(isnothing(want) ? "≥ 0" : want)")
+        end
+        return wrong, ncalled
     end
-    isempty(wrong) || @info "LAPACK entries with a wrong info or an escaping exception" wrong
+    wrong, ncalled = survey()
+    foreach(println, wrong)                             # each line names the entry and what it returned
     @test isempty(wrong)
     @test ncalled > 250
 end

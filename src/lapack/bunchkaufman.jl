@@ -1553,6 +1553,7 @@ function sytrs!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer}, B::AbstractV
     size(B, 1) == n || throw(DimensionMismatch("sytrs!: size(B,1) must equal size(A,1)"))
     length(ipiv) == n || throw(DimensionMismatch("sytrs!: length(ipiv) must equal size(A,1)"))
     (uplo == 'L' || uplo == 'U') || throw(ArgumentError("sytrs!: uplo must be 'L' or 'U'"))
+    _check_ipiv_bk(:sytrs!, ipiv, n)
     # B goes to the kernels AS GIVEN — no `reshape(B, n, 1)` for a vector RHS. The kernels touch B only
     # through `size(B,2)` (== 1 for a vector), `axes(B,2)` and `B[i,j]`, all legal on an AbstractVector
     # with a trailing index of 1. The reshape cost 48 B (the Array header) on every vector-RHS call, and
@@ -1574,6 +1575,7 @@ function hetrs!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer}, B::AbstractV
     size(B, 1) == n || throw(DimensionMismatch("hetrs!: size(B,1) must equal size(A,1)"))
     length(ipiv) == n || throw(DimensionMismatch("hetrs!: length(ipiv) must equal size(A,1)"))
     (uplo == 'L' || uplo == 'U') || throw(ArgumentError("hetrs!: uplo must be 'L' or 'U'"))
+    _check_ipiv_bk(:hetrs!, ipiv, n)
     herm = eltype(A) <: Complex
     uplo == 'L' ? _sytrs_lower!(A, ipiv, B, herm) : _sytrs_upper!(A, ipiv, B, herm)   # see sytrs!
     return B
