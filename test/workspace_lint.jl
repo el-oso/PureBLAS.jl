@@ -13,8 +13,8 @@
 # Method (deliberately the same regex+baseline shape as req8_lint.jl / estimator_lint.jl):
 #   1. field names from `mutable struct L3Workspace` in src/workspace.jl;
 #   2. an ACCESSOR is any src/ function whose body mentions `_l3ws(` and `<x>.<field>` — auto-discovered,
-#      so a new accessor is covered without touching this file. `_trmm_bpf` (level3.jl, three module
-#      globals + an IdDict — the 48th role, outside the struct) is declared by hand below;
+#      so a new accessor is covered without touching this file. A role outside the struct is declared by
+#      hand in `_EXTRA_ACCESSORS` below;
 #   3. a name-level call graph over src/**/*.jl. A function name passed as an ARGUMENT is an edge from
 #      the callee to it, which is what puts the `_lacn2!`/`_lacn2_estimate` callbacks in the graph
 #      instead of leaving them as an untracked hole;
@@ -24,7 +24,7 @@
 #      baseline entry fails too (so the list cannot rot into a rubber stamp).
 
 const _SRC = normpath(joinpath(@__DIR__, "..", "src"))
-const _EXTRA_ACCESSORS = Dict("_trmm_bpf" => Set(["trmm_bpf"]))   # role outside L3Workspace (level3.jl:1091)
+const _EXTRA_ACCESSORS = Dict{String, Set{String}}()          # accessor => roles outside L3Workspace
 
 # Callback edges, DECLARED not exempted. A `::F` parameter is invisible to a name-level graph, so the two
 # Higham–Hager estimators would otherwise be a silent hole: whatever their caller's closure does runs

@@ -36,11 +36,6 @@
 #               taken only below `_TRMV_SME_MIN`, where `_trmv_split!` is not; nothing on either path
 #               touches this buffer.)
 #
-#   blas3/level3.jl `_TRMM_BPF*` — the packed-trmm B buffer. VERIFIED: `_trmm_packed!` and
-#               `_trmm_packedR!` contain ZERO public `gemm!` calls, so the buffer cannot be held across
-#               a threaded join. This is the hot one — a per-task lookup here would be measurable — and
-#               it is the one that needed no change.
-#
 #   blas3/level3.jl `_SYMM_SCR*` — the SERIAL symm path only. When `_symm!` threads it materializes into
 #               the per-TASK twin `_symm_scr_mt` instead (see its definition). Kept per-thread because
 #               the IdDict/Ref lookup was measured at ~130 ns dominating tiny symm, and the serial path
@@ -53,9 +48,6 @@ blas2/level2.jl:_TRSV_RCP32
 blas3/sme_kernel.jl:_SME_GEMVT_SCR
 blas2/level2.jl:_TRMV_ACC64
 blas2/level2.jl:_TRMV_ACC32
-blas3/level3.jl:_TRMM_BPF
-blas3/level3.jl:_TRMM_BPF_F64
-blas3/level3.jl:_TRMM_BPF_F32
 blas3/level3.jl:_SYMM_SCR
 blas3/level3.jl:_SYMM_SCR_F64
 blas3/level3.jl:_SYMM_SCR_F32

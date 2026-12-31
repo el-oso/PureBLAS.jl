@@ -395,14 +395,19 @@ function _check_ipiv(routine::Symbol, ipiv::AbstractVector{<:Integer}, n::Int, m
     bad && throw(ArgumentError(lazy"$routine: ipiv holds a row index outside 1:$m"))
     return nothing
 end
-# The same for the Bunch-Kaufman pivots of an n×n matrix, where a negative entry marks a 2×2 block.
+# The same for the Bunch-Kaufman pivots of an n×n matrix. A 2×2 block is marked by two adjacent equal
+# negative entries. The solvers step over both, so a negative entry without its partner would lead them
+# to a row outside the matrix.
 function _check_ipiv_bk(routine::Symbol, ipiv::AbstractVector{<:Integer}, n::Int)
-    bad = false
+    bad = false; second = false                           # `second`: entry i belongs to the block of i-1
     for i in 1:n
         p = ipiv[i]
         bad |= iszero(p) | (p > n) | (p < -n)
+        bad |= second & (p != ipiv[max(i - 1, 1)])
+        second = (p < 0) & !second
     end
-    bad && throw(ArgumentError(lazy"$routine: ipiv holds a row index outside 1:$n"))
+    bad |= second
+    bad && throw(ArgumentError(lazy"$routine: ipiv holds a row index outside 1:$n or half of a 2×2 block"))
     return nothing
 end
 

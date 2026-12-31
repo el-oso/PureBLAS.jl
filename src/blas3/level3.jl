@@ -1047,37 +1047,9 @@ end
     return _scal!(n, s, p, 1)   # _scal! accepts a pointer (level1)
 end
 
-# Packed single-pass trmm side-R: B := B·op(A) as ONE K-trimmed blocked-gemm sweep (mirror of
-# _trmm_packed!). B is copied once to a contiguous scratch (kills the in-place aliasing outright,
-# O(mk) ≪ O(mk²/2)); op(A) packs per pc-block into nr-panels with zeros outside the triangle and only
-# the rows each column-tile actually contracts (per-tile K-trim at nr granularity — the trim that kept
-# the flat/recursion versions from gemm efficiency lived at panel granularity). Real non-conj.
-function _pack_B_triR_old!(
-        Bp::Vector{T}, A, pc::Int, kce::Int, k::Int, upM::Bool, tr::Bool,
-        unit::Bool, nr::Int
-    ) where {T}
-    np = cld(k, nr)
-    @inbounds for jp in 0:(np - 1)
-        j0 = jp * nr
-        plo = upM ? 0 : max(0, j0 - pc)                              # rows this panel's tiles contract
-        phi = upM ? clamp(j0 + nr - pc, 0, kce) : kce
-        plo >= phi && continue
-        base = jp * nr * kce
-        for p in plo:(phi - 1)
-            gp = pc + p
-            for c in 0:(nr - 1)
-                gj = j0 + c
-                v = if gj < k && (upM ? (gp <= gj) : (gp >= gj))
-                    (unit && gp == gj) ? one(T) : (tr ? A[gj + 1, gp + 1] : A[gp + 1, gj + 1])
-                else
-                    zero(T)
-                end
-                Bp[base + p * nr + c + 1] = v
-            end
-        end
-    end
-    return
-end
+# One-pass packed trmm, side 'R': B := B·op(A) as one blocked product with the gemm micro-kernel. op(A) is
+# packed per k-block into `nr`-column panels with zeros outside the triangle, and each column tile
+# contracts only the rows it needs. Real element types.
 # Elements of pack scratch this driver needs: one k-block of op(A) in `_NR`-column panels, then one
 # row block of B. A function of `k` alone — `kc` is capped by `k`, the panel count divides `k`, and
 # the row block is bounded by its cache share whatever the row count — so a row band needs exactly
@@ -1189,90 +1161,6 @@ function _pack_B_triR!(
         end
     end
     return
-end
-# TEMP-AB: the previous driver, kept only while the two are timed against each other.
-# Elements of op(A) pack scratch this driver needs. A function of `k` alone — `kc` is capped by `k`
-# and the panel count divides `k` — so a row band needs exactly what the whole problem does, which is
-# what lets the pool size every worker's slot from the unsplit dimensions.
-@inline _trmmr_blk_old(::Type{T}, k::Int) where {T} = cld(k, _NR) * _NR * min(_fh_trmm_rkc(), k)
-
-# `wi` is this call's worker index, or 0 for a serial call. A worker takes its own pre-sized slot; a
-# serial call keeps the per-task buffer, so the serial path is unchanged. See `_trmmr_pack`.
-function _trmm_packedR_old!(
-        up::Bool, tr::Bool, unit::Bool, A, B, ::Type{T}, wi::Int = 0
-    ) where {T <: BlasReal}
-    m, k = size(B); W = _vwidth(T); mr = _MR * W; nr = _NR
-    upM = (up != tr)
-    kc = min(_fh_trmm_rkc(), k); mc = _at_mc_kc(_HW, T, kc, mr, cld(m, mr) * mr)
-    Bp = if wi > 0
-        _trmmr_pack(T, wi, _trmmr_blk_old(T, k))
-    else
-        _, b = _gemm_scratch(T, 0, _trmmr_blk_old(T, k)); b
-    end
-    # Pre-pack ALL of B (the gemm A-operand) up front, before any C write — B IS C here, so packing it
-    # once both captures the input (no separate copy pass; ~2% of runtime at 1024) and feeds the whole
-    # sweep. Slot layout: (pc-block, ic-block) → a fixed-size mr-panel group.
-    nic = cld(m, mc); npc = cld(k, kc); slot = cld(mc, mr) * mr * kc
-    Apf = _trmm_bpf(T, npc * nic * slot)
-    ldb = stride(B, 2); sz = sizeof(T)
-    GC.@preserve B Apf Bp begin
-        pB = pointer(B)
-        pc = 0; pb = 0
-        while pc < k                                                 # pre-pack phase (reads only)
-            kce = min(kc, k - pc)
-            ic = 0; icx = 0
-            while ic < m
-                mce = min(mc, m - ic)
-                off = (pb * nic + icx) * slot
-                _pack_A!(
-                    view(Apf, (off + 1):(off + cld(mce, mr) * mr * kce)), B, ic, pc, mce, kce,
-                    false, one(T), mr
-                )
-                ic += mc; icx += 1
-            end
-            pc += kc; pb += 1
-        end
-        Apfp = pointer(Apf); Bpp = pointer(Bp)
-        pc = 0; pb = 0
-        while pc < k
-            kce = min(kc, k - pc)
-            _pack_B_triR_old!(Bp, A, pc, kce, k, upM, tr, unit, nr)
-            ic = 0; icx = 0
-            while ic < m
-                mce = min(mc, m - ic)
-                App = Apfp + (pb * nic + icx) * slot * sz
-                jr = 0
-                while jr < k
-                    nre = min(nr, k - jr)
-                    plo = upM ? 0 : max(0, jr - pc)                  # per-tile K-trim
-                    phi = upM ? min(kce, jr + nre - pc) : kce
-                    cnt = phi - plo
-                    if cnt > 0
-                        ow = upM ? (pb == 0) : (pb == div(jr, kc))   # first contributing block → β=0
-                        ir = 0
-                        while ir < mce
-                            mre = min(mr, mce - ir)
-                            Apanel = App + (div(ir, mr) * mr * kce + plo * mr) * sz
-                            Bpanel = Bpp + (div(jr, nr) * nr * kce + plo * nr) * sz
-                            Cblk = pB + ((ic + ir) + jr * ldb) * sz
-                            if mre == mr && nre == nr
-                                ow ? _microkernel!(Ptr{T}(Cblk), ldb, Ptr{T}(Apanel), Ptr{T}(Bpanel), cnt, Val(_MR), Val(_NR), Val(true)) :
-                                    _microkernel!(Ptr{T}(Cblk), ldb, Ptr{T}(Apanel), Ptr{T}(Bpanel), cnt, Val(_MR), Val(_NR), Val(false))
-                            else
-                                ow ? _microkernel_masked!(Ptr{T}(Cblk), ldb, Ptr{T}(Apanel), Ptr{T}(Bpanel), cnt, mre, nre, Val(_MR), Val(_NR), Val(true)) :
-                                    _microkernel_masked!(Ptr{T}(Cblk), ldb, Ptr{T}(Apanel), Ptr{T}(Bpanel), cnt, mre, nre, Val(_MR), Val(_NR), Val(false))
-                            end
-                            ir += mr
-                        end
-                    end
-                    jr += nr
-                end
-                ic += mc; icx += 1
-            end
-            pc += kc; pb += 1
-        end
-    end
-    return B
 end
 # `wi` is the caller's worker index, or 0 when serial. It reaches only `_trmm_packedR!`, which is the
 # one route below here that a threaded side-R call may take — see the entry in `trmm!`, which arms the
@@ -1598,102 +1486,6 @@ function _trmm_packed!(
                     end
                     ic += mc
                 end
-            end
-            jc += nc
-        end
-    end
-    return B
-end
-# TEMP-AB: the previous driver, kept only while the two are timed against each other.
-# Single-pass packed trmm, side 'L': B := α·op(A)·B, A triangular m×m. = gemm(op(A_triangle), B) with
-# A's non-stored half packed as zero (correct flops with the gemm microkernel). Per A-panel: skip
-# fully-zero, plain _pack_A! fully-stored, _pack_A_tri! diagonal-straddling. Real only; α into the pack.
-# IN-PLACE (no full B-copy): trmm-L columns are independent, so per jc column-panel we pack ALL of its
-# pc-blocks into Bpf (capturing the input) BEFORE zeroing that panel of B — the pack itself is the copy,
-# so the separate Bc scratch is gone. (Bpf holds the whole panel: nblk pc-blocks × one packed block.)
-# GKH ownership: const-dispatch the gated real types (_trmm_packed! is BlasReal-only, so Float64/Float32
-# are the only hot callers) → bare field load, no runtime `get!` (~130 ns) and no box signal. IdDict stays
-# as the open-ended fallback only.
-# One buffer per thread (it is written during the call) — see `_l3ws`.
-const _TRMM_BPF = Base.OncePerThread{IdDict{DataType, Vector}}(IdDict{DataType, Vector})
-const _TRMM_BPF_F64 = Base.OncePerThread{Vector{Float64}}(() -> Float64[])
-const _TRMM_BPF_F32 = Base.OncePerThread{Vector{Float32}}(() -> Float32[])
-@inline _trmm_bpf(::Type{Float64}, len::Int) = _ws_grow!(_TRMM_BPF_F64(), len)   # one growth point (workspace.jl)
-@inline _trmm_bpf(::Type{Float32}, len::Int) = _ws_grow!(_TRMM_BPF_F32(), len)
-function _trmm_bpf(::Type{T}, len::Int) where {T}
-    v = get!(() -> T[], _TRMM_BPF(), T)::Vector{T}
-    return _ws_grow!(v, len)
-end
-function _trmm_packed_old!(up::Bool, tr::Bool, unit::Bool, α::T, A, B, ::Val{MRV} = Val(_MR)) where {T <: BlasReal, MRV}
-    m = size(B, 1); n = size(B, 2); W = _vwidth(T); mr = MRV * W; nr = _NR
-    packed_upper = (up != tr)
-    kc = min(_KC, m)
-    # EXPERIMENT (_EXPINT[5], 0 = off): a trmm-SPECIFIC kc — the AOCL/BLIS `bli_trmm_determine_kc` arm.
-    # At gate sizes the derived kc covers the WHOLE triangle in a single pc-block, so every tile packs
-    # through _pack_A_tri! and half the packed-A buffer is zero-fill. A smaller kc turns most of the
-    # triangle into fully-dense `stored` blocks (cheap _pack_A!, no zero-fill) plus wholly-skipped
-    # zpanels. This is a PACK-TRAFFIC / footprint lever, NOT the flop lever falsified on 2026-08-17 —
-    # the zero FMAs themselves measured free, so only the packing and residency can still be paying.
-    ov = @inbounds _EXPINT[5]
-    ov > 0 && (kc = min(max(ov, W), m))
-    mc = _at_mc_kc(_HW, T, kc, mr, cld(m, mr) * mr)
-    nc = _gemm_nc(n, nr)
-    nblk = cld(m, kc); bpf_blk = cld(nc, nr) * nr * kc          # one packed pc-block slot (padded to kc)
-    Ap, _ = _gemm_scratch(T, cld(mc, mr) * mr * kc, 1)
-    Bpf = _trmm_bpf(T, nblk * bpf_blk)
-    ldc = stride(B, 2); sz = sizeof(T)
-    GC.@preserve B Ap Bpf begin
-        Cp0 = pointer(B); App = pointer(Ap); Bfp = pointer(Bpf)
-        jc = 0
-        while jc < n
-            nce = min(nc, n - jc)
-            pc = 0; pb = 0                                       # Phase 1: pack whole jc-panel of B
-            while pc < m
-                kce = min(kc, m - pc)
-                _pack_B!(Bpf, B, pc, jc, kce, nce, false, nr, pb * bpf_blk)
-                pc += kc; pb += 1
-            end
-            pc = 0; pb = 0                                       # Phase 2: compute from Bpf (no zero pass:
-            while pc < m                                          # each tile's FIRST contribution overwrites)
-                kce = min(kc, m - pc)
-                ic = 0
-                while ic < m
-                    mce = min(mc, m - ic); a_hi = ic + mce - 1; p_hi = pc + kce - 1
-                    zpanel = packed_upper ? (ic > p_hi) : (a_hi < pc)
-                    if !zpanel
-                        stored = packed_upper ? (a_hi < pc) : (ic > p_hi)
-                        stored ? _pack_A!(Ap, A, ic, pc, mce, kce, tr, α, mr) :
-                            _pack_A_tri!(Ap, A, ic, pc, mce, kce, tr, unit, packed_upper, α, mr)
-                        jr = 0
-                        while jr < nce
-                            nre = min(nr, nce - jr); ir = 0
-                            while ir < mce
-                                mre = min(mr, mce - ir); r0 = ic + ir
-                                plo = stored ? 0 : (packed_upper ? max(0, r0 - pc) : 0)
-                                cnt = stored ? kce : (packed_upper ? kce - plo : min(kce, r0 + mre - pc))
-                                if cnt > 0
-                                    # this pc-block is the tile's FIRST contribution → overwrite (β=0),
-                                    # no zero pass + no C read. upper: first block = div(r0,kc); lower: pb 0.
-                                    ow = packed_upper ? (pb == div(r0, kc)) : (pb == 0)
-                                    Apanel = App + (div(ir, mr) * mr * kce + plo * mr) * sz
-                                    Bpanel = Bfp + (pb * bpf_blk + div(jr, nr) * nr * kce + plo * nr) * sz
-                                    Cblk = Ptr{T}(Cp0 + ((ic + ir) + (jc + jr) * ldc) * sz)
-                                    if mre == mr && nre == nr
-                                        ow ? _microkernel!(Cblk, ldc, Ptr{T}(Apanel), Ptr{T}(Bpanel), cnt, Val(MRV), Val(_NR), Val(true)) :
-                                            _microkernel!(Cblk, ldc, Ptr{T}(Apanel), Ptr{T}(Bpanel), cnt, Val(MRV), Val(_NR), Val(false))
-                                    else
-                                        ow ? _microkernel_masked!(Cblk, ldc, Ptr{T}(Apanel), Ptr{T}(Bpanel), cnt, mre, nre, Val(MRV), Val(_NR), Val(true)) :
-                                            _microkernel_masked!(Cblk, ldc, Ptr{T}(Apanel), Ptr{T}(Bpanel), cnt, mre, nre, Val(MRV), Val(_NR), Val(false))
-                                    end
-                                end
-                                ir += mr
-                            end
-                            jr += nr
-                        end
-                    end
-                    ic += mc
-                end
-                pc += kc; pb += 1
             end
             jc += nc
         end

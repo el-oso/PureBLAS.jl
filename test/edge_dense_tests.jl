@@ -414,6 +414,10 @@ end
             @test_throws "getri!: ipiv" PureBLAS.getri!(X, bad(ip))
             @test X == F
             Y = copy(FS)
+            for half in ([1, 2, 3, 4, -5], [1, -3, 3, 4, 5], [-2, -2, -4, 4, 5], [-1, -2, 3, 4, 5])
+                @test_throws "sytrs!: ipiv" PureBLAS.sytrs!(FS, half, B; uplo = 'L')
+                @test_throws "sytri!: ipiv" PureBLAS.sytri!(Y, half; uplo = 'U')
+            end
             @test_throws "sytri!: ipiv" PureBLAS.sytri!(Y, bad(is); uplo = 'L')
             @test_throws "syconv!: ipiv" PureBLAS.syconv!('L', Y, bad(is))
             @test Y == FS

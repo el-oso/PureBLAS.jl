@@ -290,17 +290,11 @@ end
 # PDM: Derived — two vectors of `_vwidth(T)` rows per column: an accumulator pair plus the previous
 # column pair stay in registers on every ISA. | tune: n/a
 @inline _getri_small_max(::Type{T}) where {T} = _vwidth(T) >= 2 ? 2 * _vwidth(T) : 0
-@noinline _throw_getri_pivot(j::Int, jp::Int, n::Int) =
-    throw(ArgumentError(lazy"getri!: ipiv[$j] = $jp is outside 1:$n"))
 @inline _gs_ld(::Type{V}, q::Ptr, full::Bool, m) where {V} = full ? vload(V, q) : vload(V, q, m)
 @inline _gs_st!(v, q::Ptr, full::Bool, m) = full ? vstore(v, q) : vstore(v, q, m)
 function _getri_small!(A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}, n::Int, ::Val{W}) where {T <: BlasReal, W}
     V = Vec{W, T}
     _throw_if_zero_diag(A, n)
-    for j in 1:(n - 1)
-        jp = Int(ipiv[j])
-        (1 <= jp <= n) || _throw_getri_pivot(j, jp, n)
-    end
     iota = Vec{W, Int}(ntuple(identity, Val(W)))
     two = n > W                                   # rows W+1:n exist
     f0 = n >= W; f1 = n == 2W                     # the vector covers W rows of A, so it needs no mask

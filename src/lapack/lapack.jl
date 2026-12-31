@@ -915,6 +915,8 @@ end
 # included), with columns < j factored, column j downdated but not scaled, and the rest untouched.
 # The pivot chain needs 1/d_j and x_j[j+1]² as normal numbers. Where one of them is not, although L is
 # representable, the remaining columns go to the base kernel, which scales by √d_j before it squares.
+# x_j/d_j may be subnormal in some lanes. With d_j ≤ 1/floatmin the absolute error this puts on entry
+# (i, l) is at most eps·floatmin·√(d_j·a_ll) ≤ eps·√(a_ii·a_ll), the usual bound of Cholesky.
 # PDM: Derived — one vector of `_vwidth(T)` rows per column, and two live vectors (x_k, x_k/d_k) per
 # column plus the accumulator and a broadcast within `_NVREG`. | tune: n/a
 @inline _chol_tiny_max(::Type{T}) where {T} = min(_vwidth(T), (_NVREG - 2) ÷ 2)
