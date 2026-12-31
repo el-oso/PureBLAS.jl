@@ -27,8 +27,8 @@ _QUICK_SCRIPT && include(joinpath(@__DIR__, "measure.jl"))        # Measure.ab
 _QUICK_SCRIPT && include(joinpath(@__DIR__, "tune_harness.jl"))   # contention / stabilise! / with_anchor
 
 # How often a measurement is taken before the knob is left undecided because the machine state moved.
-# An undecided type falls back to its untuned kernels, and on an Apple laptop with a floating clock
-# about one measurement in five was refused while its ratios agreed with the accepted ones.
+# An undecided type falls back to its untuned kernels, and on Apple silicon, where the clock floats,
+# one attempt in five is refused although its ratios agree with those of the accepted attempts.
 const QUICK_TRIES = 3
 
 # The drift tolerance, the margin a value must beat the untuned one by, and the rounds per A/B. A

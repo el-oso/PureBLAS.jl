@@ -57,10 +57,10 @@ tune.jl:@warn "tune!: machine still busy after $(maxsecs)s; the next run may ref
 tune.jl:@info "PureBLAS.tune!(:$level): $(plan.runs) process(es), one after the other, measuring \
 tune.jl:@warn "tune!: calibration run $k of $(plan.runs) gave no result ($r). Nothing is written; \
 tune.jl:isempty(undecided) || @info "tune!: no value reached $(plan.quorum) of $(plan.runs) processes for \
-tune.jl:@info "tune!: dry run, nothing written." agreed
+tune.jl:told || @info "tune!: waiting up to $(cld(maxsecs, 60)) min for an idle machine (1-min load \
 tune.jl:isempty(pins) || @info "tune!: values for knobs that are set by Preferences, not written here:" pins
 tune.jl:isempty(pins) || @info "tune!: wrote $(length(pins)) Preference(s); restart Julia to use them." pins
-tune.jl:@info "PureBLAS.tune!(:$level) done." agreed
+tune.jl:@info "PureBLAS.tune!(:$level): measured$(dryrun ? "; dry run, nothing written" : "")." agreed
 blas3/gemm.jl:wait(p.evs[i])
 blas3/gemm.jl:(@atomic p.done) < nwk && yield()
 blas3/gemm.jl:@lock _MT_SETUP_LOCK begin
