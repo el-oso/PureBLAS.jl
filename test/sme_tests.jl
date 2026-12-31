@@ -496,3 +496,77 @@ end
         end
     end
 end
+
+@testitem "SME one-pass syrk and syr2k match the reference, allocate nothing, ignore the worker count" begin
+    using PureBLAS, LinearAlgebra
+    const P = PureBLAS
+    if !P._SME_F64 || P._SME_SYRK_ENTRY[] === C_NULL
+        @test_skip "no SME on this machine"
+    else
+        rk!(C, A, B, two, u, t, al, be) = two ?
+            P.syr2k!(C, A, B; uplo = u, trans = t, alpha = al, beta = be) :
+            P.syrk!(C, A; uplo = u, trans = t, alpha = al, beta = be)
+        alloc(f, a...) = (f(a...); @allocated f(a...))
+        # n on and off the tile and at the tile floor; k below one depth block, ragged, and deep.
+        @testset "two=$two n=$n k=$k $u$t alpha=$al beta=$be" for two in (false, true),
+                n in (32, 50, 97, 128, 200, 257), k in (1, 7, 33, 300), u in ('U', 'L'),
+                t in ('N', 'T'), (al, be) in ((1.0, 0.0), (-1.0, 1.0), (0.5, 0.3))
+            A = t == 'N' ? randn(n, k) : randn(k, n); B = randn(size(A)...); C0 = randn(n, n)
+            G = t == 'N' ? (two ? A * B' + B * A' : A * A') : (two ? A' * B + B' * A : A' * A)
+            pick = u == 'U' ? triu : tril
+            rest = u == 'U' ? (X -> tril(X, -1)) : (X -> triu(X, 1))
+            c0 = P._SME_CALLS[]
+            C = copy(C0); rk!(C, A, B, two, u, t, al, be)
+            P._sme_syrk_owns(Float64, n, C, A, two ? B : A) && @test P._SME_CALLS[] > c0
+            @test pick(C) ≈ pick(al * G + be * C0) rtol = 1.0e-12
+            @test rest(C) == rest(C0)                      # the other triangle is not written
+            if k == 33 && n in (97, 200)
+                @test alloc(rk!, C, A, B, two, u, t, al, be) == 0
+                bits = map((1, Threads.nthreads())) do nt
+                    P.set_num_threads(nt); C1 = copy(C0); rk!(C1, A, B, two, u, t, al, be)
+                    copy(reinterpret(UInt64, C1))
+                end
+                P.set_num_threads(1)
+                @test bits[1] == bits[2]
+            end
+        end
+    end
+end
+
+@testitem "SME one-pass trmm matches the reference, allocates nothing, ignores the worker count" begin
+    using PureBLAS, LinearAlgebra
+    const P = PureBLAS
+    if !P._SME_F64 || P._SME_TRMM_ENTRY[] === C_NULL
+        @test_skip "no SME on this machine"
+    else
+        tm!(B, A, s, u, t, d, al) = P.trmm!(B, A; side = s, uplo = u, transA = t, diag = d, alpha = al)
+        alloc(f, a...) = (f(a...); @allocated f(a...))
+        # k on and off the tile, one group and several; `o` is B's extent across the triangle.
+        @testset "k=$k o=$o $s$u$t$d alpha=$al" for k in (32, 33, 48, 65, 100, 128, 257), o in (40, 100),
+                s in ('L', 'R'), u in ('U', 'L'), t in ('N', 'T'), d in ('N', 'U'), al in (1.0, 0.7)
+            A = randn(k, k)
+            M = u == 'U' ? triu(A) : tril(A)
+            d == 'U' && (M[diagind(M)] .= 1)
+            # The triangle trmm must not reference holds NaN.
+            for j in 1:k, i in 1:k
+                ((u == 'U' && i > j) || (u == 'L' && i < j)) && (A[i, j] = NaN)
+            end
+            Mo = t == 'N' ? M : Matrix(M')
+            B0 = s == 'L' ? randn(k, o) : randn(o, k)
+            want = s == 'L' ? al * (Mo * B0) : al * (B0 * Mo)
+            c0 = P._SME_CALLS[]
+            B = copy(B0); tm!(B, A, s, u, t, d, al)
+            P._sme_trmm_owns(k, o, A, B) && @test P._SME_CALLS[] > c0
+            @test B ≈ want rtol = 1.0e-12
+            if o == 100 && k in (48, 100)
+                @test alloc(tm!, B, A, s, u, t, d, al) == 0
+                bits = map((1, Threads.nthreads())) do nt
+                    P.set_num_threads(nt); B1 = copy(B0); tm!(B1, A, s, u, t, d, al)
+                    copy(reinterpret(UInt64, B1))
+                end
+                P.set_num_threads(1)
+                @test bits[1] == bits[2]
+            end
+        end
+    end
+end

@@ -55,3 +55,8 @@ blas3/level3.jl:not-a-max:_sme_tile_ok(mrt, _trsplit(k))
 # `nroute` here is the serial route token and `m` is never divided. Re-examine when gemv-N threads:
 # this is a PRODUCT of both extents, which like a `min` the token cannot repair on its own.
 blas2/level2.jl:raw-extent:m * nroute * sizeof(T) >= _L3_BYTES && return _ger_paneldrv_np(m, n, α, x, y, A, _ger_np())  # ≥: A that fills L3 leaves no room for x/y ⇒ panel (Zen3 n=2048: A=L3 exactly, per-column 0.97 → panel 1.04)
+#
+# `_trmmr_sme_owns` asks `_sme_eligible` about the panel product of the flat side-R loop. That is
+# `_sme_tile_ok`, a `min` plus two moduli, so it reads the undivided row count from the token, as
+# the public entry does from B itself.
+blas3/level3.jl:not-a-max:!_trmmr_sme_owns(Float64, k, mrt, A, B)

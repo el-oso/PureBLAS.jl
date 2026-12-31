@@ -169,6 +169,44 @@ const _TRMM_PACK_MIN = @load_preference("trmm_pack_min", _SME_F64 ? (5 * _GEMM_U
     hr = k - g
     return (hr >= 2 * _SME_MR && _sme_tile_ok(hr, g)) ? hr : hg
 end
+
+# Largest diagonal block of a real triangular solve that runs as one product on the matrix
+# coprocessor (`_tri_sme_leaf`): the block is inverted in scratch and multiplied by `_gemm_core!`.
+const _TRI_SME_LEAF = min(4 * _SME_MR, _L3_NB)
+# The inverse and the entry to the coprocessor are a fixed cost per block, so a block takes this
+# route from a least amount of work k²·other. The right side starts later: its other route is the
+# fused leaf (`_trsm_rl_fused_drv!`), which is faster than the left side's.
+# Measured on an Apple part with SME, one thread, square solves, time of the other route over time
+# of this one. Without the rule: left 50 0.82, right 50 0.58, 256 0.93. With it:
+#   left   64 1.03, 100 1.17, 128 1.45, 256 1.70, 512 1.67, 1000 1.48, 1024 1.51, 2048 1.27
+#   right  256 1.00, 512 1.05, 1000 1.64, 1024 1.13, 2048 1.13
+# The right side's factor keeps square solves below order 2048 on the fused leaf: with four
+# workers this route is 0.92 (order 512) and 0.97 (order 1024) of it at every worker count,
+# against 1.05 and 1.13 on one thread.
+@inline _tri_sme_work(k::Int, other::Int, left::Bool) =
+    k * k * other >= (left ? 1 : 64) * (_TRI_SME_LEAF^3 ÷ 2)   # req8-ok: measured crossover, table above
+# Whether the k×k diagonal block of a real triangular solve takes that route. `other` is the
+# undivided extent of B across the triangle (columns for side L, rows for side R), so a band of a
+# threaded call decides as the whole call does. Always false without the coprocessor.
+@inline _tri_sme_leaf(k::Int, other::Int, A, B, left::Bool) =
+    _SME_F64 && k <= _TRI_SME_LEAF && eltype(A) === Float64 && _tri_sme_work(k, other, left) && (
+    left ? _sme_eligible(Float64, k, other, k, false, false, false, false, B, A, B) :
+        _sme_eligible(Float64, other, k, k, false, false, false, false, B, B, A)
+)
+# Worker count of a threaded solve whose blocks take that route. Measured on an Apple part with
+# SME, time in microseconds at 1 | 2 | 3 | 4 workers: left 1024 3070 | 2959 | 2904 | 3016,
+# left 2048 24173 | 23609 | 25998 | 28275, right 2048 25044 | 22535 | 23084 | 24373.
+@inline _tri_sme_nw(nw::Int, k::Int, other::Int, A, B, left::Bool) =
+    (nw > 2 && k >= 32 * _TRI_SME_LEAF && _tri_sme_split(k, other, A, B, left)) ? 2 : nw   # req8-ok: measured, table above
+# Whether halving a k×k block ends in blocks `_tri_sme_leaf` accepts.
+@inline function _tri_sme_split(k::Int, other::Int, A, B, left::Bool)
+    (_SME_F64 && k > _TRI_SME_LEAF) || return false
+    kl = k
+    while kl > _TRI_SME_LEAF
+        kl = _trsplit(kl)
+    end
+    return _tri_sme_leaf(kl, other, A, B, left)
+end
 @inline _opchar(tr::Bool, cj::Bool) = tr ? (cj ? 'C' : 'T') : 'N'
 
 # off-diagonal update C += op(A)·B — straight to the dispatch core (skip gemm!'s kwarg/check layer;
@@ -916,7 +954,9 @@ _trmml_prefit!(::Type{T}, ::Int, ::Int, ::Int) where {T} = nothing
 function _trmm_left!(up::Bool, tr::Bool, cj::Bool, unit::Bool, A, B, nroute::Int = -1)
     nrt = nroute < 0 ? size(B, 2) : nroute
     k = size(A, 1)
-    if eltype(B) <: BlasReal && !cj && k <= _TRMM_BASE_R
+    if !cj && _sme_trmm_owns(k, nrt, A, B)
+        return _sme_trmm!(true, up, tr, unit, A, B)
+    elseif eltype(B) <: BlasReal && !cj && k <= _TRMM_BASE_R
         return k <= _fh_trmm_ddirect() ? _trmm_dense_L!(up, tr, unit, A, B) :
             _trmm_small!(true, up, tr, unit, A, B)
     elseif eltype(B) <: BlasComplex && k <= _TRMM_BASE     # complex: K-TRIM small kernel (half flops);
@@ -1128,11 +1168,14 @@ end
 # ROW extent is the band's under a split, and `_gemm_core!` picks its kernel from that extent.
 function _trmm_right!(up::Bool, tr::Bool, cj::Bool, unit::Bool, A, B, wi::Int = 0, mroute::Int = -1)
     k = size(A, 1)
-    if eltype(B) <: BlasReal && !cj && k <= _TRMM_BASE_R
+    mrt = mroute < 0 ? size(B, 1) : mroute
+    if !cj && _sme_trmm_owns(k, mrt, A, B)
+        return _sme_trmm!(false, up, tr, unit, A, B)
+    elseif eltype(B) <: BlasReal && !cj && k <= _TRMM_BASE_R
         return k <= _fh_trmm_ddirect() ? _trmm_right_base!(up, tr, cj, unit, k, A, B) :
             _trmm_small!(false, up, tr, unit, A, B)
     elseif _strided1(B) && eltype(B) === Float64 && !cj && k > _fh_trmm_rpack() &&
-            !_trmmr_sme_owns(Float64, k, size(B, 1), A, B)
+            !_trmmr_sme_owns(Float64, k, mrt, A, B)
         return _trmm_packedR!(up, tr, unit, A, B, Float64, wi)
     elseif eltype(B) <: BlasReal && !cj
         # FLAT panel loop: each _TRMM_RPANEL-column panel of B gets ONE fat off-diagonal gemm on a
@@ -1743,7 +1786,10 @@ end
     # The whole floor (about 220000 flops on Zen4) refused a size at which trmm returns 1.6-1.9x on every box. Halving it
     # admits 125000 and still refuses 64000, whose 1.11x on the weakest box is not worth six workers.
     # That is the same standard the shared floor is set to: the worst admitted cell returns about 1.8x.
-    if !iszero(alpha) && _trmm_left_owns(A, B, transA, sl, k)
+    # A call the one-pass route on the matrix coprocessor takes (`_sme_trmm_owns`) is not split:
+    # the bands would share the one coprocessor. Measured on an Apple part with SME, time with four
+    # workers over time on the calling thread: 256 0.91, 512 0.98, 1000 1.12, 1024 1.06, 2048 1.13.
+    if !iszero(alpha) && _trmm_left_owns(A, B, transA, sl, k) && !_sme_trmm_owns(k, size(B, 2), A, B)
         nwl = _trmm_workers_l(k, size(B, 2))
         if nwl > 1
             rA = _root(A); rB = _root(B)
@@ -1775,7 +1821,8 @@ end
     # TINY real trmm: go straight to the base kernel, skipping the `_trmm!`→`_trmm_left!/_trmm_right!`
     # wrapper chain (ROADMAP: adds ~16% on a ~50 ns 8×8 op — trmm@8 0.84 via chain vs 0.999 direct). The
     # dispatch below MIRRORS the k≤_TRMM_BASE branches of `_trmm_left!`/`_trmm_right!` exactly.
-    if eltype(B) <: BlasReal && transA != 'C' && k <= _TRMM_BASE_R
+    if eltype(B) <: BlasReal && transA != 'C' && k <= _TRMM_BASE_R &&
+            !_sme_trmm_owns(k, sl ? size(B, 2) : size(B, 1), A, B)
         up_ = uplo == 'U'; tr_ = transA != 'N'; unit_ = diag == 'U'
         if sl
             k <= _fh_trmm_ddirect() ? _trmm_dense_L!(up_, tr_, unit_, A, B) : _trmm_small!(true, up_, tr_, unit_, A, B)
@@ -1963,10 +2010,10 @@ function _trsm_base_invL!(up::Bool, tr::Bool, unit::Bool, A, B, nroute::Int = -1
         # tmp := op(iv)·B. The leaf shape is skewed (nb ≤ _TRSM_BASE tiny, n wide) — the UNPACKED path (no
         # B-pack, no scaleC zero-pass, Val{B0}=overwrite) beats the packed gemm here (measured 0.72× its time
         # at nb=32,n=256; the k=nb pack traffic ≈ the compute). tr='T' needs iv transposed → keep packed gemm.
-        if tr
+        if tr || _tri_sme_leaf(nb, nrt, A, B, true)
             # `_gemm_core!`, not `gemm!`: the public entry routes from its own operands and has no
             # place to take the route token, which a column band must carry.
-            _gemm_core!(tmp, iv, B, one(T), zero(T), true, false, false, false, (-1, nrt, -1))
+            _gemm_core!(tmp, iv, B, one(T), zero(T), tr, false, false, false, (-1, nrt, -1))
         else
             _gemm_unpacked!(
                 Val(false), Val(true), nb, n, nb, one(T), iv, B, zero(T), tmp,
@@ -1991,7 +2038,9 @@ function _trsm_base_invR!(up::Bool, tr::Bool, unit::Bool, A, B, nroute::Int = -1
         tmp = borrow!(arn, T, m, nb)            # EXACT m×nb
         # branch on tr so Val{TB} is a literal (Val(tr) with runtime tr is a runtime dispatch — StrictMode
         # @typestable catches it; the dynamic call also boxes the Val, so this branch is faster too).
-        if tr
+        if _tri_sme_leaf(nb, nroute < 0 ? m : nroute, A, B, false)
+            _gemm_core!(tmp, B, iv, one(T), zero(T), false, tr, false, false, (nroute, -1, -1))
+        elseif tr
             # `nroute` IS A ROW COUNT HERE, so it belongs in the m slot and nowhere else. The kernel
             # switch applies two tests to the row extent — `max(m, n, k) <= _gemm_split_max()` and
             # `m >= _SMR·W` — and only the m slot feeds the undivided count to BOTH.
@@ -4793,7 +4842,11 @@ const _TRSM_FULLPACK_MIN = @load_preference(
 function _trsm_left!(up::Bool, tr::Bool, cj::Bool, unit::Bool, A, B, nroute::Int = -1)
     k = size(A, 1)
     nrt = nroute < 0 ? size(B, 2) : nroute
-    if eltype(B) <: BlasReal && !cj
+    if !cj && _tri_sme_leaf(k, nrt, A, B, true)
+        return _trsm_base_invL!(up, tr, unit, A, B, nrt)
+    elseif !cj && _tri_sme_split(k, nrt, A, B, true)
+        # halve: the leaves and the product between them reach the coprocessor
+    elseif eltype(B) <: BlasReal && !cj
         # narrow B → dense base (few axpy calls); wide B → invL base (gemm-efficient). n is invariant under
         # the side-L row split, so the choice is consistent through the recursion.
         if nrt <= _trsm_ncut()
@@ -5345,6 +5398,10 @@ function _trsm_right!(up::Bool, tr::Bool, cj::Bool, unit::Bool, A, B, nroute::In
             mrt > _trsm_ncut_r() && _trsm_r_fuse() < k <= _TRSMR_KMAX
         return _trsmr_tiles!(tr, unit, A, B, Val(_vwidth(Float64)), Val(_TRSMR_NR))
     end
+    if !cj && _tri_sme_leaf(k, mrt, A, B, false)
+        return _trsm_base_invR!(up, tr, unit, A, B, mrt)
+    end
+    sme_recur |= !cj && _tri_sme_split(k, mrt, A, B, false)
     if !unit && !cj && !sme_recur && k <= _trsm_r_fuse() && eltype(B) === Float64 && _strided1(B) &&
             (!needcopy || k * k * sizeof(Float64) <= _L1_BYTES || mrt > _trsm_ncut_r()) &&
             (mrt > _trsm_ncut_r() || (k > _trsm_dbase() && mrt >= _trsm_r_mfloor(k)))
@@ -6175,6 +6232,7 @@ end
             eltype(B), _trsm_workers_r(k, size(B, 1), eltype(B)), k,
             size(B, 1), A, B, transA == 'C'
         )
+        nwr = _tri_sme_nw(nwr, k, size(B, 1), A, B, false)
         if nwr > 1
             rA = _root(A); rB = _root(B)
             GC.@preserve rA rB _gemm_threaded!(
@@ -6195,7 +6253,7 @@ end
     # Measured on Zen4: `ComplexF32`, m=n=k=1001, α=3.7-1.25i diverges bitwise at worker counts 2, 4, 5
     # and 6, while the same shape at α=1 and every `ComplexF64` shape tried are bit-identical.
     if sl && !iszero(alpha) && eltype(B) <: BlasReal && _strided1(A) && _strided1(B) && size(B, 1) == k
-        nw = _trsm_workers(k, size(B, 2))
+        nw = _tri_sme_nw(_trsm_workers(k, size(B, 2)), k, size(B, 2), A, B, true)
         if nw > 1
             rA = _root(A); rB = _root(B)
             GC.@preserve rA rB _gemm_threaded!(
@@ -7822,7 +7880,9 @@ const _SYRK_SME_MIN = @load_preference("syrk_sme_min", 2 * _SME_MIN_EXACT)::Int
 
 function _syrk_blocked!(up::Bool, tr::Bool, herm::Bool, α, A, C, k::Int)
     T = eltype(C)
-    if !herm && T <: BlasReal && _syrk_prefer_packed(T, size(C, 1)) && k > 0
+    if k > 0 && _sme_syrk_owns(T, size(C, 1), C, A, A)
+        return _sme_syrk!(up, tr, Float64(α), A, A, C, size(C, 1), k, false, false)
+    elseif !herm && T <: BlasReal && _syrk_prefer_packed(T, size(C, 1)) && k > 0
         return _syrk_packed!(up, tr, convert(T, α), A, C, k)
     elseif T <: Union{ComplexF64, ComplexF32} && k > 0
         n = size(C, 1)
@@ -7948,6 +8008,10 @@ _syrk_dims(C, A, trans) = (
     # exact route that honours it — the real packed kernels, which `_syrk_blocked!` below would pick
     # under these same conditions and which both take the decision — and to α≠0, where reference BLAS
     # returns zeros rather than 0·A·Aᵀ (0·NaN is NaN, 0·(−x) is −0).
+    if _sme_syrk_owns(T, n, C, A, A)
+        _exactzero(beta) || _syrk_scaleC!(C, up, beta)
+        return _sme_syrk!(up, trans != 'N', Float64(alpha), A, A, C, n, k, _exactzero(beta), false)
+    end
     ov = T <: BlasReal && _exactzero(beta) && !_exactzero(alpha) && k > 0 && _syrk_prefer_packed(T, size(C, 1))
     ov || _syrk_scaleC!(C, up, beta)
     # ── M4 PHASE 4: SPLIT THE TRIANGLE ACROSS THE POOL ─────────────────────────────────────────────
@@ -8837,6 +8901,10 @@ const _SYR2K_SME_MIN = @load_preference("syr2k_sme_min", 2 * _SME_MIN_EXACT)::In
     #
     # β is applied here, so each chunk is a pure accumulate and no worker has to sequence against β.
     Tr = eltype(C)
+    if _sme_syrk_owns(Tr, n, C, A, Bm)
+        _exactzero(beta) || _syrk_scaleC!(C, up, beta)
+        return _sme_syrk!(up, trans != 'N', Float64(alpha), A, Bm, C, n, k, _exactzero(beta), true)
+    end
     nw2 = (Tr === Float64 || Tr === Float32) && eltype(A) === Tr && eltype(Bm) === Tr &&
         _strided1(A) && _strided1(Bm) && _strided1(C) &&
         _syr2k_prefer_packed(Tr, n) && k > 0 ?

@@ -1281,7 +1281,8 @@ end
 function _sme_unpublish_f64!()
     _SME_ENTRY[] = C_NULL; _SME_GEMV_ENTRY[] = C_NULL; _SME_GEMVT_ENTRY[] = C_NULL
     _SME_GER_ENTRY[] = C_NULL; _SME_DOT_ENTRY[] = C_NULL; _SME_ASUM_ENTRY[] = C_NULL
-    _SME_AXPY_ENTRY[] = C_NULL; _SME_SCAL_ENTRY[] = C_NULL
+    _SME_AXPY_ENTRY[] = C_NULL; _SME_SCAL_ENTRY[] = C_NULL; _SME_SYRK_ENTRY[] = C_NULL
+    _SME_TRMM_ENTRY[] = C_NULL
     return nothing
 end
 
@@ -1373,6 +1374,22 @@ function _sme_init!()
         _SME_GER_ENTRY[] = Base.unsafe_convert(Ptr{Cvoid}, rf)
     catch
         _SME_GER_ENTRY[] = C_NULL
+    end
+    if _SME_F64
+        try
+            kf = _sme_syrk_cf()
+            _SME_SYRK_TRAMPOLINE[] = kf
+            _SME_SYRK_ENTRY[] = Base.unsafe_convert(Ptr{Cvoid}, kf)
+        catch
+            _SME_SYRK_ENTRY[] = C_NULL
+        end
+        try
+            mf = _sme_trmm_cf()
+            _SME_TRMM_TRAMPOLINE[] = mf
+            _SME_TRMM_ENTRY[] = Base.unsafe_convert(Ptr{Cvoid}, mf)
+        catch
+            _SME_TRMM_ENTRY[] = C_NULL
+        end
     end
     try
         xf = _sme_axpy_cf()
@@ -3364,6 +3381,419 @@ end
     return C
 end
 
+# ── syrk in one pass over the macrokernel ───────────────────────────────────────────────────────
+# One triangle of C := alpha·op(A)·op(A)ᵀ (+ C). op(A) is packed ONCE per depth block and the panel
+# serves as both operands, which the equal register tile (`_SME_MR == _SME_NR`) and the equal panel
+# layouts allow. The macrokernel then runs on the tiles of the triangle only:
+#   - row blocks of `MC` rows, each against every column on the far side of its diagonal block;
+#   - inside a diagonal block, column groups of `_SME_SYRK_G` tiles against the rows between the
+#     block's edge and the group;
+#   - each group's own square into the scratch `S`, whose triangle is then moved into C. The other
+#     triangle of C is never written.
+# `alpha != 1` cannot ride in the panel, which is both operands, so a scaled copy of the panel is
+# the left operand. With `alpha == 1` and op(A) = A a small panel is read in place, as in
+# `_sme_gemm!`. `over` overwrites the triangle; otherwise the product is added to it.
+#
+# Group width in register tiles. Measured on an Apple part with SME, one thread, square A, time in
+# microseconds at G = 2 | G = 4: 128 11.1 | 12.9, 256 57.6 | 59.9, 512 350 | 389, 1024 2271 | 2313,
+# 2048 21177 | 21320.
+# PDM: Measured — tile groups per product of the one-pass syrk; 2 is 1 to 14 percent faster than 4 from n = 128 to 2048 on an Apple part with SME | tune: time syrk! at n = 128..2048 for 1, 2, 4
+const _SME_SYRK_G = @load_preference("sme_syrk_g", 2)::Int   # req8-ok: measured, table above
+
+function _sme_scaled_copy!(D::Ptr{Float64}, P::Ptr{Float64}, len::Int, s::Float64)
+    for i in 0:(len - 1)
+        unsafe_store!(D + i * 8, s * unsafe_load(P + i * 8))
+    end
+    return nothing
+end
+
+# One block of the triangle. Rank-k: `la·raᵀ`. Rank-2k (`two`): `la·rbᵀ + lb·raᵀ`. `i0`/`j0` are
+# the first row and column tile; `ipa`/`ksa` and `ipb`/`ksb` the strides of the A and B panels.
+@inline function _sme_rk_block!(
+        C::Ptr{Float64}, ldc::Int, la::Ptr{Float64}, ra::Ptr{Float64}, lb::Ptr{Float64},
+        rb::Ptr{Float64}, ipa::Int, ksa::Int, ipb::Int, ksb::Int, i0::Int, j0::Int,
+        nip::Int, njp::Int, kce::Int, mrem::Int, nrem::Int, ov::Bool, two::Bool
+    )
+    if two
+        _sme_macro!(
+            C, ldc, la + i0 * ipa * 8, rb + j0 * ipb * 8, nip, njp, kce,
+            ipa, ksa, ipb, ksb, mrem, nrem, ov
+        )
+        _sme_macro!(
+            C, ldc, lb + i0 * ipb * 8, ra + j0 * ipa * 8, nip, njp, kce,
+            ipb, ksb, ipa, ksa, mrem, nrem, false
+        )
+    else
+        _sme_macro!(
+            C, ldc, la + i0 * ipa * 8, ra + j0 * ipa * 8, nip, njp, kce,
+            ipa, ksa, ipa, ksa, mrem, nrem, ov
+        )
+    end
+    return nothing
+end
+
+function _sme_syrk_k!(
+        C::Ptr{Float64}, ldc::Int, A::Ptr{Float64}, lda::Int, B::Ptr{Float64}, ldb::Int,
+        n::Int, k::Int, alpha::Float64, up::Bool, tr::Bool, over::Bool,
+        P1::Ptr{Float64}, P2::Ptr{Float64}, MC::Int, KC::Int
+    )
+    MR = _SME_MR
+    two = B != C_NULL
+    np = cld(n, MR); npad = np * MR
+    lrem = n - (np - 1) * MR                    # live rows (columns) of the last tile
+    lds = _SME_SYRK_G * MR
+    S = P2; Ps = P2 + lds * lds * 8             # group square, then the scaled panel
+    mct = max(1, MC ÷ MR)
+    pc = 0
+    while pc < k
+        kce = min(KC, k - pc)
+        kpad = cld(kce, _SME_L) * _SME_L
+        ov = over && iszero(pc)
+        local la::Ptr{Float64}, ra::Ptr{Float64}, lb::Ptr{Float64}, rb::Ptr{Float64}
+        local ipa::Int, ksa::Int, ipb::Int, ksb::Int
+        if n == npad && _sme_inplace_a(n, kce, np, lda, alpha, tr) &&
+                (!two || _sme_inplace_a(n, kce, np, ldb, alpha, tr))
+            la = A + pc * lda * 8; ra = la; ipa = MR; ksa = lda
+            lb = B + pc * ldb * 8; rb = lb; ipb = MR; ksb = ldb
+        else
+            # Rank-2k carries alpha in the A panel, which is the left operand of one product and
+            # the right operand of the other. Rank-k cannot: its one panel is both operands.
+            pal = two ? alpha : 1.0
+            Pb = P1 + npad * kpad * 8
+            if tr
+                _sme_packb!(P1, A + pc * 8, lda, kpad, kce, n, npad ÷ _SME_L)
+                isone(pal) || _sme_scale_panel!(P1, npad * kpad, pal)
+                two && _sme_packb!(Pb, B + pc * 8, ldb, kpad, kce, n, npad ÷ _SME_L)
+            else
+                _sme_pack_A!(P1, A, lda, 0, pc, n, kce, kpad, pal)
+                two && _sme_pack_A!(Pb, B, ldb, 0, pc, n, kce, kpad, 1.0)
+            end
+            la = P1; ra = P1; lb = Pb; rb = Pb
+            if !two && !isone(alpha)
+                _sme_scaled_copy!(Ps, P1, npad * kpad, alpha)
+                la = Ps
+            end
+            ipa = kpad * MR; ksa = MR; ipb = ipa; ksb = MR
+        end
+        t0 = 0
+        while t0 < np
+            t1 = min(np, t0 + mct)
+            tlast = t1 == np ? lrem : MR
+            if up && t1 < np
+                _sme_rk_block!(
+                    C + (t0 + t1 * ldc) * MR * 8, ldc, la, ra, lb, rb, ipa, ksa, ipb, ksb,
+                    t0, t1, t1 - t0, np - t1, kce, MR, lrem, ov, two
+                )
+            elseif !up && t0 > 0
+                _sme_rk_block!(
+                    C + t0 * MR * 8, ldc, la, ra, lb, rb, ipa, ksa, ipb, ksb,
+                    t0, 0, t1 - t0, t0, kce, tlast, MR, ov, two
+                )
+            end
+            g0 = t0
+            while g0 < t1
+                g1 = min(t1, g0 + _SME_SYRK_G)
+                glast = g1 == np ? lrem : MR
+                if up && g0 > t0
+                    _sme_rk_block!(
+                        C + (t0 + g0 * ldc) * MR * 8, ldc, la, ra, lb, rb, ipa, ksa, ipb, ksb,
+                        t0, g0, g0 - t0, g1 - g0, kce, MR, glast, ov, two
+                    )
+                elseif !up && g1 < t1
+                    _sme_rk_block!(
+                        C + (g1 + g0 * ldc) * MR * 8, ldc, la, ra, lb, rb, ipa, ksa, ipb, ksb,
+                        g1, g0, t1 - g1, g1 - g0, kce, tlast, MR, ov, two
+                    )
+                end
+                # The group's own square: one product into S. Rank-2k adds S and its transpose.
+                _sme_macro!(
+                    S, lds, la + g0 * ipa * 8, (two ? rb + g0 * ipb * 8 : ra + g0 * ipa * 8),
+                    g1 - g0, g1 - g0, kce, ipa, ksa, (two ? ipb : ipa), (two ? ksb : ksa),
+                    glast, glast, true
+                )
+                r0 = g0 * MR
+                gn = min(n, g1 * MR) - r0
+                for j in 0:(gn - 1)
+                    cp = C + (r0 + (r0 + j) * ldc) * 8
+                    sp = S + j * lds * 8
+                    for i in (up ? 0 : j):(up ? j : gn - 1)
+                        v = unsafe_load(sp + i * 8)
+                        two && (v += unsafe_load(S + (j + i * lds) * 8))
+                        ov || (v += unsafe_load(cp + i * 8))
+                        unsafe_store!(cp + i * 8, v)
+                    end
+                end
+                g0 = g1
+            end
+            t0 = t1
+        end
+        pc += KC
+    end
+    return nothing
+end
+
+const _SME_SYRK_TRAMPOLINE = Ref{Any}(nothing)
+const _SME_SYRK_ENTRY = Ref{Ptr{Cvoid}}(C_NULL)
+
+# `B` is null for rank-k. `flags`: bit 0 upper, bit 1 transposed, bit 2 overwrite.
+function _sme_syrk_cabi(
+        C::Ptr{Float64}, ldc::Int, A::Ptr{Float64}, lda::Int, B::Ptr{Float64}, ldb::Int,
+        n::Int, k::Int, alpha::Float64, flags::Int, P1::Ptr{Float64}, P2::Ptr{Float64},
+        MC::Int, KC::Int
+    )
+    _sme_syrk_k!(
+        C, ldc, A, lda, B, ldb, n, k, alpha, isodd(flags), isodd(flags >> 1), isodd(flags >> 2),
+        P1, P2, MC, KC
+    )
+    return nothing
+end
+
+# Whether syrk (`B === A`) or syr2k takes the one-pass route: Float64 strided operands on a machine
+# whose kernel is published, in a shape the tile accepts, from the order where the entries to the
+# coprocessor are paid back. Measured on an Apple part with SME, one thread, square operands, time
+# of the other route over time of this one:
+#   syrk   32 0.88, 48 1.86, 50 1.23, 64 2.49, 100 1.69, 128 1.78, 256 1.56, 512 1.50, 1024 1.43
+#   syr2k  48 0.74, 50 0.75, 64 0.96, 80 0.97, 100 0.82, 128 1.05, 256 1.06, 512 1.17, 1024 1.21
+@inline _sme_syrk_owns(::Type{T}, n::Int, C, A, B) where {T} =
+    _SME_F64 && T === Float64 && _sme_tile_ok(n, n) &&
+    n >= (A === B ? 3 : 8) * _SME_MR &&   # req8-ok: measured crossover, table above
+    _all_eltype(Float64, C, A, B) &&
+    _strided1(C) && _strided1(A) && _strided1(B) && _SME_SYRK_ENTRY[] !== C_NULL
+
+# C's triangle := alpha·op(A)·op(A)ᵀ (`two` false; B is not read) or
+# alpha·(op(A)·op(B)ᵀ + op(B)·op(A)ᵀ), added to C unless `over`.
+@noinline function _sme_syrk!(
+        up::Bool, tr::Bool, alpha::Float64, A, B, C, n::Int, k::Int, over::Bool, two::Bool
+    )
+    Threads.atomic_add!(_SME_CALLS, 1)
+    MC, _, KC = _sme_blocks(Float64, n, two ? 2 * n : n, k)
+    kpad = cld(min(KC, k), _SME_L) * _SME_L
+    npad = cld(n, _SME_MR) * _SME_MR
+    sd = _SME_SYRK_G * _SME_MR
+    P1, P2 = _gemm_scratch(
+        Float64, (two ? 2 : 1) * npad * kpad, sd * sd + (two || isone(alpha) ? 0 : npad * kpad)
+    )
+    GC.@preserve C A B P1 P2 begin
+        ccall(
+            _SME_SYRK_ENTRY[], Cvoid,
+            (
+                Ptr{Float64}, Int, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Int, Float64, Int,
+                Ptr{Float64}, Ptr{Float64}, Int, Int,
+            ),
+            pointer(C), stride(C, 2), pointer(A), stride(A, 2),
+            two ? pointer(B) : Ptr{Float64}(C_NULL), stride(B, 2), n, k, alpha,
+            (up ? 1 : 0) | (tr ? 2 : 0) | (over ? 4 : 0), pointer(P1), pointer(P2), MC, KC
+        )
+    end
+    return C
+end
+
+# ── trmm in one pass over the macrokernel ───────────────────────────────────────────────────────
+# B := op(A)·B (left) or B := B·op(A) (right), A triangular, unscaled. The operand that B supplies
+# is packed before the rows it comes from are overwritten, so the product is written straight into
+# B. The triangle is packed in groups of `_SME_TRMM_G` tiles, each with only the depth range on
+# which it is nonzero, and the part of a group's packed block that lies outside the triangle is
+# set to zero (`_sme_tri_fix!`).
+#
+# Left: B is one packed panel (`_sme_trmm!` hands over as many columns as the panel budget holds).
+# Rows are taken in blocks of `MC`; inside a block each group multiplies the block's own rows of B,
+# and one more product adds the block's rectangle of A times the rows of B beyond the block.
+# Right: B is packed in row blocks of `MC`, and each column group of the triangle is one product
+# over its own depth range.
+#
+# Group width in register tiles. Measured on an Apple part with SME, one thread, left side, k =
+# other, time in microseconds at G = 1 | 2 | 4: 128 14.3 | 13.3 | 13.5, 256 63.1 | 60.5 | 62.2,
+# 1024 2423 | 2433 | 2486.
+# PDM: Measured — tile groups per diagonal product of the one-pass trmm; 1, 2 and 4 are within 7 percent of each other from n = 128 to 1024 on an Apple part with SME | tune: time trmm! at n = 128..1024 for 1, 2, 4
+const _SME_TRMM_G = @load_preference("sme_trmm_g", 1)::Int   # req8-ok: measured, table above
+
+# In a packed panel (depth stride `kpad`) that holds rows `i0 .. i0+mce-1` and columns
+# `c0 .. c0+kce-1` of a triangular matrix, write zero outside the triangle and one on a unit diagonal.
+function _sme_tri_fix!(
+        P::Ptr{Float64}, kpad::Int, i0::Int, mce::Int, c0::Int, kce::Int, upper::Bool, unit::Bool
+    )
+    MR = _SME_MR
+    d = unit ? 0 : 1                                # a unit diagonal is written, a stored one kept
+    for p in max(0, i0 - c0):min(kce - 1, i0 + mce - 1 - c0)
+        c = c0 + p
+        for r in (upper ? max(c + d, i0) : i0):(upper ? i0 + mce - 1 : min(c - d, i0 + mce - 1))
+            l = r - i0
+            q = P + ((l ÷ MR) * kpad * MR + p * MR + l % MR) * 8
+            unsafe_store!(q, r == c ? 1.0 : 0.0)
+        end
+    end
+    return nothing
+end
+
+# The same for a panel in the B layout: `MR`-wide column panels of columns `j0 .. j0+nce-1`, depth
+# index the row `c0 .. c0+kce-1`.
+function _sme_tri_fix_b!(
+        P::Ptr{Float64}, kpad::Int, j0::Int, nce::Int, c0::Int, kce::Int, upper::Bool, unit::Bool
+    )
+    NR = _SME_NR
+    d = unit ? 0 : 1
+    for p in max(0, j0 - c0):min(kce - 1, j0 + nce - 1 - c0)
+        r = c0 + p
+        for c in (upper ? j0 : max(r + d, j0)):(upper ? min(r - d, j0 + nce - 1) : j0 + nce - 1)
+            l = c - j0
+            q = P + ((l ÷ NR) * kpad * NR + p * NR + l % NR) * 8
+            unsafe_store!(q, r == c ? 1.0 : 0.0)
+        end
+    end
+    return nothing
+end
+
+function _sme_trmm_left_k!(
+        B::Ptr{Float64}, ldb::Int, A::Ptr{Float64}, lda::Int, k::Int, n::Int,
+        upper::Bool, tr::Bool, unit::Bool, Ap::Ptr{Float64}, Bp::Ptr{Float64}, MC::Int
+    )
+    MR = _SME_MR; NR = _SME_NR; L = _SME_L
+    np = cld(k, MR)
+    njp = cld(n, NR); nrem = n - (njp - 1) * NR
+    kpb = cld(k, L) * L
+    _sme_packb!(Bp, B, ldb, kpb, k, n, (njp * NR) ÷ L)
+    bjp = kpb * NR
+    mct = max(1, MC ÷ MR)
+    t0 = 0
+    while t0 < np
+        t1 = min(np, t0 + mct)
+        r0 = t0 * MR; r1 = min(k, t1 * MR)
+        g0 = t0
+        while g0 < t1
+            g1 = min(t1, g0 + _SME_TRMM_G)
+            i0 = g0 * MR; mce = min(k, g1 * MR) - i0
+            c0 = upper ? i0 : r0                       # depth range inside the block
+            kce = (upper ? r1 : i0 + mce) - c0
+            kpad = cld(kce, L) * L
+            if tr
+                _sme_packb!(Ap, A + (c0 + i0 * lda) * 8, lda, kpad, kce, mce, (cld(mce, MR) * MR) ÷ L)
+            else
+                _sme_pack_A!(Ap, A, lda, i0, c0, mce, kce, kpad, 1.0)
+            end
+            _sme_tri_fix!(Ap, kpad, i0, mce, c0, kce, upper, unit)
+            _sme_macro!(
+                B + i0 * 8, ldb, Ap, Bp + c0 * NR * 8, g1 - g0, njp, kce,
+                kpad * MR, MR, bjp, NR, mce - (g1 - g0 - 1) * MR, nrem, true
+            )
+            g0 = g1
+        end
+        c0 = upper ? r1 : 0                            # the block's rectangle
+        kce = upper ? k - r1 : r0
+        if kce > 0
+            mce = r1 - r0
+            kpad = cld(kce, L) * L
+            if tr
+                _sme_packb!(Ap, A + (c0 + r0 * lda) * 8, lda, kpad, kce, mce, (cld(mce, MR) * MR) ÷ L)
+            else
+                _sme_pack_A!(Ap, A, lda, r0, c0, mce, kce, kpad, 1.0)
+            end
+            _sme_macro!(
+                B + r0 * 8, ldb, Ap, Bp + c0 * NR * 8, t1 - t0, njp, kce,
+                kpad * MR, MR, bjp, NR, mce - (t1 - t0 - 1) * MR, nrem, false
+            )
+        end
+        t0 = t1
+    end
+    return nothing
+end
+
+function _sme_trmm_right_k!(
+        B::Ptr{Float64}, ldb::Int, A::Ptr{Float64}, lda::Int, m::Int, k::Int,
+        upper::Bool, tr::Bool, unit::Bool, Ap::Ptr{Float64}, Bp::Ptr{Float64}, MC::Int
+    )
+    MR = _SME_MR; NR = _SME_NR; L = _SME_L
+    nj = cld(k, NR)
+    kpa = cld(k, L) * L
+    ic = 0
+    while ic < m
+        mce = min(MC, m - ic)
+        nip = cld(mce, MR)
+        _sme_pack_A!(Ap, B, ldb, ic, 0, mce, k, kpa, 1.0)
+        g0 = 0
+        while g0 < nj
+            g1 = min(nj, g0 + _SME_TRMM_G)
+            j0 = g0 * NR; nce = min(k, g1 * NR) - j0
+            c0 = upper ? 0 : j0                        # depth range: rows of op(A) that reach the group
+            kce = (upper ? j0 + nce : k) - c0
+            kpad = cld(kce, L) * L
+            if tr
+                _sme_pack_A!(Bp, A, lda, j0, c0, nce, kce, kpad, 1.0)
+            else
+                _sme_packb!(Bp, A + (c0 + j0 * lda) * 8, lda, kpad, kce, nce, (cld(nce, NR) * NR) ÷ L)
+            end
+            _sme_tri_fix_b!(Bp, kpad, j0, nce, c0, kce, upper, unit)
+            _sme_macro!(
+                B + (ic + j0 * ldb) * 8, ldb, Ap + c0 * MR * 8, Bp, nip, g1 - g0, kce,
+                kpa * MR, MR, kpad * NR, NR, mce - (nip - 1) * MR, nce - (g1 - g0 - 1) * NR, true
+            )
+            g0 = g1
+        end
+        ic += MC
+    end
+    return nothing
+end
+
+const _SME_TRMM_TRAMPOLINE = Ref{Any}(nothing)
+const _SME_TRMM_ENTRY = Ref{Ptr{Cvoid}}(C_NULL)
+
+# `flags`: bit 0 left, bit 1 op(A) upper, bit 2 transposed, bit 3 unit diagonal.
+function _sme_trmm_cabi(
+        B::Ptr{Float64}, ldb::Int, A::Ptr{Float64}, lda::Int, m::Int, n::Int, flags::Int,
+        Ap::Ptr{Float64}, Bp::Ptr{Float64}, MC::Int
+    )
+    if isodd(flags)
+        _sme_trmm_left_k!(B, ldb, A, lda, m, n, isodd(flags >> 1), isodd(flags >> 2), isodd(flags >> 3), Ap, Bp, MC)
+    else
+        _sme_trmm_right_k!(B, ldb, A, lda, m, n, isodd(flags >> 1), isodd(flags >> 2), isodd(flags >> 3), Ap, Bp, MC)
+    end
+    return nothing
+end
+
+# Whether a real trmm runs as one pass: the shape a product over B's extents would be accepted in,
+# above the size where the entries to the coprocessor (one per group and one for B) cost more than
+# the base kernels. `other` is the undivided extent of B across the triangle, so a band of a
+# threaded call decides as the whole call does.
+# Measured on an Apple part with SME, one thread, time of the other route over time of this one
+# with the floor removed, left | right: 32x32 0.52 | 0.37, 48x48 1.22 | 0.86, 50x50 0.96 | 0.95,
+# 64x64 1.15 | 0.89, 80x80 1.82 | 2.58, 100x100 2.19 | 2.10, 256x256 2.07 | 1.86,
+# 1024x1024 1.71 | 1.58, 64x1000 2.95 | 2.64, 1000x64 1.01 | 1.84.
+@inline _sme_trmm_owns(k::Int, other::Int, A, B) =
+    _SME_F64 && _all_eltype(Float64, B, A, A) && _strided1(A) && _strided1(B) &&
+    _sme_tile_ok(k, other) && k * other > (4 * _SME_MR)^2 &&   # req8-ok: measured crossover, table above
+    _SME_TRMM_ENTRY[] !== C_NULL
+
+@noinline function _sme_trmm!(left::Bool, up::Bool, tr::Bool, unit::Bool, A, B)
+    Threads.atomic_add!(_SME_CALLS, 1)
+    m = size(B, 1); n = size(B, 2); k = left ? m : n
+    L = _SME_L; MR = _SME_MR; NR = _SME_NR
+    kp = cld(k, L) * L
+    # Rows per block: the packed block of A (left) or of B (right) stays in L2, as in `_sme_blocks`.
+    MC = max(MR, (((_L2_BYTES * 3) ÷ 10) ÷ (kp * sizeof(Float64)) ÷ MR) * MR)
+    mp = cld(min(MC, m), MR) * MR
+    # Left: columns of B per call, a whole number of tiles whose packed panel fits the budget.
+    nc = left ? min(n, max(NR, (_SME_PANEL_BUDGET ÷ (kp * sizeof(Float64)) ÷ NR) * NR)) : n
+    Ap, Bp = _gemm_scratch(Float64, mp * kp, (left ? cld(nc, NR) : _SME_TRMM_G) * NR * kp)
+    ldb = stride(B, 2)
+    GC.@preserve B A Ap Bp begin
+        jc = 0
+        while jc < n
+            nce = min(nc, n - jc)
+            ccall(
+                _SME_TRMM_ENTRY[], Cvoid,
+                (
+                    Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Int, Int,
+                    Ptr{Float64}, Ptr{Float64}, Int,
+                ),
+                pointer(B) + jc * ldb * sizeof(Float64), ldb, pointer(A), stride(A, 2), m, nce,
+                (left ? 1 : 0) | ((up != tr) ? 2 : 0) | (tr ? 4 : 0) | (unit ? 8 : 0),
+                pointer(Ap), pointer(Bp), MC
+            )
+            jc += nc
+        end
+    end
+    return B
+end
+
 # The Float32 twin of `_gemm_sme!`. Same shape, same scratch source, same reason for the `ccall`
 # through a published pointer rather than a direct call: the barrier is what keeps the streaming
 # kernel out of the package image on a build whose target does not name `+sme`.
@@ -3472,6 +3902,8 @@ end
     _sme_gemv_cf() = throw(AssertionError("SME trampoline requested without SME"))
     _sme_gemvt_cf() = throw(AssertionError("SME trampoline requested without SME"))
     _sme_ger_cf() = throw(AssertionError("SME trampoline requested without SME"))
+    _sme_syrk_cf() = throw(AssertionError("SME trampoline requested without SME"))
+    _sme_trmm_cf() = throw(AssertionError("SME trampoline requested without SME"))
 elseif _SME_STATIC
     # THE FLOAT32 TRAMPOLINE RIDES THE SAME TEST, which is about the TARGET and not the feature:
     # `+sme` in `-C` is what decides whether the barrier is needed, and it is named for both
@@ -3506,6 +3938,20 @@ elseif _SME_STATIC
     _sme_ger_cf() = @cfunction(
         _sme_ger_cabi, Cvoid,
         (Ptr{Float64}, Int, Ptr{Float64}, Ptr{Float64}, Int, Int, Float64)
+    )
+    _sme_syrk_cf() = @cfunction(
+        _sme_syrk_cabi, Cvoid,
+        (
+            Ptr{Float64}, Int, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Int, Float64, Int,
+            Ptr{Float64}, Ptr{Float64}, Int, Int,
+        )
+    )
+    _sme_trmm_cf() = @cfunction(
+        _sme_trmm_cabi, Cvoid,
+        (
+            Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Int, Int,
+            Ptr{Float64}, Ptr{Float64}, Int,
+        )
     )
 else
     # `getfield(@__MODULE__, :name)` is NOT opaque — module and symbol are both constants, so
@@ -3552,6 +3998,26 @@ else
         return @cfunction(
             $gr, Cvoid,
             (Ptr{Float64}, Int, Ptr{Float64}, Ptr{Float64}, Int, Int, Float64)
+        )
+    end
+    function _sme_syrk_cf()
+        sk = Base.inferencebarrier(_sme_syrk_cabi)
+        return @cfunction(
+            $sk, Cvoid,
+            (
+                Ptr{Float64}, Int, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Int, Float64, Int,
+                Ptr{Float64}, Ptr{Float64}, Int, Int,
+            )
+        )
+    end
+    function _sme_trmm_cf()
+        tm = Base.inferencebarrier(_sme_trmm_cabi)
+        return @cfunction(
+            $tm, Cvoid,
+            (
+                Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Int, Int,
+                Ptr{Float64}, Ptr{Float64}, Int,
+            )
         )
     end
 end
