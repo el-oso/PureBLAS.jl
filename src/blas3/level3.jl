@@ -1786,7 +1786,10 @@ function trmm!(
     # The whole floor (about 220000 flops on Zen4) refused a size at which trmm returns 1.6-1.9x on every box. Halving it
     # admits 125000 and still refuses 64000, whose 1.11x on the weakest box is not worth six workers.
     # That is the same standard the shared floor is set to: the worst admitted cell returns about 1.8x.
-    if !iszero(alpha) && _trmm_left_owns(A, B, transA, sl, k)
+    # A call the one-pass route on the matrix coprocessor takes (`_sme_trmm_owns`) is not split:
+    # the bands would share the one coprocessor. Measured on an Apple part with SME, time with four
+    # workers over time on the calling thread: 256 0.91, 512 0.98, 1000 1.12, 1024 1.06, 2048 1.13.
+    if !iszero(alpha) && _trmm_left_owns(A, B, transA, sl, k) && !_sme_trmm_owns(k, size(B, 2), A, B)
         nwl = _trmm_workers_l(k, size(B, 2))
         if nwl > 1
             rA = _root(A); rB = _root(B)
