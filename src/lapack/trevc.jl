@@ -252,14 +252,24 @@ end
     return sfmin
 end
 
-# index of max abs of x[1:m]
-@inline function _iamax(x::AbstractVector{R}, m::Int) where {R <: Real}
-    ii = 1; best = abs(x[1])
-    @inbounds for k in 2:m
-        a = abs(x[k])
-        a > best && (best = a; ii = k)
+# y[1:m] := β·y[1:m] + α·A[1:m, 1:nc]·x[1:nc], for the LAPACK loops that apply a block of earlier columns
+# to the next one. Up to four vectors of rows (`4 * _W64`, half of gemv's row block) gemv has no full row
+# block to keep in registers and its entry costs more than the sum, so the columns are added in a loop.
+@inline function _add_cols!(m::Int, nc::Int, α, A, x, β, y)
+    m > 4 * _W64 && return _gemv!(false, false, m, nc, α, A, x, 1, β, y, 1)
+    b0 = _exactzero(β)
+    @inbounds begin
+        @simd for i in 1:m
+            y[i] = b0 ? zero(y[i]) : β * y[i]
+        end
+        for k in 1:nc
+            t = α * x[k]
+            @simd for i in 1:m
+                y[i] = muladd(t, A[i, k], y[i])
+            end
+        end
     end
-    return ii
+    return y
 end
 
 # ── DTREVC right eigenvectors (Reference-LAPACK verbatim), REAL quasi-triangular T ────────────────────
@@ -286,9 +296,10 @@ function _dtrevc_right!(over::Bool, T::AbstractMatrix{R}, VR::AbstractMatrix{R})
     # tests. xr/xi need no zeroing — every branch writes them down to 1:ki before any read.
     # Exact `ld` (no `_odd_ld`/`_offway_ld`): these are vectors, and the fields they replace carried no
     # anti-aliasing stride requirement.
-    # NOTHING ESCAPES this scope. cnorm/xr/xi are read and written only by the loop below; the single
-    # callee that sees their contents is `_dlaln2`, which takes SCALARS (`xr[j]`, `xi[j-1]`, …) and
-    # returns scalars — no handle crosses the call. `_iamax` is passed a `view(VR, …)`, never a borrow.
+    # NOTHING ESCAPES this scope. cnorm/xr/xi are read and written only by the loop below. The
+    # callees that see their contents are `_dlaln2`, which takes SCALARS (`xr[j]`, `xi[j-1]`, …) and
+    # returns scalars — no handle crosses the call; `_add_cols!`, which reads xr and xi and keeps neither;
+    # and `_iamax`, which is passed a `view(VR, …)`, never a borrow.
     # The function's return value is `VR`, the caller's own matrix. No closure, field or global here.
     @scope arn begin
         cnorm = borrow!(arn, R, n)                  # WORK(1+N..) column 1-norms
@@ -384,7 +395,7 @@ function _dtrevc_right!(over::Bool, T::AbstractMatrix{R}, VR::AbstractMatrix{R})
                         for k in 1:ki
                             VR[k, is] = xr[k]
                         end
-                        ii = _iamax(view(VR, :, is), ki)
+                        ii = _iamax(ki, view(VR, :, is), 1)
                         remax = ONE / abs(VR[ii, is])
                         for k in 1:ki
                             VR[k, is] *= remax
@@ -393,16 +404,9 @@ function _dtrevc_right!(over::Bool, T::AbstractMatrix{R}, VR::AbstractMatrix{R})
                             VR[k, is] = ZERO
                         end
                     else
-                        if ki > 1
-                            for row in 1:n
-                                acc = xr[ki] * VR[row, ki]
-                                for k in 1:(ki - 1)
-                                    acc += VR[row, k] * xr[k]
-                                end
-                                VR[row, ki] = acc
-                            end
-                        end
-                        ii = _iamax(view(VR, :, ki), n)
+                        # VR[:, ki] := VR[:, 1:ki-1]·x[1:ki-1] + x[ki]·VR[:, ki]
+                        ki > 1 && _add_cols!(n, ki - 1, ONE, view(VR, :, 1:(ki - 1)), xr, xr[ki], view(VR, :, ki))
+                        ii = _iamax(n, view(VR, :, ki), 1)
                         remax = ONE / abs(VR[ii, ki])
                         for k in 1:n
                             VR[k, ki] *= remax
@@ -512,32 +516,23 @@ function _dtrevc_right!(over::Bool, T::AbstractMatrix{R}, VR::AbstractMatrix{R})
                             VR[k, is - 1] = ZERO; VR[k, is] = ZERO
                         end
                     else
+                        # The two columns of the block, then the sum over the columns before it.
                         if gen
                             for row in 1:n
                                 v1 = VR[row, ki - 1]; v2 = VR[row, ki]
-                                accr = xr[ki - 1] * v1 + xr[ki] * v2
-                                acci = xi[ki - 1] * v1 + xi[ki] * v2
-                                for k in 1:(ki - 2)
-                                    accr += VR[row, k] * xr[k]
-                                    acci += VR[row, k] * xi[k]
-                                end
-                                VR[row, ki - 1] = accr; VR[row, ki] = acci
-                            end
-                        elseif ki > 2
-                            for row in 1:n
-                                accr = xr[ki - 1] * VR[row, ki - 1]
-                                acci = xi[ki] * VR[row, ki]
-                                for k in 1:(ki - 2)
-                                    accr += VR[row, k] * xr[k]
-                                    acci += VR[row, k] * xi[k]
-                                end
-                                VR[row, ki - 1] = accr; VR[row, ki] = acci
+                                VR[row, ki - 1] = xr[ki - 1] * v1 + xr[ki] * v2
+                                VR[row, ki] = xi[ki - 1] * v1 + xi[ki] * v2
                             end
                         else
                             for row in 1:n
                                 VR[row, ki - 1] *= xr[ki - 1]
                                 VR[row, ki] *= xi[ki]
                             end
+                        end
+                        if ki > 2
+                            V = view(VR, :, 1:(ki - 2))
+                            _add_cols!(n, ki - 2, ONE, V, xr, ONE, view(VR, :, ki - 1))
+                            _add_cols!(n, ki - 2, ONE, V, xi, ONE, view(VR, :, ki))
                         end
                         emax = ZERO
                         for k in 1:n
@@ -655,15 +650,8 @@ function _ztrevc_right!(over::Bool, T::AbstractMatrix{C}, VR::AbstractMatrix{C})
                 end
                 is -= 1
             else
-                if ki > 1
-                    for row in 1:n
-                        acc = x[ki] * VR[row, ki]
-                        for k in 1:(ki - 1)
-                            acc += VR[row, k] * x[k]
-                        end
-                        VR[row, ki] = acc
-                    end
-                end
+                # VR[:, ki] := VR[:, 1:ki-1]·x[1:ki-1] + x[ki]·VR[:, ki]
+                ki > 1 && _add_cols!(n, ki - 1, one(C), view(VR, :, 1:(ki - 1)), x, x[ki], view(VR, :, ki))
                 ii = 1; best = cabs1(VR[1, ki])
                 for k in 2:n
                     c = cabs1(VR[k, ki]); c > best && (best = c; ii = k)
