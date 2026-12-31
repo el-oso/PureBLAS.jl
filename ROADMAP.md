@@ -554,22 +554,19 @@ deleted. A new unfinished branch gets a row in the same change that creates it.
 |---|---|---|---|
 | `release-0.1.0` | review repairs, faster eigenvalue, SVD, QR and triangular routines, loss index | timing on Zen3 and Zen5, then pull requests | 0.1.0 |
 | `wip/tune-levels` | `tune!()` levels quick, common and full | measure each level, rebase | 0.1.0 |
-| `wip/blas-set-num-threads` | `BLAS.set_num_threads` reaches PureBLAS after `activate()` (#143) | conflict in `src/lbt.jl`, tests | 0.1.0 |
 | `wip/faer-comparison` | benchmark arm and documentation page for faer 0.24.4 | generate the page, rebase | 0.1.0 |
-| `wip/user-reports` | performance reports from users: clock check per cell, one readable file, a reader that sums up reports per CPU | run it on real machines, then merge | 0.1.0 |
+| `wip/speed-next` | faster `sytri!`, `gemv!` 'T', complex `scal!`, one rule for wide right-side `trsm!` | timing on Zen3 and Zen4 | 0.1.0 |
+| `wip/build-split` | the LAPACK C entries compiled as two extensions of this package: half the build memory | the maintainer's decision | 0.1.0 |
+| `wip/small-branches` | `trevc!`, `tgevc!`, `trsyl!`, `stein!` and the condition estimators on the BLAS kernels | time on x86, above all n = 2 to 12 | 0.1.0 |
 | `wip/overlap-memory-api` | error when an output overlaps an input; `scratch_bytes`, `reserve!`, `release!` | rebase, tests, speed | open |
 | `wip/strict-coverage` | proof of every registered StrictMode signature, more memory-safety checks | split the tests, x86-only names | open |
 | `wip/build-memory` | the LAPACK C entries compiled as two extensions of this package, for about half the build memory (one package, one `activate()`) | build and test the extensions, rebase | open |
-| `lapack-blas-layering` | LAPACK routines on the BLAS kernels, one norm estimator | port three of five commits, time them | open |
 | `dot-neon`, `dot-neon-apple`, `dot-neon-rb` | chain count of `dot` on arm64 (#131) | resolve conflicts, time on Apple, keep one branch | open |
 | `gemvt-half-width-misaligned` | `pbtrf!` crossover at 128 and figures (#172) | the gemv part is in `release-0.1.0`; take the crossover, close #172 | open |
 | `gemvn-rb-tuner` | on-host choice of the aligned-stride cap for gemv-N | needs a pin, which is the maintainer's decision | open |
 | `mt-pin-restricted` | pin workers to cores on a restricted CPU set | #102 was closed; decide whether to keep it | open |
 | `arena-malloc-slabs` | arena memory from `malloc` instead of the GC heap | compare with today's arena, then merge or drop | open |
 | `strict-cov-alloc`, `strict-cov-package`, `strict-cov-safety`, `strict-cov-types` | StrictMode tests by topic | compare with `wip/strict-coverage`, take what it lacks | open |
-| `strict-findings-fixes` | four repairs found by those tests | check which ones master still needs | open |
-| `so-size` | smaller `libpureblas.so` | contained in `release-0.1.0`; delete after the merge | 0.1.0 |
-| `strict-cov-kernel`, `xover-rule-wip` | nothing that is not on master or in `release-0.1.0` | delete after the merge | 0.1.0 |
 
 ## Release — 0.1.0, not yet tagged or registered
 
