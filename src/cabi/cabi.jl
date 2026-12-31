@@ -199,8 +199,28 @@ end
 # position, so it cannot be read as one.
 const _CABI_INFO_THROWN = Int64(-1000)
 
-# `@_cabi_lapack function name(args..., info::Ptr{Int64}, ...)::Cvoid ... end` defines the
-# `@ccallable` entry with its body inside a handler: no Julia exception leaves the function. An
+# The LAPACK entries, `name => argument types`, in the order they are defined. Each is an ordinary
+# function in this package's image: the extensions in `ext/` whose names begin with `PureBLASLapack`
+# compile them, every extension in a process of its own, so no process holds the machine code of the
+# whole library. `juliac/entry.jl` gives them their C symbols in libpureblas.
+# (One concrete pair type: a pair per function type would compile `push!` once for every entry.)
+const _CABI_LAPACK = Pair{Symbol, Any}[]
+
+# `@_cabi_entry function name(x::T, ...)::Cvoid ... end` defines the function and lists it in
+# `_CABI_LAPACK`. Every argument carries a concrete type.
+macro _cabi_entry(fdef)
+    call = fdef.args[1].args[1]
+    types = Expr(:tuple, (a.args[2] for a in call.args[2:end])...)
+    return esc(
+        quote
+            $fdef
+            push!(_CABI_LAPACK, Pair{Symbol, Any}($(QuoteNode(call.args[1])), $types))
+        end
+    )
+end
+
+# `@_cabi_lapack function name(args..., info::Ptr{Int64}, ...)::Cvoid ... end` defines such an
+# entry with its body inside a handler: no Julia exception leaves the function. An
 # exception that reaches the handler stores `_CABI_INFO_THROWN` in `info`. The argument checks at
 # the top of each entry are what report an invalid argument by its position; the handler is for
 # what they do not cover.
@@ -215,7 +235,7 @@ macro _cabi_lapack(fdef)
         end
         return
     end
-    return esc(:(Base.@ccallable $fdef))
+    return esc(:(@_cabi_entry $fdef))
 end
 
 # Pointer→matrix bridge: wrap each operand as an isbits `PtrMatrix` (ptr, rows, cols, ld) — a
@@ -237,7 +257,7 @@ end
     # `gemm!`'s own strided route, not the public kwarg `gemm!` (the kwarg entry boxes its keyword
     # args, measured +64 B). Every operand here is a `PtrMatrix` of a BLAS type, which is the case
     # where `gemm!` asks `_gemm_workers` for a worker count.
-    _gemm_strided!(
+    _gemm_dense!(
         Cm, Am, Bm, alpha, beta, trA, trB, ta == 'C', tb == 'C', Int(m), Int(n), Int(k),
         _gemm_workers(Int(m), Int(n), Int(k))
     )

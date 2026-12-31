@@ -19,6 +19,8 @@ ForwardDiff = "f6369f11-7733-5829-9624-2563aa707210"
 
 [extensions]
 PureBLASForwardDiffExt = "ForwardDiff"
+PureBLASLapack1Ext = "StrictMode"
+PureBLASLapack2Ext = ["LinearAlgebra", "StrictMode"]
 
 [compat]
 CPUSummary = "0.2.7"

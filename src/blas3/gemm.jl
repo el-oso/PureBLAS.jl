@@ -8352,6 +8352,15 @@ end
     return C
 end
 
+# `_gemm_strided!` compiled out of line, once per element type, for dense operands of one type: a
+# `Matrix`, a view of one and the operands of the C entries all arrive here as `PtrMatrix`.
+@noinline function _gemm_dense!(
+        C::PtrMatrix{T}, A::PtrMatrix{T}, B::PtrMatrix{T}, α::T, β::T,
+        tA::Bool, tB::Bool, cA::Bool, cB::Bool, m::Int, n::Int, k::Int, nw::Int
+    ) where {T}
+    return _gemm_strided!(C, A, B, α, β, tA, tB, cA, cB, m, n, k, nw)
+end
+
 function gemm!(
         C::AbstractMatrix, A::AbstractMatrix, B::AbstractMatrix;
         alpha = one(eltype(C)), beta = zero(eltype(C)), transA::Char = 'N', transB::Char = 'N'
@@ -8413,9 +8422,8 @@ function gemm!(
         # and declines the pool later than it needs to. Conservative in the safe direction — it never
         # threads a call too small to pay the join — and a complex floor is a tuning question that
         # needs its own measurement, not a guess here.
-        nw = (T === Float64 || T === Float32 || T === ComplexF64 || T === ComplexF32) &&
-            eltype(A) === T && eltype(B) === T && _strided1(A) && _strided1(B) ?
-            _gemm_workers(m, n, k) : 1
+        dense = eltype(A) === T && eltype(B) === T && _strided1(A) && _strided1(B)
+        nw = dense ? _gemm_workers(m, n, k) : 1
         # A STRASSEN CALL IS NOT COLUMN-SPLIT, AND THAT IS WHAT KEEPS gemm REPRODUCIBLE.
         #
         # The classical split partitions n only, with `kc = min(_KC, k)` independent of worker count,
@@ -8441,7 +8449,14 @@ function gemm!(
         # the recursion runs once, and each of its leaves is a classical product handed to the column
         # split (`_strassen_leaf!`). A leaf is bit-identical threaded or serial, so the whole recursion
         # is too.
-        _gemm_strided!(C, A, B, T(alpha), T(beta), tA, tB, transA == 'C', transB == 'C', m, n, k, nw)
+        if dense
+            rA = _root(A); rB = _root(B); rC = _root(C)
+            GC.@preserve rA rB rC _gemm_dense!(
+                _pm(C), _pm(A), _pm(B), T(alpha), T(beta), tA, tB, transA == 'C', transB == 'C', m, n, k, nw
+            )
+        else
+            _gemm_strided!(C, A, B, T(alpha), T(beta), tA, tB, transA == 'C', transB == 'C', m, n, k, nw)
+        end
     elseif _pairT(T) && _strided1(C) && _strided1(A) && _strided1(B) && eltype(A) === T && eltype(B) === T &&
             max(m, n, k) > _fh_cgemm_tiny()
         # Dual planes (dual_l3.md). `_fh_cgemm_tiny` is reused as the floor below which three real sub-gemms plus

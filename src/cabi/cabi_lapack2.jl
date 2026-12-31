@@ -103,7 +103,7 @@ end
 
 # ── lacpy: copy the uplo triangle (or full) of A into B — no `info` arg (matches the real LAPACK ABI) ──
 for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF64))
-    @eval Base.@ccallable function $(Symbol(p, "lacpy_64_"))(
+    @eval @_cabi_entry function $(Symbol(p, "lacpy_64_"))(
             uplo::Ptr{UInt8}, m::Ptr{Int64},
             n::Ptr{Int64}, A::Ptr{$T}, lda::Ptr{Int64}, B::Ptr{$T}, ldb::Ptr{Int64}, lu::Clong
         )::Cvoid
@@ -135,7 +135,7 @@ end
 # through a small owned buffer since `_larfg!` wants one contiguous AbstractVector spanning α+tail, while
 # the ABI hands them as two separate (possibly strided) pointers.
 for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF64))
-    @eval Base.@ccallable function $(Symbol(p, "larfg_64_"))(
+    @eval @_cabi_entry function $(Symbol(p, "larfg_64_"))(
             n::Ptr{Int64}, alpha::Ptr{$T}, x::Ptr{$T},
             incx::Ptr{Int64}, tau::Ptr{$T}
         )::Cvoid
@@ -166,7 +166,7 @@ end
 # (svd.jl); side='R': `_larf_right!` (hessenberg.jl, generic T<:Number). Both ignore v[1] (implicit 1),
 # matching how they're already used throughout the codebase (geqp3.jl, eigen.jl, hessenberg.jl).
 for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF64))
-    @eval Base.@ccallable function $(Symbol(p, "larf_64_"))(
+    @eval @_cabi_entry function $(Symbol(p, "larf_64_"))(
             side::Ptr{UInt8}, m::Ptr{Int64}, n::Ptr{Int64},
             v::Ptr{$T}, incv::Ptr{Int64}, tau::Ptr{$T}, C::Ptr{$T}, ldc::Ptr{Int64}, work::Ptr{$T},
             ls::Clong

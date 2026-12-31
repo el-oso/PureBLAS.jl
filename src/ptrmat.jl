@@ -153,6 +153,12 @@ end
 @inline _strided1(A) = A isa StridedMatrix && isbitstype(eltype(A)) && stride(A, 1) == 1
 # PtrMatrix wraps a raw pointer, so its elements are inline by construction.
 @inline _strided1(::PtrMatrix) = true
+# An `Array`, and a view of one whose first index is a unit range, answer by type alone. `stride(A, 1)`
+# has the same value, but inference does not see it as a constant, and then compiles the branch for
+# strided operands, with every driver below it, for a type that never takes it.
+const _UnitRng = Union{UnitRange{Int}, Base.OneTo{Int}, Base.Slice{Base.OneTo{Int}}}
+const _UnitView{T, N} = SubArray{T, N, <:Array{T}, <:Tuple{_UnitRng, Vararg}}
+@inline _strided1(A::Union{Matrix, _UnitView{<:Any, 2}}) = isbitstype(eltype(A))
 
 # The BLAS op-char a lazy transpose wrapper STANDS FOR, or 'N' when the operand is not one.
 #
@@ -187,6 +193,7 @@ end
 # `izamax` C-ABI miss recorded in level1.jl: "a wire-the-fastest-path miss that no gate row could see".
 @inline _dense1(x) = x isa StridedVector && stride(x, 1) == 1
 @inline _dense1(::Ptr) = true
+@inline _dense1(::Union{Vector, _UnitView{<:Any, 1}}) = true
 # ...and `PtrVector`, for the SAME reason one step further out. An arena borrow (`borrow!(s, T, n)`,
 # arena.jl) hands back a `PtrVector`, which — like `Ptr` and unlike the `view(ws.field, 1:n)` it
 # replaces — is not in the `StridedVector` union. Every scratch vector a converted LAPACK routine feeds
@@ -214,6 +221,13 @@ end
 @inline _pm(A::PtrMatrix) = A
 @inline _pm(A::AbstractMatrix{T}) where {T} =
     PtrMatrix{T}(pointer(A), size(A, 1), size(A, 2), Int(stride(A, 2)))
+# The same for a contiguous vector, or a raw `Ptr`, that a level-2 routine reads as `n` elements at
+# increment `inc`: a `PtrVector` over the 1+(n-1)|inc| stored entries.
+@inline _pv(x, n::Int, inc::Int) = PtrVector{_et(x)}(_ptr(x), n > 0 ? 1 + (n - 1) * abs(inc) : 0)
+# A coefficient given as a `Bool` (the keyword defaults) in the element type `T`; any other coefficient
+# keeps its type, because rounding it to `T` before the product would change the product.
+@inline _coef(::Type{T}, c::Bool) where {T} = convert(T, c)
+@inline _coef(::Type{T}, c) where {T} = c
 
 # `_root` is the load-bearing half. The drivers root their operands with `parA = parent(A); GC.@preserve
 # parA …`, but `parent(::PtrMatrix)` returns the struct ITSELF (isbits), so once a PtrMatrix is passed

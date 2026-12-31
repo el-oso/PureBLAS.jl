@@ -1615,6 +1615,10 @@ for (nm, T) in (("sorghr", Float32), ("dorghr", Float64), ("cunghr", ComplexF32)
     end
 end
 
+# The entries above this line are compiled by PureBLASLapack1Ext, those below it by PureBLASLapack2Ext.
+# The line is where the two processes need about the same memory.
+const _CABI_LAPACK_PART = length(_CABI_LAPACK)
+
 # ── geev / geevx: general eigensolver (eigenvalues + right eigenvectors) ───────────────────────────────
 # Routes eigen(A)/eigvals(A) (Julia's default is geevx! with sense='N', balanc='B'/'N'; geev is the plain
 # driver + non-Julia hosts). jobvl='V' (left vectors) is unsupported by our trevc — reported via info<0.
@@ -2819,7 +2823,7 @@ end
 # ── gelsd: rank-deficient least squares via SVD (bidiagonalize → SVD → rcond-threshold → solve) ────────
 # REAL {s,d}gelsd_64_(m, n, nrhs, A, lda, B, ldb, S, rcond, rank, work, lwork, iwork, info) — 0 chars.
 for (p, T) in (("s", Float32), ("d", Float64))
-    @eval Base.@ccallable function $(Symbol(p, "gelsd_64_"))(
+    @eval @_cabi_entry function $(Symbol(p, "gelsd_64_"))(
             m::Ptr{Int64}, n::Ptr{Int64}, nrhs::Ptr{Int64},
             A::Ptr{$T}, lda::Ptr{Int64}, B::Ptr{$T}, ldb::Ptr{Int64}, S::Ptr{$T}, rcond::Ptr{$T},
             rank::Ptr{Int64}, work::Ptr{$T}, lwork::Ptr{Int64}, iwork::Ptr{Int64}, info::Ptr{Int64}
@@ -2841,7 +2845,7 @@ end
 # COMPLEX {c,z}gelsd_64_(m, n, nrhs, A, lda, B, ldb, S, rcond, rank, work, lwork, rwork, iwork, info) —
 # 0 chars. S/rcond REAL ($R); rwork a real scratch block (ignored).
 for (p, T, R) in (("c", ComplexF32, Float32), ("z", ComplexF64, Float64))
-    @eval Base.@ccallable function $(Symbol(p, "gelsd_64_"))(
+    @eval @_cabi_entry function $(Symbol(p, "gelsd_64_"))(
             m::Ptr{Int64}, n::Ptr{Int64}, nrhs::Ptr{Int64},
             A::Ptr{$T}, lda::Ptr{Int64}, B::Ptr{$T}, ldb::Ptr{Int64}, S::Ptr{$R}, rcond::Ptr{$R},
             rank::Ptr{Int64}, work::Ptr{$T}, lwork::Ptr{Int64}, rwork::Ptr{$R}, iwork::Ptr{Int64},
@@ -3155,7 +3159,7 @@ end
 # SPEED UNMEASURED.
 for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF64))
     R = real(T)
-    @eval Base.@ccallable function $(Symbol(p, "laic1_64_"))(
+    @eval @_cabi_entry function $(Symbol(p, "laic1_64_"))(
             job::Ptr{Int64}, j::Ptr{Int64}, x::Ptr{$T}, sest::Ptr{$R}, w::Ptr{$T}, gamma::Ptr{$T},
             sestpr::Ptr{$R}, s::Ptr{$T}, c::Ptr{$T}
         )::Cvoid

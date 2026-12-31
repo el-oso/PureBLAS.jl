@@ -66,6 +66,7 @@ foreach(StrictMode.register_alloc_barrier!, _BARRIER_FUNCTIONS)
 const _LOADTIME_WARNINGS = String[]
 struct _WarnRecorder{L <: Base.CoreLogging.AbstractLogger} <: Base.CoreLogging.AbstractLogger
     inner::L
+    record::Vector{String}
 end
 Base.CoreLogging.min_enabled_level(r::_WarnRecorder) = Base.CoreLogging.min_enabled_level(r.inner)
 Base.CoreLogging.shouldlog(r::_WarnRecorder, args...) = Base.CoreLogging.shouldlog(r.inner, args...)
@@ -73,11 +74,11 @@ Base.CoreLogging.catch_exceptions(r::_WarnRecorder) = Base.CoreLogging.catch_exc
 function Base.CoreLogging.handle_message(r::_WarnRecorder, level, message, args...; kwargs...)
     if level == Base.CoreLogging.Warn && message isa AbstractString &&
             (startswith(message, "StrictViolation") || startswith(message, "StrictMode:"))
-        push!(_LOADTIME_WARNINGS, message)
+        push!(r.record, message)
     end
     return Base.CoreLogging.handle_message(r.inner, level, message, args...; kwargs...)
 end
-Base.CoreLogging.global_logger(_WarnRecorder(Base.CoreLogging.global_logger()))
+Base.CoreLogging.global_logger(_WarnRecorder(Base.CoreLogging.global_logger(), _LOADTIME_WARNINGS))
 
 # The `view(A, i:j, k:l)` and `view(v, i:j)` types: what the owned-workspace accessors
 # (`_pptrf_lower_work`, `_getri_work`, `_trsm_rrefl`, …) hand to the routines below.
@@ -377,10 +378,12 @@ end
 
 # Module policy: checks, here at load, every method above whose own signature is concrete and whose
 # name it selects — a policy cannot reach a parametric method, whose signature names no concrete types.
-# It selects the C-ABI entry points (`*_64_`, the roots `juliac --trim` builds from): concrete inferred
+# It selects the BLAS C-ABI entry points (`*_64_`, the roots `juliac --trim` builds from): concrete inferred
 # return type (gates), and no trim-hostile construct StrictMode's static scan can see (reports).
-# test/trim_tests.jl runs juliac's verifier over the same roots.
-@strict_policy (:typestable, :trim_compatible) only = r"_64_$"
+# test/trim_tests.jl runs juliac's verifier over the same roots. The LAPACK entries get the same check in
+# the extension that compiles them (ext/lapack_entries.jl): whatever is inferred here is compiled into
+# this package's image.
+@strict_policy (:typestable, :trim_compatible) only = r"_64_$" exempt = first.(_CABI_LAPACK)
 # The trsm side-R tile: the same register-pressure check as the microkernels above (`:no_spill` gates).
 @strict_function guarantees = (:no_spill,) signatures = [
     (Bool, Bool, Bool, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Int),

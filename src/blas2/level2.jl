@@ -2146,7 +2146,30 @@ route and produces the same bits, including at every thread count.
     return y
 end
 
-function _gemv!(
+# Every level-2 driver below has a front (`_gemv!`, `_ger!`, `_symv!`, `_hemv!`, `_trmv!`, `_trsv!`)
+# and a body (`_*_any!`). The front passes dense operands of one BLAS element type on as `PtrMatrix`
+# and `PtrVector`: a `Matrix`, a view of one and a C pointer then share one compiled body, and one set
+# of kernel drivers, per element type. Other operands (AD types, strided vectors) keep their own type.
+# The test reads types only and not the increments: Julia compiles every call it infers, and a test
+# on an increment would leave a call with the caller's own types in the code.
+@inline _l2_dense(A, x) = eltype(A) <: BlasFloat && _all_eltype(eltype(A), x) && _strided1(A) && _dense1(x)
+@inline _l2_dense(A, x, y) = _l2_dense(A, x) && _l2_dense(A, y)
+
+@inline function _gemv!(
+        trans::Bool, cj::Bool, m::Integer, n::Integer, α::Number, A, x, incx::Integer,
+        β::Number, y, incy::Integer
+    )
+    if _l2_dense(A, x, y)
+        T = eltype(A); mi = Int(m); ni = Int(n); ix = Int(incx); iy = Int(incy)
+        xv = _pv(x, trans ? mi : ni, ix); yv = _pv(y, trans ? ni : mi, iy)
+        GC.@preserve A x y _gemv_any!(trans, cj, mi, ni, convert(T, α), _pm(A), xv, ix, convert(T, β), yv, iy)
+    else
+        _gemv_any!(trans, cj, m, n, α, A, x, incx, β, y, incy)
+    end
+    return y
+end
+
+function _gemv_any!(
         trans::Bool, cj::Bool, m::Integer, n::Integer, α::Number, A, x, incx::Integer,
         β::Number, y, incy::Integer
     )
@@ -2769,7 +2792,16 @@ end
 end
 
 # A := α·x·yᵀ + A  (geru); cj=true gives α·x·yᴴ (gerc).
-function _ger!(cj::Bool, m::Integer, n::Integer, α::Number, x, incx::Integer, y, incy::Integer, A)
+@inline function _ger!(cj::Bool, m::Integer, n::Integer, α::Number, x, incx::Integer, y, incy::Integer, A)
+    if _l2_dense(A, x, y)
+        mi = Int(m); ni = Int(n); ix = Int(incx); iy = Int(incy)
+        GC.@preserve A x y _ger_any!(cj, mi, ni, convert(eltype(A), α), _pv(x, mi, ix), ix, _pv(y, ni, iy), iy, _pm(A))
+    else
+        _ger_any!(cj, m, n, α, x, incx, y, incy, A)
+    end
+    return A
+end
+function _ger_any!(cj::Bool, m::Integer, n::Integer, α::Number, x, incx::Integer, y, incy::Integer, A)
     _exactzero(α) && return A
     if _l2_simd_ok(A, x, y, incx, incy)
         # The SME kernel updates every column, so it is declined when some coefficient α·y[j] is zero
@@ -3253,7 +3285,16 @@ const _SYMV_SME_NB = @load_preference("symv_sme_nb", 128)::Int   # req8-ok: swep
 # PDM: Measured — where a single-pass symmetric kernel stops beating a two-pass split that reaches the matrix unit; the arms are structurally different and no cache size predicts the crossing. | tune: none — orphaned; sweep n
 const _SYMV_SME_MIN = @load_preference("symv_sme_min", _SME_F64 ? 384 : typemax(Int))::Int
 
-function _symv!(up::Bool, n::Integer, α::Number, A, x, incx::Integer, β::Number, y, incy::Integer)
+@inline function _symv!(up::Bool, n::Integer, α::Number, A, x, incx::Integer, β::Number, y, incy::Integer)
+    if _l2_dense(A, x, y)
+        T = eltype(A); ni = Int(n); ix = Int(incx); iy = Int(incy)
+        GC.@preserve A x y _symv_any!(up, ni, _coef(T, α), _pm(A), _pv(x, ni, ix), ix, _coef(T, β), _pv(y, ni, iy), iy)
+    else
+        _symv_any!(up, n, α, A, x, incx, β, y, incy)
+    end
+    return y
+end
+function _symv_any!(up::Bool, n::Integer, α::Number, A, x, incx::Integer, β::Number, y, incy::Integer)
     _scale_y!(Int(n), β, y, incy)
     _exactzero(α) && return y
     if _l2_simd_ok(A, x, y, incx, incy)
@@ -3488,7 +3529,16 @@ function _hemv_cmplx!(up::Bool, n::Int, α::Complex{T}, A, x, β::Complex{T}, y)
     return y
 end
 
-function _hemv!(up::Bool, n::Integer, α::Number, A, x, incx::Integer, β::Number, y, incy::Integer)
+@inline function _hemv!(up::Bool, n::Integer, α::Number, A, x, incx::Integer, β::Number, y, incy::Integer)
+    if _l2_dense(A, x, y)
+        T = eltype(A); ni = Int(n); ix = Int(incx); iy = Int(incy)
+        GC.@preserve A x y _hemv_any!(up, ni, _coef(T, α), _pm(A), _pv(x, ni, ix), ix, _coef(T, β), _pv(y, ni, iy), iy)
+    else
+        _hemv_any!(up, n, α, A, x, incx, β, y, incy)
+    end
+    return y
+end
+function _hemv_any!(up::Bool, n::Integer, α::Number, A, x, incx::Integer, β::Number, y, incy::Integer)
     if incx == 1 && incy == 1 && _l2c_ok(A, x, y, incx, incy)
         return _hemv_cmplx!(up, Int(n), convert(eltype(A), α), A, x, convert(eltype(A), β), y)
     end
@@ -5293,7 +5343,16 @@ end
     return x
 end
 
-function _trmv!(up::Bool, tr::Bool, cj::Bool, unit::Bool, n::Integer, A, x, incx::Integer)
+@inline function _trmv!(up::Bool, tr::Bool, cj::Bool, unit::Bool, n::Integer, A, x, incx::Integer)
+    if _l2_dense(A, x)
+        ni = Int(n); ix = Int(incx)
+        GC.@preserve A x _trmv_any!(up, tr, cj, unit, ni, _pm(A), _pv(x, ni, ix), ix)
+    else
+        _trmv_any!(up, tr, cj, unit, n, A, x, incx)
+    end
+    return x
+end
+function _trmv_any!(up::Bool, tr::Bool, cj::Bool, unit::Bool, n::Integer, A, x, incx::Integer)
     if _l2v_simd_ok(A, x, incx)
         return _trmv_blk!(up, tr, unit, Int(n), A, x)
     end
@@ -5375,8 +5434,12 @@ function _trsv!(up::Bool, tr::Bool, cj::Bool, unit::Bool, n::Integer, A, x, incx
         if tr && !up && ni >= 2 * _TRSV_T_F
             reg = _trsvt_regtri(eltype(A), ni)
             vt = Val(true); vf = Val(false)
-            return reg ? (@noinline _trsv_fused8_t!(up, unit, ni, A, x, vt)) :
-                (@noinline _trsv_fused8_t!(up, unit, ni, A, x, vf))
+            Ap = _pm(A); xp = _pv(x, ni, 1)
+            GC.@preserve A x begin
+                reg ? (@noinline _trsv_fused8_t!(up, unit, ni, Ap, xp, vt)) :
+                    (@noinline _trsv_fused8_t!(up, unit, ni, Ap, xp, vf))
+            end
+            return x
         end
         # N forms above the register kernel's size: the fused F=8 panel sweep (`_trsv_fused8!`), with
         # each full panel's diagonal block solved in registers. It replaces both the per-column kernel
@@ -5387,14 +5450,30 @@ function _trsv!(up::Bool, tr::Bool, cj::Bool, unit::Bool, n::Integer, A, x, incx
         # and vs the blocked path, upper/N/non-unit: n=256 1.01×, 512 1.06×, 1024 1.14×, 2048 1.07×.
         if !tr
             vt = Val(true); vf = Val(false)
-            return up ? (@noinline _trsv_fused8!(vt, unit, ni, A, x)) :
-                (@noinline _trsv_fused8!(vf, unit, ni, A, x))
+            Ap = _pm(A); xp = _pv(x, ni, 1)
+            GC.@preserve A x begin
+                up ? (@noinline _trsv_fused8!(vt, unit, ni, Ap, xp)) :
+                    (@noinline _trsv_fused8!(vf, unit, ni, Ap, xp))
+            end
+            return x
         end
         # The per-column kernel `_trsv_blk!` takes at these sizes, called directly: through
         # `_trsv_any!` a small solve also paid that general body's prologue.
-        ni <= _TRI_NB && return @noinline _trsv_simd!(up, tr, unit, ni, A, x)
+        if ni <= _TRI_NB
+            Ap = _pm(A); xp = _pv(x, ni, 1)
+            GC.@preserve A x begin
+                @noinline _trsv_simd!(up, tr, unit, ni, Ap, xp)
+            end
+            return x
+        end
     end
-    return _trsv_any!(up, tr, cj, unit, n, A, x, incx)
+    if _l2_dense(A, x)
+        ni = Int(n); ix = Int(incx)
+        GC.@preserve A x _trsv_any!(up, tr, cj, unit, ni, _pm(A), _pv(x, ni, ix), ix)
+    else
+        _trsv_any!(up, tr, cj, unit, n, A, x, incx)
+    end
+    return x
 end
 
 @noinline function _trsv_any!(up::Bool, tr::Bool, cj::Bool, unit::Bool, n::Integer, A, x, incx::Integer)

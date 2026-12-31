@@ -1947,6 +1947,18 @@ function trmm!(
         promote_type(eltype(A), eltype(B)) === eltype(B) || _throw_l3_eltype(:trmm!, eltype(A), eltype(B))
         return _tr_staged!(trmm!, B, A, side, uplo, transA, diag, alpha, k)
     end
+    if eltype(B) <: BlasFloat                                          # dense, by the branch above
+        rA = _root(A); rB = _root(B)
+        GC.@preserve rA rB _trmm_routed!(_pm(B), _pm(A), side, uplo, transA, diag, _coef(eltype(B), alpha), k)
+        return B
+    end
+    return _trmm_routed!(B, A, side, uplo, transA, diag, alpha, k)
+end
+
+# The routes of `trmm!`, for checked arguments and `alpha` not zero. BLAS-float operands arrive as
+# `PtrMatrix`, so everything below here is compiled once per element type for every container.
+function _trmm_routed!(B, A, side::Char, uplo::Char, transA::Char, diag::Char, alpha::Number, k::Int)
+    sl = side == 'L'
     # THREADED SIDE-R: split B's rows. Placed below the staging branches above, because each of those
     # either returns or rewrites the operands, and a split above them would hand workers a B the serial
     # path would not have multiplied.
@@ -6048,6 +6060,18 @@ function trsm!(
         promote_type(eltype(A), eltype(B)) === eltype(B) || _throw_l3_eltype(:trsm!, eltype(A), eltype(B))
         return _tr_staged!(trsm!, B, A, side, uplo, transA, diag, alpha, k)
     end
+    if eltype(B) <: BlasFloat                                          # dense, by the branch above
+        rA = _root(A); rB = _root(B)
+        GC.@preserve rA rB _trsm_routed!(_pm(B), _pm(A), side, uplo, transA, diag, _coef(eltype(B), alpha), k)
+        return B
+    end
+    return _trsm_routed!(B, A, side, uplo, transA, diag, alpha, k)
+end
+
+# The routes of `trsm!`, for checked arguments and `alpha` not zero. BLAS-float operands arrive as
+# `PtrMatrix`, so everything below here is compiled once per element type for every container.
+function _trsm_routed!(B, A, side::Char, uplo::Char, transA::Char, diag::Char, alpha::Number, k::Int)
+    sl = side == 'L'
     # tiny-k fast path: skip the _trsm!/_trsm_left!/_trsm_right! dispatch chain (~3 non-inlined calls ≈ 60ns,
     # which dominates when the solve itself is only ~100ns) and go straight to the base kernel.
     # The bypass criterion is n-DEPENDENT for side-L, exactly as the side-R note below says of m.
@@ -8017,6 +8041,17 @@ function syrk!(
         GC.@preserve rA rC _syrk_dual!(up, trans != 'N', convert(T, alpha), _pm(A), convert(T, beta), _pm(C), n)
         return C
     end
+    if T <: BlasFloat && _strided1(A)
+        rA = _root(A); rC = _root(C)
+        GC.@preserve rA rC _syrk_routed!(_pm(C), _pm(A), up, trans, _coef(T, alpha), _coef(T, beta), k)
+        return C
+    end
+    return _syrk_routed!(C, A, up, trans, alpha, beta, k)
+end
+
+# The routes of `syrk!`, for checked arguments and a nonzero update; see `_trmm_routed!`.
+function _syrk_routed!(C, A, up::Bool, trans::Char, alpha::Number, beta::Number, k::Int)
+    T = eltype(C)
     # β=0 OVERWRITES on the first k-block instead of zeroing C and reading the zeros straight back. The
     # zero pass is serial and scalar, on the driver, inside the call: at n=2048 it is 16 MiB of
     # single-core stores, which the first k-block then re-reads as an accumulate. Restricted to the
@@ -8085,6 +8120,14 @@ function herk!(
         promote_type(eltype(A), T) === T || _throw_l3_eltype(:herk!, eltype(A), T)
         return _rk_staged!(herk!, C, A, uplo, trans, alpha, beta)
     end
+    if T <: BlasFloat && _strided1(A)
+        rA = _root(A); rC = _root(C)
+        GC.@preserve rA rC _herk_routed!(_pm(C), _pm(A), up, trans, _coef(real(T), alpha), _coef(real(T), beta), k)
+        return C
+    end
+    return _herk_routed!(C, A, up, trans, alpha, beta, k)
+end
+function _herk_routed!(C, A, up::Bool, trans::Char, alpha::Real, beta::Real, k::Int)
     _syrk_scaleC!(C, up, beta)
     _syrk_blocked!(up, trans != 'N', true, alpha, A, C, k)
     return C
@@ -8532,7 +8575,19 @@ const _CSYMM_PACK_CUT = @load_preference("csymm_pack_cut", _CHEMM_PACK_CUT)::Int
 @inline _symm_perworker_max(::Type{T}, nw::Int) where {T} =
     floor(Int, sqrt(_L3_BYTES / (2 * max(1, nw) * sizeof(T))))
 
-function _symm!(side_left::Bool, up::Bool, herm::Bool, α, β, A, B, C)
+@inline function _symm!(side_left::Bool, up::Bool, herm::Bool, α, β, A, B, C)
+    T = eltype(C)
+    if T <: BlasFloat && _all_eltype(T, A, B) && _strided1(A) && _strided1(B) && _strided1(C)
+        rA = _root(A); rB = _root(B); rC = _root(C)
+        GC.@preserve rA rB rC _symm_routed!(
+            side_left, up, herm, _coef(T, α), _coef(T, β), _pm(A), _pm(B), _pm(C)
+        )
+    else
+        _symm_routed!(side_left, up, herm, α, β, A, B, C)
+    end
+    return C
+end
+function _symm_routed!(side_left::Bool, up::Bool, herm::Bool, α, β, A, B, C)
     n = size(A, 1)
     # Complex side-L in the 3M window → fuse the reflection into the 3M A-split (no materialize, no n²
     # complex scratch). Deletes the materialize tax that dominated mid-n hemm/symm. Concrete-complex only
@@ -8600,8 +8655,11 @@ function _symm!(side_left::Bool, up::Bool, herm::Bool, α, β, A, B, C)
         )
         return C
     end
-    Ad = view(nw > 1 ? _symm_scr_mt(T, n) : _symm_scr(T, n), 1:n, 1:n)
-    _symm_materialize!(Ad, up, herm, A, n)
+    scr = nw > 1 ? _symm_scr_mt(T, n) : _symm_scr(T, n)
+    # A BLAS-float `Ad` has the type of `B` and `C`, so `_gemm_core!` below is the instance `gemm!` uses.
+    # It does not root `scr`; the uses below do.
+    Ad = T <: BlasFloat ? PtrMatrix(pointer(scr), n, n, size(scr, 1)) : view(scr, 1:n, 1:n)
+    GC.@preserve scr _symm_materialize!(Ad, up, herm, A, n)
     aT = convert(T, α); bT = convert(T, β)  # straight to the dispatch core, both real &
     # ── M4: SPLIT THIS, BECAUSE IT IS A GEMM ────────────────────────────────────────────────────────
     # Once the symmetric operand is materialized, this call is an ordinary NN product — the block above
@@ -8632,15 +8690,17 @@ function _symm!(side_left::Bool, up::Bool, herm::Bool, α, β, A, B, C)
     # `gemm!`, and `_strassen_leaf!` for why that is still bit-identical.
     Xd, Yd = side_left ? (Ad, B) : (B, Ad)
     if nw > 1 && !_strassen_owns(eltype(C), size(C, 1), size(C, 2), size(Yd, 1), false, false, Xd, Yd, _STR_FLOOR)
-        rA = _root(Ad); rB = _root(B); rC = _root(C)
-        GC.@preserve rA rB rC begin
+        rB = _root(B); rC = _root(C)
+        GC.@preserve scr rB rC begin
             side_left ?
                 _gemm_threaded!(_pm(C), _pm(Ad), _pm(B), aT, bT, false, false, false, false, nw) :
                 _gemm_threaded!(_pm(C), _pm(B), _pm(Ad), aT, bT, false, false, false, false, nw)
         end
     else
-        side_left ? _gemm_core!(C, Ad, B, aT, bT, false, false, false, false, _RT_NONE, _STR_FLOOR, nw) :
-            _gemm_core!(C, B, Ad, aT, bT, false, false, false, false, _RT_NONE, _STR_FLOOR, nw)
+        GC.@preserve scr begin
+            side_left ? _gemm_core!(C, Ad, B, aT, bT, false, false, false, false, _RT_NONE, _STR_FLOOR, nw) :
+                _gemm_core!(C, B, Ad, aT, bT, false, false, false, false, _RT_NONE, _STR_FLOOR, nw)
+        end
     end
     return C
 end
@@ -8830,6 +8890,18 @@ function syr2k!(
             _throw_l3_eltype(:syr2k!, promote_type(eltype(A), eltype(Bm)), eltype(C))
         return _r2k_staged!(syr2k!, C, A, Bm, uplo, trans, alpha, beta)
     end
+    if eltype(C) <: BlasFloat && _strided1(A) && _strided1(Bm)
+        rA = _root(A); rB = _root(Bm); rC = _root(C)
+        GC.@preserve rA rB rC _syr2k_routed!(
+            _pm(C), _pm(A), _pm(Bm), up, trans, _coef(eltype(C), alpha), _coef(eltype(C), beta), n, k
+        )
+        return C
+    end
+    return _syr2k_routed!(C, A, Bm, up, trans, alpha, beta, n, k)
+end
+
+# The routes of `syr2k!`, for checked arguments and a nonzero update; see `_trmm_routed!`.
+function _syr2k_routed!(C, A, Bm, up::Bool, trans::Char, alpha::Number, beta::Number, n::Int, k::Int)
     # ── M4 PHASE 4: SPLIT THE TRIANGLE ─────────────────────────────────────────────────────────────
     # `_syrk_run_chunk` asks `_syr2k_route` — the same predicate this entry asks — so threaded and
     # serial run the same route by construction rather than by two copies of a rule agreeing.
@@ -8911,6 +8983,18 @@ function her2k!(
             _throw_l3_eltype(:her2k!, promote_type(eltype(A), eltype(Bm)), eltype(C))
         return _r2k_staged!(her2k!, C, A, Bm, uplo, trans, alpha, beta)
     end
+    if eltype(C) <: BlasFloat && _strided1(A) && _strided1(Bm)
+        rA = _root(A); rB = _root(Bm); rC = _root(C)
+        GC.@preserve rA rB rC _her2k_routed!(
+            _pm(C), _pm(A), _pm(Bm), up, trans, _coef(eltype(C), alpha), _coef(real(eltype(C)), beta), n, k
+        )
+        return C
+    end
+    return _her2k_routed!(C, A, Bm, up, trans, alpha, beta, n, k)
+end
+
+# The routes of `her2k!`, for checked arguments and a nonzero update; see `_trmm_routed!`.
+function _her2k_routed!(C, A, Bm, up::Bool, trans::Char, alpha::Number, beta::Real, n::Int, k::Int)
     _syrk_scaleC!(C, up, beta)
     if eltype(C) <: BlasComplex && trans == 'N' && _strided1(A) && _strided1(Bm) &&
             0 < n <= _CSYRK_UNPACK_MAX && k > 0 && !_ctrk_3m_ok(n, k)
