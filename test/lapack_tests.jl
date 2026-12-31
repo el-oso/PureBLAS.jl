@@ -453,6 +453,88 @@ end
     @test_throws DimensionMismatch PureBLAS.geqrf!(randn(5, 5), zeros(2))
 end
 
+@testitem "geqrf delayed trailing update — shapes, widths, chunks, lda > m, thread counts, no allocation" begin
+    using PureBLAS, LinearAlgebra
+    import LinearAlgebra.LAPACK
+    # Qᵀ·A0 = R and QᵀQ = I, with Q applied by LAPACK from the reflectors geqrf! stored.
+    function resid(F, tau, A0)
+        m = size(F, 1)
+        tl = PureBLAS.geqrf_tau_lapack!(copy(tau))
+        Fm = Matrix(F)
+        QtA = LAPACK.ormqr!('L', 'T', Fm, tl, copy(A0))
+        Q = LAPACK.ormqr!('L', 'N', Fm, tl, Matrix{Float64}(I, m, m))
+        return maximum(abs, QtA - triu(Fm)) / maximum(abs, A0), maximum(abs, Q'Q - I)
+    end
+    # Outer widths that are, and are not, multiples of the inner one; nbo == nb; a last outer panel
+    # that is full, partial, and narrower than the inner width.
+    @testset "$m×$n nb=$nb nbo=$nbo ld+$pad" for (m, n) in ((96, 96), (97, 64), (64, 97), (200, 130), (130, 200), (257, 257)),
+            (nb, nbo) in ((8, 8), (8, 16), (8, 20), (8, 64), (16, 48), (32, 128)), pad in (0, 5)
+        P = randn(m + pad, n); A = view(P, 1:m, :); A0 = Matrix(A); keep = P[(m + 1):end, :]
+        k = min(m, n); tau = zeros(k)
+        PureBLAS.geqrf!(A, tau; nb, nbo)
+        rec, orth = resid(A, tau, A0)
+        @test rec < 1.0e-12
+        @test orth < 1.0e-12
+        @test P[(m + 1):end, :] == keep                      # rows of the parent below the view are not written
+        F1 = copy(A0); t1 = zeros(k); PureBLAS.geqrf!(F1, t1; nb, nbo = 0)   # the plain loop
+        @test maximum(abs.(abs.(diag(F1)) .- abs.(diag(A))[1:k]) ./ abs.(diag(F1))) < 1.0e-10
+    end
+    # Chunk widths below, at and above the number of trailing columns, through the loop itself.
+    @testset "$m×$n nb=$nb nbo=$nbo cw=$cw" for (m, n) in ((150, 150), (200, 90), (90, 200)),
+            (nb, nbo, cw) in ((8, 24, 8), (8, 32, 20), (16, 16, 16), (8, 20, 7), (8, 24, 126), (8, 24, 1000))
+        A0 = randn(m, n); A = copy(A0); k = min(m, n); tau = zeros(k)
+        V = zeros(m + 8, nbo); Tm = zeros(nb, nbo); G = zeros(nb, nb); Wb = zeros(nb, max(nbo, min(cw, n)))
+        PureBLAS._geqrf_wyd!(A, tau, m, n, k, nbo, nb, min(cw, n), V, Tm, G, Wb)
+        rec, orth = resid(A, tau, A0)
+        @test rec < 1.0e-12
+        @test orth < 1.0e-12
+    end
+    # A zero column gives τ = Inf (identity reflector) in both loops.
+    let A0 = randn(80, 60)
+        A0[:, 13] .= 0; A0[:, 40] .= 0
+        F = copy(A0); tau = zeros(60); PureBLAS.geqrf!(F, tau; nb = 8, nbo = 24)
+        F1 = copy(A0); t1 = zeros(60); PureBLAS.geqrf!(F1, t1; nb = 8, nbo = 0)
+        @test isinf(tau[13]) && isinf(t1[13])
+        @test maximum(abs, abs.(triu(F)[1:60, :]) - abs.(triu(F1)[1:60, :])) < 1.0e-11
+    end
+    # The derived settings: the plain loop while the matrix fits the cache, an outer width that is a
+    # positive multiple of the inner one beyond it, a chunk of at least one inner width, and nothing
+    # but the plain loop for an element type without the SIMD panel.
+    let n0 = isqrt(PureBLAS._L3_BYTES ÷ sizeof(Float64))
+        nbf(m, n) = PureBLAS._qr_nbo(Float64, m, n, PureBLAS._qr_nb(m, n))
+        @test nbf(64, 64) == 0
+        @test nbf(n0 ÷ 2, n0 ÷ 2) == 0
+        for (m, n) in ((2n0, 2n0), (4n0, 4n0), (16n0, n0), (n0, 16n0), (64n0, 64n0))
+            nb = PureBLAS._qr_nb(m, n); nbo = nbf(m, n)
+            @test nbo == 0 || (nbo >= nb && nbo % nb == 0)
+            nbo > 0 && @test PureBLAS._qr_cw(Float64, m, nbo, nb) >= nb
+        end
+        @test nbf(2n0, 2n0) > 0
+        @test PureBLAS._qr_nbo(Float32, 2n0, 2n0, 32) == 0
+        if n0 <= 2048                                       # larger L3: these sizes are too big for a unit test
+            for n in (n0 - 1, n0 + 1, n0 + 130)
+                A0 = randn(n, n); F = copy(A0); tau = zeros(n); PureBLAS.geqrf!(F, tau)
+                rec, orth = resid(F, tau, A0)
+                @test rec < 1.0e-11
+                @test orth < 1.0e-11
+            end
+        end
+    end
+    # Bitwise identical at every thread count (req#11), and no allocation at steady state (req#10).
+    let A0 = randn(700, 700), tau = zeros(700), nt0 = PureBLAS.get_num_threads()
+        ref = copy(A0); PureBLAS.set_num_threads(1); PureBLAS.geqrf!(ref, tau; nb = 16, nbo = 96)
+        for nt in 2:min(Threads.nthreads(), 6)
+            PureBLAS.set_num_threads(nt)
+            F = copy(A0); PureBLAS.geqrf!(F, tau; nb = 16, nbo = 96)
+            @test reinterpret(UInt64, F) == reinterpret(UInt64, ref)
+        end
+        PureBLAS.set_num_threads(nt0)
+        f!(F, tau) = (PureBLAS.geqrf!(F, tau; nb = 16, nbo = 96); nothing)
+        F = copy(A0); f!(F, tau); copyto!(F, A0)
+        @test (@allocated f!(F, tau)) == 0
+    end
+end
+
 @testmodule WYHelpers begin
     using PureBLAS, LinearAlgebra
     export explicit_v_panel, lapack_tau, wy_qtc!, wy_qc!
