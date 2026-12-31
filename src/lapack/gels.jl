@@ -73,6 +73,14 @@ function _apply_Q!(M::AbstractMatrix{T}, tau::AbstractVector{T}, B::AbstractMatr
     return B
 end
 
+# True when every entry of M is zero, and for an empty M. Stops at the first nonzero entry.
+function _iszero_mat(M::AbstractMatrix)
+    for x in M
+        iszero(x) || return false
+    end
+    return true
+end
+
 function gels!(trans::Char, A::AbstractMatrix{T}, B::AbstractMatrix{T}) where {T <: BlasFloat}
     Base.require_one_based_indexing(A, B)
     trans = _upper_ascii(trans)
@@ -112,11 +120,7 @@ function gels!(trans::Char, A::AbstractMatrix{T}, B::AbstractMatrix{T}) where {T
             end
         end
         # dgels: for a zero matrix (and for an empty one) the solution is zero, and no factorization runs.
-        anz = false
-        @inbounds for j in 1:q, i in 1:p
-            anz |= !iszero(M[i, j])
-        end
-        if !anz
+        if _iszero_mat(M)
             @inbounds for j in 1:nrhs, r in 1:max(p, q)
                 B[r, j] = zero(T)
             end
