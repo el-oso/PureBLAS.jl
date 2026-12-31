@@ -304,20 +304,43 @@ end
     @test_throws "preference `k` must be an integer or a table" _tune_pin(Dict("Float32" => "8"), Float64, "k")
 
     # The pbtrf switches as this build resolves them: a pinned type reads its pin whatever the store
-    # holds, and an unpinned type with nothing stored reads the fallback.
-    using PureBLAS: _TUNE_STORE, _TUNE_ELTYPES, _PBTRF_CROSS_PREF, _PBTRF_BLOCK_MIN, _pbtrf_cross
-    for (i, T) in enumerate(_TUNE_ELTYPES)
-        ref = _TUNE_STORE.pbtrf_cross_kd[i]
+    # holds, and an unpinned type with nothing stored reads the built-in value for this hardware.
+    # autotune_tests.jl holds those values for the machines they were measured on.
+    using PureBLAS: _TUNE_STORE, _TUNE_ELTYPES, _HW
+    for (key, pref, resolve, builtin) in (
+                ("pbtrf_cross_kd", PureBLAS._PBTRF_CROSS_PREF, PureBLAS._pbtrf_cross, PureBLAS._at_pbtrf_cross),
+                ("pbtrf_u_native_kd", PureBLAS._PBTRF_UCROSS_PREF, PureBLAS._pbtrf_ucross, PureBLAS._at_pbtrf_ucross),
+            ), (i, T) in enumerate(_TUNE_ELTYPES)
+        ref = _TUNE_STORE[Symbol(key)][i]
         old = ref[]
         try
-            pin = _tune_pin(_PBTRF_CROSS_PREF, T, "pbtrf_cross_kd")
+            pin = _tune_pin(pref, T, key)
             ref[] = 48
-            @test _pbtrf_cross(T) == something(pin, 48)
+            @test resolve(T) == something(pin, 48)
             ref[] = -1
-            @test _pbtrf_cross(T) == something(pin, _PBTRF_BLOCK_MIN)
+            @test resolve(T) == something(pin, builtin(_HW, T))
         finally
             ref[] = old
         end
+    end
+end
+
+@testitem "tune!: only values from other hardware are reported at load" tags = [:unit] begin
+    using PureBLAS: _tune_store_foreign, _tune_store_file
+    mktempdir() do depot
+        dir = joinpath(depot, "tune")
+        at(fp) = joinpath(dir, basename(_tune_store_file(fp)))
+        zen4, zen4old, zen3 = at.(("AMD/25/simd64/jl1.13/llvm20.1", "AMD/25/simd64/jl1.12/llvm18.1", "AMD/25/simd32/jl1.13/llvm20.1"))
+        @test !_tune_store_foreign(zen4)                 # no directory: never tuned
+        mkpath(dir)
+        @test !_tune_store_foreign(zen4)                 # never tuned
+        write(zen3, "")
+        @test _tune_store_foreign(zen4)                  # only another machine was measured
+        write(zen4old, "")
+        @test !_tune_store_foreign(zen4)                 # this machine was, under another Julia
+        rm(zen4old)
+        write(zen4, "")
+        @test !_tune_store_foreign(zen4)
     end
 end
 
@@ -464,14 +487,18 @@ end
 @testitem "deps/build.jl: PUREBLAS_BUILD_TUNE selects the level" tags = [:unit] begin
     using PureBLAS
     build = joinpath(@__DIR__, "..", "deps", "build.jl")
-    function go(mode)
+    function go(mode; ci = nothing)
         out = IOBuffer()
-        cmd = addenv(`$(Base.julia_cmd()) --startup-file=no $build`, "PUREBLAS_BUILD_TUNE" => mode)
+        cmd = addenv(`$(Base.julia_cmd()) --startup-file=no $build`, "PUREBLAS_BUILD_TUNE" => mode, "CI" => ci)
         p = run(pipeline(ignorestatus(cmd); stdout = out, stderr = out))
         return p.exitcode, String(take!(out))
     end
-    code, out = go("skip")                               # what CI sets: nothing runs
-    @test code == 0 && occursin("keep-awake probe and tuning skipped", out)
+    code, out = go("skip")                               # nothing runs
+    @test iszero(code) && occursin("PUREBLAS_BUILD_TUNE=skip: keep-awake probe and tuning skipped", out)
+    code, out = go(nothing; ci = "true")                 # nor on a CI machine that sets no level
+    @test iszero(code) && occursin("CI=true: keep-awake probe and tuning skipped", out)
+    code, out = go("fast"; ci = "true")                  # a level that is set is read there too
+    @test !iszero(code) && occursin("PUREBLAS_BUILD_TUNE must be", out)
     code, out = go("fast")                               # not a level
     @test code != 0 && occursin("PUREBLAS_BUILD_TUNE must be quick, common, full or skip", out)
     # The levels the build accepts are the levels `tune!` has.
@@ -480,21 +507,21 @@ end
     @test keys(PureBLAS._TUNE_LEVELS) == (:quick, :common, :full)
 end
 
-# With nothing pinned and nothing measured, both pbtrf switches sit at `_PBTRF_BLOCK_MIN`, so the
-# blocked kernels take every band from there up. The force Refs put this process in that state.
-@testitem "pbtrf: the untuned fallback factors every band correctly" begin
+# A measured or pinned switch can lie far below the built-in one. The force Refs send every band from
+# kd = 2 up to the blocked kernels, the narrowest band they are defined for.
+@testitem "pbtrf: the blocked kernels factor every band correctly" begin
     using PureBLAS, LinearAlgebra, Random
-    using PureBLAS: _PBTRF_BLOCK_MIN, _FKR_pbtrf_cross_kd, _FKR_pbtrf_u_native_kd
+    using PureBLAS: _FKR_pbtrf_cross_kd, _FKR_pbtrf_u_native_kd
     old = (_FKR_pbtrf_cross_kd[], _FKR_pbtrf_u_native_kd[])
     try
-        _FKR_pbtrf_cross_kd[] = _PBTRF_BLOCK_MIN
-        _FKR_pbtrf_u_native_kd[] = _PBTRF_BLOCK_MIN
+        _FKR_pbtrf_cross_kd[] = 2
+        _FKR_pbtrf_u_native_kd[] = 2
         @testset "$T uplo=$uplo kd=$kd n=$n" for T in (Float32, Float64, ComplexF32, ComplexF64),
                 uplo in ('L', 'U'), kd in (0, 1, 2, 3, 4, 7, 16), n in (1, 2, 5, 67)
 
             kd < n || continue
-            @test PureBLAS._pbtrf_cross(T) == _PBTRF_BLOCK_MIN == PureBLAS._pbtrf_ucross(T)
-            Random.seed!("untuned pbtrf T=$T uplo=$uplo kd=$kd n=$n")
+            @test PureBLAS._pbtrf_cross(T) == 2 == PureBLAS._pbtrf_ucross(T)
+            Random.seed!("blocked pbtrf T=$T uplo=$uplo kd=$kd n=$n")
             A = zeros(T, n, n)
             for j in 1:n, i in j:min(n, j + kd)
                 A[i, j] = i == j ? T(2kd + 4) : randn(T) * real(T)(0.3)

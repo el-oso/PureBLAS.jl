@@ -786,7 +786,7 @@ function calibrate_sme_axpy_min(::Type{T} = Float64) where {T}
     return isnothing(v) ? Pair{String, Any}[] : Pair{String, Any}["sme_axpy_min" => v]
 end
 
-# ── The knobs with no acceptable untuned value ──────────────────────────────────────────────────────
+# ── The knobs of the per-host store ─────────────────────────────────────────────────────────────────
 # Their calibrators live in quick_tune.jl, which `tune!()` also runs on its own at the :quick and
 # :common levels.
 include(joinpath(@__DIR__, "quick_tune.jl"))

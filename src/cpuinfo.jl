@@ -824,7 +824,26 @@ const _GEMM_SPLIT_S = 2
 # itself returns. Note this row does NOT follow the width split its C64 sibling does (8 / 16); the
 # AVX-512 boxes disagree with each other here, which is exactly why it is a literal and not a formula.
 @inline _at_gbtrf_cross(hw, ::Type{ComplexF32}) = 16
-# (d) Complex-Cholesky tuning. cpotf2 base row-unroll: line-rate match — unroll until one step consumes a
+
+# (c9) The banded-Cholesky kernel switches of a machine that `tune!()` has not measured. They match the
+# machines in the table; elsewhere they are a starting point, and `tune!()` replaces them.
+#          knob                   Zen4      Zen5         Zen3      (6 processes each)
+#   pbtrf_cross  F32               32         32          40  MODAL (40,40,32,40,40,40)
+#   pbtrf_cross  F64               32         32          36  modes of 5, 4 and 4 processes
+#   pbtrf_cross  C32               24 MODAL   24          16      (24,24,24,24,24,16)
+#   pbtrf_cross  C64               16                     16
+#   pbtrf_ucross F32/C32          256        256         128      (= exactly hw.l2 ÷ 4096)
+#   pbtrf_ucross F64              256        256         192  MODAL (192x4, 256, 192)
+# C64 `ucross` moves between 176 and 256 from process to process, where the two kernels tie, so it
+# follows the F32/C32 formula. F64 does not follow that formula: Zen3 measures 192 where it gives 128.
+@inline _at_pbtrf_cross(hw, ::Type{Float32}) = _wide_simd(hw) ? 32 : 40
+@inline _at_pbtrf_cross(hw, ::Type{Float64}) = _wide_simd(hw) ? 32 : 36
+@inline _at_pbtrf_cross(hw, ::Type{ComplexF32}) = _wide_simd(hw) ? 24 : 16
+@inline _at_pbtrf_cross(hw, ::Type{ComplexF64}) = 16
+@inline _at_pbtrf_ucross(hw) = hw.l2 ÷ 4096
+@inline _at_pbtrf_ucross(hw, ::Type) = _at_pbtrf_ucross(hw)
+@inline _at_pbtrf_ucross(hw, ::Type{Float64}) = _wide_simd(hw) ? 256 : 192
+# (d)Complex-Cholesky tuning. cpotf2 base row-unroll: line-rate match — unroll until one step consumes a
 # 64B cache line at datapath width (native-512 → 1 op, MR=1; double-pump/AVX2 32B → MR=2). base/nbmax:
 # implementation crossovers (fleet-measured cache-independent, width-dominant) → affine in W (width-
 # independent overhead floor + per-lane slope): base 32+4W (48/64), nbmax 64+16W (128/192).
@@ -1052,10 +1071,10 @@ const _FK = Dict{String, Base.RefValue{Int}}(
 @inline _fk(name::String) = _FK[name][]
 
 # ── Values measured on this host ────────────────────────────────────────────────────────────────────
-# A few switches have no acceptable untuned value: no formula over the detected consts places them,
-# and a wrong value costs a multiple of the run time. `tune!()` measures them and keeps the results in
-# a per-host store (tune.jl), which `__init__` reads into the Refs below; -1 means "not measured on
-# this host". Each knob holds one value per element type; a knob that is not per type keeps the same
+# No formula over the detected consts places a few switches, and a wrong value can cost a multiple of
+# the run time. `tune!()` measures them and keeps the results in a per-host store (tune.jl), which
+# `__init__` reads into the Refs below; -1 means "not measured on this host", and the built-in value
+# then applies. Each knob holds one value per element type; a knob that is not per type keeps the same
 # value in all four slots.
 const _TUNE_ELTYPES = (Float32, Float64, ComplexF32, ComplexF64)
 const _TUNE_STORE = (

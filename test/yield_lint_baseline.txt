@@ -7,8 +7,8 @@
 #   tune.jl  — the calibration driver: it sleeps while waiting for an idle machine and logs progress.
 #              It runs measurements through public entries; each of those opens and closes its own scope
 #              between the log lines, so no scope is ever live across one.
-#              It also writes the per-host store, and `__init__` calls it to warn once when pbtrf has
-#              no measured switch; neither runs inside a kernel.
+#              It also writes the per-host store, and `__init__` calls it to warn once when the
+#              store holds only values of other hardware; neither runs inside a kernel.
 #
 #   gemm.jl  — the M4 thread pool, and these five lines are the ONLY yields in a kernel file, so read
 #              the reason carefully before adding a sixth.
@@ -53,7 +53,7 @@ lbt.jl:println(io, "  least squares run PureBLAS. These symbols that LinearAlgeb
 lbt.jl:println(io, "  registered and stay with the loaded library:")
 tune.jl:println(io, fingerprint)
 tune.jl:foreach(k -> println(io, k, "=", d[k]), sort!(collect(keys(d))))
-tune.jl:@warn "PureBLAS: pbtrf! has no measured kernel switch for this machine, so it runs its \
+tune.jl:@warn "PureBLAS: the tuning values in $(dirname(file)) were measured on other hardware and \
 tune.jl:sleep(5)
 tune.jl:@warn "tune!: machine still busy after $(maxsecs)s; the next run may refuse to measure."
 tune.jl:@info "PureBLAS.tune!(:$level): $(plan.runs) process(es), one after the other, measuring \

@@ -185,16 +185,7 @@ end
 #   1. `PUREBLAS_FORCE_<knob>`, the measurement instrument;
 #   2. a Preference pin — an integer for every type or a table per type (trim builds pin);
 #   3. the value `tune!()` measured on this host (`_TUNE_STORE`);
-#   4. `_PBTRF_BLOCK_MIN`: the wide-band kernel wherever it is defined. On Zen4 (n = 4096) that costs
-#      up to 4× at kd = 4 for the blocked kernel and up to 1.4× for the native upper one, where the
-#      narrow-band kernels fall further behind as the band widens (1.5× to 2.3× at kd = 64 for the
-#      unblocked loop, and rising).
-#      `__init__` warns once when a type is left on this fallback.
-#
-# The narrowest band the blocked kernels take: reference dpbtrf runs its blocked branch only for a
-# panel width 1 < NB ≤ KD, and `_pbtrf_nb(T, kd)` is at most kd.
-# PDM: Literal — structural bound of the blocked algorithm (a panel wider than one column), the same on every machine.
-const _PBTRF_BLOCK_MIN = 2   # req8-ok: structural, see the line above
+#   4. the built-in value, `_at_pbtrf_cross` / `_at_pbtrf_ucross` (cpuinfo.jl).
 # PDM: Measured — blocked BLAS-3 against an L1-resident rank-1 loop: a call-overhead crossover that no cache size or lane count places. | tune: about 15 s
 const _PBTRF_CROSS_PREF = @load_preference("pbtrf_cross_kd", nothing)
 # PDM: Measured — the repack's copy against the ratio of the upper to the lower BLAS-3 rates, a property of the kernels. | tune: about 40 s
@@ -204,19 +195,13 @@ for (_i, _T) in enumerate(_TUNE_ELTYPES)
     _pu = _tune_pin(_PBTRF_UCROSS_PREF, _T, "pbtrf_u_native_kd")
     @eval begin
         @inline _pbtrf_cross(::Type{$_T}) = _tune_value(
-            _FKR_pbtrf_cross_kd[], $_pc, _TUNE_STORE.pbtrf_cross_kd[$_i][], _PBTRF_BLOCK_MIN
+            _FKR_pbtrf_cross_kd[], $_pc, _TUNE_STORE.pbtrf_cross_kd[$_i][], _at_pbtrf_cross(_HW, $_T)
         )
         @inline _pbtrf_ucross(::Type{$_T}) = _tune_value(
-            _FKR_pbtrf_u_native_kd[], $_pu, _TUNE_STORE.pbtrf_u_native_kd[$_i][], _PBTRF_BLOCK_MIN
+            _FKR_pbtrf_u_native_kd[], $_pu, _TUNE_STORE.pbtrf_u_native_kd[$_i][], _at_pbtrf_ucross(_HW, $_T)
         )
     end
 end
-# Whether some element type has neither a pin nor, so far, a measured value for one of the switches.
-const _PBTRF_UNPINNED = Tuple(
-    i for (i, T) in enumerate(_TUNE_ELTYPES) if
-        isnothing(_tune_pin(_PBTRF_CROSS_PREF, T, "pbtrf_cross_kd")) ||
-        isnothing(_tune_pin(_PBTRF_UCROSS_PREF, T, "pbtrf_u_native_kd"))
-)
 
 # ── band-block view: the LAPACK ld-1 trick ────────────────────────────────────────────────────────
 # In band storage AB[1+(i-j), j] (uplo='L'), a block of A whose row-col offset r-c is constant

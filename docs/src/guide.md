@@ -103,16 +103,18 @@ nor the setting.
 
 ## Tuning at install
 
-Installing PureBLAS measures a few switch points on the machine, which takes about two minutes and
+Installing PureBLAS measures a few switch points on the machine, which takes one to two minutes and
 needs the machine to be idle. `PUREBLAS_BUILD_TUNE` controls it:
 
 ```bash
-export PUREBLAS_BUILD_TUNE=skip     # measure nothing (containers, CI)
+export PUREBLAS_BUILD_TUNE=skip     # measure nothing (containers)
 export PUREBLAS_BUILD_TUNE=common   # measure in three processes and keep what two agree on
 ```
 
-If the step was skipped, or the machine was busy, PureBLAS still works: `pbtrf!` is slower for narrow
-bands and a warning at load says so. Measure later with
+Where `CI=true` is set, as on CI services, nothing is measured unless `PUREBLAS_BUILD_TUNE` is set too.
+
+If the step was skipped, or the machine was busy, PureBLAS uses built-in values, which can be a little
+slower for `pbtrf!` and `geqp3!`. Measure later with
 
 ```julia
 using PureBLAS

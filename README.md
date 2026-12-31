@@ -173,8 +173,8 @@ instruction set it was built for, it prints one line naming the missing feature 
 ## Tuning to the machine
 
 Most tuning values are computed from the detected CPU when the package is precompiled. A few cannot
-be, so installing PureBLAS measures them once, which takes about two minutes on an idle machine. Set
-`PUREBLAS_BUILD_TUNE=skip` to leave that out (CI, containers), or run it later:
+be, so installing PureBLAS measures them once, which takes one to two minutes on an idle machine. Set
+`PUREBLAS_BUILD_TUNE=skip` to leave that out (`CI=true` does too), or run it later:
 
 ```julia
 PureBLAS.tune!()                               # the quick level, as at install

@@ -59,7 +59,8 @@ is_tuned() = (f = load_preference(@__MODULE__, "tuned_for"); !isnothing(f) && f 
 `(tuned, stored, current, pins, store, store_file)`: whether a complete `tune!(:full)` is valid for this
 machine, the fingerprint its pins were written for, the fingerprint detected now, the tuned Preference
 keys currently set, the values in the per-host store that match this machine (`knob` or `knob.Type`),
-and the path of that store. Deleting the file returns those knobs to their untuned values.
+and the path of that store. An empty `store` means that this machine was not measured and the built-in
+values apply; deleting the file returns to that state.
 """
 function tuning_status()
     cur = _tuning_fingerprint()
@@ -222,26 +223,30 @@ function _tune_store_write(path::AbstractString, fingerprint::AbstractString, d:
     return nothing
 end
 
-# Set in the environment of the processes `tune!()` starts.
-const _TUNE_CHILD = "PUREBLAS_TUNE_CHILD"
+# Whether the directory of `file` holds measured values and all of them are from other hardware: the
+# part of a file name before `-jl` names the machine. False when another Julia version measured here.
+function _tune_store_foreign(file::AbstractString)
+    dir = dirname(file)
+    isdir(dir) || return false
+    others = filter(startswith("knobs-"), readdir(dir))
+    here = first(split(basename(file), "-jl"))
+    return !isempty(others) && !any(startswith(here * "-jl"), others)
+end
 
-# Whether some element type has neither a pin nor a measured value for a pbtrf switch.
-_pbtrf_untuned() = any(
-    i -> _TUNE_STORE.pbtrf_cross_kd[i][] < 0 || _TUNE_STORE.pbtrf_u_native_kd[i][] < 0, _PBTRF_UNPINNED
-)
-
-# Called from `__init__`: load this host's measured values, and say so once when pbtrf has none.
+# Called from `__init__`: load this host's measured values. A machine that was not measured uses the
+# built-in values without a message; one whose depot holds only the values of other hardware says so.
 function _tune_store_init!()
     isempty(Base.DEPOT_PATH) && return nothing      # no depot, so no scratch space to read
     fp = _tuning_fingerprint()
-    _tune_store_apply!(_tune_store_read(_tune_store_file(fp), fp))
-    @static if !isempty(_PBTRF_UNPINNED)
-        # Not while precompiling a package that loads PureBLAS, where it would print on every build, and
-        # not in the processes `tune!()` starts, which are doing what the warning asks for.
-        if _pbtrf_untuned() && iszero(ccall(:jl_generating_output, Cint, ())) && !haskey(ENV, _TUNE_CHILD)
-            @warn "PureBLAS: pbtrf! has no measured kernel switch for this machine, so it runs its \
-                wide-band kernels at every bandwidth, which is slower for narrow bands. \
-                `PureBLAS.tune!()` measures the switches (about two minutes, once per machine)."
+    file = _tune_store_file(fp)
+    _tune_store_apply!(_tune_store_read(file, fp))
+    # Not while precompiling a package that loads PureBLAS, where it would print on every build. A
+    # trimmed library has no use for it and pins the switch.
+    @static if isnothing(_PBTRF_CROSS_PREF)
+        if iszero(ccall(:jl_generating_output, Cint, ())) && _tune_store_foreign(file)
+            @warn "PureBLAS: the tuning values in $(dirname(file)) were measured on other hardware and \
+                are ignored; the built-in values apply. `PureBLAS.tune!()` measures this machine (one to \
+                two minutes); deleting the files there ends this message."
         end
     end
     return nothing
@@ -389,7 +394,7 @@ function _tune_run(plan; project, unlocked::Bool, maxwait::Int)
         args = plan.script == "calibrate.jl" ? ["emit=$f", "only=$sel", (unlocked ? ["unlocked"] : String[])...] :
             ["emit=$f", "knobs=$sel"]
         try
-            run(addenv(`$jl --startup-file=no --project=$project $script $args`, _TUNE_CHILD => "1"))
+            run(`$jl --startup-file=no --project=$project $script $args`)
         catch e
             return _calib_failure(e)
         end
@@ -426,7 +431,8 @@ function _tune(
     isstored(key) = !isnothing(_tune_store_slots(key))
     agreed, undecided = _tune_vote(results, plan.quorum)
     # A stored knob without the votes keeps its earlier value. Without one it takes the middle of the
-    # reported values: they are neighbors around a tie, and the untuned kernels are much further off.
+    # reported values: they are neighbors around a tie, and closer than a built-in value from other
+    # hardware.
     earlier = _tune_store_read(store, fingerprint)
     filter!(undecided) do k
         isstored(k) && !haskey(earlier, k) || return true
@@ -511,14 +517,13 @@ Prints the expected time before it starts.
 
 | `level`   | measures                                    | processes | a value is kept when        | time                  |
 |:----------|:--------------------------------------------|:----------|:----------------------------|:----------------------|
-| `:quick`  | the knobs with no acceptable untuned value  | 1         | it was measured             | 1 to 2 min            |
+| `:quick`  | the switches of `pbtrf!` and `geqp3!`       | 1         | it was measured             | 1 to 2 min            |
 | `:common` | the same knobs                              | 3         | 2 of the 3 processes agree  | 3 to 6 min            |
 | `:full`   | every knob that has a calibrator            | 3         | all 3 processes agree       | 10 to 20 min          |
 
-The knobs with no acceptable untuned value are the two `pbtrf!` kernel switches, one value per element
-type, and `geqp3!`'s blocked-entry area. Installing PureBLAS runs the `:quick` level once
-(`deps/build.jl`), so calling `tune!()` by hand is for a machine where that was skipped or refused, or
-for a more careful level.
+The switches are the two `pbtrf!` kernel switches, one value per element type, and `geqp3!`'s
+blocked-entry area. Installing PureBLAS runs the `:quick` level once (`deps/build.jl`), so calling
+`tune!()` by hand is for a machine where that was skipped or refused, or for a more careful level.
 
 `routines` restricts the run to what those routines need, so a machine can be tuned one routine at a
 time: `tune!(:common; routines = [:pbtrf])`. The names are $(join(("`:$k`" for k in keys(_TUNE_ROUTINES)), ", ")).
@@ -535,8 +540,8 @@ two kernels tie, which is what the votes of `:common` and `:full` remove.
 
 The `pbtrf!` and `geqp3!` values go to a per-host store in PureBLAS's scratch space and take effect
 at once. A value there is used only while the machine fingerprint (CPU, caches, Julia and LLVM
-version) still matches. A Preference for the same key outranks it; without either, `pbtrf!` runs its
-wide-band kernels at every bandwidth and PureBLAS warns once at load, and `geqp3!` uses area 0.
+version) still matches. A Preference for the same key outranks it; without either, the built-in value
+applies. `tuning_status().store` lists the measured values and is empty on a machine without any.
 
 The other knobs of `:full` are written as Preferences of the active project, and need a restart. A
 knob that a Preference pins is not measured. To undo a tuning, delete `tuning_status().store_file` and
@@ -591,6 +596,6 @@ function _tune_host(level::Symbol; routines, dryrun::Bool, unlocked::Bool, pin!,
     end
     # Compile before the first idle wait, so that the compilation's load is not what a run then
     # finds the machine busy with.
-    run(addenv(`$(Base.julia_cmd()) --startup-file=no --project=$project -e "using PureBLAS, Chairmarks"`, _TUNE_CHILD => "1"))
+    run(`$(Base.julia_cmd()) --startup-file=no --project=$project -e "using PureBLAS, Chairmarks"`)
     return _tune(level; routines, dryrun, runner, pin!)
 end

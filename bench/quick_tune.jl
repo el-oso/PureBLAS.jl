@@ -1,5 +1,5 @@
-# The calibrators for the knobs that have no acceptable untuned value: the two pbtrf kernel switches,
-# per element type, and geqp3's blocked-entry area.
+# The calibrators for the knobs of the per-host store: the two pbtrf kernel switches, per element type,
+# and geqp3's blocked-entry area.
 #
 # `PureBLAS.tune!()` runs this file in a child process at its :quick and :common levels, which is also
 # what deps/build.jl does at install. bench/calibrate.jl includes it for the :full level, so every
@@ -27,7 +27,7 @@ _QUICK_SCRIPT && include(joinpath(@__DIR__, "measure.jl"))        # Measure.ab
 _QUICK_SCRIPT && include(joinpath(@__DIR__, "tune_harness.jl"))   # contention / stabilise! / with_anchor
 
 # How often a measurement is taken before the knob is left undecided because the machine state moved.
-# An undecided type falls back to its untuned kernels, and on Apple silicon, where the clock floats,
+# An undecided type is left with its built-in value, and on Apple silicon, where the clock floats,
 # one attempt in five is refused although its ratios agree with those of the accepted attempts.
 const QUICK_TRIES = 3
 

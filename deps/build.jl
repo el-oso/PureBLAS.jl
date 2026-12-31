@@ -10,21 +10,23 @@
 # host keeps PureBLAS's default window; on an error or a timeout nothing is written and an earlier
 # store stays.
 #
-# 2. THE TUNING measures the knobs that have no acceptable untuned value (the pbtrf kernel switches
-# and geqp3's blocked-entry area) by running `PureBLAS.tune!` in a child process, which stores them
-# in PureBLAS's scratch space. A machine that is busy, or a run that fails or times out, stores
-# nothing: the values of an earlier build stay in use, and without any PureBLAS uses its untuned values
-# and says so at load.
+# 2. THE TUNING measures the pbtrf kernel switches and geqp3's blocked-entry area by running
+# `PureBLAS.tune!` in a child process, which stores them in PureBLAS's scratch space. A machine that is
+# busy, or a run that fails or times out, stores nothing: the values of an earlier build stay in use,
+# and without any PureBLAS uses its built-in values.
 #
-# PUREBLAS_BUILD_TUNE chooses the tuning level: `quick` (the default, about two minutes), `common`,
-# `full`, or `skip`, which also skips the probe (CI sets it). See `PureBLAS.tune!` for the levels.
+# PUREBLAS_BUILD_TUNE chooses the tuning level: `quick` (the default, one to two minutes), `common`,
+# `full`, or `skip`, which also skips the probe. See `PureBLAS.tune!` for the levels. Where it is not
+# set and the variable CI is `true`, as on the common CI services, the default is `skip`: the machine is
+# shared and discarded after the job.
 # Neither step fails the build; a value of PUREBLAS_BUILD_TUNE outside that list does.
 
-const TUNE_MODE = get(ENV, "PUREBLAS_BUILD_TUNE", "quick")
+const ON_CI = !haskey(ENV, "PUREBLAS_BUILD_TUNE") && lowercase(get(ENV, "CI", "")) == "true"
+const TUNE_MODE = get(ENV, "PUREBLAS_BUILD_TUNE", ON_CI ? "skip" : "quick")
 TUNE_MODE in ("quick", "common", "full", "skip") ||
     error("PUREBLAS_BUILD_TUNE must be quick, common, full or skip; got $(repr(TUNE_MODE))")
 if TUNE_MODE == "skip"
-    println("PUREBLAS_BUILD_TUNE=skip: keep-awake probe and tuning skipped")
+    println(ON_CI ? "CI=true" : "PUREBLAS_BUILD_TUNE=skip", ": keep-awake probe and tuning skipped")
     exit()
 end
 

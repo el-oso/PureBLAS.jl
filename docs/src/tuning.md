@@ -2,13 +2,14 @@
 
 ## Tuning your machine
 
-**Do I need this?** Usually not. Installing PureBLAS already runs the `:quick` level. Run
-`PureBLAS.tune!()` yourself when a warning at load says that `pbtrf!` has no measured kernel
-switch, which means that the install skipped the step or found the machine busy.
+**Do I need this?** Usually not. Installing PureBLAS already runs the `:quick` level, and a
+machine that was not measured uses built-in values. Run `PureBLAS.tune!()` yourself when you
+use `pbtrf!` or `geqp3!` and `PureBLAS.tuning_status().store` is empty: the install then
+skipped the step or found the machine busy.
 
 | level | when | what it measures | processes | time on an idle machine |
 |---|---|---|---|---|
-| `tune!()` or `tune!(:quick)` | after that warning | the switches of `pbtrf!` and `geqp3!` | 1 | 1 to 2 min |
+| `tune!()` or `tune!(:quick)` | the store is empty | the switches of `pbtrf!` and `geqp3!` | 1 | 1 to 2 min |
 | `tune!(:common)` | you factor banded matrices a lot | the same, kept when 2 of 3 processes agree | 3 | 3 to 6 min |
 | `tune!(:full; unlocked = true)` | you want the last few percent | every value that has a calibrator, kept when all 3 agree | 3 | 10 to 20 min |
 
@@ -31,8 +32,8 @@ delete_preferences!(PureBLAS, "tuned_for", keys(s.pins)...; force = true)   # :f
 
 ### What the levels do
 
-A few values have no acceptable untuned setting: no formula places them and a wrong value
-costs a multiple of the run time. They are the two `pbtrf!` kernel switches
+A few values follow no formula, and a wrong one can cost a multiple of the run time. Their
+built-in settings come from the machines we measured. They are the two `pbtrf!` kernel switches
 (`pbtrf_cross_kd` and `pbtrf_u_native_kd`, one value per element type) and the matrix size
 from which `geqp3!` works in blocks (`geqp3_blk_area`). `:quick` and `:common` measure
 these. `:full` also measures the values whose formula is good, but not always best.
@@ -67,11 +68,13 @@ child process. The environment variable `PUREBLAS_BUILD_TUNE` chooses what it do
 |---|---|
 | `quick` (default), `common` | that level |
 | `full` | that level, but only the `pbtrf!` and `geqp3!` values are kept |
-| `skip` | nothing, and the keep-awake probe is skipped too; use it for CI and containers |
+| `skip` | nothing, and the keep-awake probe is skipped too; use it for containers |
+
+Where the variable is not set and `CI` is `true`, as on GitHub Actions and other CI services,
+the install skips both measurements and says so in one line of the build log.
 
 The step never fails the install. When it measures nothing, the values of an earlier install
-stay. Without any, `pbtrf!` runs its wide-band kernels at every bandwidth, `geqp3!` works in
-blocks at every size, and a warning at load says so.
+stay, and without any the built-in values apply.
 
 At `full`, the other values are Preferences of a project, and an install has no project to
 write them to. Run `tune!(:full)` yourself for those.
@@ -81,12 +84,13 @@ write them to. Run `tune!(:full)` yourself for those.
 The `pbtrf!` and `geqp3!` values are kept in a file in PureBLAS's scratch space
 (`tuning_status().store_file`), for every project of the machine, and take effect at once.
 The other values of `:full` are Preferences of the active project and need a restart. Each
-value resolves in this order: a Preference, the value in the file, the untuned value.
+value resolves in this order: a Preference, the value in the file, the built-in value.
 
 Both kinds carry the fingerprint of the machine: CPU, vector width, cache sizes, register
 count, and the Julia and LLVM versions. The file is named after the fingerprint, so another
-machine or another Julia minor version that uses the same depot gets its own, and starts
-untuned. Preferences written by `:full` stay in force after such a change;
+machine or another Julia minor version that uses the same depot gets its own, and starts with
+the built-in values. A depot that holds only the values of other hardware prints a warning at
+load, because those are ignored. Preferences written by `:full` stay in force after such a change;
 `PureBLAS.is_tuned()` is then `false`, and `tune!(:full)` says how to remove them first.
 
 The fingerprint does not contain the PureBLAS version. Updating the package runs the install
@@ -352,7 +356,7 @@ has to appear here.
 | `_at_gemvt_perscan` | `_double_pumped(hw) ? 1 : 0` | **No, and it says so.** Labelled a keyed literal. A `_wide_simd` mechanism (loads per cache line) gives Zen5 mode 1, which loses ~10% at n=1024. | Zen4 and Zen5 differ only in L1 (32 vs 48 KiB) yet cross over at x = 8 KiB and 4 KiB respectively — the **larger** L1 crosses **earlier**, anti-correlated with the only differing const, so no capacity rule fits. | **Honest** — declared non-derived |
 | `_at_axpy_dram`, `_at_axpy_band` | `_double_pumped(hw) ? 208 : 4` | **Yes** — arm 208 is the narrow 256-bit phase kernel, correct exactly where 512-bit ops are double-pumped over a 256-bit path. Measured +17% Zen4, loses on Zen3. | A native-512 box (not double-pumped) preferring arm 208, or a double-pumped box preferring 4. Zen5 is the live check and measures 4. | **Sound** — mechanism named |
 | `_at_pbtrf_nb` (F32/CF32/CF64), `_at_pbtrf_nbs` (F64) — **panel widths** | `_wide_simd(hw) ? a : b` | **Yes.** A panel width is *counted in vector registers*, so SIMD width is the physically right unit. The evidence discriminates rather than merely fits: Zen4 and Zen5 agree on every row and share `simd=64`, while `_double_pumped` **separates** them — two independent AVX-512 boxes agreeing is what a 2-point fit cannot give. 6 fresh processes per box. | A wide-SIMD box wanting the narrow width. Note the F32 sibling `_at_pbtrf_nbs` is a *pure formula* (`_lanes(hw, Float32)`), reproduced on all three boxes — evidence the unit is right. | **Sound** — mechanism = the unit |
-| `_at_gbtrf_cross` (×3) — **crossovers** | `_wide_simd(hw) ? a : b` | **No — and the width mechanism does not extend here.** A crossover is a size threshold, not a register count, so "counted in vector registers" justifies the widths above and nothing in this row. Same 6×3-process evidence, but evidence of *what*, not *why*. | Two derivations are falsified. Lanes-proportional: `cross/lanes` = 3, 4, 2, 2 on Zen4 vs 8, 16, 4, 8 on Zen3. Fixed byte budget: `cross × sizeof(T)` = 192, 256, 128, 128 vs 256, 512, 128, 256. Neither is constant within a box, let alone across. | **Honest** — declared non-derived |
+| `_at_pbtrf_cross` (×4), `_at_gbtrf_cross` (×3), `_at_pbtrf_ucross` (F64) — **crossovers** | `_wide_simd(hw) ? a : b` | **No — and the width mechanism does not extend here.** A crossover is a size threshold, not a register count, so "counted in vector registers" justifies the widths above and nothing in this row. Same 6×3-process evidence, but evidence of *what*, not *why*. | Two derivations are falsified. Lanes-proportional: `cross/lanes` = 3, 4, 2, 2 on Zen4 vs 8, 16, 4, 8 on Zen3. Fixed byte budget: `cross × sizeof(T)` = 192, 256, 128, 128 vs 256, 512, 128, 256. Neither is constant within a box, let alone across. Also note `_at_pbtrf_ucross` F64 measures 192 on Zen3 where its own F32/C32 sibling formula (`l2 ÷ 4096`) says 128 — the family does not obey one rule. | **Honest** — declared non-derived |
 | `_at_strassen_min`, `_at_trmm_rpack` | `_datapath_bytes(hw) >= 64 ? lo : hi` | **Yes** — Strassen buys a flop cut and pays in extra additions and memory passes; the trmm side-R cut decides whether to pack, which is pure traffic. Doubling the real datapath doubles per-cycle FMA throughput while neither the Strassen adds nor the pack traffic speed up, so the flops-vs-traffic crossover moves down and the threshold must follow. The predicate is `_datapath_bytes` and not `_vwidth` (cannot separate Zen4 from Zen5) nor `_double_pumped` (cannot separate Zen3 from Zen5): Zen4 double-pumps 512-bit ops over a 256-bit path, so its effective datapath is 32 B — the same as native-AVX2 Zen3 — which is exactly why those two measured flat together and Zen5 did not. | A native-64 B box preferring the shipped 1024/448, or a 32 B box preferring 256/1792. Zen5 measured 256 → 1.0155/1.0756/1.0625/1.0565/1.0000 at n=256..4096 (no losing cell) across four runs (2 unlocked + 2 locked, agreeing to ~0.5%); locked gate A/B geomean +6.6% vs OpenBLAS, +3.7% vs AOCL, gate min unchanged. Zen3+Zen4 flat on 74-cell sweeps. | **Sound** — mechanism named, falsifier named |
 | `_at_gemvn_minner` | `_datapath_bytes(hw) < 64` | **Yes** — the m-inner panel holds a row-block's `y` in registers and sweeps columns inner, so it runs ~NP concurrent strided A-streams. That trade pays while the FMA units are the bottleneck and stops paying once the datapath doubles and the loads are. Same predicate and same reason as `_at_strassen_min`/`_at_trmm_rpack`: it IS the datapath, not a lookup. | A 32 B-datapath box preferring the old path, or a native-64 B box preferring m-inner **at an aliasing lda**. Measured on all three boxes freq-locked and verified before/after: Zen3 m-inner wins (gate 0.925 vs 0.901), Zen4 wins (0.969 vs 0.953), Zen5 loses at po2 sizes (n=512 0.916, n=1024 0.964). The Zen5 loss holds at power-of-two `lda`; at non-po2 sizes m-inner wins there by 8–21% (511/513/1023/1025/2047/2049 win; 512/1024/2048 lose). | **Sound** — mechanism and falsifier named |
 | `_at_potrf_udirect` | `hw.nvreg >= 32 ? 20 : 12` | **Yes** — the tiny-n uplo='U' direct path keeps the upper triangle's columns live in vector registers while factoring, so the register file sets how large `n` can get before it spills and the blocked path wins. A register-capacity crossover, hence `_NVREG` rather than width or cache. | A 32-register box preferring 12, or a 16-register box preferring 20. Calibrated per box (stabilise + anchor + 8 rounds + `decide` needing a CI excluding 1.0 and a 2% margin), freq-locked and verified: Zen3 nvreg=16 → 12 (20 costs **−5.4%**, 24 costs −14%); Zen4 nvreg=32 → **20 (+6.8%)**; Zen5 nvreg=32 → **20 (+8.2%)**. Not a two-point fit — the 16-register box actively loses at 20, so a flat 20 was unshippable. | **Sound** — mechanism named, falsifier named, three-box separation |

@@ -316,10 +316,10 @@ Each row is identified by its knob key.
 
 ## Tuning constants that are NOT knobs
 
-37 `const _X = <literal>` values in `src/` with no `@load_preference`.
+36 `const _X = <literal>` values in `src/` with no `@load_preference`.
 They are tuning constants that cannot be pinned or set by `tune!()`.
 
-**Tier:** 1 Measured · 33 Literal · 3 Unaudited.
+**Tier:** 1 Measured · 32 Literal · 3 Unaudited.
 
 
 ### BLAS-1 SIMD kernels
@@ -350,12 +350,6 @@ They are tuning constants that cannot be pinned or set by `tune!()`.
 |---|---|---|---|
 | `_GEMM_SPLIT_S` | 2 | Literal | split-reduction factor, measured crossover ~n=56 on Zen4. TUNABLE. |
 | `_ILP_TARGET` | 16 | Literal | 2 x FMA latency(4) x FMA ports(2); an architectural assumption, and neither latency nor port count is detectable. |
-
-### LAPACK · banded_chol
-
-| Const | Value | Tier | Why |
-|---|---|---|---|
-| `_PBTRF_BLOCK_MIN` | 2 | Literal | structural bound of the blocked algorithm (a panel wider than one column), the same on every machine. |
 
 ### LAPACK · eigen_dc
 
