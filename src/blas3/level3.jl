@@ -5935,6 +5935,8 @@ const _L1_WAY_D = _way_doubles(_L1_BYTES, _L1D_ASSOC)
 # `FWD` is the substitution direction (rows 1 → k). `tr` reads A transposed. Rows ≥ k + 1 and columns
 # past n are loaded as zeros and never stored; nothing of A outside its k×k block is read.
 # Each column's arithmetic is independent of n and of the column's position.
+# Returns false, with B untouched, when the reciprocal of a diagonal entry is not a normal number
+# (`_rcp_ok`); the caller then divides.
 # PDM: Derived — the bound k ≤ `_vwidth(T)` is the W×W register transpose (W row vectors of W lanes).
 # | tune: n/a
 @generated function _trsm_tiny_L!(
@@ -5946,11 +5948,13 @@ const _L1_WAY_D = _way_doubles(_L1_BYTES, _L1D_ASSOC)
     co(i, l) = :($V(unsafe_load(pA, 1 + $(i - 1) * s1 + $(l - 1) * s2)))
     body = quote
         s1 = ifelse(tr, lda, 1); s2 = ifelse(tr, 1, lda)
-        iota = Vec{$W, Int}($(ntuple(identity, W))); mk = iota <= k
+        iota = Vec{$W, Int}($(ntuple(identity, W))); mk = iota <= k; ok = true
     end
     for i in 1:W
         push!(body.args, :($(r[i]) = (!unit && k >= $i) ? inv(unsafe_load(pA, 1 + $(i - 1) * (lda + 1))) : one($T)))
+        push!(body.args, :(ok &= _rcp_ok($(r[i]))))
     end
+    push!(body.args, :(ok || return false))
     solve = Expr(:block)
     if FWD
         for i in 1:W
@@ -5999,7 +6003,7 @@ const _L1_WAY_D = _way_doubles(_L1_BYTES, _L1D_ASSOC)
                 $stores
                 c0 += $W
             end
-            return nothing
+            return true
         end
     )
     return body
@@ -6108,10 +6112,15 @@ function trsm!(
         # narrow/wide split already uses below, so no new tuning constant appears.
         if sl && k <= _vwidth(eltype(B))
             W = _vwidth(eltype(B))
-            GC.@preserve A B if up == tr
+            done = GC.@preserve A B if up == tr
                 _trsm_tiny_L!(Val(true), tr, unit, pointer(A), stride(A, 2), pointer(B), stride(B, 2), k, size(B, 2), Val(W))
             else
                 _trsm_tiny_L!(Val(false), tr, unit, pointer(A), stride(A, 2), pointer(B), stride(B, 2), k, size(B, 2), Val(W))
+            end
+            if !done                                 # `trsv!` divides where a reciprocal is not normal
+                for j in axes(B, 2)
+                    trsv!(A, view(B, :, j); uplo, trans = transA, diag)
+                end
             end
             return B
         end

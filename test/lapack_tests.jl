@@ -2676,3 +2676,55 @@ end
         @test (@allocated P.trsm!(C, A)) == 0
     end
 end
+
+@testitem "small-n register kernels: extreme and unequal scales" begin
+    using PureBLAS, LinearAlgebra, Random
+    const P = PureBLAS
+    Random.seed!(0x7e11)
+    # Cholesky: the square of an entry leaves the number range although the factor is representable.
+    @testset "potrf $T" for T in (Float32, Float64)
+        fmin = floatmin(T); fmax = floatmax(T)
+        for s in (T(1.0e20), T(1.0e-25), sqrt(fmin), sqrt(fmin) / 8, sqrt(fmax) / 4, sqrt(fmax) * 4, fmin * 64, fmax / 64)
+            A = s .* T[1 0.5; 0.5 1]
+            L = tril(P.potrf!(copy(A); uplo = 'L'))
+            @test L ≈ sqrt(s) .* T[1 0; 0.5 sqrt(T(0.75))] rtol = 8 * eps(T)
+            @test_throws PosDefException P.potrf!(s .* T[1 2; 2 1]; uplo = 'L')
+            for n in (3, 4, 5, 7, 8, 9, 15, 16, 18)
+                G = randn(T, n, n); M = G * G' + n * I; M ./= maximum(M)
+                L1 = tril(P.potrf!(copy(M); uplo = 'L')); Ls = tril(P.potrf!(s .* M; uplo = 'L'))
+                @test Ls ./ sqrt(s) ≈ L1 rtol = 64 * n * eps(T)
+            end
+        end
+    end
+    @test P.potrf!([1.0e-300 1.0e-170; 1.0e-170 1.5e-40]; uplo = 'L')[2, 2] ≈ sqrt(0.5e-40) rtol = 1.0e-14
+    # Complex QR: each column has its own scale. R[:, j] and Q do not depend on the scale of column j
+    # beyond the factor itself, so the scaled matrix is compared with the unscaled one.
+    @testset "geqrf $T" for T in (ComplexF32, ComplexF64)
+        R = real(T)
+        exps = R === Float32 ? (-33, -24, -12, 0, 12, 24, 31) : (-300, -170, -80, 0, 80, 170, 300)
+        for m in 1:P._vwidth(R), n in (1, 2, m), rep in 1:6, realdata in (false, true)
+            A0 = realdata ? T.(randn(R, m, n)) : randn(T, m, n)
+            s = [R(10)^exps[rand(1:length(exps))] for _ in 1:n]
+            F0 = copy(A0); t0 = zeros(T, min(m, n)); P.geqrf!(F0, t0)
+            F = A0 .* transpose(s); t = zeros(T, min(m, n)); P.geqrf!(F, t)
+            tol = 200 * m * n * eps(R) * cond(A0[:, 1:min(m, n)])
+            @test all(j -> norm(F[1:min(j, m), j] ./ s[j] - F0[1:min(j, m), j]) <= tol * (1 + norm(A0[:, j])), 1:n)
+            @test norm(t - t0) <= tol * (1 + norm(t0))
+        end
+        F = T[3; 4;;] .* floatmin(R) .* 256; t = zeros(T, 1); a = copy(F); P.geqrf!(F, t)
+        P._vwidth(R) >= 2 && @test abs(F[1]) ≈ norm(a ./ floatmin(R)) * floatmin(R) rtol = 1.0e-3
+    end
+    # Triangular solve: the answer does not depend on the number of right-hand sides.
+    @testset "trsm $T" for T in (Float32, Float64)
+        sub = nextfloat(zero(T), 8); huge = floatmax(T) / 2
+        for k in 1:P._vwidth(T), d in (sub, huge), up in ('U', 'L'), tr in ('N', 'T')
+            A = Matrix{T}(I, k, k); A[1, 1] = d
+            X0 = T.(rand(1:4, k, 3)); B = d === sub ? copy(X0) : ones(T, k, 3); d === sub && (B[1, :] .*= d)
+            X = P.trsm!(copy(B), A; side = 'L', uplo = up, transA = tr)
+            for j in 1:3
+                @test X[:, j] == P.trsv!(A, B[:, j]; uplo = up, trans = tr)
+            end
+            d === sub && @test X == X0
+        end
+    end
+end

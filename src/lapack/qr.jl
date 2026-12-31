@@ -262,8 +262,11 @@ end
 #     neither τ nor the scaled vector x/(α−β); those two are computed for storage only;
 #   * the next column stays in a register between its update and its own reflector.
 # Stores the same τ, β and essential vectors as `_zqr_reflect!` up to rounding. A column whose
-# |α|² + ‖x‖² is outside [√floatmin, √floatmax/16] (the range in which every intermediate above stays
-# normal), or is NaN, takes `_zqr_reflect!`/`_zqr_apply1!`, which scale.
+# |α|² + ‖x‖² is outside [√floatmin, √floatmax/16], or is NaN, takes `_zqr_reflect!`/`_zqr_apply1!`,
+# which scale; inside that range β, 1/(β·(α−β)) and v are normal numbers. The range is tested before the
+# sum is compared with zero, because the squares of a small nonzero tail underflow to zero. The products
+# with a trailing column depend on that column's scale too: where uᴴ·c or the coefficient g leaves
+# [floatmin/eps, floatmax], the column is updated with the stored v (|v| ≤ 1) by `_zqr_apply1!`.
 # PDM: Derived — rows: one `Vec{2W}` per column; registers: eight live `Vec{2W}` (two registers each)
 # need `_NVREG` ≥ 32. | tune: n/a
 @inline _zqr_tiny_ok(::Type{R}, m::Int) where {R} = _NVREG >= 32 && m <= _vwidth(R)
@@ -276,6 +279,7 @@ end
     re_t = Expr(:tuple, (isodd(l) for l in 1:L)...)               # the real slot of each pair
     sg_t = Expr(:tuple, (isodd(l) ? -one(R) : one(R) for l in 1:L)...)
     lo = sqrt(floatmin(R)); hi = sqrt(floatmax(R)) / 16
+    wlo = floatmin(R) / eps(R); whi = floatmax(R)
     return quote
         k = min(m, n)
         k == 0 && return nothing
@@ -291,10 +295,6 @@ end
             f = _fold2_cmplx(x * x); ss = f[1] + f[2]
             tot = muladd(ar, ar, muladd(ai, ai, ss))
             nxt = col < n ? _zq_ld($V2, pc + cb, full, mrow) : z   # column col+1
-            if ss == 0 && ai == 0                                  # H = I, as zlarfg
-                tau[col] = zero(Complex{$R}); cur = nxt
-                continue
-            end
             if !($lo <= tot <= $hi)
                 t0 = _zqr_reflect!(p, m, col, ld, csz); tau[col] = t0
                 if t0 != zero(Complex{$R})
@@ -303,6 +303,10 @@ end
                     end
                 end
                 cur = col < n ? _zq_ld($V2, pc + cb, full, mrow) : z
+                continue
+            end
+            if ss == 0 && ai == 0                                  # H = I, as zlarfg
+                tau[col] = zero(Complex{$R}); cur = nxt
                 continue
             end
             beta = -copysign(sqrt(tot), ar)
@@ -324,6 +328,12 @@ end
                 pf = _fold2_cmplx(u * ch); qf = _fold2_cmplx(u * shufflevector(ch, Val($swp)))
                 wr = pf[1] + pf[2]; wi = qf[1] - qf[2]             # uᴴ·c
                 gr = wr * cfr - wi * cfi; gi = wr * cfi + wi * cfr
+                aw = abs(wr) + abs(wi); ag = abs(gr) + abs(gi)
+                if !(($wlo <= aw <= $whi) & ($wlo <= ag <= $whi))
+                    _zqr_apply1!(p, m, col, j, ld, csz, conj(tau[col]))
+                    j == col + 1 && (nxt = _zq_ld($V2, pj, full, mrow))
+                    continue
+                end
                 cn = muladd(us, $V2(gi) * sg, muladd(u, $V2(gr), ch))
                 cn = vifelse(mh, cn, c)
                 _zq_st!(cn, pj, full, mrow)

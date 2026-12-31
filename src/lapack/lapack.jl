@@ -913,7 +913,8 @@ end
 # between the pivots.
 # Failure is reported like the base kernel: the first j with a pivot that is not positive (NaN
 # included), with columns < j factored, column j downdated but not scaled, and the rest untouched.
-# A subnormal pivot, whose reciprocal can overflow, hands the remaining columns to the base kernel.
+# The pivot chain needs 1/d_j and x_j[j+1]² as normal numbers. Where one of them is not, although L is
+# representable, the remaining columns go to the base kernel, which scales by √d_j before it squares.
 # PDM: Derived — one vector of `_vwidth(T)` rows per column, and two live vectors (x_k, x_k/d_k) per
 # column plus the accumulator and a broadcast within `_NVREG`. | tune: n/a
 @inline _chol_tiny_max(::Type{T}) where {T} = min(_vwidth(T), (_NVREG - 2) ÷ 2)
@@ -938,8 +939,9 @@ end
         else
             push!(
                 b.args, quote
-                    g = $(x[j - 1])[$j]
-                    d = muladd(-(g * g), $(r[j - 1]), acc[$j])
+                    g = $(x[j - 1])[$j]; gg = g * g
+                    (floatmin($T) <= gg <= floatmax($T)) || iszero(g) || return _chol_base_f64!(p, n, ld, $j)
+                    d = muladd(-gg, $(r[j - 1]), acc[$j])
                     acc = muladd(-$(row(j - 1, j)), $(y[j - 1]), acc)
                     acc = vifelse(iota == $j, $V(d), acc)                    # the pivot the chain decided on
                 end
@@ -956,7 +958,7 @@ end
                     vstore(acc * inv(sqrt(d)), pj, mk)
                     return 0
                 end
-                d >= floatmin($T) || return _chol_base_f64!(p, n, ld, $j)
+                $(floatmin(T)) <= d <= $(inv(floatmin(T))) || return _chol_base_f64!(p, n, ld, $j)
                 $(r[j]) = inv(d)
                 $(x[j]) = acc
                 $(y[j]) = acc * $(r[j])
