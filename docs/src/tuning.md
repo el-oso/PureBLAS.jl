@@ -1,7 +1,116 @@
 # The Tuning-Constant System
 
+## Tuning your machine
+
+**Do I need this?** Usually not. Installing PureBLAS already runs the `:quick` level, and a
+machine that was not measured uses built-in values. Run `PureBLAS.tune!()` yourself when you
+use `pbtrf!` or `geqp3!` and `PureBLAS.tuning_status().store` is empty: the install then
+skipped the step or found the machine busy.
+
+| level | when | what it measures | processes | time on an idle machine |
+|---|---|---|---|---|
+| `tune!()` or `tune!(:quick)` | the store is empty | the switches of `pbtrf!` and `geqp3!` | 1 | 1 to 2 min |
+| `tune!(:common)` | you factor banded matrices a lot | the same, kept when 2 of 3 processes agree | 3 | 3 to 6 min |
+| `tune!(:full; unlocked = true)` | you want the last few percent | every value that has a calibrator, kept when all 3 agree | 3 | 10 to 20 min |
+
+**How do I run it?** Add Chairmarks to your environment, close other programs, then
+
+```julia
+using PureBLAS
+PureBLAS.tune!()              # prints the expected time first; dryrun = true writes nothing
+PureBLAS.tuning_status()      # what is in effect, and where it is stored
+```
+
+**How do I undo it?** Delete the measured values (Preferences is a package to add) and restart Julia:
+
+```julia
+using PureBLAS, Preferences
+s = PureBLAS.tuning_status()
+rm(s.store_file; force = true)                                              # :quick and :common
+delete_preferences!(PureBLAS, "tuned_for", keys(s.pins)...; force = true)   # :full; also removes your own pins of these keys
+```
+
+### What the levels do
+
+A few values follow no formula, and a wrong one can cost a multiple of the run time. Their
+built-in settings come from the machines we measured. They are the two `pbtrf!` kernel switches
+(`pbtrf_cross_kd` and `pbtrf_u_native_kd`, one value per element type) and the matrix size
+from which `geqp3!` works in blocks (`geqp3_blk_area`). `:quick` and `:common` measure
+these. `:full` also measures the values whose formula is good, but not always best.
+
+`routines` restricts a run to what the named routines need:
+`tune!(:common; routines = [:pbtrf])`.
+
+The processes run one after the other, and each waits up to 10 minutes for the 1-minute load
+average to fall below 1.4. A process that finds the load above 1.5 measures nothing, and
+then the whole run writes nothing. Some machines never get that quiet, because of background
+services. Raise the limit there, for example with `ENV["PUREBLAS_TUNE_MAXLOAD"] = "3"`: every
+measurement compares kernels side by side, and one during which the machine changed speed is
+dropped. Windows reports no load average, so there nothing waits; close other programs
+yourself.
+
+`:quick` and `:common` work with any clock. `:full` refuses a clock that is not locked to one
+frequency unless you pass `unlocked = true`, which asks for clearer wins and more rounds.
+Only Linux reports the clock; elsewhere `:full` cannot check it, so pass `unlocked = true`
+there too. The `gemm` threading value needs threads in the processes: set
+`JULIA_NUM_THREADS` before starting Julia.
+
+If a run fails, is interrupted, or cannot write its results, the values in use stay as they
+were. A value on which the processes do not agree also stays; a `pbtrf!` or `geqp3!` value
+that was never measured takes the middle of what they reported.
+
+### At install
+
+`Pkg.add`, `Pkg.update` and `Pkg.build` run `deps/build.jl`, which runs `tune!(:quick)` in a
+child process. The environment variable `PUREBLAS_BUILD_TUNE` chooses what it does:
+
+| value | what runs |
+|---|---|
+| `quick` (default), `common` | that level |
+| `full` | that level, but only the `pbtrf!` and `geqp3!` values are kept |
+| `skip` | nothing, and the keep-awake probe is skipped too; use it for containers |
+
+Where the variable is not set and `CI` is `true`, as on GitHub Actions and other CI services,
+the install skips both measurements and says so in one line of the build log.
+
+The step never fails the install. When it measures nothing, the values of an earlier install
+stay, and without any the built-in values apply.
+
+At `full`, the other values are Preferences of a project, and an install has no project to
+write them to. Run `tune!(:full)` yourself for those.
+
+### Where a value comes from, and when it expires
+
+The `pbtrf!` and `geqp3!` values are kept in a file in PureBLAS's scratch space
+(`tuning_status().store_file`), for every project of the machine, and take effect at once.
+The other values of `:full` are Preferences of the active project and need a restart. Each
+value resolves in this order: a Preference, the value in the file, the built-in value.
+
+Both kinds carry the fingerprint of the machine: CPU, vector width, cache sizes, register
+count, and the Julia and LLVM versions. The file is named after the fingerprint, so another
+machine or another Julia minor version that uses the same depot gets its own, and starts with
+the built-in values. A depot that holds only the values of other hardware prints a warning at
+load, because those are ignored. Preferences written by `:full` stay in force after such a change;
+`PureBLAS.is_tuned()` is then `false`, and `tune!(:full)` says how to remove them first.
+
+The fingerprint does not contain the PureBLAS version. Updating the package runs the install
+step again, which replaces the `pbtrf!` and `geqp3!` values with a new `:quick` measurement.
+The Preferences of `:full` stay; remove them as above and run it again if you want them
+measured with the new version.
+
+A pin you write yourself is an integer, which applies to every element type, or, for the two
+`pbtrf!` switches, a table per type. `tune!` never measures a value that is pinned.
+
+```toml
+[PureBLAS]
+pbtrf_cross_kd = {Float32 = 32, Float64 = 24}   # the complex types keep their measured value
+geqp3_blk_area = 4096
+```
+
+## How the constants work
+
 Every fast BLAS is full of magic numbers: block sizes, panel widths, unroll factors,
-algorithm-switch thresholds. This page covers how PureBLAS handles those numbers — the
+algorithm-switch thresholds. The rest of this page covers how PureBLAS handles those numbers — the
 PDM ladder — and gives you enough vocabulary to read one, audit it, or add your own.
 
 It is written for someone new to the codebase. By the end you should be able to look at a
@@ -363,8 +472,8 @@ ratio vs AOCL:
 | re-pack | 2.41 | 3.26 | 1.20 | 1.02 | 1.11 | 1.10 | **0.845** | 1.01 |
 | native | 1.36 | 1.71 | 0.63 | 0.83 | 0.87 | 0.92 | **1.055** | 1.08 |
 
-The switch point is `_pbtrf_ucross` (Measure, pref `"pbtrf_u_native_kd"`; the harness
-returns 256 for F64 on Zen4, matching the table). Guidance beyond 5.1's:
+The switch point is `_pbtrf_ucross`, measured per element type by `tune!()` (key
+`"pbtrf_u_native_kd"`; see [Tuning your machine](#Tuning-your-machine)). Guidance beyond 5.1's:
 
 - A large share of runtime in one step does not make removing it a win: the copy is 43% at
   `kd=256` but about 27% at `kd=96`, where the kernel it provides access to is worth more
@@ -380,27 +489,20 @@ returns 256 for F64 on Zen4, matching the table). Guidance beyond 5.1's:
 
 ### 5.3 A Measure knob must be *reproducible*, not just correct on average
 
-`_pbtrf_cross` (blocked-vs-unblocked band Cholesky) follows the §5.1 recipe: measure the
-crossover, walk a Derived candidate set, `typemax` for never. Two properties make the
-harness reproducible.
+`_pbtrf_cross` (blocked against unblocked band Cholesky) is measured the same way: time both
+kernels on a ladder of bandwidths and take the rung that minimises the summed cost, with
+`typemax` for "never". Two things make the answer the same from run to run.
 
-At the crossover the two kernels are equal, so which one times faster is decided by noise,
-and the harness has to evaluate the tie. Candidate spacing bounds what a wrong tie costs:
-the ladder steps by `W` rather than doubling (`{2,4,8,16}·W`), so a flipped comparison
-moves the answer by one `W`-wide band instead of an octave. On Zen4 (F64, `uplo='L'`,
-n=4096) at `kd=40` blocked runs 815 µs against unblocked's 1644 µs, and at `kd=48` it is
-1132 against 2138, so answering 64 instead of 32 leaves every `kd` from 32 to 63 about 2×
-slow.
+The operands are fixed. Each band is seeded and starts on a page boundary, because the
+ratio of two kernels moves by up to 10% with the operand's offset from a cache-line
+boundary, and a Julia array lands at a different offset in each process.
 
-The two errors cost different amounts. Switching one candidate too early costs 9% (`kd=24`:
-blocked 227 µs against unblocked 208); switching one too late costs 103% (`kd=40`). The
-harness therefore accepts blocked when it is within 5% (`20·tb < 21·tu`). At `kd=24`
-blocked is 9.3% behind, outside that band.
-
-After writing a Measure harness, run it in several fresh processes and check that it
-returns the same value: a knob that varies run to run makes every gate number
-irreproducible. `_pbtrf_cross` and `_pbtrf_ucross` return 32 and 256 in 6 of 6 Float64
-runs, while the complex knobs move by at most one ladder step (20↔24, 192↔208).
+The pick is a sum over the whole ladder, not a comparison at one rung. At the crossover
+the two kernels are equal by definition, so a single comparison there is decided by noise.
+A neighbouring rung can still win where the summed costs tie; that costs little, since
+the kernels are close there, and it is what the votes of `tune!(:common)` and
+`tune!(:full)` remove. On Zen4 five fresh processes picked the same switch for seven of
+the eight (type, triangle) pairs, and the eighth moved by one rung once.
 
 `_pbtrf_nb` is `min(nb_tuned, kd)`, with `nb_tuned` probed at a mid band. For
 `kd < nb_tuned` the clamp sets `nb` to `kd` itself, which removes the in-band panel

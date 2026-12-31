@@ -553,7 +553,6 @@ deleted. A new unfinished branch gets a row in the same change that creates it.
 | Branch | What it holds | What is left | Release |
 |---|---|---|---|
 | `release-0.1.0` | review repairs, faster eigenvalue, SVD, QR and triangular routines, loss index | timing on Zen3 and Zen5, then pull requests | 0.1.0 |
-| `wip/tune-levels` | `tune!()` levels quick, common and full | measure each level, rebase | 0.1.0 |
 | `wip/faer-comparison` | benchmark arm and documentation page for faer 0.24.4 | generate the page, rebase | 0.1.0 |
 | `wip/build-split` | the LAPACK C entries compiled as two extensions of this package: half the build memory | the maintainer's decision | 0.1.0 |
 | `wip/small-branches` | `trevc!`, `tgevc!`, `trsyl!`, `stein!` and the condition estimators on the BLAS kernels | time on x86, above all n = 2 to 12 | 0.1.0 |
@@ -686,7 +685,7 @@ range rounds back onto 16. The design is the template for the remaining eight:
   loses no gate shape — a constrained maximum, not an arm-versus-arm duel.
 - **Do not decide inside one process.** The in-place arm's cost is DRAWN PER PROCESS and held for that
   process's life, so one process measures precisely but conditionally, and two disagree in sign.
-  `tune!()` already runs `repeats = 3` fresh processes and pins only unanimous agreement, which is the
+  `tune!(:full)` already runs three fresh processes and pins only unanimous agreement, which is the
   guard; the calibrator returns its own process's verdict and nothing more.
 - **Round to a coarse grid** — {8, 16, 24, 32} — or three continuous estimates never match and the knob
   can never pin.

@@ -113,8 +113,9 @@ either way, so vecLib appears to auto-parallelize only certain BLAS-3 routines a
 
 ## Tuning: `tune!()` and its limits
 
-`PureBLAS.tune!(dryrun=true, unlocked=true)` is the on-host auto-calibrator (`src/tune.jl`). It checks
-gemv tile shape, `gemvT` routing, `ger` panel width, `potrf`'s upper-direct cutoff, `sytrf` and banded LU.
+`PureBLAS.tune!(:full; dryrun=true, unlocked=true)` is the on-host auto-calibrator (`src/tune.jl`) at its
+widest level. It checks gemv tile shape, `gemvT` routing, `ger` panel width, `potrf`'s upper-direct cutoff,
+`sytrf`, banded LU, the `pbtrf` kernel switches and the `geqp3` entry area.
 `gemm`'s microkernel tile shape (`_MR`x`_NR`) is derived from `_ILP_TARGET=16` and is not calibrated by
 `tune!()`.
 

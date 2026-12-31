@@ -170,6 +170,19 @@ instruction set it was built for, it prints one line naming the missing feature 
 > Do not load this `.so` into a running Julia process. It embeds its own libjulia, which double-initializes
 > and aborts. Inside Julia, use `PureBLAS.activate()` instead — it needs no shared library at all.
 
+## Tuning to the machine
+
+Most tuning values are computed from the detected CPU when the package is precompiled. A few cannot
+be, so installing PureBLAS measures them once, which takes one to two minutes on an idle machine. Set
+`PUREBLAS_BUILD_TUNE=skip` to leave that out (`CI=true` does too), or run it later:
+
+```julia
+PureBLAS.tune!()                               # the quick level, as at install
+PureBLAS.tune!(:common; routines = [:pbtrf])   # more careful, and only what pbtrf needs
+```
+
+[Tuning Constants](docs/src/tuning.md) has the levels and where the values are kept.
+
 ## Limitations
 
 Singular vectors only work for Float64 and complex. Ask the generic path for vectors and it raises an

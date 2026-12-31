@@ -1,12 +1,23 @@
-# The environment Pkg runs deps/build.jl in, and that its child deps/keepawake_probe.jl inherits.
+# The environment Pkg runs deps/build.jl in, and that its child processes inherit: the keep-awake
+# probe (deps/keepawake_probe.jl) and the calibration script `PureBLAS.tune!` starts (bench/quick_tune.jl).
 [deps]
 CPUSummary = "2a0fbf3d-bb9c-48f3-b0a9-814d99fd7ab9"
 Chairmarks = "0ca39b1e-fe0b-4e98-acfc-b1656634c4de"
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
+Profile = "9abbd945-dff8-562f-b5e8-e1ebf5ef1b79"
+Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 Scratch = "6c6a2e73-6563-6170-7368-637461726353"
 Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
+TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
 
 [compat]
 CPUSummary = "0.2.7"
 Chairmarks = "1.3"
+LinearAlgebra = "1"
+Printf = "1"
+Profile = "1"
+Random = "1"
 Scratch = "1.2"
 Statistics = "1"
+TOML = "1"
