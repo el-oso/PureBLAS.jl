@@ -3340,11 +3340,11 @@ end
             $(_epi(true, false, false, TRI))
         elseif ar
             $(_epi(false, false, true, TRI))
-            else
+        else
             $(_epi(false, false, false, TRI))
-            end
         end
-    push!(body.args, FULL ? _sel(false) : :(if tri; $(_sel(true)); else; $(_sel(false)); end))
+    end
+    push!(body.args, FULL ? _sel(false) : Expr(:if, :tri, _sel(true), _sel(false)))
     push!(body.args, :(return nothing))
     return body
 end
