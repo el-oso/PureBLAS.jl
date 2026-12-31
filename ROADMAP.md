@@ -556,6 +556,7 @@ deleted. A new unfinished branch gets a row in the same change that creates it.
 | `wip/tune-levels` | `tune!()` levels quick, common and full | measure each level, rebase | 0.1.0 |
 | `wip/blas-set-num-threads` | `BLAS.set_num_threads` reaches PureBLAS after `activate()` (#143) | conflict in `src/lbt.jl`, tests | 0.1.0 |
 | `wip/faer-comparison` | benchmark arm and documentation page for faer 0.24.4 | generate the page, rebase | 0.1.0 |
+| `wip/user-reports` | performance reports from users: clock check per cell, one readable file, a reader that sums up reports per CPU | run it on real machines, then merge | 0.1.0 |
 | `wip/overlap-memory-api` | error when an output overlaps an input; `scratch_bytes`, `reserve!`, `release!` | rebase, tests, speed | open |
 | `wip/strict-coverage` | proof of every registered StrictMode signature, more memory-safety checks | split the tests, x86-only names | open |
 | `wip/build-memory` | the LAPACK C entries compiled as two extensions of this package, for about half the build memory (one package, one `activate()`); wrapper for pool wait points | build and test the extensions, measure the wrapper's cost, rebase | open |
