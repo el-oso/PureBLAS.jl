@@ -723,14 +723,15 @@ struct LuStep{T}
     pb2::Int         # next panel width
     ipiv::Ptr{Int}
     g0::Int          # participants in the driver's group, the driver included
+    iv::Ptr{T}       # inverse of the panel's unit lower block (leading dimension `_L3_NB`), or null
 end
 # The step as the pool job carries it: `C` is the whole of A, `lup` is the next panel as the
 # look-ahead job describes it, with the local participant count in the slot that job uses for the
 # panel's row count (which is `m - jt0 + 1` here and needs no slot).
 @inline _lustep(C::PtrMatrix{T}, pb::Int, lup::LuPanel{T}) where {T} =
-    LuStep{T}(C.ptr, C.ld, C.m, C.n, pb, lup.roff + 1, lup.nb, lup.ipiv, lup.m)
+    LuStep{T}(C.ptr, C.ld, C.m, C.n, pb, lup.roff + 1, lup.nb, lup.ipiv, lup.m, lup.ptr)
 @inline _lustep(p::GemmPool{T}) where {T} =
-    LuStep{T}(p.Cp, p.ldc, p.m, p.n, p.k, p.laroff + 1, p.lanb, p.laipiv, p.lam)
+    LuStep{T}(p.Cp, p.ldc, p.m, p.n, p.k, p.laroff + 1, p.lanb, p.laipiv, p.lam, p.lap)
 
 # Swap, solve and update trailing columns `j0+1 : j0+len` (counted from `jt0`).
 @inline function _lustep_band!(s::LuStep{T}, j0::Int, len::Int) where {T}
@@ -741,7 +742,22 @@ end
     _laswp!(PtrMatrix{T}(col, s.m, len, s.ld), PtrVector{Int}(s.ipiv, s.jt0 - 1), pc, s.jt0 - 1, 1, len)
     pan = s.a + (pc - 1) * s.ld * sz
     U = PtrMatrix{T}(col + (pc - 1) * sz, s.pb, len, s.ld)
-    _trsm_left!(false, false, false, true, PtrMatrix{T}(pan + (pc - 1) * sz, s.pb, s.pb, s.ld), U, wid)
+    if s.iv == C_NULL
+        _trsm_left!(false, false, false, true, PtrMatrix{T}(pan + (pc - 1) * sz, s.pb, s.pb, s.ld), U, wid)
+    else
+        # The product `_trsm_base_invL!` runs for the unsplit solve, with the inverse the driver
+        # computed once for every band.
+        @scope arn begin
+            tmp = borrow!(arn, T, s.pb, len)
+            _gemm_core!(
+                tmp, PtrMatrix{T}(s.iv, s.pb, s.pb, _L3_NB), U, one(T), zero(T),
+                false, false, false, false, (-1, wid, -1)
+            )
+            for j in 1:len, i in 1:s.pb
+                U[i, j] = tmp[i, j]
+            end
+        end
+    end
     mt = s.m - s.jt0 + 1
     mt > 0 || return nothing
     # A private pack of the panel (`nw = 1`): a shared one would be written by one group and read
@@ -837,9 +853,16 @@ function _lustep_try!(A, ipiv, m::Int, n::Int, k::Int, pc::Int, pb::Int, jt0::In
     # `g0` and the chunk roles are true for a driver on the pool creator's thread only.
     Threads.threadid() == _MT_HOME[] || return -2
     r = _root(A)
-    info = GC.@preserve r ipiv begin
-        C = _pm(A)
-        lup = LuPanel{T}(Ptr{T}(0), 1, g0, pb2, pointer(ipiv), jt0 - 1, jt0 - 1, wid)
+    info = GC.@preserve r ipiv @scope arn begin
+        C = _pm(A); sz = sizeof(T)
+        # Where the solve of the whole row block is one inverse and one product
+        # (`_tri_sme_leaf`), the inverse is computed here once and every band multiplies by it.
+        L11 = PtrMatrix{T}(C.ptr + (pc - 1) * (C.ld + 1) * sz, pb, pb, C.ld)
+        U = PtrMatrix{T}(C.ptr + ((jt0 - 1) * C.ld + pc - 1) * sz, pb, wid, C.ld)
+        ivM = borrow!(arn, T, _L3_NB, _L3_NB)
+        leaf = _tri_sme_leaf(pb, wid, L11, U, true)
+        leaf && _trtri!(view(ivM, 1:pb, 1:pb), L11, pb, false, true)
+        lup = LuPanel{T}(leaf ? pointer(ivM) : Ptr{T}(0), 1, g0, pb2, pointer(ipiv), jt0 - 1, jt0 - 1, wid)
         Threads.atomic_add!(_MT_LUSTEPS, 1)
         _gemm_threaded!(
             C, PtrMatrix{T}(C.ptr, C.m, pb, C.ld), C, -one(T), one(T),
