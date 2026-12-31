@@ -310,10 +310,10 @@ Each row is identified by its knob key.
 
 ## Tuning constants that are NOT knobs
 
-36 `const _X = <literal>` values in `src/` with no `@load_preference`.
+37 `const _X = <literal>` values in `src/` with no `@load_preference`.
 They are tuning constants that cannot be pinned or set by `tune!()`.
 
-**Tier:** 1 Measured · 32 Literal · 3 Unaudited.
+**Tier:** 1 Measured · 33 Literal · 3 Unaudited.
 
 
 ### BLAS-1 SIMD kernels
@@ -372,6 +372,7 @@ They are tuning constants that cannot be pinned or set by `tune!()`.
 | `_LAQR_KEXSH` | 6 | Literal | LAPACK dlaqr0 KEXSH, algorithm-intrinsic and machine-independent. |
 | `_LAQR_KNWSWP` | 500 | Literal | LAPACK ispec 13 window-widening threshold, algorithm-intrinsic and machine-independent. |
 | `_LAQR_NIBBLE` | 14 | Literal | LAPACK ispec 14 (NIBBLE), algorithm-intrinsic and machine-independent. |
+| `_LAQR_NIBBLE_REC` | 50 | Literal | faer's `nibble_threshold`, percent of the recommended window; algorithm-intrinsic and machine-independent. |
 | `_LAQR_NMIN` | 200 | Literal | dlahqr-vs-dlaqr0 crossover; no formula over detected consts places it. |
 | `_LAQR_SKIPMIN` | 75 | Literal | LAPACK dlaqr0/ILAENV convergence constant, algorithm-intrinsic and machine-independent. |
 

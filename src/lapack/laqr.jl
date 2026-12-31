@@ -399,7 +399,7 @@ const _LAQR_KEXSH = 6      # exceptional shifts after this many deflation-free i
 @inline _laqr_nw(nh::Int) =
     nh < 30 ? 2 : nh < 60 ? 4 : nh < 150 ? 10 : nh < 590 ? floor(Int, nh / log2(nh)) : nh < 3000 ? 96 : nh < 6000 ? 192 : 384
 # PDM: Literal — faer's `nibble_threshold`, percent of the recommended window; algorithm-intrinsic and machine-independent. | req8-ok
-const _LAQR_NIBBLE_REC = 50
+const _LAQR_NIBBLE_REC = 50   # req8-ok: faer's published nibble threshold
 
 # ── Aggressive early deflation (dlaqr2 semantics) ────────────────────────────────────────────────────
 # Schur-decompose the trailing `nw`-window, test the spike for negligible tips, deflate what it can, and
