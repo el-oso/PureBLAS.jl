@@ -1048,10 +1048,16 @@ function _gebrd_run!(
     m, n = size(A)
     k = n
     nx = nb
+    X = ws.gebrd_X; Y = ws.gebrd_Y
+    # A matrix no wider than one panel. The one-sweep kernel needs n > 2 to have a trailing block to fuse,
+    # and a tall block favors the vectorized reflector applies of `gebd2!`. Zen4, time of `gebd2!` over the
+    # one-sweep kernel: 2×2 0.76, 3×3 1.09, 4×4 1.19, 8×8 1.16, 16×8 1.31, 64×8 0.95.
+    if 2 < k <= nx && m <= 2 * n && _brd_fused(Float64)      # req8-ok: shape rule, no cache or width in it
+        return _gebd2_fused!(A, d, e, tauq, taup, view(Y, 1:n, 1), view(Y, 1:n, 2), view(X, 1:m, 1), view(X, 1:m, 2))
+    end
     if k <= nx || nb < 2
         return gebd2!(A, d, e, tauq, taup)
     end
-    X = ws.gebrd_X; Y = ws.gebrd_Y
     i = 1
     @inbounds while i <= k - nx
         mm = m - i + 1; nn = n - i + 1
