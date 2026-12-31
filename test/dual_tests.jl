@@ -281,7 +281,7 @@ end
     # holding the most FMAs. Shuffle-class mnemonics are folded into one bucket: swap-adjacent lowers to
     # `vpermilpd`/`vshufpd`, duplicate-even to `vmovddup`/`vunpcklpd` — same port class, different immediate.
     using InteractiveUtils
-    const SHUF = r"^v?(permil|shuf|movddup|movsldup|movshdup|unpck|pshuf|pshufd)"
+    const SHUF = r"^v?(permil|shuf|movddup|movsldup|movshdup|p?unpck|pshuf)"
     function native_labelled(f, types)
         io = IOBuffer(); code_native(io, f, types; debuginfo = :none, syntax = :intel)
         lines = String[]

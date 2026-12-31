@@ -535,7 +535,9 @@ end
     function dualcheck(A0, Es, tol)
         n = size(A0, 1)
         A = [Dual{Nothing}(A0[i, j], ntuple(k -> Es[k][i, j], length(Es))...) for i in 1:n, j in 1:n]
-        wr, wi, _, _ = PureBLAS.geev!('N', 'N', A)
+        # The number of partials is a run-time value here, so the type of `A` is unknown to inference. Behind
+        # the barrier only the type that arrives is compiled; without it the caller infers `geev!` for all.
+        wr, wi, _, _ = Base.inferencebarrier(PureBLAS.geev!)('N', 'N', A)
         F = eigen(A0)
         lam = complex.(value.(wr), value.(wi))
         ok = maximum(x -> minimum(y -> abs(x - y), F.values), lam) <= 1.0e-8 * opnorm(A0, 1)
@@ -680,6 +682,8 @@ end
     @test_throws LinearAlgebra.LAPACKException PureBLAS.geev!('N', 'N', Dual{Nothing}.(Matrix(1.0I, 3, 3), randn(rng, 3, 3)))
     wr, wi, _, _ = PureBLAS.geev!('N', 'N', Dual{Nothing}.(Matrix(1.0I, 3, 3), zeros(3, 3)))
     @test all(x -> value(x) == 1 && iszero(partials(x, 1)), wr) && all(iszero ∘ value, wi)
+    # `dual` returns a type that inference does not know; see `dualcheck`.
+    geev, gees, trsen = Base.inferencebarrier.((PureBLAS.geev!, PureBLAS.gees!, PureBLAS.trsen!))
     for np in (1, 3)
         dual(A0, Es) = [Dual{Nothing}(A0[i, j], ntuple(k -> Es[k][i, j], np)...) for i in axes(A0, 1), j in axes(A0, 2)]
         pv(x) = collect(partials(x).values)
@@ -688,22 +692,22 @@ end
         Qo = Matrix(qr(randn(rng, 3, 3)).Q)
         A0 = Qo * Diagonal([1.0, 2.0, 2.0]) * transpose(Qo)
         cs = collect(1.0:np)
-        wr, wi, _, _ = PureBLAS.geev!('N', 'N', dual(A0, [c * Matrix(1.0I, 3, 3) for c in cs]))
+        wr, wi, _, _ = geev('N', 'N', dual(A0, [c * Matrix(1.0I, 3, 3) for c in cs]))
         @test sort(value.(wr)) ≈ [1.0, 2.0, 2.0] && all(iszero ∘ value, wi)
         @test all(x -> isapprox(pv(x), cs; atol = 1.0e-12), wr)
-        T, Z, _ = PureBLAS.gees!('V', dual(A0, [c * Matrix(1.0I, 3, 3) for c in cs]))
+        T, Z, _ = gees('V', dual(A0, [c * Matrix(1.0I, 3, 3) for c in cs]))
         @test all(i -> isapprox(pv(T[i, i]), cs; atol = 1.0e-12), 1:3)
-        @test_throws LinearAlgebra.LAPACKException PureBLAS.geev!('N', 'N', dual(A0, [randn(rng, 3, 3) for _ in 1:np]))
-        @test_throws LinearAlgebra.LAPACKException PureBLAS.gees!('V', dual(A0, [randn(rng, 3, 3) for _ in 1:np]))
+        @test_throws LinearAlgebra.LAPACKException geev('N', 'N', dual(A0, [randn(rng, 3, 3) for _ in 1:np]))
+        @test_throws LinearAlgebra.LAPACKException gees('V', dual(A0, [randn(rng, 3, 3) for _ in 1:np]))
         # trsen! after gees!: the eigenvalues of a complex pair are (a + d)/2 ± i·wi with the partials of
         # the whole 2×2 block, and equal geev!'s.
         A0 = randn(rng, 8, 8)
         A = dual(A0, [randn(rng, 8, 8) for _ in 1:np])
-        wr, wi, _, _ = PureBLAS.geev!('N', 'N', copy(A))
+        wr, wi, _, _ = geev('N', 'N', copy(A))
         @test any(!iszero ∘ value, wi)
-        T, Z, _ = PureBLAS.gees!('V', copy(A))
+        T, Z, _ = gees('V', copy(A))
         for sel in (falses(8), [isodd(i) for i in 1:8])
-            _, _, w, _, _ = PureBLAS.trsen!('N', 'V', sel, copy(T), copy(Z))
+            _, _, w, _, _ = trsen('N', 'V', sel, copy(T), copy(Z))
             for x in w
                 i = argmin(abs.(complex.(value.(wr), value.(wi)) .- complex(value(real(x)), value(imag(x)))))
                 @test isapprox(pv(real(x)), pv(wr[i]); atol = 1.0e-9) && isapprox(pv(imag(x)), pv(wi[i]); atol = 1.0e-9)
