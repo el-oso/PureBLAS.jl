@@ -126,6 +126,9 @@
                 (4, "_microkernel! alpha B0=false"), (4, "_microkernel! alpha B0=true"), (4, "_uker_cmplx! masked"),
                 (4, "_uker_cmplx! MR=1"), (4, "_microkernel_tri!"), (4, "_microkernel_u!"),
                 (4, "_gemmtrsm_u_slab!"), (8, "_gemmtrsm_u_slab!"),
+                # 12 accumulators, 3 A vectors and 1 broadcast fill the 16 registers in the loop, so the row
+                # mask waits on the stack until the stores after it.
+                (4, "_microkernel_db_masked! B0=false"), (4, "_microkernel_db_masked! B0=true"),
             ]
         )
     )
@@ -334,26 +337,6 @@ end
         ];
         guarantees = (:no_spill,)
     )
-    # Every signature src/verify.jl registers — the kernels declared with `@strict_function` and every
-    # signature in the `@verify_strict` block — re-proved with its own guarantees. The ones that do not pass
-    # yet are listed in registered_proof_baseline.txt. A failure missing from the list fails here, and
-    # so does a listed one that now passes, so the list only shrinks as the allocations are fixed.
-    # The per-task first-touch accessors are allocation barriers for the proofs, as in
-    # strictmode_tests.jl; the registration is process-global, so it is removed again afterwards.
-    pools = (P._m3ws, P._gpackws, P._strws, P._opt)
-    foreach(StrictMode.register_alloc_barrier!, pools)
-    fs = try
-        filter(f -> f.mod === :PureBLAS, proof_audit(:registered))
-    finally
-        foreach(f -> delete!(StrictMode._ALLOC_BARRIERS, f), pools)   # internal: no public unregister exists
-        StrictMode.clear_cache!()
-    end
-    key(f) = string(f.guarantee, '\t', f.func, '\t', f.signature)
-    failing = Set(key(f) for f in fs if f.status === :fail)
-    known = Set(filter(!isempty, readlines(joinpath(@__DIR__, "registered_proof_baseline.txt"))))
-    @test sort!(collect(setdiff(failing, known))) == String[]   # new failures
-    @test sort!(collect(setdiff(known, failing))) == String[]   # fixed: remove them from the list
-    @test count(f -> f.status === :pass, fs) >= 9
     # Every kernel in the table. A wide (ymm/zmm) spill anywhere, or inside a loop, is the real defect.
     # `spill_report` also counts xmm lines: on a kernel that takes scalar alpha/beta arguments those
     # carry the spilled scalars, which is not register pressure on the vector tile.
@@ -377,6 +360,32 @@ end
             end
         end
     end
+end
+
+# A test item of its own: the proofs take far longer than all kernel checks together.
+@testitem "registered signatures: proofs" tags = [:checks] begin
+    using PureBLAS, StrictMode, StrictModeTest, Test
+    P = PureBLAS
+    # Every signature src/verify.jl registers — the kernels declared with `@strict_function` and every
+    # signature in the `@verify_strict` block — re-proved with its own guarantees. The ones that do not pass
+    # yet are listed in registered_proof_baseline.txt. A failure missing from the list fails here, and
+    # so does a listed one that now passes, so the list only shrinks as the allocations are fixed.
+    # The per-task first-touch accessors are allocation barriers for the proofs, as in
+    # strictmode_tests.jl; the registration is process-global, so it is removed again afterwards.
+    pools = (P._m3ws, P._gpackws, P._strws, P._opt)
+    foreach(StrictMode.register_alloc_barrier!, pools)
+    fs = try
+        filter(f -> f.mod === :PureBLAS, proof_audit(:registered))
+    finally
+        foreach(f -> delete!(StrictMode._ALLOC_BARRIERS, f), pools)   # internal: no public unregister exists
+        StrictMode.clear_cache!()
+    end
+    key(f) = string(f.guarantee, '\t', f.func, '\t', f.signature)
+    failing = Set(key(f) for f in fs if f.status === :fail)
+    known = Set(filter(!isempty, readlines(joinpath(@__DIR__, "registered_proof_baseline.txt"))))
+    @test sort!(collect(setdiff(failing, known))) == String[]   # new failures
+    @test sort!(collect(setdiff(known, failing))) == String[]   # fixed: remove them from the list
+    @test count(f -> f.status === :pass, fs) >= 9
 end
 
 @testitem "kernel: :vectorized / kernel_report" tags = [:checks] setup = [KernelChecks] begin
