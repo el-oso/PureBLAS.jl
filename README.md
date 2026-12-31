@@ -107,9 +107,10 @@ how PureBLAS performs on your machine, run `julia path/to/PureBLAS/diagnostics/r
 its output into the "Performance report" issue form; see
 [Sending a performance report](docs/src/guide.md).
 
-Threading is off until you call `PureBLAS.set_num_threads(n)`, which turns on a worker pool for
-BLAS-2, BLAS-3, LAPACK and the `dot`, `asum`, `nrm2` and `iamax` reductions. Results are bit-identical
-for every thread count on one machine. See [Threading](docs/src/threading.md).
+Threading is off until you call `PureBLAS.set_num_threads(n)` (or, after `PureBLAS.activate()`,
+`LinearAlgebra.BLAS.set_num_threads(n)`), which turns on a worker pool for BLAS-2, BLAS-3, LAPACK and
+the `dot`, `asum`, `nrm2` and `iamax` reductions. Results are bit-identical for every thread count on
+one machine. See [Threading](docs/src/threading.md).
 
 BLAS levels 1–3 work for any `T<:Number`, so `Float32`, `Float64` and complex are all covered. Of the
 factorizations, Cholesky, LU, QR and SVD singular values take any real element type; singular *vectors*
@@ -176,9 +177,6 @@ error rather than quietly handing back less than you asked for.
 
 Precompiling PureBLAS peaks at about 7 GB of memory (x86-64 with AVX-512); see "Installing on a machine
 with little memory" in the guide.
-
-After `activate()`, `LinearAlgebra.BLAS.set_num_threads` does not control PureBLAS; use
-`PureBLAS.set_num_threads` instead ([#143](https://github.com/el-oso/PureBLAS.jl/issues/143)).
 
 ## Developing
 

@@ -26,6 +26,44 @@ const _OUR_PTRS = Dict{String, Ptr{Cvoid}}()
 _live_forward(name::AbstractString) =
     lbt_get_forward(name, LBT_INTERFACE_ILP64, LBT_F2C_PLAIN)
 
+# libblastrampoline routes `BLAS.get_num_threads`/`set_num_threads` only to libraries it has
+# loaded, by looking each registered name up in each one; a per-symbol forward is never consulted.
+# Julia loads this package's image as a shared library exporting every `@ccallable`, the
+# `pureblas_{get,set}_num_threads64_` pair (cabi.jl) included, so `activate` registers those names
+# and hands LBT the image it already has open. `nothing` when no image of this package is loaded
+# (`--pkgimages=no`, or PureBLAS built into the system image).
+function _loaded_pkgimage()
+    origin = get(Base.pkgorigins, Base.PkgId(@__MODULE__), nothing)
+    isnothing(origin) && return nothing
+    cache = origin.cachepath
+    isnothing(cache) && return nothing
+    so = string(splitext(cache)[1], ".", _DLEXT)
+    # By file name, which is unique to this build: the loader may report another spelling of the path.
+    return any(p -> basename(p) == basename(so), Base.Libc.Libdl.dllist()) ? so : nothing
+end
+
+_set_num_threads_c(n::Cint) = (set_num_threads(n); nothing)
+
+
+function _forward_thread_interface(image)
+    if isnothing(image)
+        @warn "PureBLAS.activate: no package image of PureBLAS is loaded, so \
+            LinearAlgebra.BLAS.set_num_threads does not reach PureBLAS; use PureBLAS.set_num_threads" maxlog = 1
+        return
+    end
+    # A repeated registration is ignored by libblastrampoline.
+    ccall(
+        (:lbt_register_thread_interface, BLAS.libblastrampoline), Cvoid, (Cstring, Cstring),
+        "pureblas_get_num_threads", "pureblas_set_num_threads"
+    )
+    if !any(l -> l.libname == image, BLAS.get_config().loaded_libs)
+        BLAS.lbt_forward(image; clear = false, suffix_hint = "64_") > 0 ||
+            error("PureBLAS.activate: libblastrampoline did not load the PureBLAS package image $image")
+    end
+    _SET_THREADS_FN[] = @cfunction(_set_num_threads_c, Cvoid, (Cint,))
+    return
+end
+
 """Path to the locally-built PureBLAS shared library (juliac/build.jl output; for NON-Julia hosts)."""
 libpureblas_path() = joinpath(@__DIR__, "..", "juliac", "build", "libpureblas." * _DLEXT)
 
@@ -69,9 +107,10 @@ is when shown, so the REPL's echo of `PureBLAS.activate()` reports what is live:
 where `N` is the number of symbols PureBLAS registers. [`status`](@ref) lists what stays with the
 loaded library.
 
-`config` is `BLAS.get_config()` at the time of the call. It lists the LOADED libraries, which stay
-OpenBLAS: `activate()` forwards individual symbols on top of them rather than loading a library, so
-neither `get_config()` nor `BLAS.vendor()` can name PureBLAS. [`status`](@ref) explains this in full.
+`config` is `BLAS.get_config()` at the time of the call. It lists the LOADED libraries: OpenBLAS,
+and after `activate()` also PureBLAS's package image under its cache-file name, which carries the
+thread-count interface. The BLAS/LAPACK symbols route through per-symbol forwards on top of them,
+so `get_config()` does not show which library handles a call. [`status`](@ref) explains this in full.
 """
 struct RoutingStatus
     config::BLAS.LBTConfig
@@ -105,16 +144,25 @@ Reverse with [`deactivate`](@ref). No `libpureblas.so` is involved; that library
 than Julia. To differentiate through BLAS, call the native `PureBLAS.*` functions directly: a call
 through this C interface cannot be traced.
 
+While active, `LinearAlgebra.BLAS.set_num_threads(n)` also calls [`set_num_threads`](@ref)`(n)`,
+and `LinearAlgebra.BLAS.get_num_threads()` reports the largest count among PureBLAS and the loaded
+libraries. `activate()` itself leaves PureBLAS's thread count unchanged.
+
 The returned [`RoutingStatus`](@ref) displays as a one-line confirmation in the REPL; a script that
 discards it prints nothing.
 """
 function activate()
+    image = _loaded_pkgimage()
     if !is_active()                                    # keep the first record when called twice
         empty!(_PREV_LIBS)
         for l in BLAS.get_config().loaded_libs
-            push!(_PREV_LIBS, (l.libname, l.suffix))
+            # The image is still listed when another library was loaded over an active PureBLAS.
+            l.libname == image || push!(_PREV_LIBS, (l.libname, l.suffix))
         end
     end
+    # Before the loop: loading the image forwards every symbol it exports, and the loop then installs
+    # the `@cfunction` pointers that `is_active` checks.
+    _forward_thread_interface(image)
     failed = String[]
     empty!(_OUR_PTRS)
     for (name, thunk) in _LBT_REGISTRARS
@@ -147,6 +195,7 @@ function _restore_prev_libs!()
             lbt_set_forward(name, dflt, LBT_INTERFACE_ILP64, LBT_COMPLEX_RETSTYLE_NORMAL, LBT_F2C_PLAIN)
         end
     end
+    _SET_THREADS_FN[] = C_NULL
     _ACTIVE[] = false
     empty!(_OUR_PTRS)
     return
@@ -156,9 +205,10 @@ end
     deactivate() -> RoutingStatus
 
 Undo [`activate`](@ref): reload the libraries that were loaded when `activate()` was called, which
-removes PureBLAS's forwards. A library loaded after `activate()` is not kept. If no library was loaded
-then, PureBLAS's forwards are removed and the symbols are left without a backing library, as they
-were. Without a preceding `activate()` this does nothing.
+removes PureBLAS's forwards, and stop `LinearAlgebra.BLAS.set_num_threads` from reaching PureBLAS.
+PureBLAS's own thread count is left as it is. A library loaded after `activate()` is not kept. If no
+library was loaded then, PureBLAS's forwards are removed and the symbols are left without a backing
+library, as they were. Without a preceding `activate()` this does nothing.
 """
 function deactivate()
     _ACTIVE[] || return RoutingStatus(BLAS.get_config())
@@ -209,6 +259,7 @@ function status(io::IO = stdout)
     println(io, "  eigenvectors in geev); they report info < 0 for those. The README lists them.")
     println(io, "  Note: BLAS.get_config() still lists libopenblas — that is the LOADED library. activate()")
     println(io, "  overlays per-symbol @cfunction forwards (lbt_set_forward); it does not swap the loaded")
-    println(io, "  library, so get_config cannot report PureBLAS. This status / is_active() is the check.")
+    println(io, "  library. It also lists PureBLAS's package image, loaded so BLAS.set_num_threads reaches")
+    println(io, "  PureBLAS; it does not say which library handles a call. This status / is_active() is the check.")
     return nothing
 end

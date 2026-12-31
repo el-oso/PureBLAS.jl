@@ -11,6 +11,13 @@ PureBLAS.set_num_threads(6)     # opt in; same shape as openblas_set_num_threads
 PureBLAS.get_num_threads()
 ```
 
+After `PureBLAS.activate()`, `LinearAlgebra.BLAS.set_num_threads(n)` sets PureBLAS's count too,
+with the same caps as `PureBLAS.set_num_threads(n)`, and `LinearAlgebra.BLAS.get_num_threads()`
+reports the largest count among PureBLAS and OpenBLAS, which libblastrampoline still has loaded.
+`activate()` itself does not change PureBLAS's count, so threading stays off until one of the two
+setters asks for more than one thread. `deactivate()` disconnects `LinearAlgebra.BLAS.set_num_threads`
+from PureBLAS again.
+
 ## What these numbers are
 
 A **scaling** measurement: the same PureBLAS, on the same box, in the same process, with six threads
