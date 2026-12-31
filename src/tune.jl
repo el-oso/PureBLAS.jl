@@ -361,7 +361,9 @@ _tune_maxload() = something(tryparse(Float64, get(ENV, "PUREBLAS_TUNE_MAXLOAD", 
 # Why a calibration subprocess failed, from its exit code. The codes are the scripts' refusals.
 function _calib_failure(e)
     e isa ProcessFailedException || return sprint(showerror, e)
-    code = first(e.procs).exitcode
+    p = first(e.procs)
+    iszero(p.termsignal) || return "ended by signal $(p.termsignal)"
+    code = p.exitcode
     code == 3 && return "refused: machine busy (1-min load average above $(_tune_maxload())). Close other \
         programs, or raise the limit with the environment variable PUREBLAS_TUNE_MAXLOAD"
     code == 4 && return "refused: clock not frequency-locked; use `tune!(:full; unlocked = true)`"

@@ -1,4 +1,4 @@
-# Pkg runs this after installing, updating or building PureBLAS. It does two things, once per machine.
+# Pkg runs this after installing, updating or building PureBLAS. It does two things.
 #
 # 1. THE KEEP-AWAKE PROBE measures how long a core stays idle before it enters the idle state that
 # slows the next threaded call (see the record above `_MT_KEEPAWAKE_HOST` in src/blas3/gemm.jl), and
@@ -13,7 +13,8 @@
 # 2. THE TUNING measures the knobs that have no acceptable untuned value (the pbtrf kernel switches
 # and geqp3's blocked-entry area) by running `PureBLAS.tune!` in a child process, which stores them
 # in PureBLAS's scratch space. A machine that is busy, or a run that fails or times out, stores
-# nothing: PureBLAS then uses its untuned values and says so at load.
+# nothing: the values of an earlier build stay in use, and without any PureBLAS uses its untuned values
+# and says so at load.
 #
 # PUREBLAS_BUILD_TUNE chooses the tuning level: `quick` (the default, about two minutes), `common`,
 # `full`, or `skip`, which also skips the probe (CI sets it). See `PureBLAS.tune!` for the levels.
@@ -108,9 +109,9 @@ function tune(level::Symbol)
     p = run(pipeline(cmd; stdout, stderr); wait = false)
     if timedwait(() -> process_exited(p), TUNE_TIMEOUT_S[level]) !== :ok
         kill(p)
-        println("tuning: no result within $(TUNE_TIMEOUT_S[level]) s; nothing stored, PureBLAS uses its untuned values")
+        println("tuning: no result within $(TUNE_TIMEOUT_S[level]) s; nothing stored, the values in use stay")
     elseif !success(p)
-        println("tuning: exited with code $(p.exitcode); nothing stored, PureBLAS uses its untuned values")
+        println("tuning: exited with code $(p.exitcode); nothing stored, the values in use stay")
     end
     return nothing
 end
@@ -126,7 +127,7 @@ end
 try
     tune(Symbol(TUNE_MODE))
 catch e
-    println("tuning failed; nothing stored, PureBLAS uses its untuned values.")
+    println("tuning failed; nothing stored, the values in use stay.")
     showerror(stdout, e, catch_backtrace())
     println()
 end
