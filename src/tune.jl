@@ -11,10 +11,12 @@ using Preferences: @load_preference, load_preference, set_preferences!
 
 """Identity of the machine + library state that a tuning run is valid for."""
 function _tuning_fingerprint()
-    return string(
-        # Vendor and family come from CPUID, which only x86 has; elsewhere LLVM's name of the core.
-        _CPU_VENDOR === :Unknown ? Sys.CPU_NAME : _CPU_VENDOR, "/", _CPU_FAMILY, "/simd", _SIMD_BYTES,
-        "/l1:", _L1_BYTES, "/l2:", _L2_BYTES, "/l3:", _L3_BYTES, "/nvreg", _NVREG,
+    # Several short `string` calls, because `__init__` reaches this and `juliac --trim` cannot resolve
+    # one with more than ten arguments.
+    # Vendor and family come from CPUID, which only x86 has; elsewhere LLVM's name of the core.
+    cpu = string(_CPU_VENDOR === :Unknown ? Sys.CPU_NAME : String(_CPU_VENDOR), "/", _CPU_FAMILY, "/simd", _SIMD_BYTES)
+    caches = string("/l1:", _L1_BYTES, "/l2:", _L2_BYTES, "/l3:", _L3_BYTES, "/nvreg", _NVREG)
+    return toolchain = string(
         # THE TOOLCHAIN IS PART OF THE MACHINE, for tuning purposes. Every pinned value is a
         # MEASURED crossover, and a crossover is a property of the emitted code as much as of
         # the silicon — change the compiler and the value can move while the hardware has not.
@@ -26,6 +28,7 @@ function _tuning_fingerprint()
         "/jl", VERSION.major, ".", VERSION.minor,
         "/llvm", Base.libllvm_version.major, ".", Base.libllvm_version.minor
     )
+    return string(cpu, caches, toolchain)
 end
 
 # A FINGERPRINT, NOT A BOOLEAN. `tuned = true` would go stale silently: move the depot to another
@@ -186,8 +189,9 @@ written under a fingerprint other than `fingerprint`.
 function _tune_store_read(path::AbstractString, fingerprint::AbstractString)
     none = Dict{String, Int}()
     isfile(path) || return none
+    # Not `readlines`: `__init__` reaches this, and `juliac --trim` cannot resolve its `ondone` call.
     lines = try
-        readlines(path)
+        split(read(path, String), '\n'; keepempty = false)
     catch e
         e isa Union{SystemError, Base.IOError} || rethrow()
         return none
