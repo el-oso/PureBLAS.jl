@@ -1043,7 +1043,7 @@ Reading `ENV` here is trim-safe by placement, not by luck: every call site sits 
 # `_FKR_<knob>` Ref unconditionally, so the Refs cannot be switched off without the accessors.
 const _FK_NAMES = (
     "gbtrf_cmult", "bt_nb", "cgemm_3m_kmin", "cgemm_3m_max", "cgemm_3m_min", "cgemm_tiny", "csyr2k_pack_cut", "csyrk_3m_min", "csyrk_pack_cut", "csyrk_pack_cut_t", "ctrmm_pack_min", "ctrsm_direct_max", "ctrsm_ncut", "ctrsm_rec_l", "qr_nb_c", "strassen_maxdepth", "strassen_min", "syrk_dbase", "syrk_pack_cut", "syr2k_pack_cut", "syrk_unified_max", "potrf_unative_min", "tri_c_t_unb", "tri_t_unb", "trmm_ddirect", "trmm_rkc", "trmm_rpack", "trsm_narrow_max", "zhemv_pf_tiles", "trsm_base", "trsm_ncut", "trsm_ncut_r", "trsm_dbase", "trsm_r_fuse", "trmm_rpanel", "trtri_base", "syrk_base",
-    "ger_panel_np", "brd_nb", "potrf_upper_direct_max", "sytrf_cmult", "gbtrf_cross",
+    "ger_panel_np", "brd_nb", "brd_unb", "potrf_upper_direct_max", "sytrf_cmult", "gbtrf_cross",
     "pbtrf_nb", "pbtrf_nb_small", "pbtrf_cross_kd", "pbtrf_u_native_kd",
     "axpy_unroll", "axpy_dram", "zaxpy_narrow", "gemvt_perscan", "gemm_split_max",
     "gemvn_rb", "gemvn_mb", "cger_cold_den", "strassen_nopad", "strassen_base",

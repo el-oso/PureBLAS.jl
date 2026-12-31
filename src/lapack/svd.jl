@@ -612,6 +612,132 @@ function _labrd_fused!(
     return As
 end
 
+
+# --- Stage 1c: one-sweep unblocked bidiagonalization, m ≥ n ----------------------------------------
+# Same factorization and storage as `gebd2!` (LAPACK reflectors, real d and e, zgebd2's conjugated row
+# for complex T), with the trailing block read and written ONCE per column instead of four times.
+# Step i leaves its two-sided update pending: with v the column reflector, u the row reflector (held
+# in the conjugated domain, as zgebd2 builds it), y[j] = conj(τq)·(vᴴ·a_j) and z = τp·(D − v·y)·u,
+# the trailing block is owed D ← D − v·y − z·uᴴ. Step i+1 applies that to each column as it visits
+# it, and in the same visit takes the column's product with the new column reflector (which gives the
+# new y[j] and the new row entry) and adds the column times that row entry to an accumulator x̂.
+# The row reflector is generated afterwards, so x̂ holds D·(unnormalized row); with s = 1/(α − β) the
+# product with the normalized u is s·x̂ + (1 − s·α)·D[:, 1].
+#
+# x̂ sums products of two entries of A, so it can overflow or fall among the subnormals where A does
+# not; `1/(α − β)` overflows when the row norm is below safmin. In either case D·u is recomputed from
+# the normalized u.
+#
+# y, u hold at least n elements and z, xh at least m; all four are scratch.
+function _gebd2_fused!(
+        A::AbstractMatrix{T}, d::AbstractVector, e::AbstractVector, tauq::AbstractVector,
+        taup::AbstractVector, y::AbstractVector{T}, u::AbstractVector{T}, z::AbstractVector{T},
+        xh::AbstractVector{T}
+    ) where {T <: Number}
+    Base.require_one_based_indexing(A, d, e, tauq, taup, y, u, z, xh)
+    m, n = size(A)
+    m >= n || _throw_mge_n(:gebrd!, m, n)
+    (length(y) >= n && length(u) >= n && length(z) >= m && length(xh) >= m) || _throw_brd_ws(m, n, 2)
+    Rt = real(T); o = one(T)
+    pend = false
+    @inbounds for i in 1:n
+        if pend
+            yi = y[i]; ui = conj(u[i])
+            @simd ivdep for r in i:m
+                A[r, i] -= A[r, i - 1] * yi + z[r] * ui
+            end
+        end
+        β, τq = _larfg!(view(A, i:m, i))
+        _larfg_chk(:gebrd!, :column, i, τq, view(A, i:m, i))
+        d[i] = β; tauq[i] = τq
+        if i < n
+            τc = conj(τq)
+            for r in (i + 1):m
+                xh[r] = zero(T)
+            end
+            for j in (i + 1):n
+                w = zero(T)
+                if pend
+                    yj = y[j]; uj = conj(u[j])
+                    a1 = A[i, j] - (A[i, i - 1] * yj + z[i] * uj)
+                    @simd ivdep for r in (i + 1):m
+                        a = A[r, j] - (A[r, i - 1] * yj + z[r] * uj)
+                        A[r, j] = a
+                        w += conj(A[r, i]) * a
+                    end
+                else
+                    a1 = A[i, j]
+                    @simd for r in (i + 1):m
+                        w += conj(A[r, i]) * A[r, j]
+                    end
+                end
+                w = τc * (a1 + w)
+                y[j] = w
+                xp = conj(a1 - w)                      # row i after the column reflector, conjugated
+                u[j] = xp
+                @simd ivdep for r in (i + 1):m
+                    xh[r] += A[r, j] * xp
+                end
+            end
+            xpv = view(u, (i + 1):n)
+            β2, τp = _larfg!(xpv)
+            _larfg_chk(:gebrd!, :row, i, τp, xpv)
+            e[i] = β2; taup[i] = τp
+            α = u[i + 1]; u[i + 1] = o
+            for j in (i + 2):n
+                A[i, j] = conj(u[j])
+            end
+            if iszero(τp)
+                for r in (i + 1):m
+                    z[r] = zero(T)
+                end
+            else
+                yu = zero(T)
+                for j in (i + 1):n
+                    yu += y[j] * u[j]
+                end
+                xm = zero(Rt)
+                for r in (i + 1):m
+                    xm = max(xm, abs(real(xh[r])), abs(imag(xh[r])))
+                end
+                lo = _larfg_safmin(Rt)
+                s = o; k1 = zero(T)
+                if abs(β2) > lo && lo < xm < floatmax(Rt) * eps(Rt)      # false for a NaN xm
+                    s = o / (α - β2); k1 = o - s * α
+                else
+                    for r in (i + 1):m
+                        xh[r] = A[r, i + 1]
+                    end
+                    for j in (i + 2):n
+                        uj = u[j]
+                        for r in (i + 1):m
+                            xh[r] += A[r, j] * uj
+                        end
+                    end
+                end
+                @simd ivdep for r in (i + 1):m
+                    z[r] = τp * (s * xh[r] + k1 * A[r, i + 1] - A[r, i] * yu)
+                end
+            end
+            A[i, i + 1] = β2
+            pend = true
+        else
+            taup[i] = zero(T)
+        end
+        A[i, i] = β
+    end
+    return A
+end
+
+# Which reduction runs on an mm×nn block: the one-sweep unblocked form while the block is cache
+# resident, the blocked panels beyond. The unblocked form writes the block once per column; the
+# blocked form only reads it per column and writes it once per panel, which is what pays once the
+# block has to come from L3 or memory. The bound is half of L2, the other half holding the four
+# vectors and whatever the caller keeps live. `PUREBLAS_FORCE_brd_unb` sets the bound in bytes
+# (0 turns the unblocked form off).
+# PDM: Derived — L2 residency of the block being reduced; `_L2_BYTES` is detected.
+@inline _brd_unb_bytes() = (f = _FKR_brd_unb[]; f >= 0 ? f : _L2_BYTES ÷ 2)
+@inline _brd_unb(mm::Int, nn::Int, ::Type{T}) where {T} = mm * nn * sizeof(T) <= _brd_unb_bytes()
 # Bidiagonalization panel width.
 #
 # `_BRD_NB_MAX` is the smallest column count the workspace growers give the panel buffers (`gebrd_X`,
@@ -899,6 +1025,7 @@ function _gebrd_run!(
     i = 1
     @inbounds while i <= k - nx
         mm = m - i + 1; nn = n - i + 1
+        _brd_unb(mm, nn, Float64) && break
         As = view(A, i:m, i:n)
         di = view(d, i:k); ei = view(e, i:(k - 1)); tqi = view(tauq, i:k); tpi = view(taup, i:k)
         fuse = _brd_fuse(mm, nn, nb, Float64)
@@ -942,7 +1069,15 @@ function _gebrd_run!(
         i += nb
     end
     if i <= k                                  # unblocked tail
-        gebd2!(view(A, i:m, i:n), view(d, i:k), view(e, i:(k - 1)), view(tauq, i:k), view(taup, i:k))
+        mm = m - i + 1; nn = n - i + 1
+        if iszero(_brd_unb_bytes())     # forced off: the four-sweep tail, for an A/B against it
+            gebd2!(view(A, i:m, i:n), view(d, i:k), view(e, i:(k - 1)), view(tauq, i:k), view(taup, i:k))
+        else
+            _gebd2_fused!(
+                view(A, i:m, i:n), view(d, i:k), view(e, i:(k - 1)), view(tauq, i:k), view(taup, i:k),
+                view(Y, 1:nn, 1), view(Y, 1:nn, 2), view(X, 1:mm, 1), view(X, 1:mm, 2)
+            )
+        end
     end
     return A
 end
@@ -967,6 +1102,7 @@ function gebrd!(
     i = 1
     @inbounds while i <= k - nx
         mm = m - i + 1; nn = n - i + 1
+        _brd_unb(mm, nn, T) && break
         As = view(A, i:m, i:n)
         _labrd!(
             As, view(d, i:k), view(e, i:(k - 1)), view(tauq, i:k), view(taup, i:k),
@@ -985,7 +1121,15 @@ function gebrd!(
         i += nb
     end
     if i <= k
-        gebd2!(view(A, i:m, i:n), view(d, i:k), view(e, i:(k - 1)), view(tauq, i:k), view(taup, i:k))
+        mm = m - i + 1; nn = n - i + 1
+        if iszero(_brd_unb_bytes())     # forced off: the four-sweep tail, for an A/B against it
+            gebd2!(view(A, i:m, i:n), view(d, i:k), view(e, i:(k - 1)), view(tauq, i:k), view(taup, i:k))
+        else
+            _gebd2_fused!(
+                view(A, i:m, i:n), view(d, i:k), view(e, i:(k - 1)), view(tauq, i:k), view(taup, i:k),
+                view(Y, 1:nn, 1), view(Y, 1:nn, 2), view(X, 1:mm, 1), view(X, 1:mm, 2)
+            )
+        end
     end
     return A
 end

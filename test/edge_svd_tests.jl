@@ -538,3 +538,48 @@ end
         @test cinfo(T, A)[1] > 0
     end
 end
+
+@testitem "edge svd: the one-sweep unblocked reduction agrees with gebd2!" begin
+    using PureBLAS, LinearAlgebra, Random
+    Random.seed!(23)
+    fused(A0::Matrix{T}) where {T} = begin
+        m, n = size(A0); A = copy(A0); R = real(T)
+        d = zeros(R, n); e = zeros(R, max(n - 1, 0)); tq = zeros(T, n); tp = zeros(T, n)
+        PureBLAS._gebd2_fused!(A, d, e, tq, tp, zeros(T, n), zeros(T, n), zeros(T, m), zeros(T, m))
+        (A, d, e, tq, tp)
+    end
+    @testset "$T $m×$n scale $sc" for T in (Float64, ComplexF64, ComplexF32),
+            (m, n) in ((1, 1), (2, 2), (7, 7), (40, 40), (53, 31), (9, 1)), sc in (1.0, 1.0e-160, 1.0e160)
+        (T == ComplexF32 && sc != 1.0) && continue
+        A0 = randn(T, m, n) .* real(T)(sc); R = real(T)
+        if m == 40                       # an identity column reflector and an identity row reflector
+            A0[2:end, 1] .= 0; A0[1, 3:end] .= 0
+        end
+        A = copy(A0); d = zeros(R, n); e = zeros(R, max(n - 1, 0)); tq = zeros(T, n); tp = zeros(T, n)
+        PureBLAS.gebd2!(A, d, e, tq, tp)
+        tol = sqrt(eps(R)) / 100
+        for (r, f) in zip((A, d, e, tq, tp), fused(A0))
+            @test isapprox(r, f; rtol = tol, atol = tol * R(sc))
+        end
+        m == 40 && @test iszero(tq[1]) && iszero(tp[1])
+    end
+    # Float32 has no gebd2! method; the bidiagonal must carry the singular values.
+    A0 = randn(Float32, 30, 20); _, d, e, _, _ = fused(A0)
+    @test svdvals(Bidiagonal(d, e, :U)) ≈ svdvals(A0)
+    # NaN input reaches the output
+    A0 = randn(12, 12); A0[5, 7] = NaN
+    @test any(isnan, fused(A0)[2])
+    # the drivers reach it below the residency bound, and do not allocate there
+    @testset "driver $T" for T in (Float64, ComplexF64)
+        n = 40
+        @test PureBLAS._brd_unb(n, n, T)
+        A0 = randn(T, n, n); A = copy(A0)
+        d = zeros(n); e = zeros(n - 1); tq = zeros(T, n); tp = zeros(T, n)
+        brd!(A, d, e, tq, tp) = (PureBLAS.gebrd!(A, d, e, tq, tp); nothing)
+        brd!(A, d, e, tq, tp)
+        @test svdvals(Bidiagonal(d, e, :U)) ≈ svdvals(A0)
+        @test isapprox(A, fused(A0)[1]; rtol = 1.0e-10)
+        copyto!(A, A0)
+        @test (@allocated brd!(A, d, e, tq, tp)) == 0
+    end
+end
