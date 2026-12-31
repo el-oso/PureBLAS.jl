@@ -64,9 +64,9 @@ Arguments and options:
   `potrf!`, `potrs!`, `trtrs!`, `getrs!`, `trtri!`, `potri!`, `trcon!`, `pocon!`, `gels!`, `ormqr!`,
   `ormlq!`, `ormql!`, `ormrq!`, `ormhr!` and `hseqr!` read either case; `gemm!` and the remaining
   routines require uppercase. Through the C interface a LAPACK routine checks its option letters,
-  sizes and leading dimensions and stores the negative position of the first invalid one in `info`
-  (`gelsd` does not check its arguments); an error inside a LAPACK routine other than `gelsd` that
-  these checks do not anticipate stores `info = -1000` instead of raising a Julia exception. An
+  sizes and leading dimensions and stores the negative position of the first invalid one in `info`; an
+  error that these checks do not anticipate stores `info = -1000` instead of raising a Julia exception
+  in the calling program, and reaches the Julia caller after `activate()`. An
   invalid BLAS argument makes the call return without doing anything.
 - Outputs that are too small throw `DimensionMismatch` before anything is written. `gbtrs!`, `pbtrs!`,
   `pttrs!`, `gttrs!`, `sytrs!`, `hetrs!`, `gghrd!`, `hgeqz!`, `tgevc!` and the in-place `ggev!`/`gges!`

@@ -200,10 +200,11 @@ end
 const _CABI_INFO_THROWN = Int64(-1000)
 
 # `@_cabi_lapack function name(args..., info::Ptr{Int64}, ...)::Cvoid ... end` defines the
-# `@ccallable` entry with its body inside a handler: no Julia exception leaves the function. An
-# exception that reaches the handler stores `_CABI_INFO_THROWN` in `info`. The argument checks at
-# the top of each entry are what report an invalid argument by its position; the handler is for
-# what they do not cover.
+# `@ccallable` entry with its body inside a handler. Called from another language, no Julia exception
+# leaves the function: one that reaches the handler stores `_CABI_INFO_THROWN` in `info`. After
+# `activate()` the caller is Julia (LinearAlgebra), so the exception goes on to it with its message and
+# stack, an interrupt included. The argument checks at the top of each entry are what report an invalid
+# argument by its position; the handler is for what they do not cover.
 macro _cabi_lapack(fdef)
     (fdef isa Expr && fdef.head === :function) || error("@_cabi_lapack: expected a function definition")
     body = fdef.args[2]
@@ -211,6 +212,7 @@ macro _cabi_lapack(fdef)
         try
             $body
         catch
+            _ACTIVE[] && rethrow()
             unsafe_store!(info, _CABI_INFO_THROWN)
         end
         return

@@ -306,7 +306,7 @@ end
         wrong = String[]; ncalled = 0
         for name in names(PureBLAS; all = true)
             fname = string(name)
-            (endswith(fname, "_64_") && !occursin("gelsd", fname)) || continue
+            endswith(fname, "_64_") || continue
             f = getfield(PureBLAS, name)
             f isa Function || continue
             m = only(methods(f))
@@ -568,4 +568,27 @@ end
     end
     @test fwd("dgemm_") == before
     @test [1.0 2.0; 3.0 4.0] * [1.0 0.0; 0.0 1.0] == [1.0 2.0; 3.0 4.0]
+end
+
+@testitem "C interface: an error inside an entry is a status for C and an exception for Julia" begin
+    using PureBLAS
+    # An entry whose body throws, defined with the macro every LAPACK entry uses.
+    @eval PureBLAS @_cabi_lapack function testonly_throw_64_(what::Ptr{Int64}, info::Ptr{Int64})::Cvoid
+        isone(unsafe_load(what)) ? throw(InterruptException()) : error("inside")
+    end
+    f = @invokelatest getfield(PureBLAS, :testonly_throw_64_)
+    info = Int64[7]; w = Int64[0]
+    GC.@preserve info w begin
+        Base.invokelatest(f, pointer(w), pointer(info))
+        @test info[1] == -1000
+        was = PureBLAS._ACTIVE[]
+        try
+            PureBLAS._ACTIVE[] = true
+            @test_throws "inside" Base.invokelatest(f, pointer(w), pointer(info))
+            w[1] = 1
+            @test_throws InterruptException Base.invokelatest(f, pointer(w), pointer(info))
+        finally
+            PureBLAS._ACTIVE[] = was
+        end
+    end
 end

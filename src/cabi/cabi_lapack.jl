@@ -2817,19 +2817,22 @@ for (p, T, R) in (("c", ComplexF32, Float32), ("z", ComplexF64, Float64))
 end
 
 # ── gelsd: rank-deficient least squares via SVD (bidiagonalize → SVD → rcond-threshold → solve) ────────
+@inline _cabi_gelsd_chk(M::Int, N::Int, R::Int, lda::Int, ldb::Int) =
+    M < 0 ? -1 : N < 0 ? -2 : R < 0 ? -3 : lda < max(1, M) ? -5 : ldb < max(1, M, N) ? -7 : 0
 # REAL {s,d}gelsd_64_(m, n, nrhs, A, lda, B, ldb, S, rcond, rank, work, lwork, iwork, info) — 0 chars.
 for (p, T) in (("s", Float32), ("d", Float64))
-    @eval Base.@ccallable function $(Symbol(p, "gelsd_64_"))(
+    @eval @_cabi_lapack function $(Symbol(p, "gelsd_64_"))(
             m::Ptr{Int64}, n::Ptr{Int64}, nrhs::Ptr{Int64},
             A::Ptr{$T}, lda::Ptr{Int64}, B::Ptr{$T}, ldb::Ptr{Int64}, S::Ptr{$T}, rcond::Ptr{$T},
             rank::Ptr{Int64}, work::Ptr{$T}, lwork::Ptr{Int64}, iwork::Ptr{Int64}, info::Ptr{Int64}
         )::Cvoid
+        _cabi_bad!(info, _cabi_gelsd_chk(_ival(m), _ival(n), _ival(nrhs), _ival(lda), _ival(ldb))) && return
         if unsafe_load(lwork) == Int64(-1)
             unsafe_store!(work, one($T)); unsafe_store!(iwork, Int64(1)); unsafe_store!(info, Int64(0)); return
         end
-        M = Int(unsafe_load(m)); N = Int(unsafe_load(n)); Rh = Int(unsafe_load(nrhs)); mn = min(M, N)
-        Am = PtrMatrix(A, M, N, Int(unsafe_load(lda)))
-        Bm = PtrMatrix(B, max(M, N), Rh, Int(unsafe_load(ldb)))
+        M = _ival(m); N = _ival(n); Rh = _ival(nrhs); mn = min(M, N)
+        Am = PtrMatrix(A, M, N, _ival(lda))
+        Bm = PtrMatrix(B, max(M, N), Rh, _ival(ldb))
         sv = Vector{real($T)}(undef, mn)
         rk, inf = _gelsd_info!(Am, Bm, unsafe_load(rcond), sv)      # inf > 0: the SVD did not converge
         Sm = PtrVector(S, mn); @inbounds for i in 1:mn
@@ -2841,19 +2844,20 @@ end
 # COMPLEX {c,z}gelsd_64_(m, n, nrhs, A, lda, B, ldb, S, rcond, rank, work, lwork, rwork, iwork, info) —
 # 0 chars. S/rcond REAL ($R); rwork a real scratch block (ignored).
 for (p, T, R) in (("c", ComplexF32, Float32), ("z", ComplexF64, Float64))
-    @eval Base.@ccallable function $(Symbol(p, "gelsd_64_"))(
+    @eval @_cabi_lapack function $(Symbol(p, "gelsd_64_"))(
             m::Ptr{Int64}, n::Ptr{Int64}, nrhs::Ptr{Int64},
             A::Ptr{$T}, lda::Ptr{Int64}, B::Ptr{$T}, ldb::Ptr{Int64}, S::Ptr{$R}, rcond::Ptr{$R},
             rank::Ptr{Int64}, work::Ptr{$T}, lwork::Ptr{Int64}, rwork::Ptr{$R}, iwork::Ptr{Int64},
             info::Ptr{Int64}
         )::Cvoid
+        _cabi_bad!(info, _cabi_gelsd_chk(_ival(m), _ival(n), _ival(nrhs), _ival(lda), _ival(ldb))) && return
         if unsafe_load(lwork) == Int64(-1)
             unsafe_store!(work, one($T)); unsafe_store!(rwork, one($R))
             unsafe_store!(iwork, Int64(1)); unsafe_store!(info, Int64(0)); return
         end
-        M = Int(unsafe_load(m)); N = Int(unsafe_load(n)); Rh = Int(unsafe_load(nrhs)); mn = min(M, N)
-        Am = PtrMatrix(A, M, N, Int(unsafe_load(lda)))
-        Bm = PtrMatrix(B, max(M, N), Rh, Int(unsafe_load(ldb)))
+        M = _ival(m); N = _ival(n); Rh = _ival(nrhs); mn = min(M, N)
+        Am = PtrMatrix(A, M, N, _ival(lda))
+        Bm = PtrMatrix(B, max(M, N), Rh, _ival(ldb))
         sv = Vector{real($T)}(undef, mn)
         rk, inf = _gelsd_info!(Am, Bm, unsafe_load(rcond), sv)      # inf > 0: the SVD did not converge
         Sm = PtrVector(S, mn); @inbounds for i in 1:mn

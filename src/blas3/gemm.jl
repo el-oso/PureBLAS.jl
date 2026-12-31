@@ -1720,10 +1720,13 @@ end
             Val(3), Val(_SNR), Val(_GEMM_SPLIT_S), Val(TB), Val(B0), Val(MASK)
         )
     else
-        throw(ArgumentError("split row tile vt=$vt outside 1:$(_SMR); _GEMM_SPLIT_S moved and this cascade did not"))
+        _throw_split_rowtile(vt, _SMR)
     end
     return nothing
 end
+# `lazy"…"` keeps the interpolation out of the trim-verified call graph (see core.jl).
+@noinline _throw_split_rowtile(vt::Int, smr::Int) =
+    throw(ArgumentError(lazy"split row tile vt=$vt outside 1:$smr; _GEMM_SPLIT_S does not match this cascade"))
 
 # Small-n split driver (wide AVX-512 only — caller gates on _SPLIT_OK). EVERY row block under a full
 # column tile goes through the split kernel, W-aligned or not — the aligned ones unmasked, the ragged
@@ -5191,8 +5194,11 @@ end
 
 # `nw` is an ARGUMENT, decoded from the same atomic load as the generation (worker) or the driver's own
 # local — never a field read, so the chunk geometry cannot come from a later job than the one dispatched.
+@noinline _throw_pool_kind() = throw(ArgumentError("thread pool: job kind not implemented for this element type"))
+# The kinds tested behind `T <: BlasReal` are published for real element types only; for a complex pool
+# their bodies are not compiled. A kind no line takes is an error, not a gemm.
 @inline function _gemm_run_chunk(p::GemmPool{T}, nw::Int, i::Int) where {T}
-    p.kind == _MT_KIND_SYRK && return _syrk_run_chunk(p, nw, i)
+    T <: BlasReal && p.kind == _MT_KIND_SYRK && return _syrk_run_chunk(p, nw, i)
     # `_trsm_run_chunk` is defined in level3.jl, which is included after this file — the call resolves
     # when it first runs, by which time both exist.
     p.kind == _MT_KIND_TRSM && return _trsm_run_chunk(p, nw, i)
@@ -5204,23 +5210,24 @@ end
     p.kind == _MT_KIND_LASWP && return _laswp_run_chunk(p, nw, i)
     p.kind == _MT_KIND_COPY2D && return _copy2d_run_chunk(p, nw, i)
     p.kind == _MT_KIND_LUSTEP && return _lustep_run_chunk(p, nw, i)
-    p.kind == _MT_KIND_AXPY && return _axpy_run_chunk(p, nw, i)
-    p.kind == _MT_KIND_DOT && return _dot_run_chunk(p, nw, i)
-    p.kind == _MT_KIND_ASUM && return _asum_run_chunk(p, nw, i)
+    T <: BlasReal && p.kind == _MT_KIND_AXPY && return _axpy_run_chunk(p, nw, i)
+    T <: BlasReal && p.kind == _MT_KIND_DOT && return _dot_run_chunk(p, nw, i)
+    T <: BlasReal && p.kind == _MT_KIND_ASUM && return _asum_run_chunk(p, nw, i)
     p.kind == _MT_KIND_SUMSQ && return _sumsq_run_chunk(p, nw, i)
-    p.kind == _MT_KIND_SCAL && return _scal_run_chunk(p, nw, i)
+    T <: BlasReal && p.kind == _MT_KIND_SCAL && return _scal_run_chunk(p, nw, i)
     p.kind == _MT_KIND_COPY && return _copy_run_chunk(p, nw, i)
     p.kind == _MT_KIND_SWAP && return _swap_run_chunk(p, nw, i)
-    p.kind == _MT_KIND_IAMAX && return _iamax_run_chunk(p, nw, i)
-    p.kind == _MT_KIND_GER && return _ger_run_chunk(p, nw, i)
-    p.kind == _MT_KIND_GEMVN && return _gemvn_run_chunk(p, nw, i)
-    p.kind == _MT_KIND_GEMVT && return _gemvt_run_chunk(p, nw, i)
-    p.kind == _MT_KIND_TRMVT && return _trmvt_run_chunk(p, nw, i)
-    p.kind == _MT_KIND_TRMVN && return _trmvn_run_chunk(p, nw, i)
-    p.kind == _MT_KIND_SYMV && return _symv_run_chunk(p, nw, i)
-    p.kind == _MT_KIND_GBMVN && return _gbmvn_run_chunk(p, nw, i)
+    T <: BlasReal && p.kind == _MT_KIND_IAMAX && return _iamax_run_chunk(p, nw, i)
+    T <: BlasReal && p.kind == _MT_KIND_GER && return _ger_run_chunk(p, nw, i)
+    T <: BlasReal && p.kind == _MT_KIND_GEMVN && return _gemvn_run_chunk(p, nw, i)
+    T <: BlasReal && p.kind == _MT_KIND_GEMVT && return _gemvt_run_chunk(p, nw, i)
+    T <: BlasReal && p.kind == _MT_KIND_TRMVT && return _trmvt_run_chunk(p, nw, i)
+    T <: BlasReal && p.kind == _MT_KIND_TRMVN && return _trmvn_run_chunk(p, nw, i)
+    T <: BlasReal && p.kind == _MT_KIND_SYMV && return _symv_run_chunk(p, nw, i)
+    T <: BlasReal && p.kind == _MT_KIND_GBMVN && return _gbmvn_run_chunk(p, nw, i)
     p.kind == _MT_KIND_ELEM && return _elem_run_chunk(p, nw, i)
     T <: BlasReal && p.kind == _MT_KIND_ROWSPLIT && return _rowsplit_run_chunk(p, nw, i)
+    p.kind == _MT_KIND_GEMM || _throw_pool_kind()
     j0, len = _gemm_chunk(p.n, nw, _mt_band(nw, i))
     len > 0 || return nothing
     Cc = PtrMatrix{T}(p.Cp + j0 * p.ldc * sizeof(T), p.m, len, p.ldc)

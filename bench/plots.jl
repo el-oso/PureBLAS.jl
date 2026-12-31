@@ -968,7 +968,8 @@ function _sizes(szs)
 end
 
 # Repeated rounds reject the one-unlucky-window failure (gemm n=32 read 0.83 in a single window vs 1.01
-# true). Keyed on SIZE, deterministic (never on measured duration → identical protocol on every host).
+# true). The number of rounds is keyed on SIZE; a cell with 5 s of measurement per arm ends early, after an
+# even number of rounds when several arms run, so that the order balance holds.
 # CRUCIAL: mid-size heavy windows (n=512–1024) are SAMPLES-capped, not seconds-capped, so a single window
 # there is exactly the unlucky-window regime — repeat 8×. Only n≥2048 fills a 2 s seconds-bound window;
 # still keep 2 rounds there so ABBA order-balance applies (windows are hottest/most order-biased there).
@@ -1219,7 +1220,7 @@ function sweep_heavy(mk, ob1, pb1, sizes; samples = 64, seconds = 4.0, repsof = 
             push!(rmeds, _round_med(qs))
             # A cell with 5 s of measurement per arm is not repeated: a call of 5 s or more is timed in
             # one window only.
-            spent >= 5 * length(qs) && break
+            spent >= 5 * length(qs) && (length(qs) == 1 || iseven(r)) && break
         end
         rounds > 1 && (println(stderr, "    n=$s $_ROUNDLBL: ", join((@sprintf("%.3f", m) for m in rmeds), " ")); flush(stderr))
         push!(out, (s, _stamp(acc)))
