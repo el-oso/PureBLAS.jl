@@ -14,12 +14,14 @@
 # ── potrs: A·X = B given the Cholesky factor of A (dpotrs.f) ──────────────────────────────────────
 # uplo='L': A = L·Lᴴ ⇒ solve L·Y = B then Lᴴ·X = Y.  uplo='U': A = Uᴴ·U ⇒ Uᴴ·Y = B then U·X = Y.
 # Overwrites B with X.
-function potrs!(A::AbstractMatrix{T}, B::AbstractVecOrMat; uplo::AbstractChar = 'L') where {T}
+function potrs!(A::AbstractMatrix, B::AbstractVecOrMat; uplo::AbstractChar = 'L')
     Base.require_one_based_indexing(A, B)
-    uplo = _upper_ascii(Char(uplo))
+    return GC.@preserve B _potrs!(A, B, _gt_asmat(B), _upper_ascii(Char(uplo)))
+end
+# `Bm` is `B` as a matrix (`_gt_asmat`), here and in the two functions below.
+function _potrs!(A::AbstractMatrix{T}, B::AbstractVecOrMat, Bm::AbstractMatrix, uplo::Char) where {T}
     n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("potrs!: A must be square"))
-    Bm = _gt_asmat(B)
     size(Bm, 1) == n || throw(DimensionMismatch("potrs!: size(B,1) must equal n"))
     (uplo == 'L' || uplo == 'U') || throw(ArgumentError("potrs!: uplo must be 'L' or 'U'"))
     ct = T <: Complex ? 'C' : 'T'
@@ -35,14 +37,19 @@ end
 
 # ── trtrs: op(A)·X = B, A triangular (dtrtrs.f) — a single trsm ───────────────────────────────────
 function trtrs!(
-        A::AbstractMatrix{T}, B::AbstractVecOrMat;
+        A::AbstractMatrix, B::AbstractVecOrMat;
         uplo::AbstractChar = 'U', trans::AbstractChar = 'N', diag::AbstractChar = 'N'
-    ) where {T}
+    )
     Base.require_one_based_indexing(A, B)
-    uplo = _upper_ascii(Char(uplo)); trans = _upper_ascii(Char(trans)); diag = _upper_ascii(Char(diag))
+    return GC.@preserve B _trtrs!(
+        A, B, _gt_asmat(B), _upper_ascii(Char(uplo)), _upper_ascii(Char(trans)), _upper_ascii(Char(diag))
+    )
+end
+function _trtrs!(
+        A::AbstractMatrix{T}, B::AbstractVecOrMat, Bm::AbstractMatrix, uplo::Char, trans::Char, diag::Char
+    ) where {T}
     n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("trtrs!: A must be square"))
-    Bm = _gt_asmat(B)
     size(Bm, 1) == n || throw(DimensionMismatch("trtrs!: size(B,1) must equal n"))
     (uplo == 'U' || uplo == 'L') || throw(ArgumentError("trtrs!: uplo must be 'U' or 'L'"))
     (trans == 'N' || trans == 'T' || trans == 'C') ||
@@ -85,16 +92,18 @@ end
 # reversal is load-bearing (the permutation is applied on the other side of the transposed solve).
 # `ipiv` is LAPACK 1-based.
 function getrs!(
-        A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}, B::AbstractVecOrMat;
-        trans::AbstractChar = 'N'
-    ) where {T}
+        A::AbstractMatrix, ipiv::AbstractVector{<:Integer}, B::AbstractVecOrMat; trans::AbstractChar = 'N'
+    )
     Base.require_one_based_indexing(A, ipiv, B)
-    trans = _upper_ascii(Char(trans))
+    return GC.@preserve B _getrs!(A, ipiv, B, _gt_asmat(B), _upper_ascii(Char(trans)))
+end
+function _getrs!(
+        A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}, B::AbstractVecOrMat, Bm::AbstractMatrix, trans::Char
+    ) where {T}
     n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("getrs!: A must be square"))
     length(ipiv) >= n || throw(DimensionMismatch("getrs!: length(ipiv) < n"))
     _check_ipiv(:getrs!, ipiv, n, n)
-    Bm = _gt_asmat(B)
     size(Bm, 1) == n || throw(DimensionMismatch("getrs!: size(B,1) must equal n"))
     nrhs = size(Bm, 2)
     if trans == 'N'

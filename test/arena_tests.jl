@@ -104,6 +104,23 @@
     @test (P._offway_ld(64, Float64) * sizeof(Float64)) % P._ARENA_WAY_QUARTER != 0
 end
 
+# The joined slab must hold everything the call borrowed, alignment padding included. A slab a few bytes
+# short makes the second identical call grow, and so allocate, once more.
+@testitem "arena: a second identical call finds enough room, whatever the borrow sizes" begin
+    using PureBLAS, Random
+    const P = PureBLAS
+    function run!(a, sizes)
+        s = P._arena_enter!(a)
+        foreach(b -> P.borrow!(s, UInt8, b), sizes)
+        P._arena_exit!(s)
+        return a.slabs[1]
+    end
+    regrown(sizes) = (a = P.Arena(); first_slab = run!(a, sizes); run!(a, sizes) !== first_slab)
+    @test !regrown((1000, 1000, 1000))
+    rng = Xoshiro(1)
+    @test count(_ -> regrown(rand(rng, 1:rand(rng, (50, 500, 5000)), rand(rng, 2:6))), 1:2000) == 0
+end
+
 @testitem "arena: growth keeps live borrows valid, and coalesces at depth 0" begin
     using PureBLAS
     const P = PureBLAS

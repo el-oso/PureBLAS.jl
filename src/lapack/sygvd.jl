@@ -88,48 +88,6 @@ end
 @noinline _gvd_throw_info(info::Int) = throw(LAPACKException(info))
 @inline _gvd_chkinfo(info::Int) = info > 0 ? _gvd_throw_info(info) : nothing
 
-# Shared worker for both real (sygvd!) and complex (hegvd!). Returns (w, A) for jobz='V'
-# (A overwritten with the generalized eigenvectors, columns in ascending-λ order) or (w,) for 'N'.
-function _gvd_impl!(
-        itype::Integer, jobz::Char, uplo::Char,
-        A::AbstractMatrix{T}, B::AbstractMatrix{T}
-    ) where {T <: Number}
-    n = size(A, 1)
-    size(A, 2) == n || throw(DimensionMismatch("gvd!: A must be square"))
-    (size(B, 1) == size(B, 2) == n) || throw(DimensionMismatch("gvd!: B must be square, same size as A"))
-    (itype == 1 || itype == 2 || itype == 3) || throw(ArgumentError("gvd!: itype must be 1, 2 or 3"))
-    (jobz == 'N' || jobz == 'V') || throw(ArgumentError("gvd!: jobz must be 'N' or 'V'"))
-    (uplo == 'U' || uplo == 'L') || throw(ArgumentError("gvd!: uplo must be 'U' or 'L'"))
-    wantz = jobz == 'V'
-    ct = T <: Complex ? 'C' : 'T'         # conjugate-transpose char (complex) vs transpose (real)
-
-    # 1. Cholesky of B (throws PosDefException if B not positive definite).
-    potrf!(B; uplo = uplo)
-
-    if n == 0
-        return wantz ? (real(T)[], A) : (real(T)[],)
-    end
-
-    # 2. Fill the opposite triangle so the reduction operates on the full symmetric/Hermitian A.
-    _gvd_symmetrize!(A, uplo)
-
-    # 3. Reduce the generalized problem to a standard one: C := reduction(A) (in place in A).
-    _gvd_reduce!(itype, uplo, A, B, ct)
-
-    # 4. Standard symmetric/Hermitian eigensolve of C. λ are the generalized eigenvalues.
-    w, Z, info = T <: Complex ? _heev!(jobz, uplo, A) : _syev!(jobz, uplo, A)
-    _gvd_chkinfo(info)
-
-    if !wantz
-        return (w,)
-    end
-
-    # 5. Back-transform eigenvectors of C (Z) into generalized eigenvectors X (LAPACK dsygv/zhegv).
-    _gvd_backtransform!(itype, uplo, Z, B, ct)
-    copyto!(A, Z)                                         # A holds the generalized eigenvectors
-    return w, A
-end
-
 # ── Owned scratch for the in-place entries ──────────────────────────────────────────────────────
 # Deliberately NOT more fields on `L3Workspace` (178 and counting): four buffers, one algorithm, one
 # file. `Zr` is only grown on the complex path — the real path leaves it empty and uses `Z` alone.
@@ -182,7 +140,9 @@ function sygvd!(
         A::AbstractMatrix{T}, B::AbstractMatrix{T}
     ) where {T <: Real}
     Base.require_one_based_indexing(A, B)
-    return _gvd_impl!(itype, jobz, uplo, A, B)
+    w = Vector{T}(undef, size(A, 1))
+    sygvd!(itype, jobz, uplo, A, B, w)
+    return jobz == 'V' ? (w, A) : (w,)
 end
 
 function hegvd!(
@@ -190,7 +150,9 @@ function hegvd!(
         A::AbstractMatrix{T}, B::AbstractMatrix{T}
     ) where {T <: Complex}
     Base.require_one_based_indexing(A, B)
-    return _gvd_impl!(itype, jobz, uplo, A, B)
+    w = Vector{real(T)}(undef, size(A, 1))
+    hegvd!(itype, jobz, uplo, A, B, w)
+    return jobz == 'V' ? (w, A) : (w,)
 end
 
 # ── In-place entries — THE contracted arity ─────────────────────────────────────────────────────
@@ -212,15 +174,28 @@ function sygvd!(
     n == 0 && return A
     _gvd_symmetrize!(A, uplo)
     _gvd_reduce!(itype, uplo, A, B, 'T')
-    ws = _gvdws(T); _gvd_grow!(ws, n)
-    wv = view(w, 1:n)
-    e = view(ws.e, 1:max(n - 1, 1)); tau = view(ws.tau, 1:max(n - 1, 1))
-    Z = view(ws.Z, 1:n, 1:n)
-    _gvd_chkinfo(_syev_core!(jobz, uplo, A, wv, e, tau, Z))
-    jobz == 'V' || return A
+    if T <: BlasReal
+        ws = _gvdws(T); _gvd_grow!(ws, n)
+        _gvd_solve!(itype, jobz, uplo, A, B, view(w, 1:n), view(ws.e, 1:max(n - 1, 1)), view(ws.tau, 1:max(n - 1, 1)), view(ws.Z, 1:n, 1:n))
+    else                                                  # an open set of types has no pool of its own
+        @scope arn begin
+            e = borrow!(arn, T, max(n - 1, 1)); tau = borrow!(arn, T, max(n - 1, 1)); Z = borrow!(arn, T, n, n)
+            _gvd_solve!(itype, jobz, uplo, A, B, view(w, 1:n), e, tau, Z)
+        end
+    end
+    return A
+end
+# Eigensolve of the reduced problem and back-transform, with the scratch supplied.
+function _gvd_solve!(
+        itype::Integer, jobz::AbstractChar, uplo::AbstractChar, A::AbstractMatrix{T}, B::AbstractMatrix{T},
+        w::AbstractVector{T}, e::AbstractVector{T}, tau::AbstractVector{T}, Z::AbstractMatrix{T}
+    ) where {T <: Real}
+    # A dual pair is solved in planes, which needs no dual e and tau.
+    _gvd_chkinfo(_pairT(T) ? _syev_pair!(Char(jobz), Char(uplo), A, w, Z) : _syev_core!(jobz, uplo, A, w, e, tau, Z))
+    jobz == 'V' || return
     _gvd_backtransform!(itype, uplo, Z, B, 'T')
     copyto!(A, Z)
-    return A
+    return
 end
 
 function hegvd!(
@@ -234,13 +209,25 @@ function hegvd!(
     n == 0 && return A
     _gvd_symmetrize!(A, uplo)
     _gvd_reduce!(itype, uplo, A, B, 'C')
-    ws = _gvdws(T); _gvd_grow!(ws, n)
-    wv = view(w, 1:n)
-    e = view(ws.e, 1:max(n - 1, 1)); tau = view(ws.tau, 1:max(n - 1, 1))
-    Zr = view(ws.Zr, 1:n, 1:n); Z = view(ws.Z, 1:n, 1:n)
-    _gvd_chkinfo(_heev_core!(jobz, uplo, A, wv, e, tau, Zr, Z))
-    jobz == 'V' || return A
+    if T <: BlasComplex
+        ws = _gvdws(T); _gvd_grow!(ws, n)
+        _gvd_solve!(itype, jobz, uplo, A, B, view(w, 1:n), view(ws.e, 1:max(n - 1, 1)), view(ws.tau, 1:max(n - 1, 1)), view(ws.Zr, 1:n, 1:n), view(ws.Z, 1:n, 1:n))
+    else
+        @scope arn begin
+            e = borrow!(arn, R, max(n - 1, 1)); tau = borrow!(arn, T, max(n - 1, 1))
+            Zr = borrow!(arn, R, n, n); Z = borrow!(arn, T, n, n)
+            _gvd_solve!(itype, jobz, uplo, A, B, view(w, 1:n), e, tau, Zr, Z)
+        end
+    end
+    return A
+end
+function _gvd_solve!(
+        itype::Integer, jobz::AbstractChar, uplo::AbstractChar, A::AbstractMatrix{T}, B::AbstractMatrix{T},
+        w::AbstractVector{R}, e::AbstractVector{R}, tau::AbstractVector{T}, Zr::AbstractMatrix{R}, Z::AbstractMatrix{T}
+    ) where {T <: Complex, R <: Real}
+    _gvd_chkinfo(_heev_core!(jobz, uplo, A, w, e, tau, Zr, Z))
+    jobz == 'V' || return
     _gvd_backtransform!(itype, uplo, Z, B, 'C')
     copyto!(A, Z)
-    return A
+    return
 end

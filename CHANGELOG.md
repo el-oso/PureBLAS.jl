@@ -53,8 +53,12 @@ thread count too. Results are bit-identical for every thread count on one machin
 - **Performance reports.** `diagnostics/report.jl` compares PureBLAS with the BLAS that Julia ships on
   your machine, without a locked clock, and writes one file you can read and attach to an issue
   ([Guide](docs/src/guide.md)).
-- **Allocation-free `!` entry points.** Scratch comes from a per-thread arena, so a mutating call does
-  not allocate after its first use at a given size.
+- **Allocation-free `!` entry points.** A `!` function that writes into the arrays you pass allocates
+  nothing from the second call on, at a size not larger than one already seen, for the four BLAS types
+  and for `ForwardDiff.Dual`; so do the C entries behind `activate()`. The first call in a new task, on
+  a new thread or after a change of the thread count allocates workspace again. A form that returns new
+  arrays, such as `getrf!(A)`, allocates those arrays only. Element types that are not fixed-size
+  values, such as `BigFloat`, allocate on every call. See [Scratch arena](docs/src/arena.md).
 - **Quality gates.** Aqua.jl, StrictMode checks (type stability, no allocation, trim safety, no
   register spills), TypeContracts interface contracts, the `juliac --trim` build, and an OpenBLAS
   oracle suite over `s`/`d`/`c`/`z` with many sizes, strides and edge cases.

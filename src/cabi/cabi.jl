@@ -205,9 +205,14 @@ const _CABI_INFO_THROWN = Int64(-1000)
 # `activate()` the caller is Julia (LinearAlgebra), so the exception goes on to it with its message and
 # stack, an interrupt included. The argument checks at the top of each entry are what report an invalid
 # argument by its position; the handler is for what they do not cover.
+#
+# An entry that needs scratch writes `borrow!(arn, T, m, n)`: a body that mentions `arn` runs inside
+# `@scope arn` (arena.jl), so an entry allocates nothing once the arena holds its largest request.
+_cabi_mentions(ex, s::Symbol) = ex === s || (ex isa Expr && any(a -> _cabi_mentions(a, s), ex.args))
 macro _cabi_lapack(fdef)
     (fdef isa Expr && fdef.head === :function) || error("@_cabi_lapack: expected a function definition")
     body = fdef.args[2]
+    _cabi_mentions(body, :arn) && (body = :(@scope arn $body))
     fdef.args[2] = quote
         try
             $body

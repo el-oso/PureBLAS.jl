@@ -15,8 +15,13 @@ using LinearAlgebra: SingularException
 # the complex path. `_cabs1v` and the zero-pivot test `_valzero` look at the VALUE of a ForwardDiff
 # Dual only, so the interchanges and the reported singular index do not depend on the partials.
 #
-# Reshape a RHS vector to an n×1 matrix VIEW (shares memory) so the column loops are uniform. No copy.
+# A RHS vector as an n×1 matrix that shares its memory, so the column loops are uniform. No copy. A dense
+# vector becomes a `PtrMatrix`, because `reshape` of an `Array` allocates a new array object: the caller
+# must keep `B` alive with `GC.@preserve` while it uses the result. The choice depends on types alone; one
+# made on the stride of a view would give two possible result types, and a heap box to hold them.
 @inline _gt_asmat(B::AbstractVector) = reshape(B, length(B), 1)
+@inline _gt_asmat(B::Union{DenseVector, PtrVector}) =
+    isbitstype(eltype(B)) ? PtrMatrix(pointer(B), length(B), 1, max(length(B), 1)) : reshape(B, length(B), 1)
 @inline _gt_asmat(B::AbstractMatrix) = B
 
 # RHS accessors that keep gtsv!'s elimination generic over a vector or a matrix of right-hand sides.

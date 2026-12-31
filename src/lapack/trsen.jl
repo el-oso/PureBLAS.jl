@@ -8,7 +8,7 @@
 # the complex path is a Givens sweep. SEP uses the Hager 1-norm estimator (dlacn2) over the Sylvester
 # operator, which is why this file DEPENDS ON trsyl.jl (`_dtrsyl!`/`_ztrsyl!`, `_syl_dlasy2`,
 # `_syl_safmin`), which PureBLAS.jl includes first. The C-ABI `?trexc_`/`?trsen_` shims call
-# `_trexc_dispatch!` and the 5-argument `_trsen_dispatch!`, which return LAPACK's `info`; the public
+# `_trexc_dispatch!` and `_trsen_dispatch!`, which return LAPACK's `info`; the public
 # `trexc!`/`trsen!` throw `LAPACKException(info)` instead.
 
 using LinearAlgebra: givensAlgorithm
@@ -745,11 +745,3 @@ end
 
 _trsen_dispatch!(job, wantq, sel, T::AbstractMatrix{<:Real}, Q, w) = _dtrsen!(job, wantq, sel, T, Q, w)
 _trsen_dispatch!(job, wantq, sel, T::AbstractMatrix{<:Complex}, Q, w) = _ztrsen!(job, wantq, sel, T, Q, w)
-
-# 5-argument engine entry kept for the C-ABI shims (cabi_lapack.jl:2607/2635), which need `info` and the
-# allocated `w`. Same kernels; the buffer is the only difference.
-function _trsen_dispatch!(job, wantq, sel, T::AbstractMatrix, Q)
-    w = Vector{Complex{real(eltype(T))}}(undef, size(T, 1))
-    Tr, Qr, s, sep, info = _trsen_dispatch!(job, wantq, sel, T, Q, w)
-    return Tr, Qr, w, s, sep, info
-end

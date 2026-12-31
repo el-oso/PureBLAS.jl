@@ -187,9 +187,9 @@ julia --project=. -e 'using Pkg; Pkg.test(test_args=["Aqua"])'   # one item
 ```
 
 The suite checks results against OpenBLAS across every type, size and stride, differentiates the native
-kernels with ForwardDiff, and runs Aqua for package quality. StrictMode enforces a set of guarantees on
-the hot paths — type stability, no allocation, no register spills, and that everything still compiles
-under `juliac --trim`. A lint fails the build if someone hardcodes a hardware-tuning constant instead of
+kernels with ForwardDiff, and runs Aqua for package quality. It measures the allocation of every public
+`!` function and of every C entry. StrictMode checks the hot paths for type stability, allocation and
+register spills, and that everything still compiles under `juliac --trim`. A lint fails the build if someone hardcodes a hardware-tuning constant instead of
 deriving it from detected CPU features.
 
 [`ROADMAP.md`](ROADMAP.md) has the current status and what is planned. [`CLAUDE.md`](CLAUDE.md) has the

@@ -208,11 +208,13 @@ end
     a = s.a
     # A grown slab is larger than the borrow that forced it, and later borrows land in its spare part
     # without a grow. Count them here, or the coalesced slab is too small and the next call grows again.
+    # The first borrow of a slab starts aligned; in one contiguous slab it follows the borrow before it and
+    # needs up to `_ARENA_ALIGN - 1` bytes of padding, hence one `_ARENA_ALIGN` per slab in use.
     # `carried` only changes together with `cur`, so it is restored on this cold side. Left alone, every
     # later sibling scope that grows would add the outer offset once more, and `high` would rise with the
     # number of siblings instead of with the demand.
     if a.cur > 1
-        a.high = max(a.high, a.carried + a.off)
+        a.high = max(a.high, a.carried + a.off + a.cur * _ARENA_ALIGN)
         a.carried = s.carried
     end
     a.cur = s.cur
@@ -274,7 +276,7 @@ end
     # provide. `_arena_exit!` adds what later borrows took from the slab made here. The hot `borrow!`
     # bump stays a pointer add with no max() in it.
     a.carried += a.off
-    a.high = max(a.high, a.carried + need)
+    a.high = max(a.high, a.carried + need + a.cur * _ARENA_ALIGN)
     a.cur += 1
     if a.cur > length(a.slabs) || length(a.slabs[a.cur]) < need
         a.cur > length(a.slabs) && push!(a.slabs, UInt8[])

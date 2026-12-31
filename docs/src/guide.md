@@ -33,7 +33,7 @@ through.
   in either case; anything else is an `ArgumentError`. Complex `syrk!`/`syr2k!` accept `'N'` and `'T'`
   only, and complex `herk!`/`her2k!` accept `'N'` and `'C'` only.
 - When the output has a BLAS float element type, level-3 operands of a narrower element type are
-  promoted through arena scratch, so nothing is allocated after the first call. An operand the output
+  promoted through arena scratch, which allocates only when it grows to a new largest size. An operand the output
   cannot hold (complex into real, `Float64` into `Float32`) is an `ArgumentError`.
 - With alpha exactly zero, level 3 does not read `A` (or `B`): `trsm!`/`trmm!` set `B` to zero, and the
   rank-k routines and `symm!`/`hemm!` compute `C := beta*C`.
