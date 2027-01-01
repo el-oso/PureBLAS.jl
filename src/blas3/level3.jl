@@ -4274,17 +4274,16 @@ function _trsm_fused_L!(unit::Bool, A, B, rev::Bool = false)
             # U and the reciprocals start past the WIDEST P layout (2*NR), not past NR — the paired stripes
             # write P columns up to 2*NR and would otherwise land on top of the U pack.
             pU = Pp + (KC * 2 * NR + _EXPINT[1]) * sz; rp = pU + KC * ldu * sz
-            # DIRECT-A (Fable lever #2): for an L1-resident triangle, skip the compact-U pack and read A's upper
-            # triangle STRAIGHT — the slab reads U[row,col]=A[row,col] at stride `lduse`, so pass pA/lda. Saves the
-            # O(k²/2) pack when A already fits L1 (the large-lda scatter + po2 odd-ldu the pack avoids are
-            # negligible in L1). Fixes the small-k setup floor (s=24/32, the only genuinely setup-bound points).
-            # _EXP5: force the compact-U pack even when A is L1-sized. directA skips the pack and lets the
-            # slabs read U as SCALAR DEMAND LOADS from inside the gemm loop AND from inside the serial
-            # back-substitution chain — where a cold line is a full memory latency with nothing to overlap it.
-            # The pack below is a unit-stride streaming read: same lines, fetched as one frontloaded burst.
-            # Counters say this is the only live degree of freedom: at the gate working set we already pull
-            # 222 lines/call from L3+DRAM against a ~256-line compulsory floor, so it is not a bytes problem.
-            directA = (KC * KC * sz <= _L1_BYTES) && !_EXPFLAG[_EXP5] && !rev
+            # DIRECT-A: skip the compact-U pack and read A's upper triangle in place — the slab reads
+            # U[row,col] = A[row,col] at stride `lduse`, so pass pA/lda. Taken when the triangle fits L1, or
+            # when the columns of A that hold it span at most half of L2 (`KC·lda` elements; PDM: Derived from
+            # `_L2_BYTES`). A contiguous span of that size fills no L2 set past its associativity, so the
+            # column-strided reads of the slabs cannot conflict there, and the pack (`KC²/2` stores) costs
+            # more than it saves: Zen4, 20 operands in turn, direct over packed 1.045 at k = n = lda = 100,
+            # 1.036 at 128, 1.032 at 170, 1.00 at n = 1000. A block of a wide parent keeps the pack: at
+            # lda = 4096 direct reads 0.96 at k = 100 and 170.
+            # _EXP5 forces the pack.
+            directA = (KC * KC * sz <= _L1_BYTES || KC * lda * sz <= _L2_BYTES ÷ 2) && !_EXPFLAG[_EXP5] && !rev
             pUsrc = pA; lduse = lda
             if !directA
                 if rev

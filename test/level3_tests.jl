@@ -249,6 +249,23 @@ end
     end
 end
 
+# The fused side-L leaf reads U in place when the columns of A that hold it span at most half of L2 and
+# from a compact copy otherwise. Both feed the slabs the same values in the same order, so the result
+# must not depend on the column stride of A.
+@testitem "trsm! side-L fused leaf: in-place and packed U agree bitwise" begin
+    using PureBLAS, LinearAlgebra
+    for k in (33, 50, 100, 128), nrhs in (1, 4, 24, 100), unit in ('N', 'U')
+        A = triu(randn(k, k)) + k * I
+        ldw = cld(PureBLAS._L2_BYTES, 8 * k) + 1               # k·ldw elements exceed L2: the leaf packs
+        P = fill(NaN, ldw, k); P[1:k, 1:k] .= A
+        B0 = randn(k, nrhs)
+        X = PureBLAS.trsm!(copy(B0), A; side = 'L', uplo = 'U', diag = unit)
+        Xw = PureBLAS.trsm!(copy(B0), view(P, 1:k, 1:k); side = 'L', uplo = 'U', diag = unit)
+        @test X == Xw
+        @test isapprox(X, (unit == 'U' ? UnitUpperTriangular(A) : UpperTriangular(A)) \ B0; rtol = 1.0e-9)
+    end
+end
+
 # Regression: the side-R pad arm (level3.jl, the `_potrf_needs_pad` branch of `_trsm_right!`) copied A's
 # lower triangle into `_trsm_rpack`'s buffer and then held that view ACROSS `_trsm_rl_fused_drv!`, which
 # claims `_trsm_rpack` AGAIN as its own solve scratch (`scratch=true`). Same field, same base pointer, so
