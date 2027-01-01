@@ -542,7 +542,7 @@ end
         tm!(B, A, s, u, t, d, al) = P.trmm!(B, A; side = s, uplo = u, transA = t, diag = d, alpha = al)
         alloc(f, a...) = (f(a...); @allocated f(a...))
         # k on and off the tile, one group and several; `o` is B's extent across the triangle.
-        @testset "k=$k o=$o $s$u$t$d alpha=$al" for k in (32, 33, 48, 65, 100, 128, 257), o in (40, 100),
+        @testset "k=$k o=$o $s$u$t$d alpha=$al" for k in (12, 16, 21, 32, 33, 48, 65, 100, 128, 257), o in (8, 13, 40, 100),
                 s in ('L', 'R'), u in ('U', 'L'), t in ('N', 'T'), d in ('N', 'U'), al in (1.0, 0.7)
             A = randn(k, k)
             M = u == 'U' ? triu(A) : tril(A)
@@ -567,6 +567,57 @@ end
                 P.set_num_threads(1)
                 @test bits[1] == bits[2]
             end
+        end
+    end
+end
+
+@testitem "SME streaming packs equal the generic pack and keep one triangle" begin
+    using PureBLAS
+    const P = PureBLAS
+    if !P._SME_F64 || P._SME_TRMM_ENTRY[] === C_NULL
+        @test_skip "no SME on this machine"
+    else
+        MR = P._SME_MR; L = P._SME_L
+        generic!(Ap, A, lda, ic, pc, mce, kce, kpad, al) = invoke(
+            P._sme_pack_A!, Tuple{Ptr{T}, Ptr{T}, Int, Int, Int, Int, Int, Int, T} where {T},
+            Ap, A, lda, ic, pc, mce, kce, kpad, al
+        )
+        A = randn(70, 60); lda = 70
+        p1 = fill(NaN, 8192); p2 = fill(NaN, 8192)
+        same(len) = all(i -> isequal(p1[i], p2[i]) || p1[i] == p2[i], 1:len) && all(isnan, view(p2, (len + 1):(len + 64)))
+        @testset "plain and scaled, mce=$mce kce=$kce alpha=$al" for mce in (0, 1, 8, 15, 16, 17, 33, 50),
+                kce in (0, 1, 8, 9, 33), al in (1.0, -0.3), (ic, pc) in ((0, 0), (3, 5))
+            kpad = cld(kce, L) * L; len = cld(mce, MR) * MR * kpad
+            fill!(p1, NaN); fill!(p2, NaN)
+            GC.@preserve A p1 p2 begin
+                generic!(pointer(p1), pointer(A), lda, ic, pc, mce, kce, kpad, al)
+                P._sme_pack_A!(pointer(p2), pointer(A), lda, ic, pc, mce, kce, kpad, al)
+            end
+            @test same(len)
+        end
+        # A block of a triangular matrix: rows `ic ..`, columns `pc ..`, against the plain pack of
+        # a copy that holds zero outside the triangle. The source holds NaN there.
+        @testset "triangle, upper=$up strict=$st mce=$mce kce=$kce at ($ic, $pc)" for up in (true, false),
+                st in (true, false), mce in (1, 9, 16, 21, 40), kce in (1, 8, 19, 40),
+                (ic, pc) in ((0, 0), (16, 16), (16, 0), (0, 16), (5, 11), (19, 3))
+            keep(i, j) = up ? (i < j || (i == j && !st)) : (i > j || (i == j && !st))
+            M = [keep(i, j) ? A[i, j] : 0.0 for i in 1:70, j in 1:60]
+            N = [keep(i, j) ? A[i, j] : NaN for i in 1:70, j in 1:60]
+            kpad = cld(kce, L) * L; len = cld(mce, MR) * MR * kpad
+            fill!(p1, NaN); fill!(p2, NaN)
+            GC.@preserve M N p1 p2 begin
+                P._sme_pack_A!(pointer(p1), pointer(M), lda, ic, pc, mce, kce, kpad, 1.0)
+                P._sme_pack_A_tri!(pointer(p2), pointer(N), lda, ic, pc, mce, kce, kpad, up, st)
+            end
+            @test same(len)
+            # The B layout: depth along the rows `ic ..`, `kce` of them, over `mce` columns `pc ..`.
+            dpad = cld(mce, L) * L; ncb = cld(kce, MR) * MR ÷ L; blen = ncb * L * dpad
+            fill!(p1, NaN); fill!(p2, NaN)
+            GC.@preserve M N p1 p2 begin
+                P._sme_packb!(pointer(p1), pointer(M) + (ic + pc * lda) * 8, lda, dpad, mce, kce, ncb)
+                P._sme_packb_tri!(pointer(p2), pointer(N) + (ic + pc * lda) * 8, lda, dpad, mce, kce, ncb, pc - ic, up, st)
+            end
+            @test same(blen)
         end
     end
 end
