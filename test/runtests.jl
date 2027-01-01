@@ -44,6 +44,10 @@ const _HEAVY = (
     "gesvd", "syev (symmetric", "heev (Hermitian", "getrf (LU", "geqrf (QR", "potrf (Cholesky",
     "GEMM real (blocked", "GEMM blocked", "GEMM complex", "trsm vs OpenBLAS", "trmm vs OpenBLAS",
     "syrk/herk", "syrk/syr2k", "symm/hemm", "trmv/trsv blocked",
+    # The long items of the `checks` group, in an order that fills three shards evenly.
+    "proof: no allocation, single precision C", "proof: no allocation, double",
+    "proof: no allocation, single precision native", "proof: registered signatures", "proof: no allocation, dual",
+    "LAPACK finish-all trim-compatibility",
 )
 function _shard_of(nm::AbstractString)
     for (k, h) in enumerate(_HEAVY)

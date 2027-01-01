@@ -206,7 +206,10 @@ function _gvd_solve!(
     info = Int(_pairT(T) ? _syev_pair!(Char(jobz), Char(uplo), A, w, Z) : _syev_core!(jobz, uplo, A, w, e, tau, Z))
     (info > 0 || jobz != 'V') && return info
     _gvd_backtransform!(itype, uplo, Z, B, 'T')
-    copyto!(A, Z)
+    # Elementwise: `copyto!` from a view first tests for shared memory, and its copy allocates.
+    for j in axes(Z, 2), i in axes(Z, 1)
+        A[i, j] = Z[i, j]
+    end
     return 0
 end
 
@@ -249,6 +252,9 @@ function _gvd_solve!(
     info = Int(_heev_core!(jobz, uplo, A, w, e, tau, Zr, Z))
     (info > 0 || jobz != 'V') && return info
     _gvd_backtransform!(itype, uplo, Z, B, 'C')
-    copyto!(A, Z)
+    # Elementwise: `copyto!` from a view first tests for shared memory, and its copy allocates.
+    for j in axes(Z, 2), i in axes(Z, 1)
+        A[i, j] = Z[i, j]
+    end
     return 0
 end

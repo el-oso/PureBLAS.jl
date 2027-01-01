@@ -363,26 +363,16 @@ end
     end
 end
 
-# A test item of its own: the proofs take longer than all kernel checks together.
-@testitem "registered signatures: proofs" tags = [:checks] begin
+# What the no-allocation proofs below share. AllocCheck compiles everything a signature reaches, and nearly
+# every signature reaches the thread pool and through it the same kernels; `call_all` calls each signature
+# once, out of line, so that one proof compiles each function once.
+#
+# A batch is limited: StrictModeTest reads a call graph of at most 4096 functions. Past that it excuses no site
+# inside a barrier or an exempted function and does not say so: the proof fails with sites in Base's
+# scheduler. Each batch notes its size.
+@testmodule OnePassProof begin
     using PureBLAS, StrictMode, StrictModeTest, ForwardDiff, Test
     const P = PureBLAS
-    # `:typestable` and `:noalloc` of every signature in the `@verify_strict` block of src/verify.jl, by
-    # JET and AllocCheck. The other guarantees declared there have no second engine, so the check at load is
-    # the whole check: `:vectorized` and `:no_spill` stop the build, and loadtime_warnings_tests.jl reads
-    # what `:owned` reports.
-    items = [(it[1], Tuple(it[2]), it[3]) for it in StrictMode._registry_items(; modules = (P,))]
-    @test length(items) >= 200
-    for (f, types, guarantees) in items
-        :typestable in guarantees || continue
-        fs = proof_findings(f, types; guarantees = (:typestable,))
-        any(x -> x.status === :fail, fs) && println(format_findings(fs; format = :text))
-        @test !any(x -> x.status === :fail, fs)
-    end
-
-    # `:noalloc` is proved for all of them at once. AllocCheck compiles everything a signature reaches, and
-    # nearly every signature reaches the thread pool and through it the same kernels; `call_all` calls
-    # each signature once, out of line, so that one proof compiles each function once.
     @generated function call_all(calls::C) where {C <: Tuple}
         arg(i, j) = :(getfield(getfield(calls, $i), $j))
         body = map(1:fieldcount(C)) do i
@@ -391,53 +381,98 @@ end
         return Expr(:block, body..., :(return nothing))
     end
     calls(sigs) = Tuple{(Tuple{Core.Typeof(f), types...} for (f, types) in sigs)...}
-    prove(sigs) = only(proof_findings(call_all, (calls(sigs),); guarantees = (:noalloc,), allow_exempt = true))
+    proves(sigs) = only(proof_findings(call_all, (calls(sigs),); guarantees = (:noalloc,), allow_exempt = true)).status !== :fail
+    function prove(sigs)
+        C = calls(sigs)
+        # No call was optimized away, so the proof covers each of them.
+        code = only(code_typed(call_all, (C,))).first.code
+        @test count(s -> Meta.isexpr(s, :invoke), code) == length(sigs)
+        ok = proves(sigs)
+        # The sites that are not inside a growth function exempted by name in src/verify.jl.
+        ok || foreach(println, StrictModeTest._exempt_split(StrictModeTest._checked_allocs(call_all, (C,))[1], StrictMode._entry_key(call_all, (C,)))[1])
+        @test ok
+        return
+    end
 
-    # Both end in `copyto!(A, Z)` with `Z` a view of the workspace: Base copies `Z` first if the two
-    # share memory, which they never do, and the proof cannot know that.
-    open_sigs = (P.sygvd!, P.hegvd!)
-    sigs = Any[(f, types) for (f, types, guarantees) in items if :noalloc in guarantees && !(f in open_sigs)]
-    # The same routines on dual numbers, where they accept them: src/ cannot name ForwardDiff's type. A
-    # routine that throws for every dual input returns nothing (`Union{}`), and no call after it is reached.
-    D = Matrix{ForwardDiff.Dual{Nothing, Float64, 1}}
-    dual(T) = T === Float64 ? eltype(D) : T isa DataType && !isempty(T.parameters) && !(T <: Function) ?
-        (T <: NamedTuple ? NamedTuple{fieldnames(T), dual(T.parameters[2])} : T.name.wrapper{map(dual, T.parameters)...}) : T
-    duals = Any[(f, map(dual, types)) for (f, types) in sigs if any(T -> dual(T) !== T, types) && !any(T -> occursin("Complex", string(T)), types)]
-    filter!(((f, types),) -> hasmethod(f, types) && Base.return_types(f, types) != [Union{}], duals)
-    # `symm!` keeps its scratch for an open set of types in a dictionary, and `geev!` boxes a view.
-    open_duals = filter(((f, _),) -> f in (P.symm!, P.geev!), duals)
-    @test length(duals) > 100
-    append!(sigs, setdiff(duals, open_duals))
-    # `gemm!` as `mul!(C, A, B, α, β)` calls it and on dual numbers, and the complex QR panel on its own.
-    M = Matrix{Float64}
-    push!(sigs, (Core.kwcall, (@NamedTuple{alpha::Float64, beta::Float64, transB::Char}, typeof(P.gemm!), M, M, M)))
-    push!(sigs, (P.gemm!, (D, D, D)))
-    append!(sigs, [(P.qr_unblocked!, (Matrix{T}, Vector{T})) for T in (ComplexF64, ComplexF32)])
+    # The signatures in the `@verify_strict` block of src/verify.jl, `gemm!` as `mul!(C, A, B, α, β)` calls it,
+    # and the complex QR panel on its own.
+    registered() = [(it[1], Tuple(it[2]), it[3]) for it in StrictMode._registry_items(; modules = (P,))]
+    function native()
+        M = Matrix{Float64}; kw = @NamedTuple{alpha::Float64, beta::Float64, transB::Char}
+        sigs = Any[(f, types) for (f, types, guarantees) in registered() if :noalloc in guarantees]
+        return push!(sigs, (Core.kwcall, (kw, typeof(P.gemm!), M, M, M)), (P.qr_unblocked!, (Matrix{ComplexF64}, Vector{ComplexF64})))
+    end
+    # The same signatures with other element types, where the routine accepts them. One that throws for every
+    # input returns nothing (`Union{}`), and no call after it would be reached.
+    function native(types::Pair...)
+        d = IdDict{Any, Any}(types...)
+        swap(T) = haskey(d, T) ? d[T] : !(T isa DataType) || isempty(T.parameters) || T <: Function ? T :
+            T <: NamedTuple ? NamedTuple{fieldnames(T), swap(T.parameters[2])} : T.name.wrapper{map(swap, T.parameters)...}
+        sigs = Any[(f, map(swap, ts)) for (f, ts) in native()]
+        return filter!(((f, ts),) -> hasmethod(f, ts) && Base.return_types(f, ts) != [Union{}], sigs)
+    end
+
     # The C entries behind `activate()`, every one. A LAPACK entry is proved as its body `_body_<name>`,
     # which `@_cabi_lapack` runs inside the handler for an unforeseen error: an invalid argument and a
     # numerical failure are `info` values, so no call builds an exception on purpose ("C interface: a
-    # failing call allocates nothing", test/edge_cabi_tests.jl).
-    c_names = [n for n in names(P; all = true) if endswith(string(n), "_64_") && !startswith(string(n), "_") && isdefined(P, n) && getfield(P, n) isa Function]
-    @test length(c_names) >= 502
-    c_entries = [getfield(P, isdefined(P, Symbol(:_body_, n)) ? Symbol(:_body_, n) : n) for n in c_names]
-    @test count(f -> startswith(string(nameof(f)), "_body_"), c_entries) == length(P._CABI_LAPACK)
-    c_sigs = Any[(f, Tuple(only(methods(f)).sig.parameters[2:end])) for f in c_entries]
-    complex_c = filter(((f, _),) -> replace(string(nameof(f)), "_body_" => "")[1] in ('c', 'z'), c_sigs)
-    # Three proofs: StrictModeTest reads a call graph of at most 4096 functions, and past that it can excuse no
-    # site inside a barrier or an exempted function. The first graph has 3624, the others 2124 and 2894.
-    for batch in (sigs, setdiff(c_sigs, complex_c), complex_c)
-        # No call was optimized away, so the proof covers each of them.
-        code = only(code_typed(call_all, (calls(batch),))).first.code
-        @test count(s -> Meta.isexpr(s, :invoke), code) == length(batch)
-        r = prove(batch)
-        # The sites that are not inside a growth function exempted by name in src/verify.jl.
-        r.status === :fail && foreach(println, StrictModeTest._exempt_split(StrictModeTest._checked_allocs(call_all, (calls(batch),))[1], StrictMode._entry_key(call_all, (calls(batch),)))[1])
-        @test r.status !== :fail
+    # failing call allocates nothing", test/edge_cabi_tests.jl). `double`: those with a pointer to
+    # `Float64` or `ComplexF64` data, or all others.
+    function c_entries(; double::Bool)
+        ns = [n for n in names(P; all = true) if endswith(string(n), "_64_") && !startswith(string(n), "_") && isdefined(P, n) && getfield(P, n) isa Function]
+        @test length(ns) >= 502
+        has_body(n) = isdefined(P, Symbol(:_body_, n))
+        # These LAPACK entries have no handler, and so no body of their own.
+        @test all(((n, _),) -> n in ns && (has_body(n) || occursin(r"^[sdcz](lacpy|larfg|larf|laic1)_64_$", string(n))), P._CABI_LAPACK)
+        fs = [getfield(P, has_body(n) ? Symbol(:_body_, n) : n) for n in ns]
+        sigs = Any[(f, Tuple(only(methods(f)).sig.parameters[2:end])) for f in fs]
+        return filter!(((_, ts),) -> double == any(in((Ptr{Float64}, Ptr{ComplexF64})), ts), sigs)
     end
-    @test_broken prove(vcat(open_duals, [(f, types) for (f, types, _) in items if f in open_sigs])).status !== :fail
+end
+
+# The guarantees declared in src/verify.jl other than `:typestable` and `:noalloc` have no second engine, so the
+# check at load is the whole check: `:vectorized` and `:no_spill` stop the build, and loadtime_warnings_tests.jl
+# reads what `:owned` reports.
+@testitem "proof: registered signatures are type stable" tags = [:checks] setup = [OnePassProof] begin
+    using StrictModeTest, Test
+    items = OnePassProof.registered()
+    @test length(items) >= 200
+    for (f, types, guarantees) in items
+        :typestable in guarantees || continue
+        fs = proof_findings(f, types; guarantees = (:typestable,))
+        any(x -> x.status === :fail, fs) && println(format_findings(fs; format = :text))
+        @test !any(x -> x.status === :fail, fs)
+    end
+end
+
+@testitem "proof: no allocation, double precision, native and C" tags = [:checks] setup = [OnePassProof] begin
+    using .OnePassProof: P, prove, proves, native, c_entries
+    prove(vcat(native(), c_entries(double = true)))                       # about 3700 functions
     # Control: one allocating call among clean ones fails the proof.
     @noinline fresh!(v, n) = (v[1] = sum(zeros(n)); nothing)
-    @test prove([(P.pttrf!, (P.SIMDBackend, Vector{Float64}, Vector{Float64})), (fresh!, (Vector{Float64}, Int))]).status === :fail
+    V = Vector{Float64}
+    @test !proves([(P.pttrf!, (P.SIMDBackend, V, V)), (fresh!, (V, Int))])
+end
+
+@testitem "proof: no allocation, single precision native" tags = [:checks] setup = [OnePassProof] begin
+    using .OnePassProof: prove, native
+    sigs = native(Float64 => Float32, ComplexF64 => ComplexF32)
+    @test length(sigs) > 220
+    prove(sigs)                                                          # about 2600 functions
+end
+
+@testitem "proof: no allocation, dual numbers" tags = [:checks] setup = [OnePassProof] begin
+    using ForwardDiff
+    using .OnePassProof: prove, native
+    # A signature with a complex array has no dual counterpart.
+    has(name) = ((_, types),) -> any(T -> occursin(name, string(T)), types)
+    sigs = filter(x -> has("Dual")(x) && !has("Complex")(x), native(Float64 => ForwardDiff.Dual{Nothing, Float64, 1}))
+    @test length(sigs) > 110
+    prove(sigs)                                                          # about 1300 functions
+end
+
+@testitem "proof: no allocation, single precision C entries" tags = [:checks] setup = [OnePassProof] begin
+    using .OnePassProof: prove, c_entries
+    prove(c_entries(double = false))                                      # about 3100 functions
 end
 
 @testitem "kernel: :vectorized / kernel_report" tags = [:checks] setup = [KernelChecks] begin

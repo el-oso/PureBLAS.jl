@@ -246,7 +246,7 @@ end
 #
 # The body is a function of its own, `_body_<name>`, with the entry's arguments, inlined into the
 # handler. An invalid argument and a numerical failure are `info` values it stores and no exceptions, so
-# the proof that it allocates nothing ("registered signatures: proofs", test/strict_kernel_tests.jl)
+# the proof that it allocates nothing ("proof: no allocation", test/strict_kernel_tests.jl)
 # reads it as it reads a native routine: a throw that no valid call reaches is not an allocation.
 #
 # An entry that needs scratch writes `borrow!(arn, T, m, n)`: a body that mentions `arn` runs inside

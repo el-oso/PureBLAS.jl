@@ -156,7 +156,7 @@ For a thrown error, the `@scope` above it gives the memory back. That works beca
     - the first call after `set_num_threads` changed the thread count, because the threaded routes use workspaces of their own;
     - a call that throws.
 - **A form that returns new arrays allocates those arrays and nothing else.** `getrf!(A)` returns a new pivot vector and `gesvd!(A)` new factors; `getrf!(A, ipiv)` and `gesvd!(A, U, S, Vt)` write into yours. Every such form has one that takes the arrays.
-- The proof is StrictModeTest's: AllocCheck over the entry points registered in `src/verify.jl` ("registered signatures: proofs" in `test/strict_kernel_tests.jl`), which accepts only the growth of a workspace.
+- The proof is StrictModeTest's: AllocCheck over the entry points registered in `src/verify.jl` ("proof: no allocation" in `test/strict_kernel_tests.jl`), which accepts only the growth of a workspace.
 - **Two borrows in one block never overlap.** Each borrow is its own range, so a routine cannot write over its own scratch.
 - **Each borrow has an exact shape.** Its leading dimension is the value that the call asks for, on every call, whatever earlier calls asked for.
 

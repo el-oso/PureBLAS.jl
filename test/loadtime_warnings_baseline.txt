@@ -1,9 +1,0 @@
-# StrictMode warnings the load-time checks in src/verify.jl are allowed to log, one per line as
-# `<guarantee><TAB><target>`. Read by test/loadtime_warnings_tests.jl; any other warning fails it.
-# Each line is a finding of the value-free :noalloc scan (SM0002). The proof in test/strict_kernel_tests.jl
-# finds no allocation in the Cholesky routines.
-noalloc	hegvd! (PureBLAS.SIMDBackend, Int64, Char, Char, Matrix{ComplexF64}, Matrix{ComplexF64}, Vector{Float64})
-noalloc	kwcall (@NamedTuple{uplo::Char, kd::Int64}, typeof(PureBLAS.pbtrf!), PureBLAS.SIMDBackend, Matrix{Float64})
-noalloc	kwcall (@NamedTuple{uplo::Char}, typeof(PureBLAS.potrf!), PureBLAS.SIMDBackend, Matrix{Float64})
-noalloc	kwcall (@NamedTuple{uplo::Char}, typeof(PureBLAS.pptrf!), PureBLAS.SIMDBackend, Vector{Float64})
-noalloc	sygvd! (PureBLAS.SIMDBackend, Int64, Char, Char, Matrix{Float64}, Matrix{Float64}, Vector{Float64})

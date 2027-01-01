@@ -7,8 +7,8 @@
 #   :typestable — the inferred return type must be concrete. This GATES: a failure stops PureBLAS from
 #                 precompiling.
 #   :noalloc    — StrictMode's value-free IR scan. This REPORTS: a finding is a `StrictViolation`
-#                 warning, recorded in `_LOADTIME_WARNINGS` below and compared against
-#                 test/loadtime_warnings_baseline.txt by test/loadtime_warnings_tests.jl.
+#                 warning, recorded in `_LOADTIME_WARNINGS` below; test/loadtime_warnings_tests.jl
+#                 expects none.
 # A listed line is either a signature (`f(::T1, ::T2; k::K)`), which names argument types, or an
 # example call, whose arguments are evaluated only for their types; no listed call is performed. A
 # keyword line whose method takes `kw...` must be an example call: a signature line can name only
@@ -69,8 +69,8 @@ foreach(f -> StrictMode.register_alloc_barrier!(f; mod = @__MODULE__), _BARRIER_
 # A heuristic check below reports by logging a warning instead of throwing: a per-call check logs a
 # message starting `StrictViolation`, a module policy one starting `StrictMode:`. From here to the end
 # of this file the global logger is wrapped so each such message is also pushed onto
-# `_LOADTIME_WARNINGS`, which is saved in the package image; test/loadtime_warnings_tests.jl compares it
-# against a baseline. Messages still reach the original logger unchanged.
+# `_LOADTIME_WARNINGS`, which is saved in the package image; test/loadtime_warnings_tests.jl expects it
+# empty. Messages still reach the original logger unchanged.
 const _LOADTIME_WARNINGS = String[]
 struct _WarnRecorder{L <: Base.CoreLogging.AbstractLogger} <: Base.CoreLogging.AbstractLogger
     inner::L
@@ -424,7 +424,7 @@ end
     (Bool, Bool, Bool, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Int),
 ] _trsm_tile_R_f64!
 # Guarantees not checked at load, and why:
-#   `:noalloc` on the C-ABI entries: "registered signatures: proofs" (test/strict_kernel_tests.jl) proves
+#   `:noalloc` on the C-ABI entries: "proof: no allocation" (test/strict_kernel_tests.jl) proves
 #                       it on the bodies `_body_<name>` that the handler of `@_cabi_lapack` wraps. Under
 #                       the handler the proof counts every throw as an allocation, one that no valid call
 #                       reaches included.
@@ -433,10 +433,11 @@ end
 #   `:no_scalar_loops`  the scan cannot tell the remainder after a vector loop from a hot loop, and much of
 #                       LAPACK is scalar recurrences. The kernels are checked in test/strict_kernel_tests.jl.
 #   `:concurrency_safe` it reports that `getrf!`, `geqrf!` and `geqp3!` write their argument, which is their job.
-#   `:no_threadid_state` no finding on the signatures above, but on the functions they reach: 225 of 2446 hold
-#                       per-thread scratch across a call that can yield. The one claim for threaded jobs in
-#                       the whole process (`_MT_CLAIM`, test/claim_tests.jl) is meant to make that safe, and
-#                       the scan cannot see it. The findings are not reviewed one by one.
+#   `:no_threadid_state` no finding on the signatures above, but on functions they reach, all for one
+#                       mechanism: a borrow from the thread's arena is held across a call that can yield.
+#                       The scan does not see what makes that safe: an arena has one owner task at a time
+#                       (`_ARENA`, src/arena.jl; test/arena_yield_tests.jl), and `_MT_CLAIM` admits one job at
+#                       a time to the buffers of the thread pool (test/claim_tests.jl).
 #   `:noescape`         no finding on the signatures above or on the functions they reach.
 #   `:trusted`          StrictMode does not track raw `Ptr` reads.
 

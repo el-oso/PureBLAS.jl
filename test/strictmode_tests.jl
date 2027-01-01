@@ -15,7 +15,7 @@
 # it is not a memoization scope and `register_alloc_barrier!` is not legitimate for it: those growth
 # functions (`_ws_grow!`, `_ws_slot!`, `_arena_grow!`, `_arena_coalesce!`, the LAPACK `_*_grow!`) are
 # `@strict_exempt :noalloc`. The proof of a driver that reaches one holds only if it accepts those
-# exemptions by name (`allow_exempt = true`), as "registered signatures: proofs" in
+# exemptions by name (`allow_exempt = true`), as "proof: no allocation" in
 # strict_kernel_tests.jl does for every entry point. The measurement completes it: warm the call, then a
 # second identical call must allocate 0 bytes ("Pool growth is bounded" near the end of this file).
 # The registered barriers are listed, with the reason for each, in src/verify.jl.
@@ -28,7 +28,7 @@
     else
         P = PureBLAS
         # The no-allocation proof of these drivers is part of the proof of the entry points that call them
-        # ("registered signatures: proofs", strict_kernel_tests.jl), which accepts the growth of a pool by name.
+        # ("proof: no allocation", strict_kernel_tests.jl), which accepts the growth of a pool by name.
         # That a warm call does not reach the growth is measured here.
         tri(s) = (
             M = tril(randn(s, s)); for i in 1:s
@@ -340,7 +340,7 @@ end
             end
             Q = randn(TC, 48, 48); tau = similar(Q, 48)
             @test_typestable P.qr_unblocked!(copy(Q), tau)
-            # Measured; the proof is in "registered signatures: proofs".
+            # Measured; the proof is in "proof: no allocation".
             qw = copy(Q)
             steady(f, args...) = (f(args...); @allocated f(args...))
             @test steady(P.qr_unblocked!, qw, tau) == 0
