@@ -880,6 +880,8 @@ end
             @test norm(R * P.trsm!(copy(B0), A; side = 'L', uplo, diag) - B0) <= tol * norm(B0) * cond(R)
             C0 = randn(T, n, m)
             @test norm(P.trmm!(copy(C0), A; side = 'R', uplo, diag) - C0 * R) <= tol * norm(C0) * norm(R)
+            @test norm(P.trmm!(copy(C0), A; side = 'R', uplo, diag, transA = 'T') - C0 * R') <= tol * norm(C0) * norm(R)
+            @test norm(R' * P.trsm!(copy(B0), A; side = 'L', uplo, diag, transA = 'T') - B0) <= tol * norm(B0) * cond(R)
             @test norm(P.trsm!(copy(C0), A; side = 'R', uplo, diag) * R - C0) <= tol * norm(C0) * cond(R)
         end
     end

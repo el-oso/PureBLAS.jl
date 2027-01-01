@@ -345,6 +345,9 @@ const _TRMM_DDIRECT = @load_preference("trmm_ddirect", 4)
 # Requires k ≤ _L3_NB (the M scratch); real non-conj.
 function _trmm_small!(side_left::Bool, up::Bool, tr::Bool, unit::Bool, A, B)
     T = eltype(B); k = size(A, 1)
+    if _trmm_tiny_ok(T, k) && eltype(A) === T && _strided1(A) && _strided1(B)
+        return _trmm_tiny!(side_left, up, tr, unit, A, B)
+    end
     upM = (up != tr)                                     # op(A)'s triangle after the on-store transpose
     mr = _MR * _vwidth(T); nr = _NR
     # ESCAPE AUDIT (@scope arn): neither handle leaves this block. `M` is filled by `_mat_tri!` (which
@@ -6089,6 +6092,216 @@ const _L1_WAY_D = _way_doubles(_L1_BYTES, _L1D_ASSOC)
     )
     return body
 end
+# Row-vector groups `H` of `_trsm_tiny_L!`: the largest power of two whose H·W row vectors fit the
+# registers beside the accumulator and one broadcast, and never below the 2 that vectors of four and
+# eight Float64 lanes run with.
+# PDM: Derived — formula over `_NVREG` and `_vwidth`: 2 on 16 registers, 2 | 4 | 8 for 8 | 4 | 2 lanes
+# on 32. | tune: n/a
+@inline _trsm_tiny_hmax(::Type{T}) where {T} = max(2, prevpow(2, (_NVREG - 2) ÷ _vwidth(T)))
+# Largest k that `trsm!` gives to `_trsm_tiny_L!`. With two Float64 lanes and A not transposed the
+# dense base is as fast from k = 5, so the kernel keeps k <= 2W there.
+# Measured on an Apple part, two lanes, 512 operand sets per sample, ns per k×k solve, upper | lower:
+#   transposed, fused leaf | this kernel:   k=6 55|74 → 24|24   8 80|109 → 37|34   12 172|215 → 125|121
+#                                           16 337|396 → 237|228
+#   not transposed, dense base | this kernel:   k=6 20|20 → 24|24   8 35|33 → 34|37   12 93|75 → 121|126
+#   Float32 (four lanes), all four forms, dense base or fused leaf | this kernel:   k=12 218…302 → 93…96   16 392…655 → 157…166
+@inline function _trsm_tiny_kmax(::Type{T}, tr::Bool) where {T}
+    W = _vwidth(T)
+    return W * ((tr || W != 2) ? _trsm_tiny_hmax(T) : 2)   # req8-ok: the `W != 2` arm is measured, table above
+end
+# Whether the small-k branch of `trsm!` gives an upper side-L solve to the fused leaf. With two
+# Float64 lanes the leaf's setup is not repaid there: a transposed solve goes to `_trsm_tiny_L!`
+# through its largest k, and one that is not transposed goes to the dense base up to k = 8W, and
+# above that when B has at least k/2 columns.
+# Measured as above, not transposed, fused leaf | dense base, k×k: k=8 70|35, 16 311|197, 24 764|563,
+# 32 1533|1262; k×2: 8 38|22, 16 77|69, 32 190|305; k×4k (at most 64 columns): 8 261|117,
+# 16 1214|789, 32 3047|2725.
+@inline _trsm_fused_small(k::Int, n::Int, tr::Bool) =
+    _GT_W != 2 || (tr ? k > _trsm_tiny_kmax(Float64, true) : (k > 8 * _GT_W && 2n < k))   # req8-ok: measured, table above
+
+# Side-L triangular product B := op(A)·B for k ≤ H·W rows, any number of columns, with the layout of
+# `_trsm_tiny_L!`: W columns of B at a time, transposed in registers so that row i of the block is
+# one vector across the columns, A's entries as broadcast scalars, B read and written once. Nothing
+# of A outside its triangle is read, so no copy of the triangle is made.
+# `UPT` says that op(A) is upper triangular. Then row i takes the rows below it: each row l in
+# ascending order is added to the rows above it and then scaled by its diagonal entry. For a lower
+# op(A) the rows are formed last to first, each from the rows above it, which still hold B.
+# Each column's arithmetic is independent of n and of the column's position.
+@generated function _trmm_tiny_L!(
+        ::Val{UPT}, tr::Bool, unit::Bool, pA::Ptr{T}, lda::Int, pB::Ptr{T}, ldb::Int, k::Int, n::Int, ::Val{W}, ::Val{H}
+    ) where {UPT, T, W, H}
+    V = Vec{W, T}; sz = sizeof(T); R = H * W
+    v = [Symbol(:v, i) for i in 1:R]; b = [Symbol(:b, i) for i in 1:R]
+    mk = [Symbol(:mk, h) for h in 1:H]
+    co(i, l) = :($V(unsafe_load(pA, 1 + $(i - 1) * s1 + $(l - 1) * s2)))   # op(A)[i, l]
+    body = quote
+        s1 = ifelse(tr, lda, 1); s2 = ifelse(tr, 1, lda)
+        iota = Vec{$W, Int}($(ntuple(identity, W)))
+    end
+    for h in 1:H
+        push!(body.args, :($(mk[h]) = iota + $((h - 1) * W) <= k))
+    end
+    mul = Expr(:block)
+    for l in (UPT ? (1:R) : (R:-1:1))
+        st = Expr(:block)
+        if UPT
+            push!(st.args, :(t = $(b[l])))
+            for i in 1:(l - 1)
+                push!(st.args, :($(b[i]) = muladd($(co(i, l)), t, $(b[i]))))
+            end
+            push!(st.args, :(unit || ($(b[l]) = $(co(l, l)) * t)))
+        else
+            push!(st.args, :(acc = unit ? $(b[l]) : $(co(l, l)) * $(b[l])))
+            for i in 1:(l - 1)
+                push!(st.args, :(acc = muladd($(co(l, i)), $(b[i]), acc)))
+            end
+            push!(st.args, :($(b[l]) = acc))
+        end
+        push!(
+            mul.args, :(
+                if k >= $l
+                    $st
+                end
+            )
+        )
+    end
+    # A block of W whole columns loads and stores its whole row groups without a mask.
+    loads = Expr(:block); stores = Expr(:block); floads = Expr(:block); fstores = Expr(:block)
+    tin = Expr(:block); tout = Expr(:block)
+    for h in 1:H
+        o = (h - 1) * W
+        for j in 1:W
+            at = :(pc + $((j - 1) * sz) * ldb + $(o * sz)); m = :($(mk[h]) & Vec{$W, Bool}(nc >= $j))
+            push!(loads.args, :($(v[o + j]) = vload($V, $at, $m)))
+            push!(stores.args, :(vstore($(v[o + j]), $at, $m)))
+            push!(floads.args, :($(v[o + j]) = k >= $(h * W) ? vload($V, $at) : vload($V, $at, $(mk[h]))))
+            push!(fstores.args, :(k >= $(h * W) ? vstore($(v[o + j]), $at) : vstore($(v[o + j]), $at, $(mk[h]))))
+        end
+        vt = Expr(:tuple, v[(o + 1):(o + W)]...); bt = Expr(:tuple, b[(o + 1):(o + W)]...)
+        push!(tin.args, :($bt = _transpose_regs($vt)))
+        push!(tout.args, :($vt = _transpose_regs($bt)))
+    end
+    push!(
+        body.args, quote
+            c0 = 0
+            while c0 < n
+                nc = n - c0; pc = pB + c0 * ldb * $sz
+                if nc >= $W
+                    $floads
+                else
+                    $loads
+                end
+                $tin
+                $mul
+                $tout
+                if nc >= $W
+                    $fstores
+                else
+                    $stores
+                end
+                c0 += $W
+            end
+            return nothing
+        end
+    )
+    return body
+end
+
+# Side-R triangular product B := B·op(A) for k ≤ H·W columns, any number of rows. The columns of B
+# are the vectors: W rows of all k columns are held in registers, multiplied with A's entries as
+# broadcast scalars, and stored. For an upper op(A) the columns are formed last to first, each from
+# the columns before it; for a lower one each column in ascending order is added to the columns
+# before it and then scaled. Each row's arithmetic is independent of m and of the row's position.
+@generated function _trmm_tiny_R!(
+        ::Val{UPT}, tr::Bool, unit::Bool, pA::Ptr{T}, lda::Int, pB::Ptr{T}, ldb::Int, m::Int, k::Int, ::Val{W}, ::Val{H}
+    ) where {UPT, T, W, H}
+    V = Vec{W, T}; sz = sizeof(T); R = H * W
+    b = [Symbol(:b, i) for i in 1:R]
+    co(i, l) = :($V(unsafe_load(pA, 1 + $(i - 1) * s1 + $(l - 1) * s2)))   # op(A)[i, l]
+    mul = Expr(:block)
+    for l in (UPT ? (R:-1:1) : (1:R))
+        st = Expr(:block)
+        if UPT
+            push!(st.args, :(acc = unit ? $(b[l]) : $(co(l, l)) * $(b[l])))
+            for i in 1:(l - 1)
+                push!(st.args, :(acc = muladd($(co(i, l)), $(b[i]), acc)))
+            end
+            push!(st.args, :($(b[l]) = acc))
+        else
+            push!(st.args, :(t = $(b[l])))
+            for i in 1:(l - 1)
+                push!(st.args, :($(b[i]) = muladd($(co(l, i)), t, $(b[i]))))
+            end
+            push!(st.args, :(unit || ($(b[l]) = $(co(l, l)) * t)))
+        end
+        push!(
+            mul.args, :(
+                if k >= $l
+                    $st
+                end
+            )
+        )
+    end
+    # A strip of W whole rows loads and stores its columns without a mask.
+    loads = Expr(:block); stores = Expr(:block); floads = Expr(:block); fstores = Expr(:block)
+    for j in 1:R
+        at = :(pr + $((j - 1) * sz) * ldb); mj = :(rm & Vec{$W, Bool}(k >= $j))
+        push!(loads.args, :($(b[j]) = vload($V, $at, $mj)))
+        push!(stores.args, :(vstore($(b[j]), $at, $mj)))
+        push!(floads.args, :($(b[j]) = k >= $j ? vload($V, $at) : zero($V)))
+        push!(fstores.args, :(k >= $j && vstore($(b[j]), $at)))
+    end
+    return quote
+        s1 = ifelse(tr, lda, 1); s2 = ifelse(tr, 1, lda)
+        iota = Vec{$W, Int}($(ntuple(identity, W)))
+        r0 = 0
+        while r0 < m
+            rm = iota <= m - r0; pr = pB + r0 * $sz
+            if m - r0 >= $W
+                $floads
+            else
+                $loads
+            end
+            $mul
+            if m - r0 >= $W
+                $fstores
+            else
+                $stores
+            end
+            r0 += $W
+        end
+        return nothing
+    end
+end
+
+# `_trmm_small!` gives a Float64 product on two-lane vectors to the two kernels above when A has at
+# most 4W rows. The rule does not read the other extent of B, so a band of B takes the route of the
+# whole. Apple, time of the
+# tile route of `_trmm_small!` over time of these kernels, 512 operand sets restored before each
+# sample, upper A, no transpose; the other extent of B is k | 4k:
+#
+#     k        5           6           7           8          10          12          16
+#     L    2.7 | 1.8   3.1 | 1.3   - | 2.3     1.7 | 1.2   1.3 | 0.85  1.7 | 0.85  0.95 | 0.85
+#     R    3.7 | 5.8   4.4 | 5.7   - | 5.6     1.8 | 1.4   1.8 | 1.7   2.1 | 2.2   1.0 | 0.95
+#
+# Four lanes of Float32 lose at k = 8 with 32 columns (0.80), so the route is two-lane Float64 only.
+const _TRMM_TINY = _vwidth(Float64) == 2   # req8-ok: literal, measured at two lanes only, table above
+@inline _trmm_tiny_ok(::Type{T}, k::Int) where {T} =
+    _TRMM_TINY && T === Float64 && k <= 4 * _vwidth(T)   # req8-ok: measured bound, table above
+@inline function _trmm_tiny!(side_left::Bool, up::Bool, tr::Bool, unit::Bool, A, B)
+    T = eltype(B); W = _vwidth(T); k = size(A, 1); lda = stride(A, 2); ldb = stride(B, 2)
+    GC.@preserve A B begin
+        pA = pointer(A); pB = pointer(B)
+        if side_left
+            up != tr ? _trmm_tiny_L!(Val(true), tr, unit, pA, lda, pB, ldb, k, size(B, 2), Val(W), Val(4)) :
+                _trmm_tiny_L!(Val(false), tr, unit, pA, lda, pB, ldb, k, size(B, 2), Val(W), Val(4))
+        else
+            up != tr ? _trmm_tiny_R!(Val(true), tr, unit, pA, lda, pB, ldb, size(B, 1), k, Val(W), Val(4)) :
+                _trmm_tiny_R!(Val(false), tr, unit, pA, lda, pB, ldb, size(B, 1), k, Val(W), Val(4))
+        end
+    end
+    return B
+end
 
 # Public: B := α·op(A)⁻¹·B (side 'L') or α·B·op(A)⁻¹ (side 'R'); A k×k triangular (uplo/transA/diag).
 # A and B MUST agree in eltype before any BlasFloat fast path runs. Every such path — real and complex,
@@ -6177,7 +6390,8 @@ end
         # with no such guard — so this deletes an unmeasured restriction, it does not enable new code.
         # Float32 is still excluded by `_trsm_fusable` (eltype(B) === Float64, measured -18% if fused), and
         # AVX-512 is unaffected because the conjunct was `true` there.
-        if sl && up && _TRSM_FUSED_ON[] && k >= _TRSM_FUSED_MIN && _trsm_fusable(A, B)
+        if sl && up && _TRSM_FUSED_ON[] && k >= _TRSM_FUSED_MIN && _trsm_fused_small(k, size(B, 2), tr) &&
+                _trsm_fusable(A, B)
             return _trsm_fused_L!(unit, A, B, tr)
         end
         # Side-L: the dispatch-skip criterion is n-DEPENDENT, exactly as the side-R note below says of
@@ -6192,14 +6406,21 @@ end
         # This was the whole nb=32→40 discontinuity in blocked gbtrf (0.91→1.20 vs OpenBLAS at kl≥256):
         # its panel trsm is exactly k=nb, n=ku, with ldb = 2kl+ku. Gate on the same _TRSM_NCUT the
         # narrow/wide split already uses below, so no new tuning constant appears.
-        if sl && k <= 2 * _vwidth(eltype(B))
+        if sl && k <= _trsm_tiny_kmax(eltype(B), tr)
             W = _vwidth(eltype(B)); lda = stride(A, 2); ldb = stride(B, 2); n = size(B, 2)
+            hmax = _trsm_tiny_hmax(eltype(B))
             done = GC.@preserve A B if k <= W
                 up == tr ? _trsm_tiny_L!(Val(true), tr, unit, pointer(A), lda, pointer(B), ldb, k, n, Val(W), Val(1)) :
                     _trsm_tiny_L!(Val(false), tr, unit, pointer(A), lda, pointer(B), ldb, k, n, Val(W), Val(1))
-            else
+            elseif hmax == 2 || k <= 2W
                 up == tr ? _trsm_tiny_L!(Val(true), tr, unit, pointer(A), lda, pointer(B), ldb, k, n, Val(W), Val(2)) :
                     _trsm_tiny_L!(Val(false), tr, unit, pointer(A), lda, pointer(B), ldb, k, n, Val(W), Val(2))
+            elseif hmax == 4 || k <= 4W
+                up == tr ? _trsm_tiny_L!(Val(true), tr, unit, pointer(A), lda, pointer(B), ldb, k, n, Val(W), Val(4)) :
+                    _trsm_tiny_L!(Val(false), tr, unit, pointer(A), lda, pointer(B), ldb, k, n, Val(W), Val(4))
+            else   # req8-ok: the row-group count of the kernel, bounded by `_trsm_tiny_hmax`, not a tuning value
+                up == tr ? _trsm_tiny_L!(Val(true), tr, unit, pointer(A), lda, pointer(B), ldb, k, n, Val(W), Val(8)) :
+                    _trsm_tiny_L!(Val(false), tr, unit, pointer(A), lda, pointer(B), ldb, k, n, Val(W), Val(8))   # req8-ok: as above
             end
             if !done                                 # `trsv!` divides where a reciprocal is not normal
                 for j in axes(B, 2)

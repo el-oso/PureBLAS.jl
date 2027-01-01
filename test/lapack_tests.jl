@@ -2763,16 +2763,17 @@ end
     end
 end
 
-@testitem "trsm side L with k ≤ twice the vector width: register kernel agrees with the dense base" begin
+@testitem "trsm side L at the orders of the register kernel: it agrees with the dense base" begin
     using PureBLAS, LinearAlgebra, Random
     P = PureBLAS
     Random.seed!(3112)
     for T in (Float64, Float32)
         W = P._vwidth(T)
-        for k in 1:(2W), n in (2, 3, W - 1, W, W + 1, 2W + 3), up in (true, false), tr in (true, false), unit in (true, false)
+        for k in 1:(W * P._trsm_tiny_hmax(T)), n in (2, 3, W - 1, W, W + 1, 2W + 3), up in (true, false), tr in (true, false), unit in (true, false)
             n >= 2 || continue
+            k <= P._trsm_tiny_kmax(T, tr) || continue
             # the fused leaf takes these; its columns are not independent of their position
-            (up && T === Float64 && k >= P._TRSM_FUSED_MIN) && continue
+            (up && T === Float64 && k >= P._TRSM_FUSED_MIN && P._trsm_fused_small(k, n, tr)) && continue
             A = Matrix{T}(randn(T, k, k) / 2k + I); B0 = randn(T, k, n)
             kw = (; side = 'L', uplo = up ? 'U' : 'L', transA = tr ? 'T' : 'N', diag = unit ? 'U' : 'N')
             X = copy(B0); P.trsm!(X, A; kw...)
