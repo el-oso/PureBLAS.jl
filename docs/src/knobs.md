@@ -11,7 +11,7 @@ Every `@load_preference` key in `src/` — 176 of them.
 | **Measured, orphaned** | A Measured knob that `bench/calibrate.jl` has no calibrator for; its `tune!()` cell reads `none`. |
 | **Literal** | The default is a fixed value. |
 
-**Tier:** 96 Derived · 29 Measured (18 calibrated · 11 orphaned) · 51 Literal.
+**Tier:** 95 Derived · 29 Measured (18 calibrated · 11 orphaned) · 52 Literal.
 **Default form** (mechanical): 71 formula · 25 delegates · 9 sibling · 65 literal · 1 flag · 5 other.
 
 
@@ -21,7 +21,7 @@ Every `@load_preference` key in `src/` — 176 of them.
 |---|---|---|---|---|
 | `axpy_dram` | formula | Derived | narrow 256-bit arm iff the datapath double-pumps; +17% Zen4, loses on Zen3. | n/a |
 | `axpy_unroll` | formula | Derived | formula over detected consts: `_at_axpy_band(_HW)` | — |
-| `copy_halves` | formula | Derived | half stores where a vector is 32 bytes: `_at_copy_halves(_HW)` | — |
+| `copy_halves` | formula | Literal | on where a vector is 32 bytes (`_at_copy_halves(_HW)`), measured on Zen3 only. TUNABLE. | — |
 | `zaxpy_narrow` | delegates | Derived | the criterion IS the datapath: narrow arm iff _datapath_bytes <= 32. | n/a |
 
 ## BLAS-2 (gemv/ger/trmv/trsv)

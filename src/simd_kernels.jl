@@ -1206,7 +1206,7 @@ end
 # y 8 bytes off it is 0.93 at n = 10000 and 1.05 at n = 300000, with both 8 bytes off 0.84 and 0.87.
 # It belongs to a stream that is only written: scal, axpy and complex scal, which load each line
 # before they store it, lose with half stores at every size (0.50 to 0.92).
-# PDM: Derived — half stores where a vector is 32 bytes: `_at_copy_halves(_HW)`
+# PDM: Literal — on where a vector is 32 bytes (`_at_copy_halves(_HW)`), measured on Zen3 only. TUNABLE.
 const _COPY_HALVES = @load_preference("copy_halves", _at_copy_halves(_HW))::Bool
 
 # The whole unrolled steps of `y .= x` with half stores; returns the number of elements copied.
