@@ -4515,7 +4515,10 @@ end
 #
 # The reciprocals are computed UP FRONT and mutually independent, so the divides pipeline instead of
 # sitting on the substitution chain — the same fix that turned fused8's U/non-unit shape from 0.69 to
-# 1.10. A diagonal that `_rcp_screen_ok` rejects is solved by division instead.
+# 1.10. The kernel returns `true` when it solved the system. For a diagonal that `_rcp_screen_ok`
+# rejects it returns `false` before its first store, and the caller solves by division. The kernel
+# holds no dividing loop of its own: with one in the body, the panel kernels it is inlined into
+# measured up to 22% slower on Zen4 for diagonals that pass (trsv U,N at n=24: 119 ns against 98).
 # `Expr(:meta, :inline)` is emitted into the body because `@inline` does NOT propagate into a
 # `@generated` CodeInfo on Julia 1.12+ (recorded hazard: without it, args pass BY POINTER and the
 # caller's accumulators get stack-demoted).
@@ -4535,31 +4538,13 @@ end
     end
     if !UNIT                                       # all reciprocals first: independent ⇒ pipelined
         # One test per call, off the substitution chain and before the first store: `scr` is the
-        # `_rcp_screen` word, and a diagonal it rejects is solved by the dividing loop below instead.
-        # That loop is in line and works in memory: a call here would sit inside the panel loop of
-        # every kernel this body is inlined into.
+        # `_rcp_screen` word.
         push!(body.args, :(scr = $(typemax(Base.uinttype(T)))))
         for j in 1:N
             push!(body.args, :(dg = unsafe_load($(cs[j]), $j)), :($(rs[j]) = inv(dg)))
             push!(body.args, :(scr = _rcp_screen(scr, dg)))
         end
-        eu = TR ? !UP : UP
-        push!(
-            body.args, quote
-                if !_rcp_screen_ok(scr)
-                    for jj in 1:$N
-                        j = $(eu ? :($(N + 1) - jj) : :jj)
-                        xj = unsafe_load(xp, j) / unsafe_load(Ap + (j - 1) * $sz * lda, j)
-                        unsafe_store!(xp, xj, j)
-                        for i in $(eu ? :(1:(j - 1)) : :((j + 1):$N))
-                            a = $(TR ? :(unsafe_load(Ap + (i - 1) * $sz * lda, j)) : :(unsafe_load(Ap + (j - 1) * $sz * lda, i)))
-                            unsafe_store!(xp, unsafe_load(xp, i) - xj * a, i)
-                        end
-                    end
-                    return x
-                end
-            end
-        )
+        push!(body.args, :(_rcp_screen_ok(scr) || return false))
     end
     # Transposing solves the opposite triangle, so the sweep direction keys on `eup` rather than `UP`,
     # and the off-diagonal element is `A[j, i]` — column `i` at offset `j`, so both forms read a
@@ -4583,7 +4568,7 @@ end
         @inbounds GC.@preserve A x begin
             $body
         end
-        return x
+        return true
     end
 end
 
@@ -4618,10 +4603,11 @@ const _SCALAR_FPREGS = Sys.ARCH === :x86_64 ? 16 : 32
 const _TRSV_REG_MAX = @load_preference("trsv_reg_max", _SCALAR_FPREGS)::Int
 
 # Runtime n → `Val(n)` ladder, emitted from `_TRSV_REG_MAX` so the generated set tracks the bound and
-# no size is hand-listed. Falls through to `_trsv_simd!` above the unrolled set. The operands arrive as
-# raw pointers and a stride (see `_trsv_reg_n!`) and are wrapped here, inside the inlined kernel.
+# no size is hand-listed. `_trsv_simd!` solves what the unrolled set does not: a size above it, and a
+# diagonal the register kernel rejects. The operands arrive as raw pointers and a stride (see
+# `_trsv_reg_n!`) and are wrapped here, inside the inlined kernel.
 @generated function _trsv_reg_val!(::Val{UP}, ::Val{TR}, ::Val{UNIT}, n::Int, Ap::Ptr{T}, lda::Int, xp::Ptr{T}) where {UP, TR, UNIT, T}
-    body = :(_trsv_simd!($UP, $TR, $UNIT, n, PtrMatrix{$T}(Ap, n, n, lda), PtrVector{$T}(xp, n)))
+    body = false
     for N in _TRSV_REG_MAX:-1:1
         body = Expr(
             :if, :(n == $N),
@@ -4630,7 +4616,7 @@ const _TRSV_REG_MAX = @load_preference("trsv_reg_max", _SCALAR_FPREGS)::Int
     end
     return quote
         $(Expr(:meta, :inline))
-        $body
+        ($body) || @noinline _trsv_simd!($UP, $TR, $UNIT, n, PtrMatrix{$T}(Ap, n, n, lda), PtrVector{$T}(xp, n))
         return nothing
     end
 end
@@ -4810,15 +4796,14 @@ const _TRSV_T_F = 8
                         end
                     end
                 end
+                solved = false
                 if REG && hi - lo + 1 == 8
                     dblk = PtrMatrix{T}(Ap + ((lo - 1) * lda + lo - 1) * sz, 8, 8, lda)
                     xo = xp + (lo - 1) * sz
-                    if unit
-                        _trsv_reg!(Val(8), Val(false), Val(true), Val(true), dblk, xo)
-                    else
+                    solved = unit ? _trsv_reg!(Val(8), Val(false), Val(true), Val(true), dblk, xo) :
                         _trsv_reg!(Val(8), Val(false), Val(true), Val(false), dblk, xo)
-                    end
-                else
+                end
+                if !solved                        # also a full panel whose diagonal `_trsv_reg!` rejects
                     for j in hi:-1:lo             # F×F triangle, backward
                         cp = Ap + (j - 1) * lda * sz
                         s = unsafe_load(xp, j)
@@ -4840,7 +4825,8 @@ end
 # loop.
 # The 8×8 diagonal block of an N-form panel, solved by `_trsv_reg!` on the block at `dp` (leading
 # dimension `lda`) and the 8 entries of x at `xo`. Its chain is serial with the panel sweep, which
-# is why it is held in registers rather than walked through memory.
+# is why it is held in registers rather than walked through memory. False when the block is left
+# unsolved (`_trsv_reg!`).
 @inline function _trsv_reg_tri8!(::Val{UP}, unit::Bool, dp::Ptr{T}, lda::Int, xo::Ptr{T}) where {UP, T}
     blk = PtrMatrix{T}(dp, 8, 8, lda)
     return unit ? _trsv_reg!(Val(8), Val(UP), Val(false), Val(true), blk, xo) :
@@ -4856,9 +4842,9 @@ end
             hi = n
             @inbounds while hi > 0
                 lo = max(1, hi - 7)
-                if hi - lo + 1 == 8               # full panel: x held in registers (see `_trsvt_regtri`)
-                    _trsv_reg_tri8!(Val(true), unit, Ap + ((lo - 1) * lda + lo - 1) * sz, lda, xp + (lo - 1) * sz)
-                else
+                # Full panel: x held in registers (see `_trsvt_regtri`). The dividing loop solves a
+                # ragged panel, and a full one whose diagonal the register solve rejects.
+                if !(hi - lo + 1 == 8 && _trsv_reg_tri8!(Val(true), unit, Ap + ((lo - 1) * lda + lo - 1) * sz, lda, xp + (lo - 1) * sz))
                     for j in hi:-1:lo             # F×F triangle: chain is F, not n
                         cp = Ap + (j - 1) * lda * sz
                         xj = unit ? unsafe_load(xp, j) :
@@ -4918,9 +4904,7 @@ end
             lo = 1
             @inbounds while lo <= n
                 hi = min(n, lo + 7)
-                if hi - lo + 1 == 8
-                    _trsv_reg_tri8!(Val(false), unit, Ap + ((lo - 1) * lda + lo - 1) * sz, lda, xp + (lo - 1) * sz)
-                else
+                if !(hi - lo + 1 == 8 && _trsv_reg_tri8!(Val(false), unit, Ap + ((lo - 1) * lda + lo - 1) * sz, lda, xp + (lo - 1) * sz))
                     for j in lo:hi
                         cp = Ap + (j - 1) * lda * sz
                         xj = unit ? unsafe_load(xp, j) :

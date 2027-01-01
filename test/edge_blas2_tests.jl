@@ -56,11 +56,12 @@ end
     # Small integers times a power of two, so every step is exact and a wrong solve direction or a
     # swapped index changes the answer. `s` scales the rows of op(A), so the solution stays `want`.
     @testset "dense $T n=$n $ul$tr $mode" for T in (Float32, Float64), n in (2, 7, 8, 16, 17, 40, 70, 130),
-            ul in ('U', 'L'), tr in ('N', 'T'), mode in (:all, :first, :last)
+            ul in ('U', 'L'), tr in ('N', 'T'), mode in (:all, :first, :mid, :last)
 
         tiny = ldexp(one(T), exponent(floatmin(T)) - 10)
         s = mode === :all ? fill(tiny, n) : ones(T, n)
         mode === :first && (s[1] = tiny)
+        mode === :mid && (s[cld(n, 2)] = tiny)        # a panel between panels the register solve accepts
         mode === :last && (s[n] = tiny)
         M = T[i == j ? 1 + i % 2 : (3i + 5j) % 7 - 3 for i in 1:n, j in 1:n]
         ul == 'U' ? triu!(M) : tril!(M)
