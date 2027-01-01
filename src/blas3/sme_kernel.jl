@@ -3702,10 +3702,11 @@ end
 # PDM: Measured — tile groups per product of the one-pass syrk; 2 is 1 to 14 percent faster than 4 from n = 128 to 2048 on an Apple part with SME | tune: time syrk! at n = 128..2048 for 1, 2, 4
 const _SME_SYRK_G = @load_preference("sme_syrk_g", 2)::Int   # req8-ok: measured, table above
 
+# `D := s * P` for a panel of `len` elements, a whole number of register tiles, in streaming mode:
+# the panel is one row tile of depth `len / MR` to the scaled pack.
 function _sme_scaled_copy!(D::Ptr{Float64}, P::Ptr{Float64}, len::Int, s::Float64)
-    for i in 0:(len - 1)
-        unsafe_store!(D + i * 8, s * unsafe_load(P + i * 8))
-    end
+    d = len ÷ _SME_MR
+    _sme_pack_A!(D, P, _SME_MR, 0, 0, _SME_MR, d, d, s)
     return nothing
 end
 
@@ -4035,14 +4036,14 @@ end
 #   32x2 2.45 | 0.23, 64x1 2.33 | 0.44, 100x7 11.4 | 2.33, 127x1 2.14 | 1.10, 200x4 8.10 | 1.71,
 #   500x2 3.97 | 1.49, 1000x8 4.55 | 2.41; thin triangles: 8x32 0.79 | 0.95, 8x64 1.12 | 1.42,
 #   4x200 0.60 | 0.85, 2x500 0.35 | 0.39.
-# The cut takes three quarters of a register tile in both extents, or two tiles by half a tile, or
-# a triangle of eight tiles at any width.
+# Inside the factorizations and inversions the small calls lose what they win alone: with a cut of
+# three quarters of a tile in both extents, trtri, potri and getri at n = 32 and 50 take 14 to 39
+# percent longer, and 12 to 52 percent less from n = 100, whose blocks are 50 and wider. The cut
+# is therefore two register tiles in both extents.
 @inline _sme_trmm_owns(k::Int, other::Int, A, B) =
     _SME_F64 && _all_eltype(Float64, B, A, A) && _strided1(A) && _strided1(B) &&
-    (   # req8-ok: measured crossover, table above
-    (4 * k >= 3 * _SME_MR && 4 * other >= 3 * _SME_MR) ||
-        (k >= 2 * _SME_MR && 2 * other >= _SME_MR) || k >= 8 * _SME_MR
-) && _SME_TRMM_ENTRY[] !== C_NULL
+    k >= 2 * _SME_MR && other >= 2 * _SME_MR &&   # req8-ok: measured crossover, table above
+    _SME_TRMM_ENTRY[] !== C_NULL
 
 @noinline function _sme_trmm!(left::Bool, up::Bool, tr::Bool, unit::Bool, A, B)
     Threads.atomic_add!(_SME_CALLS, 1)
