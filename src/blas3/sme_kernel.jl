@@ -3397,7 +3397,7 @@ end
 # Group width in register tiles. Measured on an Apple part with SME, one thread, square A, time in
 # microseconds at G = 2 | G = 4: 128 11.1 | 12.9, 256 57.6 | 59.9, 512 350 | 389, 1024 2271 | 2313,
 # 2048 21177 | 21320.
-# PDM: Measured — tile groups per product of the one-pass syrk; 2 is 1 to 14 percent faster than 4 from n = 128 to 2048 on an Apple part with SME | tune: time syrk! at n = 128..2048 for 1, 2, 4
+# PDM: Measured — tile groups per product of the one-pass syrk; 2 is 1 to 14 percent faster than 4 from n = 128 to 2048 on an Apple part with SME | tune: none (no calibrator yet); by hand: time syrk! at n = 128..2048 for 1, 2, 4
 const _SME_SYRK_G = @load_preference("sme_syrk_g", 2)::Int   # req8-ok: measured, table above
 
 function _sme_scaled_copy!(D::Ptr{Float64}, P::Ptr{Float64}, len::Int, s::Float64)
@@ -3604,7 +3604,7 @@ end
 # Group width in register tiles. Measured on an Apple part with SME, one thread, left side, k =
 # other, time in microseconds at G = 1 | 2 | 4: 128 14.3 | 13.3 | 13.5, 256 63.1 | 60.5 | 62.2,
 # 1024 2423 | 2433 | 2486.
-# PDM: Measured — tile groups per diagonal product of the one-pass trmm; 1, 2 and 4 are within 7 percent of each other from n = 128 to 1024 on an Apple part with SME | tune: time trmm! at n = 128..1024 for 1, 2, 4
+# PDM: Measured — tile groups per diagonal product of the one-pass trmm; 1, 2 and 4 are within 7 percent of each other from n = 128 to 1024 on an Apple part with SME | tune: none (no calibrator yet); by hand: time trmm! at n = 128..1024 for 1, 2, 4
 const _SME_TRMM_G = @load_preference("sme_trmm_g", 1)::Int   # req8-ok: measured, table above
 
 # In a packed panel (depth stride `kpad`) that holds rows `i0 .. i0+mce-1` and columns
