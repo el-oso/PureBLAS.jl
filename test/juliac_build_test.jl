@@ -59,6 +59,11 @@
             @test !isnothing(m)
             @test parse(Float64, m.captures[1]) < 1.0e-9
             @test parse(Float64, m.captures[2]) < 1.0e-9
+            # trsm at a size the matrix coprocessor of an Apple part solves in its static branch
+            mt = match(r"dtrsm n=64: left\|err\|=([0-9.eE+-]+) right\|err\|=([0-9.eE+-]+)", out)
+            @test !isnothing(mt)
+            @test parse(Float64, mt.captures[1]) < 1.0e-12
+            @test parse(Float64, mt.captures[2]) < 1.0e-12
 
             # The processor check (juliac/cpucheck.c). With a missing feature simulated, loading the
             # library prints the message and aborts before any kernel runs.
