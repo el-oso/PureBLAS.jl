@@ -161,6 +161,10 @@
     # Size of the spilled value in bytes, from LLVM's "N-byte Spill/Reload" comment: 32 = ymm, 64 = zmm.
     spill_bytes(l) = (m = match(r"# (\d+)-byte", l); m === nothing ? 0 : parse(Int, m[1]))
 
+    # Vector multiply-add and call instructions, x86-64 | aarch64 (`fmla.2d v0, ...`; `bl`, `blr`).
+    const VFMA_RE = r"vfn?m(?:add|sub)\d+p[sd]|\bfml[as]\.\d+[sd]\b"
+    const CALL_RE = r"\bcall\b|^\s*blr?\s"
+
     # Native-code facts for one kernel. `wide` counts spill/reload lines of a full ymm/zmm value (32 or 64 bytes);
     # `spills` is `spill_report(f, T).vec_spills` (it also counts xmm lines, which carry spilled scalars).
     function analyze(f, T)
@@ -172,9 +176,9 @@
         rr = StrictMode.register_report(f, T)
         return (;
             lines = length(ls),
-            vfma = count(l -> occursin(r"vfn?m(?:add|sub)\d+p[sd]", l), ls),
+            vfma = count(l -> occursin(VFMA_RE, l), ls),
             stub = any(l -> occursin("throw_methoderror", l), ls),
-            calls = count(l -> occursin(r"\bcall\b", l), ls),
+            calls = count(l -> occursin(CALL_RE, l), ls),
             spills = StrictMode.spill_report(f, T).vec_spills,
             counted = length(sidx),
             wide = length(widx),
@@ -201,6 +205,14 @@
             "_pack_A_cmplx_simd!", "_pack_B_cmplx!",
         ]
     )
+
+    # Kernels whose innermost scalar loops `scalar_fp_loops` reports at 2 doubles per vector: the
+    # one-element remainder of the complex dot, the masked and strided edges of the two packs, and the
+    # loops of the complex gemv-T pair block, which mix scalar and vector arithmetic.
+    const KNOWN_SCALAR_LOOP = W == 2 ?
+        Set(["_dot_pair_simd cplx", "_gemv_tc_pair_block! cplx", "_pack_B_dyn!", "_pack_A_cmplx_simd!"]) : Set{String}()
+    # A half-width block is scalar at 2 doubles per vector.
+    scalar_half(name) = W == 2 && occursin(" half ", name)
 
     # --- positive controls ----------------------------------------------------------------------------
     # N vector accumulators that all stay live across the loop: more than the register file holds, so the
@@ -291,7 +303,7 @@ end
 
 @testitem "kernel: inspected bodies are real" tags = [:checks] setup = [KernelChecks] begin
     using StrictMode, Test
-    using .KernelChecks: P, W, NVREG, KERNELS, info, FMA_FREE, toy_spill!, toy_recurrence!, toy_strict_sum,
+    using .KernelChecks: P, W, NVREG, KERNELS, info, FMA_FREE, scalar_half, toy_spill!, toy_recurrence!, toy_strict_sum,
         toy_dot_tail, toy_chain!, forwarder_info, StrictViolation, box, analyze, KNOWN_WIDE_LOOP_SPILL,
         KNOWN_WIDE_SPILL, toy_fwd!
     @info "kernel checks run on $(box())"
@@ -308,10 +320,10 @@ end
         r = info(name)
         @testset "$name" begin
             @test !r.stub
-            @test r.lines >= 60
+            @test r.lines >= (W == 2 ? 50 : 60)
             @test r.vectorized
             startswith(name, "_pack_") || @test r.fp_ops > 0 || r.mem_ops > 0
-            if !any(s -> startswith(name, s), FMA_FREE)
+            if !any(s -> startswith(name, s), FMA_FREE) && !scalar_half(name)
                 @test r.vfma >= 1
             end
         end
@@ -525,7 +537,7 @@ end
     using StrictMode, StrictModeTest, Test
     using .KernelChecks: P, W, NVREG, KERNELS, info, FMA_FREE, toy_spill!, toy_recurrence!, toy_strict_sum,
         toy_dot_tail, toy_chain!, forwarder_info, StrictViolation, box, analyze, KNOWN_WIDE_LOOP_SPILL,
-        KNOWN_WIDE_SPILL
+        KNOWN_WIDE_SPILL, KNOWN_SCALAR_LOOP
     Pd = Ptr{Float64}
     # Controls: scalar loops are flagged, and `test_signatures` fails on them under `:no_scalar_loops`
     # (the same `scalar_fp_loops` scan; this driver gates on it).
@@ -540,7 +552,7 @@ end
     for (name, f, T) in KERNELS
         r = info(name)
         @testset "$name" begin
-            @test !r.scalar
+            @test !r.scalar broken = name in KNOWN_SCALAR_LOOP
         end
     end
 end

@@ -653,8 +653,9 @@ end
             Ct = copy(C0)
             on_thread(() -> P.gemm!(Ct, A, B; alpha = al, beta = be, transB = 'T'), tid)
             # The skip path ran, unless the matrix unit owns the product: such a call asks for no pool.
-            @test (P._MT_SKIPPED[] > s0) == !P._sme_owns(Float64, n, n, k, false, true, false, false, C0, A, B)
-            @test P._mt_gen_nw(@atomic pool.gen) == nthreads()   # every worker in range, one sitting out
+            pooled = !P._sme_owns(Float64, n, n, k, false, true, false, false, C0, A, B)
+            @test (P._MT_SKIPPED[] > s0) == pooled
+            @test !pooled || P._mt_gen_nw(@atomic pool.gen) == nthreads()   # every worker in range, one sitting out
             @test bitsame(Ct, Cs)
             s1 = P._MT_SKIPPED[]
             Lt = copy(L0); pt = Vector{Int}(undef, n)
