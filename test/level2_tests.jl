@@ -1221,7 +1221,9 @@ end
             # out. If this ever reports true, the fold is being paid at n=4096 and two serial gate
             # cells go red.
             Ao = randn(T, nout, nout); xo = randn(T, nout); yo = randn(T, nout)
-            @test !ran(p, () -> P.symv!(copy(yo), Ao, xo; uplo = 'L', alpha = α, beta = β))
+            # `beta = 1`: the scaling of `y` is a `scal!`, which has its own threading and uses the pool
+            # for a `y` of 128 KiB or more; a part with a large L3 gets there with `nout`.
+            @test !ran(p, () -> P.symv!(copy(yo), Ao, xo; uplo = 'L', alpha = α, beta = one(T)))
             # The threaded answer must equal the serial one, and the CONCURRENT case must too — all
             # but one caller loses the claim and runs `_symv_blocked!` with its own arena notepad.
             y1 = copy(yi); P.symv!(y1, Ai, xi; uplo = 'L', alpha = α, beta = β)
