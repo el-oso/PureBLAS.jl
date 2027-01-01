@@ -190,3 +190,18 @@ end
         end
     end
 end
+
+@testitem "complex scal: every vector step matches the scalar fma reference" begin
+    using PureBLAS, Random
+    const P = PureBLAS
+    rng = Random.MersenneTwister(3)
+    W = P._vwidth(Float64); ar, ai = 0.8, 0.6
+    # Multiples of W, so that no element is left to the scalar tail (which does not contract): below one
+    # step of the loop for L2-resident vectors, on its boundaries, and past L2.
+    for n in W .* (1, 3, 4, 5, 8, 9, 125, 512, cld(P._L2_BYTES, 16W) + 4)
+        x = randn(rng, ComplexF64, n)
+        ref = [complex(fma(imag(v), -ai, real(v) * ar), fma(real(v), ai, imag(v) * ar)) for v in x]
+        P._scal_cmplx_simd!(n, ar, ai, x)
+        @test reinterpret(UInt64, x) == reinterpret(UInt64, ref)
+    end
+end
