@@ -3603,6 +3603,9 @@ end
     return _rcp_screen_ok(acc)
 end
 
+@inline _rcp_at(::Nothing, ::Int) = nothing
+@inline _rcp_at(rcp::Vector, j::Int) = pointer(rcp, j)
+
 @inline function _trsv_simd!(up::Bool, tr::Bool, unit::Bool, n::Int, A, x)
     T = eltype(A)
     rcp = _trsv_rrcpbuf(T)
@@ -4522,7 +4525,10 @@ end
 # `Expr(:meta, :inline)` is emitted into the body because `@inline` does NOT propagate into a
 # `@generated` CodeInfo on Julia 1.12+ (recorded hazard: without it, args pass BY POINTER and the
 # caller's accumulators get stack-demoted).
-@generated function _trsv_reg!(::Val{N}, ::Val{UP}, ::Val{TR}, ::Val{UNIT}, A, x) where {N, UP, TR, UNIT}
+# `rp` is `nothing`, or a pointer to the reciprocals of the diagonal, already screened by the caller:
+# the kernel then reads them and neither divides nor tests.
+@inline _trsv_reg!(vn::Val, vup::Val, vtr::Val, vunit::Val, A, x) = _trsv_reg!(vn, vup, vtr, vunit, A, x, nothing)
+@generated function _trsv_reg!(::Val{N}, ::Val{UP}, ::Val{TR}, ::Val{UNIT}, A, x, rp) where {N, UP, TR, UNIT}
     T = eltype(A)
     sz = sizeof(T)
     xs = [Symbol(:xv_, i) for i in 1:N]
@@ -4536,7 +4542,11 @@ end
     for i in 1:N                                   # x into registers, once
         push!(body.args, :($(xs[i]) = unsafe_load(xp, $i)))
     end
-    if !UNIT                                       # all reciprocals first: independent ⇒ pipelined
+    if !UNIT && rp !== Nothing
+        for j in 1:N
+            push!(body.args, :($(rs[j]) = unsafe_load(rp, $j)))
+        end
+    elseif !UNIT                                   # all reciprocals first: independent ⇒ pipelined
         # One test per call, off the substitution chain and before the first store: `scr` is the
         # `_rcp_screen` word.
         push!(body.args, :(scr = $(typemax(Base.uinttype(T)))))
@@ -4605,8 +4615,9 @@ const _TRSV_REG_MAX = @load_preference("trsv_reg_max", _SCALAR_FPREGS)::Int
 # Runtime n → `Val(n)` ladder, emitted from `_TRSV_REG_MAX` so the generated set tracks the bound and
 # no size is hand-listed. `_trsv_simd!` solves what the unrolled set does not: a size above it, and a
 # diagonal the register kernel rejects. The operands arrive as raw pointers and a stride (see
-# `_trsv_reg_n!`) and are wrapped here, inside the inlined kernel.
-@generated function _trsv_reg_val!(::Val{UP}, ::Val{TR}, ::Val{UNIT}, n::Int, Ap::Ptr{T}, lda::Int, xp::Ptr{T}) where {UP, TR, UNIT, T}
+# `_trsv_reg_n!`) and are wrapped here, inside the inlined kernel. True when x holds the solution;
+# with `fallback` false a rejected diagonal returns false and leaves x as it was.
+@generated function _trsv_reg_val!(::Val{UP}, ::Val{TR}, ::Val{UNIT}, n::Int, Ap::Ptr{T}, lda::Int, xp::Ptr{T}, fallback::Bool) where {UP, TR, UNIT, T}
     body = false
     for N in _TRSV_REG_MAX:-1:1
         body = Expr(
@@ -4616,8 +4627,10 @@ const _TRSV_REG_MAX = @load_preference("trsv_reg_max", _SCALAR_FPREGS)::Int
     end
     return quote
         $(Expr(:meta, :inline))
-        ($body) || @noinline _trsv_simd!($UP, $TR, $UNIT, n, PtrMatrix{$T}(Ap, n, n, lda), PtrVector{$T}(xp, n))
-        return nothing
+        ($body) && return true
+        fallback || return false
+        @noinline _trsv_simd!($UP, $TR, $UNIT, n, PtrMatrix{$T}(Ap, n, n, lda), PtrVector{$T}(xp, n))
+        return true
     end
 end
 
@@ -4629,19 +4642,19 @@ end
 # and measured 1-5 ns slower per call at n=4-16. The caller keeps A and x rooted. Each shape is its own
 # non-inlined body (`_trsv_reg_unit!`): one body holding all eight shapes measured 4-6 ns slower per
 # call at n=4-16 with the same instructions on the taken path.
-@inline function _trsv_reg_n!(up::Bool, tr::Bool, unit::Bool, n::Int, Ap::Ptr{T}, lda::Int, xp::Ptr{T}) where {T}
+@inline function _trsv_reg_n!(up::Bool, tr::Bool, unit::Bool, n::Int, Ap::Ptr{T}, lda::Int, xp::Ptr{T}, fallback::Bool = true) where {T}
     return if up
-        tr ? _trsv_reg_unit!(Val(true), Val(true), unit, n, Ap, lda, xp) :
-            _trsv_reg_unit!(Val(true), Val(false), unit, n, Ap, lda, xp)
+        tr ? _trsv_reg_unit!(Val(true), Val(true), unit, n, Ap, lda, xp, fallback) :
+            _trsv_reg_unit!(Val(true), Val(false), unit, n, Ap, lda, xp, fallback)
     else
-        tr ? _trsv_reg_unit!(Val(false), Val(true), unit, n, Ap, lda, xp) :
-            _trsv_reg_unit!(Val(false), Val(false), unit, n, Ap, lda, xp)
+        tr ? _trsv_reg_unit!(Val(false), Val(true), unit, n, Ap, lda, xp, fallback) :
+            _trsv_reg_unit!(Val(false), Val(false), unit, n, Ap, lda, xp, fallback)
     end
 end
 
-@inline function _trsv_reg_unit!(::Val{UP}, ::Val{TR}, unit::Bool, n::Int, Ap, lda::Int, xp) where {UP, TR}
-    return unit ? (@noinline _trsv_reg_val!(Val(UP), Val(TR), Val(true), n, Ap, lda, xp)) :
-        (@noinline _trsv_reg_val!(Val(UP), Val(TR), Val(false), n, Ap, lda, xp))
+@inline function _trsv_reg_unit!(::Val{UP}, ::Val{TR}, unit::Bool, n::Int, Ap, lda::Int, xp, fallback::Bool) where {UP, TR}
+    return unit ? (@noinline _trsv_reg_val!(Val(UP), Val(TR), Val(true), n, Ap, lda, xp, fallback)) :
+        (@noinline _trsv_reg_val!(Val(UP), Val(TR), Val(false), n, Ap, lda, xp, fallback))
 end
 
 # ── FUSED F=8 PANEL SWEEP FOR THE **T** FORMS ────────────────────────────────────────────────────
@@ -4826,14 +4839,16 @@ end
 # The 8×8 diagonal block of an N-form panel, solved by `_trsv_reg!` on the block at `dp` (leading
 # dimension `lda`) and the 8 entries of x at `xo`. Its chain is serial with the panel sweep, which
 # is why it is held in registers rather than walked through memory. False when the block is left
-# unsolved (`_trsv_reg!`).
-@inline function _trsv_reg_tri8!(::Val{UP}, unit::Bool, dp::Ptr{T}, lda::Int, xo::Ptr{T}) where {UP, T}
+# unsolved (`_trsv_reg!`). `rp` is `nothing` or points to the block's 8 screened reciprocals.
+@inline function _trsv_reg_tri8!(::Val{UP}, unit::Bool, dp::Ptr{T}, lda::Int, xo::Ptr{T}, rp) where {UP, T}
     blk = PtrMatrix{T}(dp, 8, 8, lda)
     return unit ? _trsv_reg!(Val(8), Val(UP), Val(false), Val(true), blk, xo) :
-        _trsv_reg!(Val(8), Val(UP), Val(false), Val(false), blk, xo)
+        _trsv_reg!(Val(8), Val(UP), Val(false), Val(false), blk, xo, rp)
 end
 
-@inline function _trsv_fused8!(::Val{UP}, unit::Bool, n::Int, A, x) where {UP}
+# `rcp` is `nothing`, or the reciprocals of the whole diagonal after `_trsv_rcp_fill!` returned true:
+# the full panels then read them. A ragged panel divides either way, so both forms return the same bits.
+@inline function _trsv_fused8!(::Val{UP}, unit::Bool, n::Int, A, x, rcp = nothing) where {UP}
     up = UP
     T = eltype(A); W = _vwidth(T); V = Vec{W, T}; sz = sizeof(T)
     GC.@preserve A x begin
@@ -4844,7 +4859,7 @@ end
                 lo = max(1, hi - 7)
                 # Full panel: x held in registers (see `_trsvt_regtri`). The dividing loop solves a
                 # ragged panel, and a full one whose diagonal the register solve rejects.
-                if !(hi - lo + 1 == 8 && _trsv_reg_tri8!(Val(true), unit, Ap + ((lo - 1) * lda + lo - 1) * sz, lda, xp + (lo - 1) * sz))
+                if !(hi - lo + 1 == 8 && _trsv_reg_tri8!(Val(true), unit, Ap + ((lo - 1) * lda + lo - 1) * sz, lda, xp + (lo - 1) * sz, _rcp_at(rcp, lo)))
                     for j in hi:-1:lo             # F×F triangle: chain is F, not n
                         cp = Ap + (j - 1) * lda * sz
                         xj = unit ? unsafe_load(xp, j) :
@@ -4904,7 +4919,7 @@ end
             lo = 1
             @inbounds while lo <= n
                 hi = min(n, lo + 7)
-                if !(hi - lo + 1 == 8 && _trsv_reg_tri8!(Val(false), unit, Ap + ((lo - 1) * lda + lo - 1) * sz, lda, xp + (lo - 1) * sz))
+                if !(hi - lo + 1 == 8 && _trsv_reg_tri8!(Val(false), unit, Ap + ((lo - 1) * lda + lo - 1) * sz, lda, xp + (lo - 1) * sz, _rcp_at(rcp, lo)))
                     for j in lo:hi
                         cp = Ap + (j - 1) * lda * sz
                         xj = unit ? unsafe_load(xp, j) :
@@ -5407,6 +5422,25 @@ function _trsv!(up::Bool, tr::Bool, cj::Bool, unit::Bool, n::Integer, A, x, incx
         ni <= _TRI_NB && return @noinline _trsv_simd!(up, tr, unit, ni, A, x)
     end
     return _trsv_any!(up, tr, cj, unit, n, A, x, incx)
+end
+
+# `_trsv!` with `incx = 1` for a caller that must know the diagonal is nonzero before x changes.
+# True: every diagonal entry passed `_rcp_screen_ok` (so none is zero) and x holds the bits `_trsv!`
+# returns. False: x is as it was, and the caller tests the diagonal and calls `_trsv!`. The diagonal
+# is read once: by the register kernel, or here into the reciprocals the panel sweep then uses.
+function _trsv_screened!(up::Bool, tr::Bool, unit::Bool, n::Int, A, x)
+    _l2v_simd_ok(A, x, 1) && eltype(A) <: BlasReal && _strided1(A) && _dense1(x) || return false
+    T = eltype(A)
+    GC.@preserve A x begin
+        Ap = Ptr{T}(pointer(A)); lda = Int(stride(A, 2))
+        n <= _TRSV_REG_MAX && return _trsv_reg_n!(up, tr, unit, n, Ap, lda, _ptr(x), false)
+        (tr || unit || n > _TRSV_RRCP_N) && return false
+        rcp = _trsv_rrcpbuf(T)
+        _trsv_rcp_fill!(rcp, Ap, lda, n) || return false
+        vt = Val(true); vf = Val(false)
+        up ? (@noinline _trsv_fused8!(vt, false, n, A, x, rcp)) : (@noinline _trsv_fused8!(vf, false, n, A, x, rcp))
+    end
+    return true
 end
 
 @noinline function _trsv_any!(up::Bool, tr::Bool, cj::Bool, unit::Bool, n::Integer, A, x, incx::Integer)

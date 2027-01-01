@@ -170,6 +170,32 @@ end
     end
 end
 
+@testitem "trtrs, one real right side: the screened solve returns the bits of trsv" begin
+    using PureBLAS, LinearAlgebra, Random
+    # Sizes straddle the register kernel's bound, the panel width and the reciprocal buffer.
+    r = PureBLAS._TRSV_REG_MAX; m = PureBLAS._TRSV_RRCP_N
+    bits(x) = reinterpret(Base.uinttype(eltype(x)), x)
+    @testset "$T n=$n $u$tr$dg" for T in (Float64, Float32), n in unique([0, 1, 8, r, r + 1, 24, 50, 100, m, m + 1]),
+            u in ('U', 'L'), tr in ('N', 'T'), dg in ('N', 'U')
+
+        Random.seed!("trtrs screened $T $n $u $tr $dg")
+        A = randn(T, n, n) + n * I
+        A = u == 'U' ? triu(A) : tril(A)
+        b = randn(T, n)
+        ref(M) = PureBLAS.trsv!(M, copy(b); uplo = u, trans = tr, diag = dg)
+        @test bits(PureBLAS.trtrs!(A, copy(b); uplo = u, trans = tr, diag = dg)) == bits(ref(A))
+        (iszero(n) || dg == 'U') && continue
+        for k in unique([1, (n + 1) ÷ 2, n])
+            Z = copy(A); Z[k, k] = 0; x = copy(b)
+            @test_throws SingularException(k) PureBLAS.trtrs!(Z, x; uplo = u, trans = tr)
+            @test x == b                                # rejected before any store
+            # Nonzero, and its reciprocal overflows: the screen rejects it and the solve divides.
+            Z[k, k] = nextfloat(zero(T), 4)
+            @test isequal(bits(PureBLAS.trtrs!(Z, copy(b); uplo = u, trans = tr)), bits(ref(Z)))
+        end
+    end
+end
+
 @testitem "potri vs LAPACK across the lauum leaf size" begin
     using PureBLAS, LinearAlgebra, Random
     # Sizes straddle `_trtri_base()`, where `_lauum!` switches from its in-place leaf to the recursion.

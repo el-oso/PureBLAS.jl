@@ -57,6 +57,12 @@ function _trtrs!(
     (diag == 'N' || diag == 'U') || throw(ArgumentError("trtrs!: diag must be 'N' or 'U'"))
     # dtrtrs: an exact zero on a non-unit diagonal is reported as SingularException(i), the first such
     # i, before any solve, so B is left untouched. The C-ABI shim turns it into info = i.
+    # A single real right side is solved first by `_trsv_screened!`, whose test of the diagonal
+    # covers the zero: it solves only when no entry is zero and otherwise leaves B as it is.
+    if size(Bm, 2) == 1 && T <: BlasReal && stride(Bm, 1) == 1
+        _trsv_screened!(uplo == 'U', trans != 'N', diag == 'U', n, A, B isa AbstractVector ? B : view(Bm, :, 1)) &&
+            return B
+    end
     diag != 'U' && _throw_if_zero_diag(A, n)
     # SINGLE RHS -> trsv, and hand it the VECTOR rather than `view(Bm, :, 1)`. Both halves matter and
     # both were measured separately on getrs: `trsm!`'s own `nrhs == 1 -> trsv!` path is nested inside
