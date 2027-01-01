@@ -364,6 +364,10 @@ const _PACK_CG = max(1, _L1D_ASSOC >> 1)
     W = _vwidth(T); V = Vec{W, T}; sz = sizeof(T); lda = stride(A, 2)
     np = cld(mce, mr)
     nf = mce ÷ mr                             # full panels; a trailing partial one is handled below
+    # Vectors per panel column (`mr` is a multiple of `W`), counted before the loops: with an offset
+    # loop `while o < mr` in the column-group walk LLVM emits a second copy of the `p0` loop that
+    # holds index arithmetic only.
+    nv = mr ÷ W
     GC.@preserve A Ap begin
         Aptr = pointer(A); App = pointer(Ap); av = V(alpha)
         @inbounds begin
@@ -379,10 +383,8 @@ const _PACK_CG = max(1, _L1D_ASSOC >> 1)
                         for p in p0:pe
                             src = Aptr + (r0 + (pc + p) * lda) * sz
                             dst = App + (base + p * mr) * sz
-                            o = 0
-                            while o < mr
-                                vstore(av * vload(V, src + o * sz), dst + o * sz)
-                                o += W
+                            for q in 0:(nv - 1)
+                                vstore(av * vload(V, src + q * W * sz), dst + q * W * sz)
                             end
                         end
                     end
