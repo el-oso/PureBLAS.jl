@@ -38,6 +38,32 @@ end
     end
 end
 
+@testitem "SME kernel table is published whole" begin
+    using PureBLAS
+    const P = PureBLAS
+    @test length(P._SME_K) == length(P._SME_KIR) == length(P._SME_KF32)
+    # A route is open exactly when every kernel of its precision has an address: a call through a
+    # null entry of the table is a jump to address zero.
+    for (f32, entry) in ((false, P._SME_ENTRY), (true, P._SME_ENTRY32))
+        ks = [P._SME_K[i] for i in eachindex(P._SME_K) if P._SME_KF32[i] == f32]
+        if entry[] === C_NULL
+            @test all(==(C_NULL), ks)
+        else
+            @test !isempty(ks) && all(!=(C_NULL), ks) && allunique(ks)
+        end
+    end
+    # The call counter is exact under concurrent updates.
+    c = P._SmeCount(0)
+    @sync for _ in 1:4
+        Threads.@spawn for _ in 1:10_000
+            P._sme_count!(c)
+        end
+    end
+    @test c[] == 40_000
+    c[] = 0
+    @test iszero(c[])
+end
+
 @testitem "SME gemm! matches the oracle on ragged shapes" begin
     using PureBLAS, LinearAlgebra
     const P = PureBLAS

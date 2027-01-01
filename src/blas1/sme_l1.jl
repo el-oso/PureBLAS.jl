@@ -159,22 +159,20 @@ function _sme_l1_ir(G::Int, kind::Symbol)
     return String(take!(io))
 end
 
-const _SME_DOT_IR = _sme_l1_ir(_SME_L1_G, :dot)
-const _SME_ASUM_IR = _sme_l1_ir(_SME_L1_G, :asum)
+const _SME_DOT_K = _sme_kernel(_sme_l1_ir(_SME_L1_G, :dot))
+const _SME_ASUM_K = _sme_kernel(_sme_l1_ir(_SME_L1_G, :asum))
 
-@inline _sme_dot_k(o::Ptr{Float64}, x::Ptr{Float64}, y::Ptr{Float64}, c::Int) =
-    Base.llvmcall(
-    (_SME_DOT_IR, "entry"), Cvoid,
-    Tuple{Ptr{Float64}, Ptr{Float64}, Ptr{Float64}, Int64}, o, x, y, Int64(c)
+# `c` is the per-group chunk length; the kernel covers `c * G` elements and the caller finishes the
+# remainder. Both are whole multiples of the block, so no partial vector is ever loaded.
+@inline _sme_dot_k(o::Ptr{Float64}, x::Ptr{Float64}, y::Ptr{Float64}, c::Int) = ccall(
+    _SME_K[_SME_DOT_K], Cvoid, (Ptr{Float64}, Ptr{Float64}, Ptr{Float64}, Int64), o, x, y, c
 )
-@inline _sme_asum_k(o::Ptr{Float64}, x::Ptr{Float64}, c::Int) =
-    Base.llvmcall(
-    (_SME_ASUM_IR, "entry"), Cvoid,
-    Tuple{Ptr{Float64}, Ptr{Float64}, Int64}, o, x, Int64(c)
+@inline _sme_asum_k(o::Ptr{Float64}, x::Ptr{Float64}, c::Int) = ccall(
+    _SME_K[_SME_ASUM_K], Cvoid, (Ptr{Float64}, Ptr{Float64}, Int64), o, x, c
 )
 
-const _SME_DOT_CALLS = Threads.Atomic{Int}(0)
-const _SME_ASUM_CALLS = Threads.Atomic{Int}(0)
+const _SME_DOT_CALLS = _SmeCount(0)
+const _SME_ASUM_CALLS = _SmeCount(0)
 
 # THE FLOOR IS A COLD CROSSING, NOT A WARM ONE, and that distinction is the whole of it. Warm, the
 # ZA prologue amortizes over repeated passes and the route turns at n = 1024; cold it is paid once,
@@ -197,21 +195,9 @@ const _SME_DOT_MIN = @load_preference("sme_dot_min", 65536)::Int   # req8-ok: me
 # PDM: Measured — this operation's own cold crossing, 131072 against dot's 65536; the four level-1 floors do not share one and no stream count predicts the ordering. | tune: 4.2 s
 const _SME_ASUM_MIN = @load_preference("sme_asum_min", 131072)::Int # req8-ok: measured crossover, table above
 
-const _SME_DOT_TRAMPOLINE = Ref{Any}(nothing)
+# Non-null once the kernel is published (`_sme_init!`); the route predicates read them.
 const _SME_DOT_ENTRY = Ref{Ptr{Cvoid}}(C_NULL)
-const _SME_ASUM_TRAMPOLINE = Ref{Any}(nothing)
 const _SME_ASUM_ENTRY = Ref{Ptr{Cvoid}}(C_NULL)
-
-# `c` is the per-group chunk length; the kernel covers `c * G` elements and the caller finishes the
-# remainder. Both are whole multiples of the block, so no partial vector is ever loaded.
-function _sme_dot_cabi(o::Ptr{Float64}, x::Ptr{Float64}, y::Ptr{Float64}, c::Int)
-    _sme_dot_k(o, x, y, c)
-    return nothing
-end
-function _sme_asum_cabi(o::Ptr{Float64}, x::Ptr{Float64}, c::Int)
-    _sme_asum_k(o, x, c)
-    return nothing
-end
 
 @inline _sme_l1_chunk(n::Int) = ((n ÷ _SME_L1_G) ÷ _SME_L1_BLK) * _SME_L1_BLK
 
@@ -225,16 +211,13 @@ end
     _dense1(x) && _SME_ASUM_ENTRY[] !== C_NULL
 
 @noinline function _sme_dot(n::Int, x, y)
-    Threads.atomic_add!(_SME_DOT_CALLS, 1)
+    _sme_count!(_SME_DOT_CALLS)
     c = _sme_l1_chunk(n)
     m = c * _SME_L1_G
     o = Ref(0.0)
     GC.@preserve x y o begin
         po = Base.unsafe_convert(Ptr{Float64}, o)
-        ccall(
-            _SME_DOT_ENTRY[], Cvoid, (Ptr{Float64}, Ptr{Float64}, Ptr{Float64}, Int),
-            po, _sme_p(x), _sme_p(y), c
-        )
+        _sme_dot_k(po, _sme_p(x), _sme_p(y), c)
     end
     s = o[]
     px = _sme_p(x); py = _sme_p(y)
@@ -247,13 +230,13 @@ end
 end
 
 @noinline function _sme_asum(n::Int, x)
-    Threads.atomic_add!(_SME_ASUM_CALLS, 1)
+    _sme_count!(_SME_ASUM_CALLS)
     c = _sme_l1_chunk(n)
     m = c * _SME_L1_G
     o = Ref(0.0)
     GC.@preserve x o begin
         po = Base.unsafe_convert(Ptr{Float64}, o)
-        ccall(_SME_ASUM_ENTRY[], Cvoid, (Ptr{Float64}, Ptr{Float64}, Int), po, _sme_p(x), c)
+        _sme_asum_k(po, _sme_p(x), c)
     end
     s = o[]
     px = _sme_p(x)
@@ -445,35 +428,20 @@ function _sme_rmw_ir(G::Int, kind::Symbol)
     return String(take!(io))
 end
 
-const _SME_SCAL_IR = _sme_rmw_ir(_SME_RMW_G, :scal)
-const _SME_AXPY_IR = _sme_rmw_ir(_SME_RMW_G, :axpy)
+const _SME_SCAL_K = _sme_kernel(_sme_rmw_ir(_SME_RMW_G, :scal))
+const _SME_AXPY_K = _sme_kernel(_sme_rmw_ir(_SME_RMW_G, :axpy))
 
-@inline _sme_scal_k(y::Ptr{Float64}, x::Ptr{Float64}, a::Float64, n::Int) =
-    Base.llvmcall(
-    (_SME_SCAL_IR, "entry"), Cvoid,
-    Tuple{Ptr{Float64}, Ptr{Float64}, Float64, Int64}, y, x, a, Int64(n)
+@inline _sme_scal_k(y::Ptr{Float64}, x::Ptr{Float64}, a::Float64, n::Int) = ccall(
+    _SME_K[_SME_SCAL_K], Cvoid, (Ptr{Float64}, Ptr{Float64}, Float64, Int64), y, x, a, n
 )
-@inline _sme_axpy_k(y::Ptr{Float64}, x::Ptr{Float64}, a::Float64, n::Int) =
-    Base.llvmcall(
-    (_SME_AXPY_IR, "entry"), Cvoid,
-    Tuple{Ptr{Float64}, Ptr{Float64}, Float64, Int64}, y, x, a, Int64(n)
+@inline _sme_axpy_k(y::Ptr{Float64}, x::Ptr{Float64}, a::Float64, n::Int) = ccall(
+    _SME_K[_SME_AXPY_K], Cvoid, (Ptr{Float64}, Ptr{Float64}, Float64, Int64), y, x, a, n
 )
 
-const _SME_SCAL_CALLS = Threads.Atomic{Int}(0)
-const _SME_AXPY_CALLS = Threads.Atomic{Int}(0)
-const _SME_SCAL_TRAMPOLINE = Ref{Any}(nothing)
+const _SME_SCAL_CALLS = _SmeCount(0)
+const _SME_AXPY_CALLS = _SmeCount(0)
 const _SME_SCAL_ENTRY = Ref{Ptr{Cvoid}}(C_NULL)
-const _SME_AXPY_TRAMPOLINE = Ref{Any}(nothing)
 const _SME_AXPY_ENTRY = Ref{Ptr{Cvoid}}(C_NULL)
-
-function _sme_scal_cabi(y::Ptr{Float64}, x::Ptr{Float64}, a::Float64, n::Int)
-    _sme_scal_k(y, x, a, n)
-    return nothing
-end
-function _sme_axpy_cabi(y::Ptr{Float64}, x::Ptr{Float64}, a::Float64, n::Int)
-    _sme_axpy_k(y, x, a, n)
-    return nothing
-end
 
 # ⚠ THE FLOOR IS A COLD CROSSING, AND WARM IT SITS FAR LOWER. Warm, with a rep loop over one
 # buffer, the ZA route already wins at n=1536 for `scal` and n=1024 for `axpy` (1.36x and 1.31x).
@@ -502,7 +470,7 @@ end
 # streams and `scal` also two, `asum` one and `axpy` three.
 #
 # ⛔ THE MECHANISM IS NOT IDENTIFIED, so do not tune against a model of it. Ruled out by measurement:
-# the `@cfunction` trampoline, `za.enable` (1 ns), `za.disable`, the GC, and the kernel's own
+# `za.enable` (1 ns), `za.disable`, the GC, and the kernel's own
 # instruction mix — a staged kernel (copy / +zero / +fmla / +read) called once per sample on a
 # REUSED buffer shows no penalty at any stage. It appears only with a freshly allocated operand per
 # call, which is what the gate does and what a real caller streaming over new data does.
@@ -520,21 +488,18 @@ const _SME_AXPY_MIN = @load_preference("sme_axpy_min", 80000)::Int  # req8-ok: m
     _dense1(x) && _dense1(y) && _SME_AXPY_ENTRY[] !== C_NULL
 
 @noinline function _sme_scal!(n::Int, a::Float64, x)
-    Threads.atomic_add!(_SME_SCAL_CALLS, 1)
+    _sme_count!(_SME_SCAL_CALLS)
     GC.@preserve x begin
         p = _sme_p(x)
-        ccall(_SME_SCAL_ENTRY[], Cvoid, (Ptr{Float64}, Ptr{Float64}, Float64, Int), p, p, a, n)
+        _sme_scal_k(p, p, a, n)
     end
     return x
 end
 
 @noinline function _sme_axpy!(n::Int, a::Float64, x, y)
-    Threads.atomic_add!(_SME_AXPY_CALLS, 1)
+    _sme_count!(_SME_AXPY_CALLS)
     GC.@preserve x y begin
-        ccall(
-            _SME_AXPY_ENTRY[], Cvoid, (Ptr{Float64}, Ptr{Float64}, Float64, Int),
-            _sme_p(y), _sme_p(x), a, n
-        )
+        _sme_axpy_k(_sme_p(y), _sme_p(x), a, n)
     end
     return y
 end

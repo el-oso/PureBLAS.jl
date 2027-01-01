@@ -157,6 +157,31 @@ const _SME_T32 = _sme_eltype(Float32, _SME_L32)
 const _SME_ATTRS = _sme_attrs(_SME_T64)
 const _SME_DECLS = _sme_decls(_SME_T64)
 
+# ── Kernel table ────────────────────────────────────────────────────────────────────────────────
+# A kernel is called through its ADDRESS. `_sme_kernel` gives the kernel's IR a place in the table
+# and returns it; `_SME_K` holds the address there once `_sme_init!` has published it (see
+# `blas1/sme_l1_cf.jl` for how the addresses are obtained). Every caller is then ordinary Julia
+# code with no streaming instruction in it, which can be compiled for any image CPU, and a call
+# through the address is a plain indirect branch.
+const _SME_KIR = String[]       # the IR of kernel i
+const _SME_KF32 = Bool[]        # whether kernel i belongs to the Float32 route
+const _SME_K = Ptr{Cvoid}[]     # the address of kernel i, null until published
+function _sme_kernel(ir::String, f32::Bool = false)
+    push!(_SME_KIR, ir); push!(_SME_KF32, f32); push!(_SME_K, C_NULL)
+    return length(_SME_K)
+end
+
+# A route's call counter; the tests read it to prove which route ran. The update is atomic with
+# relaxed ordering: exact at every thread count, and unlike a sequentially consistent update it
+# does not wait for the matrix unit to finish the kernel before it (95 ns after a 64 x 64 gemv on an
+# Apple M6).
+mutable struct _SmeCount
+    @atomic n::Int
+end
+@inline Base.getindex(c::_SmeCount) = @atomic :monotonic c.n
+@inline Base.setindex!(c::_SmeCount, v::Int) = (@atomic :monotonic c.n = v)
+@inline _sme_count!(c::_SmeCount) = (@atomic :monotonic c.n += 1; nothing)
+
 # ── Macrokernel ────────────────────────────────────────────────────────────────────────────────
 # The panel loops live INSIDE the streaming region, so streaming mode is entered once per
 # macrokernel call rather than once per register tile.
@@ -376,12 +401,12 @@ function _sme_macro_ir(overwrite::Bool, T, sub::Bool = false)
     return String(take!(io))
 end
 
-const _SME_MACRO_ACC = _sme_macro_ir(false, _SME_T64)
-const _SME_MACRO_OVER = _sme_macro_ir(true, _SME_T64)
-const _SME_MACRO_ACC_SUB = _sme_macro_ir(false, _SME_T64, true)
-const _SME_MACRO_OVER_SUB = _sme_macro_ir(true, _SME_T64, true)
-const _SME_MACRO32_ACC = _sme_macro_ir(false, _SME_T32)
-const _SME_MACRO32_OVER = _sme_macro_ir(true, _SME_T32)
+const _SME_MACRO_ACC = _sme_kernel(_sme_macro_ir(false, _SME_T64))
+const _SME_MACRO_OVER = _sme_kernel(_sme_macro_ir(true, _SME_T64))
+const _SME_MACRO_ACC_SUB = _sme_kernel(_sme_macro_ir(false, _SME_T64, true))
+const _SME_MACRO_OVER_SUB = _sme_kernel(_sme_macro_ir(true, _SME_T64, true))
+const _SME_MACRO32_ACC = _sme_kernel(_sme_macro_ir(false, _SME_T32), true)
+const _SME_MACRO32_OVER = _sme_kernel(_sme_macro_ir(true, _SME_T32), true)
 
 # `aip`/`bjp` step one panel-row / panel-column block; `aks`/`bks` step one depth position. A PACKED
 # panel and an operand read IN PLACE differ only in these four numbers — see `_sme_panel_strides`.
@@ -391,33 +416,41 @@ const _SME_MACRO32_OVER = _sme_macro_ir(true, _SME_T32)
         nip::Int, njp::Int, kce::Int, aip::Int, aks::Int, bjp::Int, bks::Int,
         mrem::Int, nrem::Int, overwrite::Bool, sub::Bool = false
     )
-    T = Tuple{
-        Ptr{Float64}, Int64, Ptr{Float64}, Ptr{Float64}, Int64, Int64, Int64,
-        Int64, Int64, Int64, Int64, Int64, Int64,
-    }
     if sub
         if overwrite
-            Base.llvmcall(
-                (_SME_MACRO_OVER_SUB, "entry"), Cvoid, T,
+            ccall(
+                _SME_K[_SME_MACRO_OVER_SUB], Cvoid, (
+                    Ptr{Float64}, Int64, Ptr{Float64}, Ptr{Float64}, Int64, Int64, Int64,
+                    Int64, Int64, Int64, Int64, Int64, Int64,
+                ),
                 C, Int64(ldc), Ap, Bp, Int64(nip), Int64(njp), Int64(kce),
                 Int64(aip), Int64(aks), Int64(bjp), Int64(bks), Int64(mrem), Int64(nrem)
             )
         else
-            Base.llvmcall(
-                (_SME_MACRO_ACC_SUB, "entry"), Cvoid, T,
+            ccall(
+                _SME_K[_SME_MACRO_ACC_SUB], Cvoid, (
+                    Ptr{Float64}, Int64, Ptr{Float64}, Ptr{Float64}, Int64, Int64, Int64,
+                    Int64, Int64, Int64, Int64, Int64, Int64,
+                ),
                 C, Int64(ldc), Ap, Bp, Int64(nip), Int64(njp), Int64(kce),
                 Int64(aip), Int64(aks), Int64(bjp), Int64(bks), Int64(mrem), Int64(nrem)
             )
         end
     elseif overwrite
-        Base.llvmcall(
-            (_SME_MACRO_OVER, "entry"), Cvoid, T,
+        ccall(
+            _SME_K[_SME_MACRO_OVER], Cvoid, (
+                Ptr{Float64}, Int64, Ptr{Float64}, Ptr{Float64}, Int64, Int64, Int64,
+                Int64, Int64, Int64, Int64, Int64, Int64,
+            ),
             C, Int64(ldc), Ap, Bp, Int64(nip), Int64(njp), Int64(kce),
             Int64(aip), Int64(aks), Int64(bjp), Int64(bks), Int64(mrem), Int64(nrem)
         )
     else
-        Base.llvmcall(
-            (_SME_MACRO_ACC, "entry"), Cvoid, T,
+        ccall(
+            _SME_K[_SME_MACRO_ACC], Cvoid, (
+                Ptr{Float64}, Int64, Ptr{Float64}, Ptr{Float64}, Int64, Int64, Int64,
+                Int64, Int64, Int64, Int64, Int64, Int64,
+            ),
             C, Int64(ldc), Ap, Bp, Int64(nip), Int64(njp), Int64(kce),
             Int64(aip), Int64(aks), Int64(bjp), Int64(bks), Int64(mrem), Int64(nrem)
         )
@@ -432,19 +465,21 @@ end
         nip::Int, njp::Int, kce::Int, aip::Int, aks::Int, bjp::Int, bks::Int,
         mrem::Int, nrem::Int, overwrite::Bool
     )
-    T = Tuple{
-        Ptr{Float32}, Int64, Ptr{Float32}, Ptr{Float32}, Int64, Int64, Int64,
-        Int64, Int64, Int64, Int64, Int64, Int64,
-    }
     if overwrite
-        Base.llvmcall(
-            (_SME_MACRO32_OVER, "entry"), Cvoid, T,
+        ccall(
+            _SME_K[_SME_MACRO32_OVER], Cvoid, (
+                Ptr{Float32}, Int64, Ptr{Float32}, Ptr{Float32}, Int64, Int64, Int64,
+                Int64, Int64, Int64, Int64, Int64, Int64,
+            ),
             C, Int64(ldc), Ap, Bp, Int64(nip), Int64(njp), Int64(kce),
             Int64(aip), Int64(aks), Int64(bjp), Int64(bks), Int64(mrem), Int64(nrem)
         )
     else
-        Base.llvmcall(
-            (_SME_MACRO32_ACC, "entry"), Cvoid, T,
+        ccall(
+            _SME_K[_SME_MACRO32_ACC], Cvoid, (
+                Ptr{Float32}, Int64, Ptr{Float32}, Ptr{Float32}, Int64, Int64, Int64,
+                Int64, Int64, Int64, Int64, Int64, Int64,
+            ),
             C, Int64(ldc), Ap, Bp, Int64(nip), Int64(njp), Int64(kce),
             Int64(aip), Int64(aks), Int64(bjp), Int64(bks), Int64(mrem), Int64(nrem)
         )
@@ -571,19 +606,18 @@ function _sme_packb_ir(T, tri::Bool = false, at::Bool = false)
     return String(take!(io))
 end
 
-const _SME_PACKB = _sme_packb_ir(_SME_T64)
-const _SME_PACKB_TRI = _sme_packb_ir(_SME_T64, true)
-const _SME_PACKB_AT = _sme_packb_ir(_SME_T64, false, true)
-const _SME_PACKB32 = _sme_packb_ir(_SME_T32)
+const _SME_PACKB = _sme_kernel(_sme_packb_ir(_SME_T64))
+const _SME_PACKB_TRI = _sme_kernel(_sme_packb_ir(_SME_T64, true))
+const _SME_PACKB_AT = _sme_kernel(_sme_packb_ir(_SME_T64, false, true))
+const _SME_PACKB32 = _sme_kernel(_sme_packb_ir(_SME_T32), true)
 
 # `kpad` is the panel's depth (a whole number of L), `kce`/`nce` the operand's live depth and
 # width, `ncb` the number of L-wide column blocks the panel holds.
 @inline function _sme_packb!(
         bp::Ptr{Float64}, b::Ptr{Float64}, ldb::Int, kpad::Int, kce::Int, nce::Int, ncb::Int
     )
-    Base.llvmcall(
-        (_SME_PACKB, "entry"), Cvoid,
-        Tuple{Ptr{Float64}, Ptr{Float64}, Int64, Int64, Int64, Int64, Int64},
+    ccall(
+        _SME_K[_SME_PACKB], Cvoid, (Ptr{Float64}, Ptr{Float64}, Int64, Int64, Int64, Int64, Int64),
         bp, b, Int64(ldb), Int64(kpad), Int64(kce), Int64(nce), Int64(ncb)
     )
     return nothing
@@ -594,9 +628,8 @@ end
 @inline function _sme_packb_at!(
         bp::Ptr{Float64}, b::Ptr{Float64}, ldb::Int, kpad::Int, kce::Int, nce::Int, ncb::Int, kstr::Int
     )
-    Base.llvmcall(
-        (_SME_PACKB_AT, "entry"), Cvoid,
-        Tuple{Ptr{Float64}, Ptr{Float64}, Int64, Int64, Int64, Int64, Int64, Int64},
+    ccall(
+        _SME_K[_SME_PACKB_AT], Cvoid, (Ptr{Float64}, Ptr{Float64}, Int64, Int64, Int64, Int64, Int64, Int64),
         bp, b, Int64(ldb), Int64(kpad), Int64(kce), Int64(nce), Int64(ncb), Int64(kstr)
     )
     return nothing
@@ -609,9 +642,8 @@ end
         bp::Ptr{Float64}, b::Ptr{Float64}, ldb::Int, kpad::Int, kce::Int, nce::Int, ncb::Int,
         e::Int, upper::Bool, strict::Bool
     )
-    Base.llvmcall(
-        (_SME_PACKB_TRI, "entry"), Cvoid,
-        Tuple{Ptr{Float64}, Ptr{Float64}, Int64, Int64, Int64, Int64, Int64, Int64, Int64, Int64},
+    ccall(
+        _SME_K[_SME_PACKB_TRI], Cvoid, (Ptr{Float64}, Ptr{Float64}, Int64, Int64, Int64, Int64, Int64, Int64, Int64, Int64),
         bp, b, Int64(ldb), Int64(kpad), Int64(kce), Int64(nce), Int64(ncb),
         Int64(e), Int64(upper), Int64(strict)
     )
@@ -621,9 +653,8 @@ end
 @inline function _sme_packb32!(
         bp::Ptr{Float32}, b::Ptr{Float32}, ldb::Int, kpad::Int, kce::Int, nce::Int, ncb::Int
     )
-    Base.llvmcall(
-        (_SME_PACKB32, "entry"), Cvoid,
-        Tuple{Ptr{Float32}, Ptr{Float32}, Int64, Int64, Int64, Int64, Int64},
+    ccall(
+        _SME_K[_SME_PACKB32], Cvoid, (Ptr{Float32}, Ptr{Float32}, Int64, Int64, Int64, Int64, Int64),
         bp, b, Int64(ldb), Int64(kpad), Int64(kce), Int64(nce), Int64(ncb)
     )
     return nothing
@@ -896,9 +927,9 @@ function _sme_packa_ir(mode::Symbol, T)
     return String(take!(io))
 end
 
-const _SME_PACKA = _sme_packa_ir(:plain, _SME_T64)
-const _SME_PACKA_SCALED = _sme_packa_ir(:scaled, _SME_T64)
-const _SME_PACKA_TRI = _sme_packa_ir(:tri, _SME_T64)
+const _SME_PACKA = _sme_kernel(_sme_packa_ir(:plain, _SME_T64))
+const _SME_PACKA_SCALED = _sme_kernel(_sme_packa_ir(:scaled, _SME_T64))
+const _SME_PACKA_TRI = _sme_kernel(_sme_packa_ir(:tri, _SME_T64))
 
 # The Float64 panel is written in streaming mode (`_sme_packa_ir`).
 @inline function _sme_pack_A!(
@@ -908,15 +939,13 @@ const _SME_PACKA_TRI = _sme_packa_ir(:tri, _SME_T64)
     np = cld(mce, _SME_MR)
     a = A + (ic + pc * lda) * 8
     if isone(alpha)
-        Base.llvmcall(
-            (_SME_PACKA, "entry"), Cvoid,
-            Tuple{Ptr{Float64}, Ptr{Float64}, Int64, Int64, Int64, Int64, Int64},
+        ccall(
+            _SME_K[_SME_PACKA], Cvoid, (Ptr{Float64}, Ptr{Float64}, Int64, Int64, Int64, Int64, Int64),
             Ap, a, Int64(lda), Int64(np), Int64(mce - (np - 1) * _SME_MR), Int64(kce), Int64(kpad)
         )
     else
-        Base.llvmcall(
-            (_SME_PACKA_SCALED, "entry"), Cvoid,
-            Tuple{Ptr{Float64}, Ptr{Float64}, Int64, Int64, Int64, Int64, Int64, Float64},
+        ccall(
+            _SME_K[_SME_PACKA_SCALED], Cvoid, (Ptr{Float64}, Ptr{Float64}, Int64, Int64, Int64, Int64, Int64, Float64),
             Ap, a, Int64(lda), Int64(np), Int64(mce - (np - 1) * _SME_MR), Int64(kce), Int64(kpad),
             alpha
         )
@@ -931,9 +960,8 @@ end
         ic::Int, pc::Int, mce::Int, kce::Int, kpad::Int, upper::Bool, strict::Bool
     )
     np = cld(mce, _SME_MR)
-    Base.llvmcall(
-        (_SME_PACKA_TRI, "entry"), Cvoid,
-        Tuple{Ptr{Float64}, Ptr{Float64}, Int64, Int64, Int64, Int64, Int64, Int64, Int64, Int64},
+    ccall(
+        _SME_K[_SME_PACKA_TRI], Cvoid, (Ptr{Float64}, Ptr{Float64}, Int64, Int64, Int64, Int64, Int64, Int64, Int64, Int64),
         Ap, A + (ic + pc * lda) * 8, Int64(lda), Int64(np), Int64(mce - (np - 1) * _SME_MR),
         Int64(kce), Int64(kpad), Int64(pc - ic), Int64(upper), Int64(strict)
     )
@@ -1435,49 +1463,18 @@ const _SME_MIN = @load_preference("sme_min", 6 * _SME_MR)::Int
 # PDM: Measured — the same occupancy crossover for shapes that pack no remainder panel at all; one full row panel already pays, per the table above. | tune: none — orphaned; sweep
 const _SME_MIN_EXACT = @load_preference("sme_min_exact", 3 * _SME_MR)::Int
 
-# THE KERNEL MUST NOT ENTER THE PACKAGE IMAGE, and `@noinline` alone does not achieve that.
+# NO STREAMING INSTRUCTION MAY ENTER THE PACKAGE IMAGE. A function holding ZA state needs the
+# streaming vector length to size its stack frame, which lowers to `rdsvl`, and a package image is
+# generated for a GENERIC CPU, where that instruction cannot be selected at all (`LLVM ERROR:
+# Cannot select: AArch64ISD::RDSVL`). Precompilation reaches code by INFERENCE, not by execution,
+# and inference walks straight through a call boundary, so `@noinline` does not stop it. So the
+# kernels are compiled on the host when the package loads and are called through the addresses in
+# `_SME_K`; the drivers in this file hold none of their code.
 #
-# A function holding ZA state needs the streaming vector length to size its stack frame, which
-# lowers to `rdsvl`. A package image is generated for a GENERIC CPU, where that instruction cannot
-# be selected at all (`LLVM ERROR: Cannot select: AArch64ISD::RDSVL`), so this code can only ever
-# be compiled for the host. Precompilation reaches it by INFERENCE, not by execution -- the
-# workload multiplies 8x8 matrices and never takes the branch -- and inference walks straight
-# through a call boundary, so `@noinline` does not stop it.
-#
-# The barrier is a function pointer resolved at load time: inference sees an opaque `Ptr`, the
-# trampoline (and hence the kernel) is compiled on the host, and the `ccall` through it has
-# concrete argument types so nothing is boxed and nothing is allocated.
-const _SME_TRAMPOLINE = Ref{Any}(nothing)      # roots the closure against collection
+# Non-null once the kernels of the route are published; every route predicate reads one of these.
 const _SME_ENTRY = Ref{Ptr{Cvoid}}(C_NULL)
-const _SME_TRAMPOLINE32 = Ref{Any}(nothing)    # roots the Float32 closure against collection
 const _SME_ENTRY32 = Ref{Ptr{Cvoid}}(C_NULL)
 
-function _sme_entry_cabi(
-        C::Ptr{Float64}, ldc::Int, A::Ptr{Float64}, lda::Int, B::Ptr{Float64}, ldb::Int,
-        m::Int, n::Int, k::Int, alpha::Float64, beta::Float64, tA::Int, tB::Int,
-        Ap::Ptr{Float64}, Bp::Ptr{Float64}, MC::Int, NC::Int, KC::Int
-    )
-    _sme_gemm!(
-        C, ldc, A, lda, B, ldb, m, n, k, alpha, beta, tA != 0, tB != 0,
-        Ap, Bp, MC, NC, KC
-    )
-    return nothing
-end
-
-function _sme_entry32_cabi(
-        C::Ptr{Float32}, ldc::Int, A::Ptr{Float32}, lda::Int, B::Ptr{Float32}, ldb::Int,
-        m::Int, n::Int, k::Int, alpha::Float32, beta::Float32, tA::Int, tB::Int,
-        Ap::Ptr{Float32}, Bp::Ptr{Float32}, MC::Int, NC::Int, KC::Int
-    )
-    _sme_gemm_f32!(
-        C, ldc, A, lda, B, ldb, m, n, k, alpha, beta, tA != 0, tB != 0,
-        Ap, Bp, MC, NC, KC
-    )
-    return nothing
-end
-
-# Called from `__init__`. The target is fetched by NAME at run time, so inference sees only `Any`
-# and never reaches the streaming kernel.
 # A KERNEL THAT BUILDS IS NOT A KERNEL THAT IS CORRECT, and nothing else here checks the difference.
 # The guards above cover a machine that lacks the feature and a build that raises; neither covers a
 # geometry assumption that is wrong for this streaming vector length, which produces WRONG NUMBERS
@@ -1654,102 +1651,42 @@ function _sme_selftest32()
 end
 
 
+# The addresses of the Float64 or the Float32 kernels into `_SME_K`; false when they cannot be built.
+function _sme_publish!(f32::Bool)
+    try
+        cf = f32 ? _sme_kaddr32_cf() : _sme_kaddr64_cf()
+        GC.@preserve cf ccall(
+            Base.unsafe_convert(Ptr{Cvoid}, cf), Cvoid, (Ptr{Ptr{Cvoid}},), pointer(_SME_K)
+        )
+        return true
+    catch
+        # A machine that advertises the feature but cannot build the kernels keeps the SIMD path.
+        return false
+    end
+end
+
 function _sme_init!()
-    # The disjunction, for the reason the trampoline-builder guard gives: the Float32 gate is wider
-    # than the Float64 one, so either feature alone is enough to have work to do here.
+    # The disjunction: the Float32 gate is wider than the Float64 one, so either feature alone is
+    # enough to have work to do here.
     (_SME_F64 || _SME_F32) || return nothing
     # `__init__` also runs inside the PRECOMPILE process, whose codegen targets the generic image
-    # CPU. Building the trampoline there compiles the kernel into the image and fails on `rdsvl`.
+    # CPU. Building the kernels there compiles them into the image and fails on `rdsvl`.
     ccall(:jl_generating_output, Cint, ()) == 0 || return nothing
-    # Both trampolines come from the builders at the end of this file, which carry the barrier or
-    # drop it according to the compiling process's own target — see the block comment there.
-    if _SME_F64
-        try
-            cf = _sme_entry_cf()
-            _SME_TRAMPOLINE[] = cf
-            _SME_ENTRY[] = Base.unsafe_convert(Ptr{Cvoid}, cf)
-        catch
-            # A machine that advertises the feature but cannot build the kernel keeps the SIMD path.
-            _SME_ENTRY[] = C_NULL
-        end
+    if _SME_F64 && _sme_publish!(false)
+        p = _SME_K[_SME_MACRO_ACC]
+        _SME_ENTRY[] = p; _SME_GEMV_ENTRY[] = p; _SME_GEMVT_ENTRY[] = p; _SME_GER_ENTRY[] = p
+        _SME_DOT_ENTRY[] = p; _SME_ASUM_ENTRY[] = p; _SME_AXPY_ENTRY[] = p; _SME_SCAL_ENTRY[] = p
+        _SME_SYRK_ENTRY[] = p; _SME_TRMM_ENTRY[] = p
+    elseif _SME_F64
+        _sme_unpublish_f64!()
     end
-    if _SME_F32
-        try
-            cf32 = _sme_entry32_cf()
-            _SME_TRAMPOLINE32[] = cf32
-            _SME_ENTRY32[] = Base.unsafe_convert(Ptr{Cvoid}, cf32)
-        catch
-            _SME_ENTRY32[] = C_NULL
-        end
+    if _SME_F32 && _sme_publish!(true)
+        _SME_ENTRY32[] = _SME_K[_SME_MACRO32_ACC]
+    elseif _SME_F32
+        _SME_ENTRY32[] = C_NULL
     end
-    try
-        gf = _sme_gemv_cf()
-        _SME_GEMV_TRAMPOLINE[] = gf
-        _SME_GEMV_ENTRY[] = Base.unsafe_convert(Ptr{Cvoid}, gf)
-    catch
-        _SME_GEMV_ENTRY[] = C_NULL
-    end
-    try
-        tf = _sme_gemvt_cf()
-        _SME_GEMVT_TRAMPOLINE[] = tf
-        _SME_GEMVT_ENTRY[] = Base.unsafe_convert(Ptr{Cvoid}, tf)
-    catch
-        _SME_GEMVT_ENTRY[] = C_NULL
-    end
-    try
-        df = _sme_dot_cf()
-        _SME_DOT_TRAMPOLINE[] = df
-        _SME_DOT_ENTRY[] = Base.unsafe_convert(Ptr{Cvoid}, df)
-    catch
-        _SME_DOT_ENTRY[] = C_NULL
-    end
-    try
-        af = _sme_asum_cf()
-        _SME_ASUM_TRAMPOLINE[] = af
-        _SME_ASUM_ENTRY[] = Base.unsafe_convert(Ptr{Cvoid}, af)
-    catch
-        _SME_ASUM_ENTRY[] = C_NULL
-    end
-    try
-        rf = _sme_ger_cf()
-        _SME_GER_TRAMPOLINE[] = rf
-        _SME_GER_ENTRY[] = Base.unsafe_convert(Ptr{Cvoid}, rf)
-    catch
-        _SME_GER_ENTRY[] = C_NULL
-    end
-    if _SME_F64
-        try
-            kf = _sme_syrk_cf()
-            _SME_SYRK_TRAMPOLINE[] = kf
-            _SME_SYRK_ENTRY[] = Base.unsafe_convert(Ptr{Cvoid}, kf)
-        catch
-            _SME_SYRK_ENTRY[] = C_NULL
-        end
-        try
-            mf = _sme_trmm_cf()
-            _SME_TRMM_TRAMPOLINE[] = mf
-            _SME_TRMM_ENTRY[] = Base.unsafe_convert(Ptr{Cvoid}, mf)
-        catch
-            _SME_TRMM_ENTRY[] = C_NULL
-        end
-    end
-    try
-        xf = _sme_axpy_cf()
-        _SME_AXPY_TRAMPOLINE[] = xf
-        _SME_AXPY_ENTRY[] = Base.unsafe_convert(Ptr{Cvoid}, xf)
-    catch
-        _SME_AXPY_ENTRY[] = C_NULL
-    end
-    try
-        sf = _sme_scal_cf()
-        _SME_SCAL_TRAMPOLINE[] = sf
-        _SME_SCAL_ENTRY[] = Base.unsafe_convert(Ptr{Cvoid}, sf)
-    catch
-        _SME_SCAL_ENTRY[] = C_NULL
-    end
-    # The pointers are live now, so every kernel that built can be asked a question with a known
-    # answer. `_sme_selftest` checks each published entry by itself and skips one that is null, so a
-    # kernel that failed to build does not excuse the others from the check.
+    # The addresses are live now, so every kernel can be asked a question with a known answer.
+    # `_sme_selftest` skips a route whose entry is null.
     if _SME_F64
         err = try
             _sme_selftest()
@@ -2065,17 +2002,13 @@ const _SME_GEMV_BLK = 4 * _SME_L
 const _SME_GEMV_NGMAX = 2 * _SME_L
 const _SME_GEMV_NGS = Tuple(1 << i for i in 0:(ndigits(_SME_GEMV_NGMAX, base = 2) - 1))
 
-const _SME_GEMV_IR = Dict{Tuple{Int, Bool}, String}(
-    (ng, acc) => _gemv_ir(ng, acc) for ng in _SME_GEMV_NGS, acc in (true, false)
-)
-
 for ng in _SME_GEMV_NGS, acc in (true, false)
     nm = Symbol(acc ? "_sme_gemv_acc" : "_sme_gemv_sto", ng)
-    ir = _SME_GEMV_IR[(ng, acc)]
-    @eval @inline $nm(y, a, l, x, n, al, nb) = Base.llvmcall(
-        ($ir, "entry"), Cvoid,
-        Tuple{Ptr{Float64}, Ptr{Float64}, Int64, Ptr{Float64}, Int64, Float64, Int64},
-        y, a, Int64(l), x, Int64(n), al, Int64(nb)
+    k = _sme_kernel(_gemv_ir(ng, acc))
+    @eval @inline $nm(y, a, l, x, n, al, nb) = ccall(
+        _SME_K[$k], Cvoid,
+        (Ptr{Float64}, Ptr{Float64}, Int64, Ptr{Float64}, Int64, Float64, Int64),
+        y, a, l, x, n, al, nb
     )
 end
 
@@ -2208,51 +2141,23 @@ const _SME_GEMV_MINWORK = @load_preference(
     _sme_gemv_shape_ok(m, n, beta) && n > 0 && _SME_GEMV_ENTRY[] !== C_NULL
 
 
-# THE KERNEL MUST NOT ENTER THE PACKAGE IMAGE, and a runtime guard cannot achieve that: codegen
-# happens when the caller is COMPILED, not when it runs, so a concrete call from `level2.jl` is
-# enough to make the precompile process emit SME2 intrinsics for a generic image CPU and abort with
-# `Cannot select: intrinsic llvm.aarch64.sve.ptrue.c64`. Measured, not feared.
+# ⚠ HOW THE KERNEL IS REACHED DECIDES THE COST OF A SMALL CALL. The matrix unit works behind the
+# core: a call returns while the unit is still busy with it, and the next call can start. Some
+# instructions make the core WAIT for the unit instead. Apple M6, 64 x 64, store mode, calls back to
+# back, ns per call:
 #
-# So gemv takes the same barrier the gemm path uses: the body is reached only through a function
-# POINTER resolved at load time, which inference sees as an opaque `Ptr`. Every argument is
-# `Ptr`/`Int`/`Float64`, so the `ccall` boxes nothing.
+#     driver called directly, nothing after it                            65
+#     ... then a plain store, a relaxed atomic add or an acquire load    66-73
+#     ... then a store with release or sequentially consistent ordering 156-182
+#     ... then a sequentially consistent atomic add                     161-169
+#     ... then the caller loads y[1]                                      158
+#     driver behind a `@cfunction` pointer                              169-180
 #
-# ⚠ THE CROSSING COSTS ~90-110 ns, AND IT IS THE C ABI MEETING A BODY THAT USES ZA. Calling
-# `_sme_gemv_cabi` directly — same body, same kernels, every argument a runtime value so nothing folds:
-#
-#     m, n            64,64   256,256
-#     through pointer  169.7     684.8 ns
-#     called directly   67.5     594.6
-#
-# A bare `za.enable` + `ptrue.c64` + `za.disable` region as a direct `llvmcall` is 12.5 ns, so ZA
-# itself is nearly free. What costs is crossing INTO a body that then uses it: a `@cfunction` over a
-# body with no ZA work costs +8 ns, and over a body with ONE real kernel +97. Six candidates are
-# eliminated — do not re-run them:
-#
-#   * NOT constant folding: runtime versus literal args moves the direct arm 2 ns.
-#   * NOT inlining: `_sme_gemv_cabi` marked `@noinline` still measures 67.5 direct against 169.7.
-#   * NOT argument count: +8 ns at one argument and +8 at eight.
-#   * NOT the signature: a trivial body under the real mixed signature costs +8.3.
-#   * NOT the number of streaming regions: one reachable kernel costs +96.9, all ten +95.7.
-#   * NOT the witness counter alone — but it is a SECOND ~95 ns cost that OVERLAPS this one. A
-#     `Threads.atomic_add!` on a counter the kernel's stream has evicted costs +69 to +135 ns; a plain
-#     `Ref{Int}` increment costs 0. Removing EITHER cost alone changes nothing end to end, because each
-#     hides the other; both must go.
-#
-# ⛔ AND BOTH WAYS OUT ARE BLOCKED, BY DIFFERENT PARTS OF THE BUILD. Measured, not assumed:
-#
-#   * A DIRECT call is what inference resolves, and precompilation then codegens the kernel for the
-#     generic image CPU: `LLVM ERROR: Cannot select: intrinsic llvm.aarch64.sve.ptrue.c64`. A
-#     `Ref{typeof(f)}` is the same thing — its eltype is a singleton, so `code_typed` shows one static
-#     `:invoke` — and aborts identically.
-#   * A DYNAMIC call through a `Ref{Any}` precompiles fine and is as fast as a direct one, and with the
-#     arguments written into ONE preallocated per-thread struct it allocates nothing. With both costs
-#     removed that way, gemv-N at m=n=64 measured 168 -> 71 ns and n=128 261 -> 180. But
-#     `juliac --trim` cannot resolve a dynamic dispatch and the authoritative build fails.
-#
-# So the prize is ~2.4x on every small-n SME call — gemv-N at n=64 gates 0.48 and would gate above 1 —
-# and taking it needs a call that inference cannot resolve at precompile time but `--trim` can resolve
-# at build time. That is a toolchain problem, not a kernel one.
+# A `@cfunction` entry ends with a release store of the thread's GC state, so a driver behind one
+# waits on every call, and so does a `Threads.atomic_add!` beside the call. That is why the drivers
+# are called directly, the kernels through `_SME_K`, and the call counters are relaxed (`_SmeCount`).
+# A caller that reads the result at once waits in every form: the 95 ns are the latency of the
+# result, and only calls whose results are not read before the next one starts overlap.
 
 # ── STORE-MODE ROW BLOCK WIDTH: WASTE AGAINST WIDTH ─────────────────────────────────────────────────
 # The overlapping-block scheme below covers a ragged `m` by running the WIDEST block twice, so the rows
@@ -2500,11 +2405,11 @@ end
 # them (see `_SME_GEMV_NGMAX`).
 const _SME_TRMV_NGS = Tuple(ng for ng in (2, 4, 8, 16) if ng <= _SME_GEMV_NGMAX)
 for ng in _SME_TRMV_NGS
-    ir = _trmvu_ir(ng)
-    @eval @inline $(Symbol("_sme_trmvu", ng))(xo, a, l, xi, n, u) = Base.llvmcall(
-        ($ir, "entry"), Cvoid,
-        Tuple{Ptr{Float64}, Ptr{Float64}, Int64, Ptr{Float64}, Int64, Int64},
-        xo, a, Int64(l), xi, Int64(n), Int64(u)
+    k = _sme_kernel(_trmvu_ir(ng))
+    @eval @inline $(Symbol("_sme_trmvu", ng))(xo, a, l, xi, n, u) = ccall(
+        _SME_K[$k], Cvoid,
+        (Ptr{Float64}, Ptr{Float64}, Int64, Ptr{Float64}, Int64, Int64),
+        xo, a, l, xi, n, u
     )
 end
 
@@ -2609,7 +2514,6 @@ function _sme_gemv_cabi(
     return nothing
 end
 
-const _SME_GEMV_TRAMPOLINE = Ref{Any}(nothing)     # roots the closure against collection
 const _SME_GEMV_ENTRY = Ref{Ptr{Cvoid}}(C_NULL)
 
 # ══ gemv-T: y += alpha*A'x ══════════════════════════════════════════════════════════════════════
@@ -3021,30 +2925,31 @@ end
 # Column groups in flight: multiples of four, because one strided-register load tuple spans four
 # columns, and bounded above by the vg1x4 groups ZA can address. `_SME_GEMVT_NC` picks one.
 const _SME_GEMVT_NCS = (4, 8)
-# The multi x multi loop for the DRAM regime (`_gemvt_mm_ir`), fused epilogue only.
-const _SME_GEMVT_MM_IR = Dict{Int, String}(nc => _gemvt_mm_ir(nc) for nc in _SME_GEMVT_NCS)
 
 # The resident arm's drain. NC is 8 and not a knob: the layout is a statement about which ZA vectors a
 # vg1x4 group occupies, and only the pair {0, 8} makes up a whole tile, which is what the vertical read
 # needs. `_SME_GEMVT_NC` still chooses the DRAM arm's block.
 const _SME_GEMVT_ZA_NC = 8   # req8-ok: not tuning — a vg1x4 group occupies ZA vectors {g, g+16, g+32, g+48}, so only the pair {0, 8} spans a whole tile, which is what the vertical read needs
-const _SME_GEMVT_ZA_IR = _gemvt_za_ir(_SME_GEMVT_ZA_NC)
-@eval @inline _sme_gemvt_za(y, a, l, x, m, al, nb, atl, xt) =
-    Base.llvmcall(
-    ($_SME_GEMVT_ZA_IR, "entry"), Cvoid, _SME_GEMVT_ARGT,
-    y, a, Int64(l), x, Int64(m), al, Int64(nb), atl, xt
+const _SME_GEMVT_ZA = _sme_kernel(_gemvt_za_ir(_SME_GEMVT_ZA_NC))
+@inline _sme_gemvt_za(y, a, l, x, m, al, nb, atl, xt) = ccall(
+    _SME_K[_SME_GEMVT_ZA], Cvoid,
+    (
+        Ptr{Float64}, Ptr{Float64}, Int64, Ptr{Float64}, Int64, Float64, Int64,
+        Ptr{Float64}, Ptr{Float64},
+    ),
+    y, a, l, x, m, al, nb, atl, xt
 )
 
-const _SME_GEMVT_ARGT = Tuple{
-    Ptr{Float64}, Ptr{Float64}, Int64, Ptr{Float64}, Int64, Float64, Int64,
-    Ptr{Float64}, Ptr{Float64},
-}
-
+# The multi x multi loop for the DRAM regime (`_gemvt_mm_ir`), fused epilogue only.
 for nc in _SME_GEMVT_NCS
-    @eval @inline $(Symbol("_sme_gemvtm", nc))(y, a, l, x, m, al, nb, atl, xt) =
-        Base.llvmcall(
-        ($(_SME_GEMVT_MM_IR[nc]), "entry"), Cvoid, _SME_GEMVT_ARGT,
-        y, a, Int64(l), x, Int64(m), al, Int64(nb), atl, xt
+    k = _sme_kernel(_gemvt_mm_ir(nc))
+    @eval @inline $(Symbol("_sme_gemvtm", nc))(y, a, l, x, m, al, nb, atl, xt) = ccall(
+        _SME_K[$k], Cvoid,
+        (
+            Ptr{Float64}, Ptr{Float64}, Int64, Ptr{Float64}, Int64, Float64, Int64,
+            Ptr{Float64}, Ptr{Float64},
+        ),
+        y, a, l, x, m, al, nb, atl, xt
     )
 end
 
@@ -3466,7 +3371,6 @@ function _sme_gemvt_cabi(
     return nothing
 end
 
-const _SME_GEMVT_TRAMPOLINE = Ref{Any}(nothing)    # roots the closure against collection
 const _SME_GEMVT_ENTRY = Ref{Ptr{Cvoid}}(C_NULL)
 
 # `y` is n long and `x` is m long here — the mirror of the N form — and the kernel reads A as raw
@@ -3490,19 +3394,15 @@ const _SME_GEMVT_ENTRY = Ref{Ptr{Cvoid}}(C_NULL)
     _SME_TRMV_MIN <= n <= _SME_TRMV_MAX && _SME_GEMV_ENTRY[] !== C_NULL
 
 @noinline function _sme_trmvu!(n::Int, unit::Bool, A, x, xi)
-    Threads.atomic_add!(_SME_GEMV_CALLS, 1)
+    _sme_count!(_SME_GEMV_CALLS)
     GC.@preserve A x xi begin
-        ccall(
-            _SME_GEMV_ENTRY[], Cvoid,
-            (Ptr{Float64}, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Float64, Int),
-            _sme_p(x), _sme_p(A), stride(A, 2), _sme_p(xi), n, n, 1.0, unit ? 3 : 2
-        )
+        _sme_gemv_cabi(_sme_p(x), _sme_p(A), stride(A, 2), _sme_p(xi), n, n, 1.0, unit ? 3 : 2)
     end
     return x
 end
 
 @noinline function _sme_gemv!(m::Int, n::Int, alpha::Float64, A, x, beta::Float64, y)
-    Threads.atomic_add!(_SME_GEMV_CALLS, 1)
+    _sme_count!(_SME_GEMV_CALLS)
     lda = stride(A, 2)
     GC.@preserve y A x begin
         py = _sme_p(y)
@@ -3512,16 +3412,12 @@ end
                 unsafe_store!(q, beta * unsafe_load(q))
             end
         end
-        ccall(
-            _SME_GEMV_ENTRY[], Cvoid,
-            (Ptr{Float64}, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Float64, Int),
-            py, _sme_p(A), lda, _sme_p(x), m, n, alpha, iszero(beta) ? 1 : 0
-        )
+        _sme_gemv_cabi(py, _sme_p(A), lda, _sme_p(x), m, n, alpha, iszero(beta) ? 1 : 0)
     end
     return y
 end
 
-const _SME_CALLS = Threads.Atomic{Int}(0)
+const _SME_CALLS = _SmeCount(0)
 
 # The gemv kernel's own witness, separate from `_SME_CALLS` so the threading liveness gate that
 # reads that one is not perturbed by a gemv.
@@ -3530,16 +3426,16 @@ const _SME_CALLS = Threads.Atomic{Int}(0)
 # a kernel that is genuinely no faster produce the same null result. Asking `_SME_CALLS` about a
 # gemv answers zero whatever happens, and a control is the only thing that catches that — a plain
 # `gemv!` reports zero there too, which is impossible if the counter covered it.
-const _SME_GEMV_CALLS = Threads.Atomic{Int}(0)
+const _SME_GEMV_CALLS = _SmeCount(0)
 
 # The transposed kernel's own witness, for the same reason the N form has one: a predicate that
 # silently declines and a kernel that is genuinely no faster produce the same null result.
-const _SME_GEMVT_CALLS = Threads.Atomic{Int}(0)
+const _SME_GEMVT_CALLS = _SmeCount(0)
 
 # y := alpha*A'x + beta*y. The kernel ACCUMULATES, so beta is applied here first — over `n` elements,
 # which is the short side, so the extra pass is negligible against the m*n stream.
 @noinline function _sme_gemvt!(m::Int, n::Int, alpha::Float64, A, x, beta::Float64, y)
-    Threads.atomic_add!(_SME_GEMVT_CALLS, 1)
+    _sme_count!(_SME_GEMVT_CALLS)
     lda = stride(A, 2)
     GC.@preserve y A x begin
         py = _sme_p(y)
@@ -3553,11 +3449,7 @@ const _SME_GEMVT_CALLS = Threads.Atomic{Int}(0)
                 unsafe_store!(q, beta * unsafe_load(q))
             end
         end
-        ccall(
-            _SME_GEMVT_ENTRY[], Cvoid,
-            (Ptr{Float64}, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Float64),
-            py, _sme_p(A), lda, _sme_p(x), m, n, alpha
-        )
+        _sme_gemvt_cabi(py, _sme_p(A), lda, _sme_p(x), m, n, alpha)
     end
     return y
 end
@@ -3579,9 +3471,8 @@ end
 # and loads the block of `x` once for all G of them rather than once per column.
 #
 # THE WHOLE MATRIX LIVES IN ONE STREAMING REGION. Calling the BLAS-1 `axpy` kernel once per column
-# would pay the ~50 ns function-pointer barrier and a ZA prologue n times over, which at n=1024 costs
-# more than the entire operation; and ordinary floating-point work between streaming calls carries
-# its own ~50 ns whichever side it sits on.
+# would pay a ZA prologue n times over; and ordinary floating-point work between streaming calls
+# carries its own ~50 ns whichever side it sits on.
 #
 # `alpha*y[j]` is hoisted and applied as one fused multiply-add, the operation `_ger_simd!` performs
 # through `_axpy_simd!`. The two differ on special values only:
@@ -3806,17 +3697,15 @@ const _SME_GER_G = @load_preference("sme_ger_groups", 4)::Int   # req8-ok: swept
 # The groups span COLUMNS, so a matrix narrower than G needs a narrower kernel; the driver picks the
 # widest power of two the columns support from this ladder.
 const _SME_GER_GS = Tuple(1 << i for i in 0:Int(log2(_SME_GER_G)))
-const _SME_GER_IRS = Dict{Int, String}(g => _sme_ger_ir(g) for g in _SME_GER_GS)
-
 for g in _SME_GER_GS
+    k = _sme_kernel(_sme_ger_ir(g))
     @eval @inline $(Symbol("_sme_ger_k", g))(
         a::Ptr{Float64}, lda::Int, x::Ptr{Float64},
         y::Ptr{Float64}, m::Int, n::Int, alpha::Float64
-    ) =
-        Base.llvmcall(
-        ($(_SME_GER_IRS[g]), "entry"), Cvoid,
-        Tuple{Ptr{Float64}, Int64, Ptr{Float64}, Ptr{Float64}, Int64, Int64, Float64},
-        a, Int64(lda), x, y, Int64(m), Int64(n), alpha
+    ) = ccall(
+        _SME_K[$k], Cvoid,
+        (Ptr{Float64}, Int64, Ptr{Float64}, Ptr{Float64}, Int64, Int64, Float64),
+        a, lda, x, y, m, n, alpha
     )
 end
 
@@ -3836,8 +3725,7 @@ end
     return nothing
 end
 
-const _SME_GER_CALLS = Threads.Atomic{Int}(0)
-const _SME_GER_TRAMPOLINE = Ref{Any}(nothing)
+const _SME_GER_CALLS = _SmeCount(0)
 const _SME_GER_ENTRY = Ref{Ptr{Cvoid}}(C_NULL)
 
 function _sme_ger_cabi(
@@ -3931,14 +3819,10 @@ const _SME_GER_MINM = @load_preference("sme_ger_minm", 4 * _SME_L)::Int
     n > 0 && _SME_GER_ENTRY[] !== C_NULL
 
 @noinline function _sme_ger!(m::Int, n::Int, alpha::Float64, x, y, A)
-    Threads.atomic_add!(_SME_GER_CALLS, 1)
+    _sme_count!(_SME_GER_CALLS)
     lda = stride(A, 2)
     GC.@preserve A x y begin
-        ccall(
-            _SME_GER_ENTRY[], Cvoid,
-            (Ptr{Float64}, Int, Ptr{Float64}, Ptr{Float64}, Int, Int, Float64),
-            _sme_p(A), lda, _sme_p(x), _sme_p(y), m, n, alpha
-        )
+        _sme_ger_cabi(_sme_p(A), lda, _sme_p(x), _sme_p(y), m, n, alpha)
     end
     return A
 end
@@ -3947,7 +3831,7 @@ end
         C, A, B, alpha::Float64, beta::Float64, m::Int, n::Int, k::Int,
         tA::Bool, tB::Bool
     )
-    Threads.atomic_add!(_SME_CALLS, 1)
+    _sme_count!(_SME_CALLS)
     asz, bsz, MC, NC, KC = _sme_scratch_sizes(m, n, k)
     # The pack buffers are per-TASK (`_gemm_scratch` -> `_gpackws`), not per-thread: cooperative
     # A-packing meets the other workers at a barrier while the packed B panel is live. Going
@@ -3956,15 +3840,8 @@ end
     Ap, Bp = _gemm_scratch(Float64, asz, bsz)
     ldc = stride(C, 2); lda = stride(A, 2); ldb = stride(B, 2)
     GC.@preserve C A B Ap Bp begin
-        ccall(
-            _SME_ENTRY[], Cvoid,
-            (
-                Ptr{Float64}, Int, Ptr{Float64}, Int, Ptr{Float64}, Int,
-                Int, Int, Int, Float64, Float64, Int, Int,
-                Ptr{Float64}, Ptr{Float64}, Int, Int, Int,
-            ),
-            pointer(C), ldc, pointer(A), lda, pointer(B), ldb,
-            m, n, k, alpha, beta, tA ? 1 : 0, tB ? 1 : 0,
+        _sme_gemm!(
+            pointer(C), ldc, pointer(A), lda, pointer(B), ldb, m, n, k, alpha, beta, tA, tB,
             pointer(Ap), pointer(Bp), MC, NC, KC
         )
     end
@@ -4158,26 +4035,25 @@ function _sme_trimove_ir(two::Bool, acc::Bool, T)
     return String(take!(io))
 end
 
-const _SME_TRIMOVE = _sme_trimove_ir(false, false, _SME_T64)
-const _SME_TRIMOVE_ACC = _sme_trimove_ir(false, true, _SME_T64)
-const _SME_TRIMOVE2 = _sme_trimove_ir(true, false, _SME_T64)
-const _SME_TRIMOVE2_ACC = _sme_trimove_ir(true, true, _SME_T64)
+const _SME_TRIMOVE = _sme_kernel(_sme_trimove_ir(false, false, _SME_T64))
+const _SME_TRIMOVE_ACC = _sme_kernel(_sme_trimove_ir(false, true, _SME_T64))
+const _SME_TRIMOVE2 = _sme_kernel(_sme_trimove_ir(true, false, _SME_T64))
+const _SME_TRIMOVE2_ACC = _sme_kernel(_sme_trimove_ir(true, true, _SME_T64))
 
 @inline function _sme_trimove!(
         C::Ptr{Float64}, ldc::Int, S::Ptr{Float64}, lds::Int, gn::Int, up::Bool, two::Bool,
         acc::Bool
     )
-    T = Tuple{Ptr{Float64}, Int64, Ptr{Float64}, Int64, Int64, Int64}
     if two
         if acc
-            Base.llvmcall((_SME_TRIMOVE2_ACC, "entry"), Cvoid, T, C, ldc, S, lds, gn, Int64(up))
+            ccall(_SME_K[_SME_TRIMOVE2_ACC], Cvoid, (Ptr{Float64}, Int64, Ptr{Float64}, Int64, Int64, Int64), C, ldc, S, lds, gn, Int64(up))
         else
-            Base.llvmcall((_SME_TRIMOVE2, "entry"), Cvoid, T, C, ldc, S, lds, gn, Int64(up))
+            ccall(_SME_K[_SME_TRIMOVE2], Cvoid, (Ptr{Float64}, Int64, Ptr{Float64}, Int64, Int64, Int64), C, ldc, S, lds, gn, Int64(up))
         end
     elseif acc
-        Base.llvmcall((_SME_TRIMOVE_ACC, "entry"), Cvoid, T, C, ldc, S, lds, gn, Int64(up))
+        ccall(_SME_K[_SME_TRIMOVE_ACC], Cvoid, (Ptr{Float64}, Int64, Ptr{Float64}, Int64, Int64, Int64), C, ldc, S, lds, gn, Int64(up))
     else
-        Base.llvmcall((_SME_TRIMOVE, "entry"), Cvoid, T, C, ldc, S, lds, gn, Int64(up))
+        ccall(_SME_K[_SME_TRIMOVE], Cvoid, (Ptr{Float64}, Int64, Ptr{Float64}, Int64, Int64, Int64), C, ldc, S, lds, gn, Int64(up))
     end
     return nothing
 end
@@ -4317,13 +4193,13 @@ function _sme_symexp_ir(T)
     return String(take!(io))
 end
 
-const _SME_SYMEXP = _sme_symexp_ir(_SME_T64)
+const _SME_SYMEXP = _sme_kernel(_sme_symexp_ir(_SME_T64))
 
 @inline function _sme_symexp_k!(
         D::Ptr{Float64}, ldd::Int, A::Ptr{Float64}, lda::Int, n::Int, up::Bool
     )
-    Base.llvmcall(
-        (_SME_SYMEXP, "entry"), Cvoid, Tuple{Ptr{Float64}, Int64, Ptr{Float64}, Int64, Int64, Int64},
+    ccall(
+        _SME_K[_SME_SYMEXP], Cvoid, (Ptr{Float64}, Int64, Ptr{Float64}, Int64, Int64, Int64),
         D, ldd, A, lda, n, Int64(up)
     )
     return nothing
@@ -4449,7 +4325,6 @@ function _sme_syrk_k!(
     return nothing
 end
 
-const _SME_SYRK_TRAMPOLINE = Ref{Any}(nothing)
 const _SME_SYRK_ENTRY = Ref{Ptr{Cvoid}}(C_NULL)
 
 # `B` is null for rank-k. `flags`: bit 0 upper, bit 1 transposed, bit 2 overwrite. Bit 3 selects
@@ -4488,7 +4363,7 @@ end
 @noinline function _sme_syrk!(
         up::Bool, tr::Bool, alpha::Float64, A, B, C, n::Int, k::Int, over::Bool, two::Bool
     )
-    Threads.atomic_add!(_SME_CALLS, 1)
+    _sme_count!(_SME_CALLS)
     MC, _, KC = _sme_blocks(Float64, n, two ? 2 * n : n, k)
     kpad = cld(min(KC, k), _SME_L) * _SME_L
     npad = cld(n, _SME_MR) * _SME_MR
@@ -4498,12 +4373,7 @@ end
         sd * sd + 2 * _SME_L + (two || isone(abs(alpha)) ? 0 : npad * kpad)
     )
     GC.@preserve C A B P1 P2 begin
-        ccall(
-            _SME_SYRK_ENTRY[], Cvoid,
-            (
-                Ptr{Float64}, Int, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Int, Float64, Int,
-                Ptr{Float64}, Ptr{Float64}, Int, Int,
-            ),
+        _sme_syrk_cabi(
             pointer(C), stride(C, 2), pointer(A), stride(A, 2),
             two ? pointer(B) : Ptr{Float64}(C_NULL), stride(B, 2), n, k, alpha,
             (up ? 1 : 0) | (tr ? 2 : 0) | (over ? 4 : 0), pointer(P1), pointer(P2), MC, KC
@@ -4517,12 +4387,7 @@ end
 # array, a view or a `PtrMatrix`, which is what a C caller's operand is.
 @noinline function _sme_symexp!(D, up::Bool, A, n::Int)
     GC.@preserve D A begin
-        ccall(
-            _SME_SYRK_ENTRY[], Cvoid,
-            (
-                Ptr{Float64}, Int, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Int, Float64, Int,
-                Ptr{Float64}, Ptr{Float64}, Int, Int,
-            ),
+        _sme_syrk_cabi(
             pointer(D), stride(D, 2), pointer(A), stride(A, 2), Ptr{Float64}(C_NULL), 0, n, 0, 0.0,
             (up ? 1 : 0) | 8, Ptr{Float64}(C_NULL), Ptr{Float64}(C_NULL), 0, 0
         )
@@ -4875,14 +4740,13 @@ function _sme_trinv_ir(T)
         """ * _sme_attrs(T)
 end
 
-const _SME_TRINV = _sme_trinv_ir(_SME_T64)
+const _SME_TRINV = _sme_kernel(_sme_trinv_ir(_SME_T64))
 
 @inline function _sme_trsm_inv!(
         D::Ptr{Float64}, A::Ptr{Float64}, lda::Int, k::Int, up::Bool, unit::Bool, trn::Bool
     )
-    Base.llvmcall(
-        (_SME_TRINV, "entry"), Cvoid,
-        Tuple{Ptr{Float64}, Ptr{Float64}, Int64, Int64, Int64, Int64, Int64},
+    ccall(
+        _SME_K[_SME_TRINV], Cvoid, (Ptr{Float64}, Ptr{Float64}, Int64, Int64, Int64, Int64, Int64),
         D, A, Int64(lda), Int64(k), Int64(up), Int64(unit), Int64(trn)
     )
     return nothing
@@ -4906,7 +4770,6 @@ function _sme_trsm_inv_core!(D::Ptr{Float64}, A::Ptr{Float64}, lda::Int, nb::Int
     return nothing
 end
 
-const _SME_TRMM_TRAMPOLINE = Ref{Any}(nothing)
 const _SME_TRMM_ENTRY = Ref{Ptr{Cvoid}}(C_NULL)
 
 # `flags`: bit 0 left, bit 1 op(A) upper, bit 2 transposed, bit 3 unit diagonal, bit 4 solve
@@ -4960,7 +4823,7 @@ end
     _SME_TRMM_ENTRY[] !== C_NULL
 
 @noinline function _sme_trmm!(left::Bool, up::Bool, tr::Bool, unit::Bool, A, B)
-    Threads.atomic_add!(_SME_CALLS, 1)
+    _sme_count!(_SME_CALLS)
     m = size(B, 1); n = size(B, 2); k = left ? m : n
     L = _SME_L; MR = _SME_MR; NR = _SME_NR
     kp = cld(k, L) * L
@@ -4975,12 +4838,7 @@ end
         jc = 0
         while jc < n
             nce = min(nc, n - jc)
-            ccall(
-                _SME_TRMM_ENTRY[], Cvoid,
-                (
-                    Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Int, Int,
-                    Ptr{Float64}, Ptr{Float64}, Int,
-                ),
+            _sme_trmm_cabi(
                 pointer(B) + jc * ldb * sizeof(Float64), ldb, pointer(A), stride(A, 2), m, nce,
                 (left ? 1 : 0) | ((up != tr) ? 2 : 0) | (tr ? 4 : 0) | (unit ? 8 : 0),
                 pointer(Ap), pointer(Bp), MC
@@ -5040,7 +4898,7 @@ end
 @noinline function _sme_trsm!(
         left::Bool, up::Bool, tr::Bool, unit::Bool, A, B, core::Bool = size(A, 1) > _SME_TRSM_INV_CORE
     )
-    Threads.atomic_add!(_SME_CALLS, 1)
+    _sme_count!(_SME_CALLS)
     m = size(B, 1); n = size(B, 2); k = left ? m : n
     L = _SME_L; MR = _SME_MR; NR = _SME_NR
     kp = cld(k, L) * L; nv = cld(k, MR) * MR * NR
@@ -5060,12 +4918,7 @@ end
         jc = 0
         while jc < n
             nce = min(nc, n - jc)
-            ccall(
-                _SME_TRMM_ENTRY[], Cvoid,
-                (
-                    Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Int, Int,
-                    Ptr{Float64}, Ptr{Float64}, Int,
-                ),
+            _sme_trmm_cabi(
                 pointer(B) + jc * ldb * sizeof(Float64), ldb, pa, lda, m, nce,
                 (left ? 1 : 0) | ((up != tr) ? 2 : 0) | (tr ? 4 : 0) | (unit ? 8 : 0) | 16 | (core ? 32 : 0),
                 pointer(Ap), pointer(Bp), MC
@@ -5076,27 +4929,18 @@ end
     return B
 end
 
-# The Float32 twin of `_gemm_sme!`. Same shape, same scratch source, same reason for the `ccall`
-# through a published pointer rather than a direct call: the barrier is what keeps the streaming
-# kernel out of the package image on a build whose target does not name `+sme`.
+# The Float32 twin of `_gemm_sme!`. Same shape, same scratch source.
 @noinline function _gemm_sme_f32!(
         C, A, B, alpha::Float32, beta::Float32, m::Int, n::Int, k::Int,
         tA::Bool, tB::Bool
     )
-    Threads.atomic_add!(_SME_CALLS, 1)
+    _sme_count!(_SME_CALLS)
     asz, bsz, MC, NC, KC = _sme_scratch_sizes(Float32, m, n, k)
     Ap, Bp = _gemm_scratch(Float32, asz, bsz)
     ldc = stride(C, 2); lda = stride(A, 2); ldb = stride(B, 2)
     GC.@preserve C A B Ap Bp begin
-        ccall(
-            _SME_ENTRY32[], Cvoid,
-            (
-                Ptr{Float32}, Int, Ptr{Float32}, Int, Ptr{Float32}, Int,
-                Int, Int, Int, Float32, Float32, Int, Int,
-                Ptr{Float32}, Ptr{Float32}, Int, Int, Int,
-            ),
-            pointer(C), ldc, pointer(A), lda, pointer(B), ldb,
-            m, n, k, alpha, beta, tA ? 1 : 0, tB ? 1 : 0,
+        _sme_gemm_f32!(
+            pointer(C), ldc, pointer(A), lda, pointer(B), ldb, m, n, k, alpha, beta, tA, tB,
             pointer(Ap), pointer(Bp), MC, NC, KC
         )
     end
@@ -5127,179 +4971,10 @@ this is a geometry assumption that does not hold on this machine -- lanes=$(_SME
 L=$(_SME_L32), MR=$(_SME_MR32), NR=$(_SME_NR32). Please report it.
 Set `sme_f32 = false` in LocalPreferences.toml to keep the SIMD path meanwhile."""
 
-# ⛔ THE BARRIER COSTS ~50 ns PER CALL AND CANNOT BE SKIPPED BY TESTING THE `-C` TARGET.
-#
-# Measured on `gemv`, the same kernel reached both ways: 607 against 794 GB/s at n=128, 845 against
-# 918 at n=256, 1007 against 1032 at n=512 — a flat ~50 ns, which is 30% of the call at n=128 and is
-# what holds gemv's small-n cells under the gate. It is not the call itself (an empty Julia cfunction
-# is 3.3 ns, and an empty streaming body through one costs 7.6 ns more than reached directly), so it
-# is the boundary into a kernel that holds ZA.
-#
-# The obvious escape does not work. `Base.JLOptions().cpu_target == C_NULL` looks like it means "this
-# host", which would let an ordinary session call the kernel directly and leave the barrier to
-# juliac's stripped pass. It does not: an ordinary `Pkg.precompile()` ALSO compiles for a generic
-# image CPU, and routing `_sme_gemv!` straight at `_sme_gemv_cabi` under that test aborts the package
-# build with `Cannot select: intrinsic llvm.aarch64.sve.ptrue.c64`. Tried 2026-09-30.
-
-# ══ TRAMPOLINE CONSTRUCTION — TWO FORMS, CHOSEN BY THE COMPILING PROCESS'S OWN TARGET ═══════════
-#
-# The barrier below exists because AOT codegen OVERRIDES a function's own `target-features` with the
-# process `-C` target, while the JIT leaves them alone. So the kernel's `+sme` survives in a normal
-# session and is stripped in an ahead-of-time one, where `rdsvl` then has no pattern and the build
-# aborts. `inferencebarrier` hides the callee so the kernel is never reached at all.
-#
-# That barrier is also why `--trim=safe` rejects the build: `Compiler/src/verifytrim.jl` resolves a
-# `:cfunction` purely from the INFERRED TYPE of its target, and the barrier is what erases it. The
-# two requirements are the same property seen twice, and no annotation squares them.
-#
-# What squares them is noticing the barrier is only needed when the target LACKS `+sme`. juliac runs
-# two processes: `Pkg.precompile()` with the features stripped, then `--output-o` with the full
-# target and `--output-incremental=no`, which makes it evaluate this source fresh rather than load
-# the first one's image. So each process can take the form it needs.
-#
-# Measured on an M6: with `-C apple-m1,+sme,+sme2,+sme-f64f64` the constant form compiles the kernel
-# INTO the image and the built dylib carries the `_jlcapi_` adapters, 20 `fmopa` and 36
-# `smstart`/`smstop` pairs; with the default target the same source aborts on
-# `Cannot select: intrinsic llvm.aarch64.sve.ptrue.c64`.
-#
-# These live after `_sme_gemv_cabi` because the CONSTANT form resolves its callee when the enclosing
-# method is DEFINED, not when it runs — placed earlier they are an `UndefVarError` at load.
+# Whether the compiling process's own target names `+sme`. Ahead-of-time codegen overrides a
+# function's own `target-features` with the process `-C` target, while the JIT leaves them alone,
+# so only a build whose target carries the feature may compile a kernel into its image. juliac's
+# `--output-o` process does (see `juliac/build.jl`); an ordinary precompilation does not.
 const _SME_STATIC = _SME_F64 && let p = Base.JLOptions().cpu_target   # C_NULL / "native" when no -C
     p != C_NULL && occursin("+sme", unsafe_string(p))
-end
-
-# THE GUARD IS THE DISJUNCTION, not `_SME_F64` alone: the Float32 gate is the wider one, so a part
-# with SME2 and no `FEAT_SME_F64F64` has a usable Float32 route and must still get its trampoline.
-# The property this branch exists to protect is unchanged, because off SME -- x86 included -- BOTH
-# constants are false and nothing below is defined.
-@static if !_SME_F64 && !_SME_F32
-    # OFF SME HARDWARE THESE MUST NOT EXIST IN ANY FORM. `_sme_init!` returns at its first line
-    # there, so they are unreachable — but a top-level definition is still INFERRED, and inferring
-    # `inferencebarrier(_sme_entry_cabi)` + `@cfunction` drags the cabi entry and `_gemm_core!`
-    # behind it. That is not hypothetical: hoisting these out of `_sme_init!`'s dead body, where
-    # they had been compiled away, is what made two StrictMode dogfood items report
-    # `OptimizationFailureReport in PureBLAS._gemm_core!` on x86.
-    _sme_entry_cf() = throw(AssertionError("SME trampoline requested without SME"))
-    _sme_entry32_cf() = throw(AssertionError("SME trampoline requested without SME"))
-    _sme_gemv_cf() = throw(AssertionError("SME trampoline requested without SME"))
-    _sme_gemvt_cf() = throw(AssertionError("SME trampoline requested without SME"))
-    _sme_ger_cf() = throw(AssertionError("SME trampoline requested without SME"))
-    _sme_syrk_cf() = throw(AssertionError("SME trampoline requested without SME"))
-    _sme_trmm_cf() = throw(AssertionError("SME trampoline requested without SME"))
-elseif _SME_STATIC
-    # THE FLOAT32 TRAMPOLINE RIDES THE SAME TEST, which is about the TARGET and not the feature:
-    # `+sme` in `-C` is what decides whether the barrier is needed, and it is named for both
-    # precisions at once or for neither. A part with the Float32 capability and not the Float64 one
-    # falls to the branch below and keeps the barrier — correct, just not barrier-free — where
-    # splitting this block per precision would compile the Float64 constant form there and drag the
-    # Float64 kernel in by inference, which is the hazard the first branch exists to prevent.
-    _sme_entry_cf() = @cfunction(
-        _sme_entry_cabi, Cvoid,
-        (
-            Ptr{Float64}, Int, Ptr{Float64}, Int, Ptr{Float64}, Int,
-            Int, Int, Int, Float64, Float64, Int, Int,
-            Ptr{Float64}, Ptr{Float64}, Int, Int, Int,
-        )
-    )
-    _sme_entry32_cf() = @cfunction(
-        _sme_entry32_cabi, Cvoid,
-        (
-            Ptr{Float32}, Int, Ptr{Float32}, Int, Ptr{Float32}, Int,
-            Int, Int, Int, Float32, Float32, Int, Int,
-            Ptr{Float32}, Ptr{Float32}, Int, Int, Int,
-        )
-    )
-    _sme_gemv_cf() = @cfunction(
-        _sme_gemv_cabi, Cvoid,
-        (Ptr{Float64}, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Float64, Int)
-    )
-    _sme_gemvt_cf() = @cfunction(
-        _sme_gemvt_cabi, Cvoid,
-        (Ptr{Float64}, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Float64)
-    )
-    _sme_ger_cf() = @cfunction(
-        _sme_ger_cabi, Cvoid,
-        (Ptr{Float64}, Int, Ptr{Float64}, Ptr{Float64}, Int, Int, Float64)
-    )
-    _sme_syrk_cf() = @cfunction(
-        _sme_syrk_cabi, Cvoid,
-        (
-            Ptr{Float64}, Int, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Int, Float64, Int,
-            Ptr{Float64}, Ptr{Float64}, Int, Int,
-        )
-    )
-    _sme_trmm_cf() = @cfunction(
-        _sme_trmm_cabi, Cvoid,
-        (
-            Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Int, Int,
-            Ptr{Float64}, Ptr{Float64}, Int,
-        )
-    )
-else
-    # `getfield(@__MODULE__, :name)` is NOT opaque — module and symbol are both constants, so
-    # inference folds it back to the concrete function and walks into the kernel anyway.
-    # `inferencebarrier` forces the value to `Any`, which is what actually stops it.
-    function _sme_entry_cf()
-        f = Base.inferencebarrier(_sme_entry_cabi)
-        return @cfunction(
-            $f, Cvoid,
-            (
-                Ptr{Float64}, Int, Ptr{Float64}, Int, Ptr{Float64}, Int,
-                Int, Int, Int, Float64, Float64, Int, Int,
-                Ptr{Float64}, Ptr{Float64}, Int, Int, Int,
-            )
-        )
-    end
-    function _sme_entry32_cf()
-        f32 = Base.inferencebarrier(_sme_entry32_cabi)
-        return @cfunction(
-            $f32, Cvoid,
-            (
-                Ptr{Float32}, Int, Ptr{Float32}, Int, Ptr{Float32}, Int,
-                Int, Int, Int, Float32, Float32, Int, Int,
-                Ptr{Float32}, Ptr{Float32}, Int, Int, Int,
-            )
-        )
-    end
-    function _sme_gemv_cf()
-        g = Base.inferencebarrier(_sme_gemv_cabi)
-        return @cfunction(
-            $g, Cvoid,
-            (Ptr{Float64}, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Float64, Int)
-        )
-    end
-    function _sme_gemvt_cf()
-        h = Base.inferencebarrier(_sme_gemvt_cabi)
-        return @cfunction(
-            $h, Cvoid,
-            (Ptr{Float64}, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Float64)
-        )
-    end
-    function _sme_ger_cf()
-        gr = Base.inferencebarrier(_sme_ger_cabi)
-        return @cfunction(
-            $gr, Cvoid,
-            (Ptr{Float64}, Int, Ptr{Float64}, Ptr{Float64}, Int, Int, Float64)
-        )
-    end
-    function _sme_syrk_cf()
-        sk = Base.inferencebarrier(_sme_syrk_cabi)
-        return @cfunction(
-            $sk, Cvoid,
-            (
-                Ptr{Float64}, Int, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Int, Float64, Int,
-                Ptr{Float64}, Ptr{Float64}, Int, Int,
-            )
-        )
-    end
-    function _sme_trmm_cf()
-        tm = Base.inferencebarrier(_sme_trmm_cabi)
-        return @cfunction(
-            $tm, Cvoid,
-            (
-                Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Int, Int,
-                Ptr{Float64}, Ptr{Float64}, Int,
-            )
-        )
-    end
 end

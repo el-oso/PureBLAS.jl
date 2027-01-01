@@ -92,7 +92,7 @@ function __init__()
     _init_force_knobs!()
     # The values `tune!()` measured on this host (tune.jl), read into the `_TUNE_STORE` Refs.
     _tune_store_init!()
-    # Builds the SME trampoline on the host. It cannot live in the package image: a function
+    # Builds the SME kernels on the host. They cannot live in the package image: a function
     # holding ZA state needs `rdsvl` to size its frame, which a generic-CPU image cannot select.
     _sme_init!()
     return
