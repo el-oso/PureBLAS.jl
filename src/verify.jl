@@ -58,7 +58,11 @@
 # has to assume that the scheduler grows a queue. The pool's own code around the two calls is still
 # checked. What the calls allocate is measured instead: a threaded call allocates 0 bytes once warm
 # (the 4-thread rows of test/noalloc_table.jl, and "Pool growth is bounded" in test/strictmode_tests.jl).
-const _BARRIER_FUNCTIONS = (_m3ws, _gpackws, _strws, _opt, Base.yield, Base.notify)
+#
+# The constructors of `PtrMatrix` and `PtrVector` return an isbits value, which is never on the heap. The
+# scan cannot name the type such a constructor makes, and reports an allocation where one is called out of
+# line (`_trsv_reg_val!`, reached from every entry point through the thread pool).
+const _BARRIER_FUNCTIONS = (_m3ws, _gpackws, _strws, _opt, Base.yield, Base.notify, Type{<:PtrMatrix}, Type{<:PtrVector})
 # StrictMode keeps the registration in this module, so it also holds in the test process.
 foreach(f -> StrictMode.register_alloc_barrier!(f; mod = @__MODULE__), _BARRIER_FUNCTIONS)
 
