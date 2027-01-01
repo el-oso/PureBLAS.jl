@@ -945,3 +945,45 @@ end
         end
     end
 end
+
+@testitem "pptrf!, sytrf! and gbtrf! on dual numbers: blocked factors in value and partials" begin
+    using PureBLAS, ForwardDiff, LinearAlgebra, Random
+    using ForwardDiff: Dual, value, partials
+    P = PureBLAS; rng = MersenneTwister(67)
+    rnd(d...) = Dual{Nothing}.(randn(rng, d...), randn(rng, d...))
+    size_(X) = maximum(x -> max(abs(value(x)), abs(partials(x, 1))), X; init = 0.0)
+    for n in (5, 40, 130), uplo in "UL"
+        M = rnd(n, n)
+        # Packed Cholesky: the product of the factors.
+        A = M * transpose(M) + n * I
+        AP = [A[i, j] for j in 1:n for i in (uplo == 'U' ? (1:j) : (j:n))]
+        P.pptrf!(AP; uplo)
+        F = zeros(eltype(A), n, n); F[[CartesianIndex(i, j) for j in 1:n for i in (uplo == 'U' ? (1:j) : (j:n))]] = AP
+        @test size_((uplo == 'U' ? transpose(F) * F : F * transpose(F)) - A) <= 1.0e-12 * n * size_(A)
+        A[n, n] = -1
+        AP = [A[i, j] for j in 1:n for i in (uplo == 'U' ? (1:j) : (j:n))]
+        @test_throws PosDefException(n) P.pptrf!(AP; uplo)
+        # Bunch-Kaufman of an indefinite matrix: a solve, and the pivots of the float run.
+        S = M + transpose(M); B = rnd(n, 3)
+        X = copy(S); ip = zeros(Int, n); ip0 = zeros(Int, n)
+        @test iszero(P.sytrf!(X, ip; uplo)) && iszero(P.sytrf!(value.(S), ip0; uplo))
+        @test ip == ip0
+        Y = P.sytrs!(X, ip, copy(B); uplo)
+        @test size_(S * Y - B) <= 1.0e-9 * (1 + size_(Y)) * n
+        # A column that is zero in value is singular whatever its partials: the same info as the float run.
+        S[:, 1] .= Dual{Nothing}(0.0, 1.0); S[1, :] .= Dual{Nothing}(0.0, 1.0)
+        @test P.sytrf!(copy(S), ip; uplo) == P.sytrf!(value.(S), ip0; uplo) != 0
+        @test ip == ip0
+    end
+    for (n, kl, ku) in ((60, 3, 5), (200, 40, 33), (200, 70, 20))
+        A = [-ku <= i - j <= kl ? rnd(1)[1] : zero(rnd(1)[1]) for i in 1:n, j in 1:n]
+        band(M) = [1 <= j + r - kl - ku - 1 <= n && r > kl ? M[j + r - kl - ku - 1, j] : zero(eltype(M)) for r in 1:(2kl + ku + 1), j in 1:n]
+        G = band(A); G0 = band(value.(A)); ip = zeros(Int, n); ip0 = zeros(Int, n); B = rnd(n, 2)
+        @test iszero(P.gbtrf!(kl, ku, n, G, ip)[3]) && iszero(P.gbtrf!(kl, ku, n, G0, ip0)[3])
+        @test ip == ip0
+        Y = P.gbtrs!('N', kl, ku, n, G, ip, copy(B))
+        @test size_(A * Y - B) <= 1.0e-8 * (1 + size_(Y)) * n
+        A[:, 1] .= Dual{Nothing}(0.0, 1.0)
+        @test P.gbtrf!(kl, ku, n, band(A), ip)[3] == P.gbtrf!(kl, ku, n, band(value.(A)), ip0)[3] == 1
+    end
+end

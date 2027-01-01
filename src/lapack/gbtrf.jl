@@ -1,8 +1,8 @@
 # LAPACK general-banded LU with partial pivoting — faithful port of Reference-LAPACK
 # dgbtf2 (unblocked banded LU) + dgbtrs (banded LU solve), generic over s/d/c/z (and any
 # T<:Number, so Mode 2 / ForwardDiff-traceable). `_gbtf2!` depends only on Base, which is what
-# keeps the generic-T / ForwardDiff path alive: a `Dual` fails the `T<:BlasFloat` gate in
-# `gbtrf!` and lands here unchanged.
+# keeps the generic-T path alive: a type that is neither a BLAS nor a pair type fails the gate in
+# `gbtrf!` and lands here.
 #
 # ── LAPACK band storage (GB) ────────────────────────────────────────────────────────────────
 # An n×n matrix with `kl` subdiagonals and `ku` superdiagonals is held in an `ldab × n` array
@@ -152,7 +152,7 @@ end
     # collapse `_pbtrf_nb` documents (banded_chol.jl:173-186), where clamping the width to kd turned
     # a 1.6× win into the routine's only gate miss. Narrow bands stay on the unblocked kernel, where
     # PureBLAS already gates.
-    if T <: BlasFloat && _strided1(AB) && Int(kl) >= max(2 * nb, _gbtrf_cross(T)) &&
+    if _blas_or_pair(T) && _strided1(AB) && Int(kl) >= max(2 * nb, _gbtrf_cross(T)) &&
             min(Int(m), n) > nb
         info = _gbtrf_blocked!(kl, ku, m, AB, ipiv, nb)
     else
@@ -170,7 +170,7 @@ end
 end
 
 # _gbtf2!(kl, ku, m, AB, ipiv) → info.  Reference dgbtf2: UNBLOCKED banded LU, one rank-1 downdate
-# per column, no BLAS calls. Base-only, so it serves every non-BlasFloat eltype as well as being the
+# per column, no BLAS calls. Base-only, so it serves every other eltype as well as being the
 # narrow-band path (blocking cannot pay when the panel does not fit inside kl).
 function _gbtf2!(
         kl::Integer, ku::Integer, m::Integer,
@@ -345,7 +345,7 @@ function _gbtrf_blocked!(
                         a = _gb_cabs1(AB[kv + i, jj]); a > pmax && (pmax = a; jp = i)
                     end
                     ipiv[jj] = jp + jj - j             # PANEL-LOCAL; +j-1 is applied below
-                    if AB[kv + jp, jj] != z
+                    if !_valzero(AB[kv + jp, jj])
                         ju = max(ju, min(jj + KU + jp - 1, n))
                         if jp != 1
                             if jp + jj - 1 < j + KL
@@ -380,7 +380,7 @@ function _gbtrf_blocked!(
                             jm = min(ju, j + jb - 1)
                             for c in 1:(jm - jj)
                                 ujj = AB[kv + 1 - c, jj + c]
-                                if ujj != z
+                                if !_exactzero(ujj)
                                     @simd ivdep for i in 1:km
                                         AB[kv + 1 + i - c, jj + c] -= AB[kv + 1 + i, jj] * ujj
                                     end

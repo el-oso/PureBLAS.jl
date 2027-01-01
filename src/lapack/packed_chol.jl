@@ -286,7 +286,7 @@ end
         # builds a `PtrVector` over the caller's packed buffer (cabi_lapack.jl), and `PtrVector` is not in
         # the closed `StridedVector` union — so every C-ABI `pptrf` skipped this whole BLOCKED arm and took
         # the unblocked per-column `tpsv!` path instead. kb `strided-gates-drop-pointer-operands-to-scalar`.
-        if Tu <: BlasFloat && _dense1(AP) && n >= _PPTRF_BLK_MIN
+        if _blas_or_pair(Tu) && _dense1(AP) && n >= _PPTRF_BLK_MIN
             # Arena borrows, EXACT shapes: the packed-row block R is nb×n (`ld == nbu`) and the
             # trailing-update block V is n×nb (`ld == n`). The two used to SHARE the `pptrfv` field
             # across uplo; separate borrows are strictly safer and cost nothing, since only one uplo
@@ -337,11 +337,11 @@ end
         # and the multiplier column is the contiguous run AP[_pp_l(j+1,j,n) .. _pp_l(n,j,n)] — spr!/hpr!
         # can take both as views with no packing or copy.
         # Unpacked path for n ≥ _PPTRF_BLK_MIN; by default ONE panel (see `_PPTRF_BLK_NB`), i.e. exactly
-        # unpack→dense potrf!→repack. Everything else (AD eltypes, strided/offset vectors, small n) keeps
+        # unpack→dense potrf!→repack. Everything else (other eltypes, strided/offset vectors, small n) keeps
         # the unblocked kernel unchanged.
         T = eltype(AP)
         nb = _pptrf_nb(n)
-        if T <: BlasFloat && _dense1(AP) && n >= _PPTRF_BLK_MIN   # `_dense1`: see the uplo='U' arm above
+        if _blas_or_pair(T) && _dense1(AP) && n >= _PPTRF_BLK_MIN   # `_dense1`: see the uplo='U' arm above
             @scope arn begin                       # n×nb borrows, exact ld — see the uplo='U' arm
                 # ld = `_offway_ld(n)`, NOT n. At power-of-two n an ld of n aliases L1 sets, so dense `potrf!`
                 # copied the whole panel into a second, padded n×n borrow and back (lapack.jl, `Mw`): at

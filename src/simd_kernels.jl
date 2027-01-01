@@ -167,6 +167,9 @@ function pair_make end
 #   _pairT(P)           true iff `P` implements the pair protocol with a BlasReal `pair_eltype`
 #   _pairvT(P)          the real type V under a pair type
 @inline _pairT(::Type{P}) where {P} = _pair_ok(P, pair_eltype(P))
+# The element types whose level-3 routines run on the real or complex kernels, so that a blocked LAPACK
+# driver pays: the four BLAS types and the pair types. The driver itself must be generic in `T`.
+@inline _blas_or_pair(::Type{T}) where {T} = T <: BlasFloat || _pairT(T)
 @inline _pair_ok(::Type, ::Nothing) = false
 @inline _pair_ok(::Type{P}, @nospecialize(V)) where {P} =
     throw(ArgumentError(lazy"pair_eltype($P) = $V, but the SIMD pair paths support only Float32 and Float64 planes"))
