@@ -313,20 +313,17 @@ const _TRMM_DDIRECT = @load_preference("trmm_ddirect", 4)
 function _trmm_small!(side_left::Bool, up::Bool, tr::Bool, unit::Bool, A, B)
     T = eltype(B); k = size(A, 1)
     upM = (up != tr)                                     # op(A)'s triangle after the on-store transpose
-    W = _vwidth(T); mr = _MR * W; nr = _NR; sz = sizeof(T)
-    ldM = _L3_NB; ldb = stride(B, 2)
+    mr = _MR * _vwidth(T); nr = _NR
     # ESCAPE AUDIT (@scope arn): neither handle leaves this block. `M` is filled by `_mat_tri!` (which
-    # only indexes it) and thereafter read as `Mp = pointer(M)`; `Ec` is read/written through
-    # `Ep = pointer(Ec)`. The only callees either one reaches are `_mat_tri!` and the
-    # `_microkernel_unpacked!` / `_mrows!` / `_edge!` family — the microkernels take raw `Ptr`s plus
-    # dims, compute, store, and return; none of them assigns a pointer to a field, a global or a
-    # closure, and none outlives its own call. `B` is the caller's array and is what is returned;
-    # nothing borrowed is stored into it except elementwise values.
+    # only indexes it); after that `M` and `Ec` are read and written through the raw pointers handed to
+    # `_trmm_small_tiles!`. The only callees those reach are the `_microkernel_unpacked!` / `_mrows!` /
+    # `_edge!` family — the microkernels take raw `Ptr`s plus dims, compute, store, and return; none of
+    # them assigns a pointer to a field, a global or a closure, and none outlives its own call. `B` is
+    # the caller's array and is what is returned; nothing borrowed is stored into it except elementwise
+    # values.
     # `Ec` was `_trsm_tmp`, which handed back the whole GROWN field, so its `lde` depended on what an
     # EARLIER call had asked for (the hazard arena.jl records behind the 1.16→0.57 `_gemm_3m_scratch`
     # regression). The exact borrows below make `lde` a property of THIS call: _L3_NB side-L, mr side-R.
-    # The block keeps its original indentation — re-indenting 140 lines of a gated kernel to add three
-    # would bury the change (same convention as `_trsm_fused_L!`'s stripe loop below).
     # `@scope`, NOT `@leafscope`. This leaf's only scope is its own — none of its five callers
     # (`trmm!` 1310/1312, `_trmm_left!` 753, `_trmm_right!` 938, `_trmm_right_recur!` 986) opens one —
     # and arena.jl's rule for that case is explicit: a `@leafscope` with no `@scope` above it leaks
@@ -334,154 +331,156 @@ function _trmm_small!(side_left::Bool, up::Bool, tr::Bool, unit::Bool, A, B)
     # `_arena_exit!`'s coalesce (gated on `depth == 0`) never runs again on that thread, so a slab chain
     # left by a growing call would persist for the life of the process — a leak, not a wrong answer,
     # since the threading admission no longer reads `depth` (the driver pins itself instead, gemm.jl).
-    # The handler is affordable HERE, unlike `_trsm_rl_fused_drv!` where it cost 59 spills: every caller
-    # reaches this only at `k <= _TRMM_BASE`. ⚠ AVX2 (Zen3) small-k trmm unconfirmed — measure before merge.
+    # The handler surrounds only the borrows, `_mat_tri!` and one call: the tile loops are a function of
+    # their own, so the microkernels inlined there are compiled without an exception frame around them.
     @scope arn begin          # inlines the trmm microkernel — see `_trsm_fused_L!`
         M = borrow!(arn, T, _L3_NB, _L3_NB)                  # `diag`'s FIXED shape: ldM = _L3_NB, no view
         _mat_tri!(M, A, k, up, tr, unit)
-        if side_left                                         # B(k×n) := M·B, IN PLACE, dependency-ordered:
-            n = size(B, 2)                                   # upM → top-down row-tiles (each reads rows ≥ its
-            # Hoisted above the tile loops — `@scope` forbids a borrow inside one and this shape is
-            # loop-invariant. Used only by the lower-M edge arm below.
-            Ec = borrow!(arn, T, _L3_NB, nr); lde = _L3_NB
-            GC.@preserve M B begin                           # start, still untouched; registers hold the tile
-                Mp = pointer(M); Bp = pointer(B)             # between read and store). lower → bottom-up.
-                nt = cld(k, mr)
-                for t in (upM ? (0:(nt - 1)) : ((nt - 1):-1:0))
-                    ir = t * mr; mre = min(mr, k - ir)
-                    plo = upM ? ir : 0
-                    phi = upM ? k : min(k, ir + mre)
-                    Ap = Mp + plo * ldM * sz; kc = phi - plo
-                    jr = 0
-                    while jr < n
-                        nre = min(nr, n - jr)
-                        # The B-operand aliases the store target. Full-strip kernels hold the whole tile in
-                        # registers (safe). The EDGE kernel is W-row-block serial: for upper M the zero triangle
-                        # exactly masks the stale rows; for lower M it does NOT — copy the strip's source
-                        # columns to scratch first.
-                        if mre == mr && nre == nr
-                            _microkernel_unpacked!(
-                                Bp, ldb, Ap, ldM, ir, Bp + plo * sz, ldb, jr, kc,
-                                one(T), zero(T), Val(_MR), Val(_NR), Val(false), Val(true)
-                            )
-                        elseif nre == nr && rem(mre, W) == 0 && div(mre, W) <= 2
-                            # W-aligned partial rows → UNMASKED clipped kernel, the ladder gemm already
-                            # ships (gemm.jl:1167-1196: "a smaller Val(vr) reads exactly the mre live rows
-                            # — no mask, no wasted vector"). The old binary `cld(mre,W)==1 ? Val(1) :
-                            # Val(_MR)` only had an exact answer for one row-vector: on AVX2 (_MR=3, W=4) a
-                            # k=8 trmm has mre=8 ⇒ masked Val(3), i.e. 12 rows computed for 8 live ones —
-                            # 50% wasted FMAs, and at n=8 that is 100% of the operation (Zen3 trmm n=8 was
-                            # 0.88 vs OB while Zen4, where _MR=2/W=8 lands on the exact Val(1), got 1.32).
-                            # mre ≤ mr = _MR·W and mre == mr is handled above, so vr < _MR here ⇒ vr ∈ {1,2}
-                            # for every current µarch; a wider _MR falls through to the masked path unharmed.
-                            # Aliasing-safe by this function's own rule (:140-143): full-strip kernels hold
-                            # the tile in registers between read and store; only `_edge!` is row-serial.
-                            if div(mre, W) == 1
-                                _microkernel_unpacked!(
-                                    Bp, ldb, Ap, ldM, ir, Bp + plo * sz, ldb, jr, kc,
-                                    one(T), zero(T), Val(1), Val(_NR), Val(false), Val(true)
-                                )
-                            else
-                                _microkernel_unpacked!(
-                                    Bp, ldb, Ap, ldM, ir, Bp + plo * sz, ldb, jr, kc,
-                                    one(T), zero(T), Val(2), Val(_NR), Val(false), Val(true)
-                                )
-                            end
-                        elseif nre == nr
-                            _microkernel_unpacked_mrows!(
-                                Bp, ldb, Ap, ldM, ir, Bp + plo * sz, ldb, jr, kc,
-                                one(T), zero(T), mre, cld(mre, W) == 1 ? Val(1) : Val(_MR),
-                                Val(_NR), Val(false), Val(true), Val(_vwidth(T))
-                            )
-                        elseif upM
-                            _microkernel_unpacked_edge!(
-                                Bp, ldb, Ap, ldM, ir, Bp + plo * sz, ldb, jr, kc,
-                                one(T), zero(T), mre, nre, false, true
-                            )
-                        else
-                            GC.@preserve Ec begin            # kc×nre source copy (dodges the serial aliasing)
-                                Ep = pointer(Ec)
-                                @inbounds for j in 0:(nre - 1), p in 0:(kc - 1)
-                                    unsafe_store!(Ep, unsafe_load(Bp, plo + p + (jr + j) * ldb + 1), p + j * lde + 1)
-                                end
-                                _microkernel_unpacked_edge!(
-                                    Bp, ldb, Ap, ldM, ir, Ep - jr * lde * sz, lde, jr, kc,
-                                    one(T), zero(T), mre, nre, false, true
-                                )
-                            end
-                        end
-                        jr += nr
-                    end
-                end
-            end
-        else                                                 # B(m×k) := B·M, IN PLACE: upM → column-tiles
-            m = size(B, 1)                                   # right-to-left (each reads cols ≤ its end, i.e.
-            Ec = borrow!(arn, T, mr, nr); lde = mr           # hoisted, loop-invariant (see the side-L note)
-            GC.@preserve M B begin                           # untouched to its left); lower → left-to-right.
-                Mp = pointer(M); Bp = pointer(B)
-                nt = cld(k, nr)
-                # Row-blocks OUTER: the in-place hazard is row-local (each tile reads/writes only its own
-                # rows), so row-blocks are independent — hoisting them keeps the 16×k A-slab L1-resident
-                # across its column tiles instead of re-streaming all m×k per tile (the wide-m killer).
-                ir = 0
-                while ir < m
-                    mre = min(mr, m - ir)
-                    for t in (upM ? ((nt - 1):-1:0) : (0:(nt - 1)))
-                        jr = t * nr; nre = min(nr, k - jr)
-                        plo = upM ? 0 : jr
-                        phi = upM ? min(k, jr + nre) : k
-                        Bsp = Mp + plo * sz; kc = phi - plo
-                        if mre == mr && nre == nr
-                            _microkernel_unpacked!(
-                                Bp, ldb, Bp + plo * ldb * sz, ldb, ir, Bsp, ldM, jr, kc,
-                                one(T), zero(T), Val(_MR), Val(_NR), Val(false), Val(true)
-                            )
-                        elseif nre == nr && rem(mre, W) == 0 && div(mre, W) <= 2
-                            # W-aligned partial rows → unmasked clipped kernel (same ladder and same reasoning
-                            # as the side-L site above; vr ∈ {1,2} since mre < mr here).
-                            if div(mre, W) == 1
-                                _microkernel_unpacked!(
-                                    Bp, ldb, Bp + plo * ldb * sz, ldb, ir, Bsp, ldM, jr, kc,
-                                    one(T), zero(T), Val(1), Val(_NR), Val(false), Val(true)
-                                )
-                            else
-                                _microkernel_unpacked!(
-                                    Bp, ldb, Bp + plo * ldb * sz, ldb, ir, Bsp, ldM, jr, kc,
-                                    one(T), zero(T), Val(2), Val(_NR), Val(false), Val(true)
-                                )
-                            end
-                        elseif nre == nr
-                            _microkernel_unpacked_mrows!(
-                                Bp, ldb, Bp + plo * ldb * sz, ldb, ir, Bsp, ldM, jr, kc,
-                                one(T), zero(T), mre, cld(mre, W) == 1 ? Val(1) : Val(_MR),
-                                Val(_NR), Val(false), Val(true), Val(_vwidth(T))
-                            )
-                        else
-                            # Edge kernel is COLUMN-serial and the A-operand is B itself: column j+1's
-                            # contraction re-reads columns already stored (they're inside [plo,phi) on both
-                            # uplos). Compute the strip into a dest scratch, copy back after.
-                            GC.@preserve Ec begin
-                                Ep = pointer(Ec)
-                                _microkernel_unpacked_edge!(
-                                    Ep - (ir + jr * lde) * sz, lde,
-                                    Bp + plo * ldb * sz, ldb, ir, Bsp, ldM, jr, kc,
-                                    one(T), zero(T), mre, nre, false, true
-                                )
-                                @inbounds for j in 0:(nre - 1), r in 0:(mre - 1)
-                                    unsafe_store!(
-                                        Bp, unsafe_load(Ep, r + j * lde + 1),
-                                        ir + r + (jr + j) * ldb + 1
-                                    )
-                                end
-                            end
-                        end
-                    end
-                    ir += mr
-                end
-            end
-        end
+        # Scratch of the edge tiles: _L3_NB×nr on the left side, mr×nr on the right.
+        Ec = side_left ? borrow!(arn, T, _L3_NB, nr) : borrow!(arn, T, mr, nr)
+        GC.@preserve M B Ec _trmm_small_tiles!(
+            side_left, upM, k, side_left ? size(B, 2) : size(B, 1), pointer(M), pointer(B), stride(B, 2), pointer(Ec)
+        )
     end                                                  # @scope arn
     return B
+end
+# The tile loops of `_trmm_small!`: B := M·B (left, B is k×nm) or B := B·M (right, B is nm×k), in place,
+# with M the materialized triangle at `Mp` (leading dimension _L3_NB) and `Ep` the edge-tile scratch.
+# Everything arrives as a raw pointer or an integer, so one compiled instance per element type
+# serves every array type of the caller, and no exception frame surrounds the microkernels.
+# Left: upM → top-down row-tiles (each reads rows ≥ its start, still untouched; registers hold the
+# tile between read and store); lower → bottom-up. Right: upM → column-tiles right-to-left (each reads
+# cols ≤ its end, i.e. untouched to its left); lower → left-to-right.
+@noinline function _trmm_small_tiles!(
+        side_left::Bool, upM::Bool, k::Int, nm::Int, Mp::Ptr{T}, Bp::Ptr{T}, ldb::Int, Ep::Ptr{T}
+    ) where {T}
+    W = _vwidth(T); mr = _MR * W; nr = _NR; sz = sizeof(T); ldM = _L3_NB
+    if side_left
+        n = nm; lde = _L3_NB
+        nt = cld(k, mr)
+        for t in (upM ? (0:(nt - 1)) : ((nt - 1):-1:0))
+            ir = t * mr; mre = min(mr, k - ir)
+            plo = upM ? ir : 0
+            phi = upM ? k : min(k, ir + mre)
+            Ap = Mp + plo * ldM * sz; kc = phi - plo
+            jr = 0
+            while jr < n
+                nre = min(nr, n - jr)
+                # The B-operand aliases the store target. Full-strip kernels hold the whole tile in
+                # registers (safe). The EDGE kernel is W-row-block serial: for upper M the zero triangle
+                # exactly masks the stale rows; for lower M it does NOT — copy the strip's source
+                # columns to scratch first.
+                if mre == mr && nre == nr
+                    _microkernel_unpacked!(
+                        Bp, ldb, Ap, ldM, ir, Bp + plo * sz, ldb, jr, kc,
+                        one(T), zero(T), Val(_MR), Val(_NR), Val(false), Val(true)
+                    )
+                elseif nre == nr && rem(mre, W) == 0 && div(mre, W) <= 2
+                    # W-aligned partial rows → UNMASKED clipped kernel, the ladder gemm already
+                    # ships (gemm.jl:1167-1196: "a smaller Val(vr) reads exactly the mre live rows
+                    # — no mask, no wasted vector"). The old binary `cld(mre,W)==1 ? Val(1) :
+                    # Val(_MR)` only had an exact answer for one row-vector: on AVX2 (_MR=3, W=4) a
+                    # k=8 trmm has mre=8 ⇒ masked Val(3), i.e. 12 rows computed for 8 live ones —
+                    # 50% wasted FMAs, and at n=8 that is 100% of the operation (Zen3 trmm n=8 was
+                    # 0.88 vs OB while Zen4, where _MR=2/W=8 lands on the exact Val(1), got 1.32).
+                    # mre ≤ mr = _MR·W and mre == mr is handled above, so vr < _MR here ⇒ vr ∈ {1,2}
+                    # for every current µarch; a wider _MR falls through to the masked path unharmed.
+                    # Aliasing-safe by this function's own rule (:140-143): full-strip kernels hold
+                    # the tile in registers between read and store; only `_edge!` is row-serial.
+                    if div(mre, W) == 1
+                        _microkernel_unpacked!(
+                            Bp, ldb, Ap, ldM, ir, Bp + plo * sz, ldb, jr, kc,
+                            one(T), zero(T), Val(1), Val(_NR), Val(false), Val(true)
+                        )
+                    else
+                        _microkernel_unpacked!(
+                            Bp, ldb, Ap, ldM, ir, Bp + plo * sz, ldb, jr, kc,
+                            one(T), zero(T), Val(2), Val(_NR), Val(false), Val(true)
+                        )
+                    end
+                elseif nre == nr
+                    _microkernel_unpacked_mrows!(
+                        Bp, ldb, Ap, ldM, ir, Bp + plo * sz, ldb, jr, kc,
+                        one(T), zero(T), mre, cld(mre, W) == 1 ? Val(1) : Val(_MR),
+                        Val(_NR), Val(false), Val(true), Val(_vwidth(T))
+                    )
+                elseif upM
+                    _microkernel_unpacked_edge!(
+                        Bp, ldb, Ap, ldM, ir, Bp + plo * sz, ldb, jr, kc,
+                        one(T), zero(T), mre, nre, false, true
+                    )
+                else
+                    @inbounds for j in 0:(nre - 1), p in 0:(kc - 1)
+                        unsafe_store!(Ep, unsafe_load(Bp, plo + p + (jr + j) * ldb + 1), p + j * lde + 1)
+                    end
+                    _microkernel_unpacked_edge!(
+                        Bp, ldb, Ap, ldM, ir, Ep - jr * lde * sz, lde, jr, kc,
+                        one(T), zero(T), mre, nre, false, true
+                    )
+                end
+                jr += nr
+            end
+        end
+    else
+        m = nm; lde = mr
+        nt = cld(k, nr)
+        # Row-blocks OUTER: the in-place hazard is row-local (each tile reads/writes only its own
+        # rows), so row-blocks are independent — hoisting them keeps the 16×k A-slab L1-resident
+        # across its column tiles instead of re-streaming all m×k per tile (the wide-m killer).
+        ir = 0
+        while ir < m
+            mre = min(mr, m - ir)
+            for t in (upM ? ((nt - 1):-1:0) : (0:(nt - 1)))
+                jr = t * nr; nre = min(nr, k - jr)
+                plo = upM ? 0 : jr
+                phi = upM ? min(k, jr + nre) : k
+                Bsp = Mp + plo * sz; kc = phi - plo
+                if mre == mr && nre == nr
+                    _microkernel_unpacked!(
+                        Bp, ldb, Bp + plo * ldb * sz, ldb, ir, Bsp, ldM, jr, kc,
+                        one(T), zero(T), Val(_MR), Val(_NR), Val(false), Val(true)
+                    )
+                elseif nre == nr && rem(mre, W) == 0 && div(mre, W) <= 2
+                    # W-aligned partial rows → unmasked clipped kernel (same ladder and same reasoning
+                    # as the side-L site above; vr ∈ {1,2} since mre < mr here).
+                    if div(mre, W) == 1
+                        _microkernel_unpacked!(
+                            Bp, ldb, Bp + plo * ldb * sz, ldb, ir, Bsp, ldM, jr, kc,
+                            one(T), zero(T), Val(1), Val(_NR), Val(false), Val(true)
+                        )
+                    else
+                        _microkernel_unpacked!(
+                            Bp, ldb, Bp + plo * ldb * sz, ldb, ir, Bsp, ldM, jr, kc,
+                            one(T), zero(T), Val(2), Val(_NR), Val(false), Val(true)
+                        )
+                    end
+                elseif nre == nr
+                    _microkernel_unpacked_mrows!(
+                        Bp, ldb, Bp + plo * ldb * sz, ldb, ir, Bsp, ldM, jr, kc,
+                        one(T), zero(T), mre, cld(mre, W) == 1 ? Val(1) : Val(_MR),
+                        Val(_NR), Val(false), Val(true), Val(_vwidth(T))
+                    )
+                else
+                    # Edge kernel is COLUMN-serial and the A-operand is B itself: column j+1's
+                    # contraction re-reads columns already stored (they're inside [plo,phi) on both
+                    # uplos). Compute the strip into a dest scratch, copy back after.
+                    _microkernel_unpacked_edge!(
+                        Ep - (ir + jr * lde) * sz, lde,
+                        Bp + plo * ldb * sz, ldb, ir, Bsp, ldM, jr, kc,
+                        one(T), zero(T), mre, nre, false, true
+                    )
+                    @inbounds for j in 0:(nre - 1), r in 0:(mre - 1)
+                        unsafe_store!(
+                            Bp, unsafe_load(Ep, r + j * lde + 1),
+                            ir + r + (jr + j) * ldb + 1
+                        )
+                    end
+                end
+            end
+            ir += mr
+        end
+    end
+    return nothing
 end
 # ESCAPE AUDIT (@scope arn), shared by the two bases below: no handle leaves either block. `Mv` and
 # `Btv` are passed only to `_mat_tri!` (indexes it), the broadcast conj, and `gemm!` — whose fast path
