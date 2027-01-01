@@ -183,10 +183,11 @@ jobs:
       # full count: `_gemm_workers` needs enough workers to split, and the hosted runners are small
       # enough that oversubscribing slows the suite without covering more. The item "threading
       # guarantees actually ran" fails if this is ever dropped again.
-      - uses: julia-actions/julia-runtest@v1
-        with:
-          coverage: false
-          check_bounds: 'yes'
+      #
+      # `-C`: these items inspect machine code. Without it Julia compiles for the runner's own processor,
+      # so a package built for 256-bit vectors would be judged on AVX-512 code that no user gets.
+      - name: Pkg.test()
+        run: julia -C x86-64-v3 --color=yes --project=. -e 'using Pkg; Pkg.test(; julia_args = ["--check-bounds=yes"])'
         env:
           PUREBLAS_TEST_GROUP: checks
           PUREBLAS_SHARD: ${{ matrix.shard }}
