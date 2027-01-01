@@ -450,11 +450,17 @@ end
 # `kce` loads under a `whilelt` lane predicate and a column past `nce` under an all-false one, so
 # no load touches memory outside the operand and the dead lanes land in ZA as zeros. The stores
 # then write whole horizontal slices as usual, so the panel's padding is zero-filled.
-function _sme_packb_ir(T)
+#
+# `tri` keeps one triangle of the source and loads zero for the rest, by the same predicates: `e` is
+# the block's first column minus its first row in the triangular matrix, `isup` selects the upper
+# triangle and `strict` (0 or 1) drops the diagonal too. Column `c` of the block then keeps the
+# depth positions below `c + e + 1 - strict` (upper) or from `c + e + strict` (lower).
+function _sme_packb_ir(T, tri::Bool = false)
     L = T.L
     io = IOBuffer()
     print(io, _sme_decls(T))
-    args = "ptr %bp, ptr %b, i64 %ldb, i64 %kpad, i64 %kce, i64 %nce, i64 %ncb"
+    args = "ptr %bp, ptr %b, i64 %ldb, i64 %kpad, i64 %kce, i64 %nce, i64 %ncb" *
+        (tri ? ", i64 %e, i64 %isup, i64 %strict" : "")
     print(
         io, """
         define void @entry($args) {
@@ -465,6 +471,8 @@ function _sme_packb_ir(T)
         define internal void @packb($args) #0 {
         entry:
           call void @llvm.aarch64.sme.za.enable()
+          %up = icmp ne i64 $(tri ? "%isup" : "0"), 0
+          %hiadd = sub nsw i64 1, $(tri ? "%strict" : "0")
           %kb = sdiv i64 %kpad, $L
           %anycb = icmp sgt i64 %ncb, 0
           %anykb = icmp sgt i64 %kb, 0
@@ -491,7 +499,22 @@ function _sme_packb_ir(T)
     for jj in 0:(L - 1)
         println(io, "  %c$jj = add nsw i64 %colbase, $jj")
         println(io, "  %ck$jj = icmp slt i64 %c$jj, %nce")
-        println(io, "  %pg$jj = select i1 %ck$jj, $(T.pred) %pk, $(T.pred) zeroinitializer")
+        if tri
+            write(io, "  %t$jj = add nsw i64 %c$jj, %e", '\n')
+            write(io, "  %hr$jj = add nsw i64 %t$jj, %hiadd", '\n')
+            write(io, "  %hc$jj = icmp slt i64 %hr$jj, %kce", '\n')
+            write(io, "  %hu$jj = select i1 %hc$jj, i64 %hr$jj, i64 %kce", '\n')
+            write(io, "  %hi$jj = select i1 %up, i64 %hu$jj, i64 %kce", '\n')
+            write(io, "  %lr$jj = add nsw i64 %t$jj, %strict", '\n')
+            write(io, "  %lo$jj = select i1 %up, i64 0, i64 %lr$jj", '\n')
+            write(io, "  %ph$jj = call $(T.pred) @$(T.wl)(i64 %p0, i64 %hi$jj)", '\n')
+            write(io, "  %pl$jj = call $(T.pred) @$(T.wl)(i64 %p0, i64 %lo$jj)", '\n')
+            write(io, "  %pn$jj = xor $(T.pred) %pl$jj, splat (i1 true)", '\n')
+            write(io, "  %pm$jj = and $(T.pred) %ph$jj, %pn$jj", '\n')
+            write(io, "  %pg$jj = select i1 %ck$jj, $(T.pred) %pm$jj, $(T.pred) zeroinitializer", '\n')
+        else
+            println(io, "  %pg$jj = select i1 %ck$jj, $(T.pred) %pk, $(T.pred) zeroinitializer")
+        end
         println(io, "  %cs$jj = mul nsw i64 %c$jj, %ldb")
         println(io, "  %so$jj = add nsw i64 %p0, %cs$jj")
         # Not `inbounds`: a dead column's address lies outside the operand and is never dereferenced.
@@ -527,6 +550,7 @@ function _sme_packb_ir(T)
 end
 
 const _SME_PACKB = _sme_packb_ir(_SME_T64)
+const _SME_PACKB_TRI = _sme_packb_ir(_SME_T64, true)
 const _SME_PACKB32 = _sme_packb_ir(_SME_T32)
 
 # `kpad` is the panel's depth (a whole number of L), `kce`/`nce` the operand's live depth and
@@ -538,6 +562,22 @@ const _SME_PACKB32 = _sme_packb_ir(_SME_T32)
         (_SME_PACKB, "entry"), Cvoid,
         Tuple{Ptr{Float64}, Ptr{Float64}, Int64, Int64, Int64, Int64, Int64},
         bp, b, Int64(ldb), Int64(kpad), Int64(kce), Int64(nce), Int64(ncb)
+    )
+    return nothing
+end
+
+# The B panel of a block of a triangular matrix whose first element `b` points at: the elements of
+# its `upper` or lower triangle, without the diagonal when `strict`, and zero elsewhere. `e` is the
+# block's first column minus its first row in that matrix.
+@inline function _sme_packb_tri!(
+        bp::Ptr{Float64}, b::Ptr{Float64}, ldb::Int, kpad::Int, kce::Int, nce::Int, ncb::Int,
+        e::Int, upper::Bool, strict::Bool
+    )
+    Base.llvmcall(
+        (_SME_PACKB_TRI, "entry"), Cvoid,
+        Tuple{Ptr{Float64}, Ptr{Float64}, Int64, Int64, Int64, Int64, Int64, Int64, Int64, Int64},
+        bp, b, Int64(ldb), Int64(kpad), Int64(kce), Int64(nce), Int64(ncb),
+        Int64(e), Int64(upper), Int64(strict)
     )
     return nothing
 end
@@ -599,6 +639,268 @@ function _sme_pack_A!(
             end
         end
     end
+    return nothing
+end
+
+# ── A packing in streaming mode ───────────────────────────────────────────────────────────────
+# The same panel as the generic `_sme_pack_A!` above writes, moved by whole vectors inside one
+# streaming region. A panel that the core has just written is slow to read from the matrix
+# coprocessor, far beyond the cost of the copy, and scalar stores into a panel cost the same way.
+# Measured on an Apple part with SME, one thread, left trmm with an upper triangle through the
+# one-pass kernel, microseconds per call: the core packs the triangle and sets the zeros | this
+# kernel packs and the core sets the zeros | this kernel packs the triangle (`:tri`):
+#   n = 64  4.71 | 3.53 | 1.35,   n = 100  11.3 | 5.49 | 3.85,   n = 128  16.2 | 9.74 | 7.23,
+#   n = 256  67.2 | 47.3 | 45.1.
+# At n = 128 the pack of B takes 1.53 and the products alone 5.37.
+#
+# `a` is pre-offset to the block's first element. Row tile `ip` and depth `p` take `MR` contiguous
+# elements of column `p`; the last row tile holds `mrem` live rows, loaded under a lane predicate
+# so that no load reaches past the block and the dead lanes are zero. Depth positions from `kce`
+# to `kpad` are set to zero.
+#
+# `mode`: `:plain` copies, `:scaled` multiplies every element by `alpha`, `:tri` keeps one triangle
+# of the source and writes zero for the rest. For `:tri`, `off` is the block's first column minus
+# its first row in the triangular matrix, `isup` selects the upper triangle and `strict` (0 or 1)
+# drops the diagonal too. Lane `l` of row tile `ip` at depth `p` is `d = off + p - ip*MR` columns
+# left of the diagonal, so the upper triangle keeps lanes below `d + 1 - strict` and the lower one
+# lanes from `d + strict`.
+function _sme_packa_ir(mode::Symbol, T)
+    L = T.L
+    io = IOBuffer()
+    print(io, _sme_decls(T))
+    args = "ptr %ap, ptr %a, i64 %lda, i64 %np, i64 %mrem, i64 %kce, i64 %kpad" *
+        (mode === :scaled ? ", $(T.ty) %alpha" : mode === :tri ? ", i64 %off, i64 %isup, i64 %strict" : "")
+    # Source and destination addresses of depth step `%k$s`.
+    addr = s -> write(
+        io, """
+          %so$s = mul nsw i64 %k$s, %lda
+          %s0$s = getelementptr inbounds $(T.ty), ptr %src, i64 %so$s
+          %s1$s = getelementptr inbounds $(T.ty), ptr %s0$s, i64 $L
+          %do$s = mul nsw i64 %k$s, $(T.MR)
+          %d0$s = getelementptr inbounds $(T.ty), ptr %dst, i64 %do$s
+          %d1$s = getelementptr inbounds $(T.ty), ptr %d0$s, i64 $L
+        """
+    )
+    # Both vectors of one depth step: loaded whole or under `%plo$s`/`%phi$s`, then stored.
+    move = function (s, pred)
+        if pred
+            write(io, "  %v0$s = call $(T.vec) @$(T.ld1)($(T.pred) %plo$s, ptr %s0$s)", '\n')
+            write(io, "  %v1$s = call $(T.vec) @$(T.ld1)($(T.pred) %phi$s, ptr %s1$s)", '\n')
+        else
+            write(io, "  %v0$s = load $(T.vec), ptr %s0$s, align $(T.bytes)", '\n')
+            write(io, "  %v1$s = load $(T.vec), ptr %s1$s, align $(T.bytes)", '\n')
+        end
+        if mode === :scaled
+            write(io, "  %w0$s = fmul $(T.vec) %v0$s, %av", '\n')
+            write(io, "  %w1$s = fmul $(T.vec) %v1$s, %av", '\n')
+        end
+        w = mode === :scaled ? "w" : "v"
+        write(io, "  store $(T.vec) %$(w)0$s, ptr %d0$s, align $(T.bytes)", '\n')
+        write(io, "  store $(T.vec) %$(w)1$s, ptr %d1$s, align $(T.bytes)", '\n')
+        return
+    end
+    # The depth loop of one row tile, every step alike.
+    body = function (s, pred, from)
+        write(io, "loop_$s:", '\n')
+        write(io, "  %k$s = phi i64 [ 0, %$from ], [ %kn$s, %loop_$s ]", '\n')
+        addr(s)
+        move(s, pred)
+        return print(
+            io, """
+              %kn$s = add nuw nsw i64 %k$s, 1
+              %kd$s = icmp eq i64 %kn$s, %kce
+              br i1 %kd$s, label %zpre, label %loop_$s
+
+            """
+        )
+    end
+    print(
+        io, """
+        define void @entry($args) {
+          call void @packa($args)
+          ret void
+        }
+
+        define internal void @packa($args) #0 {
+        entry:
+          call void @llvm.aarch64.sme.za.enable()
+        """
+    )
+    if mode === :scaled
+        write(io, "  %ai = insertelement $(T.vec) poison, $(T.ty) %alpha, i64 0", '\n')
+        write(io, "  %av = shufflevector $(T.vec) %ai, $(T.vec) poison, <vscale x $(T.v) x i32> zeroinitializer", '\n')
+    elseif mode === :tri
+        write(io, "  %up = icmp ne i64 %isup, 0", '\n')
+        write(io, "  %hiadd = sub nsw i64 1, %strict", '\n')
+    end
+    print(
+        io, """
+          %aip = mul nsw i64 %kpad, $(T.MR)
+          %go = icmp sgt i64 %np, 0
+          br i1 %go, label %iploop, label %done
+
+        iploop:
+          %ip = phi i64 [ 0, %entry ], [ %ipn, %ipend ]
+          %ipn = add nuw nsw i64 %ip, 1
+          %lasti = icmp eq i64 %ipn, %np
+          %rows = select i1 %lasti, i64 %mrem, i64 $(T.MR)
+          %io = mul nsw i64 %ip, $(T.MR)
+          %src = getelementptr inbounds $(T.ty), ptr %a, i64 %io
+          %po = mul nsw i64 %ip, %aip
+          %dst = getelementptr inbounds $(T.ty), ptr %ap, i64 %po
+          %kpos = icmp sgt i64 %kce, 0
+        """
+    )
+    if mode === :tri
+        # One loop; a step whose kept lanes are the whole tile takes the plain loads.
+        print(
+            io, """
+              %dz = sub nsw i64 %off, %io
+              br i1 %kpos, label %loop_t, label %zpre
+
+            loop_t:
+              %kt = phi i64 [ 0, %iploop ], [ %knt, %tnext ]
+              %dt = add nsw i64 %dz, %kt
+              %hit = add nsw i64 %dt, %hiadd
+              %hic = icmp slt i64 %hit, %rows
+              %hiu = select i1 %hic, i64 %hit, i64 %rows
+              %bt = select i1 %up, i64 %hiu, i64 %rows
+              %lot = add nsw i64 %dt, %strict
+              %at = select i1 %up, i64 0, i64 %lot
+            """
+        )
+        addr("t")
+        print(
+            io, """
+              %wa = icmp sle i64 %at, 0
+              %wb = icmp sge i64 %bt, $(T.MR)
+              %whole = and i1 %wa, %wb
+              br i1 %whole, label %t_f, label %t_e
+
+            t_f:
+            """
+        )
+        move("t", false)
+        print(
+            io, """
+              br label %tnext
+
+            t_e:
+              %pbl = call $(T.pred) @$(T.wl)(i64 0, i64 %bt)
+              %pal = call $(T.pred) @$(T.wl)(i64 0, i64 %at)
+              %nal = xor $(T.pred) %pal, splat (i1 true)
+              %plox = and $(T.pred) %pbl, %nal
+              %pbh = call $(T.pred) @$(T.wl)(i64 $L, i64 %bt)
+              %pah = call $(T.pred) @$(T.wl)(i64 $L, i64 %at)
+              %nah = xor $(T.pred) %pah, splat (i1 true)
+              %phix = and $(T.pred) %pbh, %nah
+              %v0x = call $(T.vec) @$(T.ld1)($(T.pred) %plox, ptr %s0t)
+              %v1x = call $(T.vec) @$(T.ld1)($(T.pred) %phix, ptr %s1t)
+              store $(T.vec) %v0x, ptr %d0t, align $(T.bytes)
+              store $(T.vec) %v1x, ptr %d1t, align $(T.bytes)
+              br label %tnext
+
+            tnext:
+              %knt = add nuw nsw i64 %kt, 1
+              %kdt = icmp eq i64 %knt, %kce
+              br i1 %kdt, label %zpre, label %loop_t
+
+            """
+        )
+    else
+        print(
+            io, """
+              br i1 %kpos, label %pick, label %zpre
+
+            pick:
+              %irag = icmp ne i64 %rows, $(T.MR)
+              br i1 %irag, label %pre_e, label %loop_f
+
+            """
+        )
+        body("f", false, "pick")
+        print(
+            io, """
+            pre_e:
+              %ploe = call $(T.pred) @$(T.wl)(i64 0, i64 %rows)
+              %phie = call $(T.pred) @$(T.wl)(i64 $L, i64 %rows)
+              br label %loop_e
+
+            """
+        )
+        body("e", true, "pre_e")
+    end
+    print(
+        io, """
+        zpre:
+          %zany = icmp slt i64 %kce, %kpad
+          br i1 %zany, label %zloop, label %ipend
+
+        zloop:
+          %kz = phi i64 [ %kce, %zpre ], [ %kzn, %zloop ]
+          %zo = mul nsw i64 %kz, $(T.MR)
+          %z0 = getelementptr inbounds $(T.ty), ptr %dst, i64 %zo
+          %z1 = getelementptr inbounds $(T.ty), ptr %z0, i64 $L
+          store $(T.vec) zeroinitializer, ptr %z0, align $(T.bytes)
+          store $(T.vec) zeroinitializer, ptr %z1, align $(T.bytes)
+          %kzn = add nuw nsw i64 %kz, 1
+          %kzd = icmp eq i64 %kzn, %kpad
+          br i1 %kzd, label %ipend, label %zloop
+
+        ipend:
+          br i1 %lasti, label %done, label %iploop
+
+        done:
+          call void @llvm.aarch64.sme.za.disable()
+          ret void
+        }
+        """
+    )
+    print(io, _sme_attrs(T))
+    return String(take!(io))
+end
+
+const _SME_PACKA = _sme_packa_ir(:plain, _SME_T64)
+const _SME_PACKA_SCALED = _sme_packa_ir(:scaled, _SME_T64)
+const _SME_PACKA_TRI = _sme_packa_ir(:tri, _SME_T64)
+
+# The Float64 panel is written in streaming mode (`_sme_packa_ir`).
+@inline function _sme_pack_A!(
+        Ap::Ptr{Float64}, A::Ptr{Float64}, lda::Int,
+        ic::Int, pc::Int, mce::Int, kce::Int, kpad::Int, alpha::Float64
+    )
+    np = cld(mce, _SME_MR)
+    a = A + (ic + pc * lda) * 8
+    if isone(alpha)
+        Base.llvmcall(
+            (_SME_PACKA, "entry"), Cvoid,
+            Tuple{Ptr{Float64}, Ptr{Float64}, Int64, Int64, Int64, Int64, Int64},
+            Ap, a, Int64(lda), Int64(np), Int64(mce - (np - 1) * _SME_MR), Int64(kce), Int64(kpad)
+        )
+    else
+        Base.llvmcall(
+            (_SME_PACKA_SCALED, "entry"), Cvoid,
+            Tuple{Ptr{Float64}, Ptr{Float64}, Int64, Int64, Int64, Int64, Int64, Float64},
+            Ap, a, Int64(lda), Int64(np), Int64(mce - (np - 1) * _SME_MR), Int64(kce), Int64(kpad),
+            alpha
+        )
+    end
+    return nothing
+end
+
+# The A panel of rows `ic ..` and columns `pc ..` of a triangular matrix: the elements of its
+# `upper` or lower triangle, without the diagonal when `strict`, and zero elsewhere.
+@inline function _sme_pack_A_tri!(
+        Ap::Ptr{Float64}, A::Ptr{Float64}, lda::Int,
+        ic::Int, pc::Int, mce::Int, kce::Int, kpad::Int, upper::Bool, strict::Bool
+    )
+    np = cld(mce, _SME_MR)
+    Base.llvmcall(
+        (_SME_PACKA_TRI, "entry"), Cvoid,
+        Tuple{Ptr{Float64}, Ptr{Float64}, Int64, Int64, Int64, Int64, Int64, Int64, Int64, Int64},
+        Ap, A + (ic + pc * lda) * 8, Int64(lda), Int64(np), Int64(mce - (np - 1) * _SME_MR),
+        Int64(kce), Int64(kpad), Int64(pc - ic), Int64(upper), Int64(strict)
+    )
     return nothing
 end
 
@@ -3592,8 +3894,10 @@ end
 # B := op(A)·B (left) or B := B·op(A) (right), A triangular, unscaled. The operand that B supplies
 # is packed before the rows it comes from are overwritten, so the product is written straight into
 # B. The triangle is packed in groups of `_SME_TRMM_G` tiles, each with only the depth range on
-# which it is nonzero, and the part of a group's packed block that lies outside the triangle is
-# set to zero (`_sme_tri_fix!`).
+# which it is nonzero; the pack loads zero for the part of a group's block that lies outside the
+# triangle (`_sme_pack_A_tri!`, `_sme_packb_tri!`). A unit diagonal is packed as zero too, and the
+# group's product is then added to B instead of replacing it. `upper` describes op(A), so the
+# stored triangle is the other one when `tr`.
 #
 # Left: B is one packed panel (`_sme_trmm!` hands over as many columns as the panel budget holds).
 # Rows are taken in blocks of `MC`; inside a block each group multiplies the block's own rows of B,
@@ -3606,42 +3910,6 @@ end
 # 1024 2423 | 2433 | 2486.
 # PDM: Measured — tile groups per diagonal product of the one-pass trmm; 1, 2 and 4 are within 7 percent of each other from n = 128 to 1024 on an Apple part with SME | tune: time trmm! at n = 128..1024 for 1, 2, 4
 const _SME_TRMM_G = @load_preference("sme_trmm_g", 1)::Int   # req8-ok: measured, table above
-
-# In a packed panel (depth stride `kpad`) that holds rows `i0 .. i0+mce-1` and columns
-# `c0 .. c0+kce-1` of a triangular matrix, write zero outside the triangle and one on a unit diagonal.
-function _sme_tri_fix!(
-        P::Ptr{Float64}, kpad::Int, i0::Int, mce::Int, c0::Int, kce::Int, upper::Bool, unit::Bool
-    )
-    MR = _SME_MR
-    d = unit ? 0 : 1                                # a unit diagonal is written, a stored one kept
-    for p in max(0, i0 - c0):min(kce - 1, i0 + mce - 1 - c0)
-        c = c0 + p
-        for r in (upper ? max(c + d, i0) : i0):(upper ? i0 + mce - 1 : min(c - d, i0 + mce - 1))
-            l = r - i0
-            q = P + ((l ÷ MR) * kpad * MR + p * MR + l % MR) * 8
-            unsafe_store!(q, r == c ? 1.0 : 0.0)
-        end
-    end
-    return nothing
-end
-
-# The same for a panel in the B layout: `MR`-wide column panels of columns `j0 .. j0+nce-1`, depth
-# index the row `c0 .. c0+kce-1`.
-function _sme_tri_fix_b!(
-        P::Ptr{Float64}, kpad::Int, j0::Int, nce::Int, c0::Int, kce::Int, upper::Bool, unit::Bool
-    )
-    NR = _SME_NR
-    d = unit ? 0 : 1
-    for p in max(0, j0 - c0):min(kce - 1, j0 + nce - 1 - c0)
-        r = c0 + p
-        for c in (upper ? j0 : max(r + d, j0)):(upper ? min(r - d, j0 + nce - 1) : j0 + nce - 1)
-            l = c - j0
-            q = P + ((l ÷ NR) * kpad * NR + p * NR + l % NR) * 8
-            unsafe_store!(q, r == c ? 1.0 : 0.0)
-        end
-    end
-    return nothing
-end
 
 function _sme_trmm_left_k!(
         B::Ptr{Float64}, ldb::Int, A::Ptr{Float64}, lda::Int, k::Int, n::Int,
@@ -3666,14 +3934,16 @@ function _sme_trmm_left_k!(
             kce = (upper ? r1 : i0 + mce) - c0
             kpad = cld(kce, L) * L
             if tr
-                _sme_packb!(Ap, A + (c0 + i0 * lda) * 8, lda, kpad, kce, mce, (cld(mce, MR) * MR) ÷ L)
+                _sme_packb_tri!(
+                    Ap, A + (c0 + i0 * lda) * 8, lda, kpad, kce, mce, (cld(mce, MR) * MR) ÷ L,
+                    i0 - c0, !upper, unit
+                )
             else
-                _sme_pack_A!(Ap, A, lda, i0, c0, mce, kce, kpad, 1.0)
+                _sme_pack_A_tri!(Ap, A, lda, i0, c0, mce, kce, kpad, upper, unit)
             end
-            _sme_tri_fix!(Ap, kpad, i0, mce, c0, kce, upper, unit)
             _sme_macro!(
                 B + i0 * 8, ldb, Ap, Bp + c0 * NR * 8, g1 - g0, njp, kce,
-                kpad * MR, MR, bjp, NR, mce - (g1 - g0 - 1) * MR, nrem, true
+                kpad * MR, MR, bjp, NR, mce - (g1 - g0 - 1) * MR, nrem, !unit
             )
             g0 = g1
         end
@@ -3717,14 +3987,16 @@ function _sme_trmm_right_k!(
             kce = (upper ? j0 + nce : k) - c0
             kpad = cld(kce, L) * L
             if tr
-                _sme_pack_A!(Bp, A, lda, j0, c0, nce, kce, kpad, 1.0)
+                _sme_pack_A_tri!(Bp, A, lda, j0, c0, nce, kce, kpad, !upper, unit)
             else
-                _sme_packb!(Bp, A + (c0 + j0 * lda) * 8, lda, kpad, kce, nce, (cld(nce, NR) * NR) ÷ L)
+                _sme_packb_tri!(
+                    Bp, A + (c0 + j0 * lda) * 8, lda, kpad, kce, nce, (cld(nce, NR) * NR) ÷ L,
+                    j0 - c0, upper, unit
+                )
             end
-            _sme_tri_fix_b!(Bp, kpad, j0, nce, c0, kce, upper, unit)
             _sme_macro!(
                 B + (ic + j0 * ldb) * 8, ldb, Ap + c0 * MR * 8, Bp, nip, g1 - g0, kce,
-                kpa * MR, MR, kpad * NR, NR, mce - (nip - 1) * MR, nce - (g1 - g0 - 1) * NR, true
+                kpa * MR, MR, kpad * NR, NR, mce - (nip - 1) * MR, nce - (g1 - g0 - 1) * NR, !unit
             )
             g0 = g1
         end
@@ -3749,18 +4021,28 @@ function _sme_trmm_cabi(
     return nothing
 end
 
-# Whether a real trmm runs as one pass: the shape a product over B's extents would be accepted in,
-# above the size where the entries to the coprocessor (one per group and one for B) cost more than
-# the base kernels. `other` is the undivided extent of B across the triangle, so a band of a
+# Whether a real trmm runs as one pass: from the shapes where the entry to the coprocessor and its
+# three streaming regions (about 0.15 microseconds together) cost less than the base kernels take.
+# `k` is the order of the triangle and `other` the undivided extent of B across it, so a band of a
 # threaded call decides as the whole call does.
-# Measured on an Apple part with SME, one thread, time of the other route over time of this one
-# with the floor removed, left | right: 32x32 0.52 | 0.37, 48x48 1.22 | 0.86, 50x50 0.96 | 0.95,
-# 64x64 1.15 | 0.89, 80x80 1.82 | 2.58, 100x100 2.19 | 2.10, 256x256 2.07 | 1.86,
-# 1024x1024 1.71 | 1.58, 64x1000 2.95 | 2.64, 1000x64 1.01 | 1.84.
+# Measured on an Apple part with SME, one thread, upper triangle, time of the other route over
+# time of this one, left | right, for k x other:
+#   8x8 0.50 | 0.51, 10x10 0.54 | 0.66, 12x12 1.11 | 1.32, 14x14 1.84 | 2.22, 16x16 1.50 | 1.57,
+#   32x32 3.50 | 3.54, 50x50 4.86 | 4.48, 64x64 4.10 | 4.53, 100x100 5.41 | 5.24,
+#   256x256 2.81 | 2.62, 1024x1024 1.77 | 1.58, 64x1000 3.61 | 5.60, 1000x64 1.85 | 1.99;
+#   few columns or rows of B: 12x8 0.49 | 1.08, 16x8 0.92 | 0.92, 24x8 1.23 | 1.05,
+#   32x8 1.68 | 1.51, 48x8 2.30 | 1.92, 12x30 1.58 | 2.61, 16x100 2.92 | 3.19, 16x7 2.65 | 0.81,
+#   32x2 2.45 | 0.23, 64x1 2.33 | 0.44, 100x7 11.4 | 2.33, 127x1 2.14 | 1.10, 200x4 8.10 | 1.71,
+#   500x2 3.97 | 1.49, 1000x8 4.55 | 2.41; thin triangles: 8x32 0.79 | 0.95, 8x64 1.12 | 1.42,
+#   4x200 0.60 | 0.85, 2x500 0.35 | 0.39.
+# The cut takes three quarters of a register tile in both extents, or two tiles by half a tile, or
+# a triangle of eight tiles at any width.
 @inline _sme_trmm_owns(k::Int, other::Int, A, B) =
     _SME_F64 && _all_eltype(Float64, B, A, A) && _strided1(A) && _strided1(B) &&
-    _sme_tile_ok(k, other) && k * other > (4 * _SME_MR)^2 &&   # req8-ok: measured crossover, table above
-    _SME_TRMM_ENTRY[] !== C_NULL
+    (   # req8-ok: measured crossover, table above
+    (4 * k >= 3 * _SME_MR && 4 * other >= 3 * _SME_MR) ||
+        (k >= 2 * _SME_MR && 2 * other >= _SME_MR) || k >= 8 * _SME_MR
+) && _SME_TRMM_ENTRY[] !== C_NULL
 
 @noinline function _sme_trmm!(left::Bool, up::Bool, tr::Bool, unit::Bool, A, B)
     Threads.atomic_add!(_SME_CALLS, 1)
