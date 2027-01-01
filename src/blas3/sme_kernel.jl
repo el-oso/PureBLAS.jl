@@ -2116,23 +2116,28 @@ end
 # DERIVING THIS ON ONE n WOULD HAVE BEEN WRONG: an m-only sweep at n=512 put the cut at 96 rows, and
 # that admitted 35 shapes at n=64 that run as slow as 0.82 of the path they displaced.
 #
-# ⚠ THE CUT MOVES WITH THE DRIVER ABOVE IT, and that is why it is a QUARTER of L1 rather than the half
-# the table above implies. The fixed cost this cut is paying for is per BLOCK, not per call, so a
-# driver that covers a ragged `m` in two blocks instead of six has a different crossing from one that
-# does not. Re-measured on square shapes in the gate's own methodology, SME against the SIMD path it
-# displaces:
+# THE FLOOR OF THE LEVEL-2 ROUTES ON THE MATRIX UNIT IS ONE NUMBER OF ELEMENTS MOVED: half of L1.
+# gemv moves m*n elements (A is read once), ger 2*m*n (A is read and written), trmv n*n/2 (one
+# triangle); each of the three goes to the unit when its count reaches this constant and its own
+# geometric conditions hold. With 128 KiB of L1 that is 8192 elements: gemv from order 91, ger from
+# 64, trmv from 128.
 #
-#     n           32    40    48    56    64    80    96   112   128
-#     m*n       1024  1600  2304  3136  4096  6400  9216 12544 16384
-#     SME/SIMD  0.46  0.59  0.64  1.31  1.55  1.38  1.83  2.24  4.05
-#
-# so the crossing is between 2304 and 3136 elements. A quarter of L1 is 4096, the first power of two
-# clear of it, and it admits every square shape from n=64 up. ⚠ If the row driver or the trampoline
-# cost changes again, this cut is a frozen comparison against the arm as it stood — re-derive it.
-# PDM: Derived — formula over detected consts: a quarter of L1 in elements, `_L1_BYTES ÷ (4 * sizeof(Float64))`, the panel size at which the per-block ZA fill and readback disappear into the stream.
+# Half of L1 stands in for "enough work to pay for waking the unit". A call that reaches the
+# unit after about 0.2 microseconds without unit work costs 0.6 to 0.9 microseconds more than one
+# that follows another unit call directly, and the wake time itself cannot be detected. The
+# constant is fitted on one Apple part. Measured there, one thread, time on the core over time on
+# the unit (above 1 the unit wins), operands restored by the core before every call, called back
+# to back | after 1 microsecond of memory work on the core:
+#     order      64          96          128         192         256
+#     gemv    0.69|0.21   0.35|0.50   0.63|0.83   1.48|1.70   2.19|2.41
+#     ger     0.58|0.54   1.36|1.32   2.00|1.76   2.76|2.56   3.12|3.03
+#     trmv        -       0.48|0.60   0.68|0.80   1.23|1.41   1.90|2.23
+# In a loop of calls with nothing between them the unit wins from smaller orders; the floor
+# is set for a caller whose core works between the calls.
+# PDM: Derived — formula over detected consts: half of L1 in elements, `_L1_BYTES ÷ (2 * sizeof(Float64))`, the elements a gemv, ger or trmv must move before waking the matrix unit pays; fitted on one Apple part.
 const _SME_GEMV_MINWORK = @load_preference(
     "sme_gemv_minwork",
-    _L1_BYTES ÷ (4 * sizeof(Float64))
+    _L1_BYTES ÷ (2 * sizeof(Float64))
 )::Int
 
 # A NON-MULTIPLE IS ADMISSIBLE ONLY WITH beta == 0. Its trailing rows are covered by an overlapping
@@ -2503,15 +2508,17 @@ for ng in _SME_TRMV_NGS
     )
 end
 
-# The orders the trmv kernel takes. Measured on an Apple part with SME, one thread, the vector
-# restored before every call, time of the two-sweep and fused paths over the kernel's:
-#     n      64    72    80   100   128   256   512  1024  1500  2048  2560  3000  3500  4096
-#          1.03  1.12  1.21  1.50  1.97  4.11  3.44  2.49  1.97  1.16  1.05  1.01  0.99  0.85
+# The orders the trmv kernel takes. The lower bound is the order whose triangle holds
+# `_SME_GEMV_MINWORK` elements (n*n/2, see there), and at least two row blocks, which the kernel
+# needs. Measured on an Apple part with SME, one thread, the vector restored before every call,
+# time of the two-sweep and fused paths over the kernel's:
+#     n     128   256   512  1024  1500  2048  2560  3000  3500  4096
+#          1.97  4.11  3.44  2.49  1.97  1.16  1.05  1.01  0.99  0.85
 # The upper bound is the order whose column stride is one page, 2048 at the 16 KiB pages of that
 # part: beyond it a block's rows of consecutive columns lie in different pages and the result
 # depends on the placement of the matrix (n = 2100 read 1.28 and 1.06 in two processes and 0.81
 # in bench/plots.jl, where n = 2048 read 1.12).
-const _SME_TRMV_MIN = 5 * _SME_MR   # req8-ok: measured crossover, table above
+const _SME_TRMV_MIN = max(2 * _SME_GEMV_BLK, isqrt(2 * _SME_GEMV_MINWORK - 1) + 1)
 const _SME_TRMV_MAX = Sys.PAGESIZE ÷ sizeof(Float64)
 
 # The block is the widest with at least two blocks in `n`: a block that covers all of `n` is
@@ -3920,7 +3927,7 @@ const _SME_GER_MINM = @load_preference("sme_ger_minm", 4 * _SME_L)::Int
     T === Float64 && _SME_F64 && !cj && incx == 1 && incy == 1 &&
     eltype(x) === Float64 && eltype(y) === Float64 &&
     _strided1(A) && _dense1(x) && _dense1(y) &&
-    m >= _SME_GER_MINM && m % _SME_L == 0 && stride(A, 2) % _SME_L == 0 &&
+    2 * m * n >= _SME_GEMV_MINWORK && m >= _SME_GER_MINM && m % _SME_L == 0 && stride(A, 2) % _SME_L == 0 &&
     n > 0 && _SME_GER_ENTRY[] !== C_NULL
 
 @noinline function _sme_ger!(m::Int, n::Int, alpha::Float64, x, y, A)

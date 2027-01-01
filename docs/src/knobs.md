@@ -263,7 +263,7 @@ Every `@load_preference` key in `src/` — 175 of them.
 
 | Knob | Default | Tier | Why | `tune!()` |
 |---|---|---|---|---|
-| `sme_gemv_minwork` | formula | Derived | formula over detected consts: a quarter of L1 in elements, `_L1_BYTES ÷ (4 * sizeof(Float64))`, the panel size at which the per-block ZA fill and readback disappear into the stream. | — |
+| `sme_gemv_minwork` | formula | Derived | formula over detected consts: half of L1 in elements, `_L1_BYTES ÷ (2 * sizeof(Float64))`, the elements a gemv, ger or trmv must move before waking the matrix unit pays; fitted on one Apple part. | — |
 | `sme_gemvt_minm` | literal | Derived | the per-column ZA fill and readback is O(1) against O(m) of streamed column, so the crossover is a row count; it sits at the measured break against the NEON path it displaces. | sweep m at fixed n |
 | `sme_gemvt_nc` | literal | Literal | a literal column-block width of 4; the widest NC that saves x traffic would be 8, which runs slower at every size. | candidate, (4,8) |
 | `sme_gemvt_resident_max` | formula | Derived | L2 residency of A, m*n*8 <= 3/4 * _L2_BYTES; the quarter left over is x (re-read per column block), y, the deferred strips and the core's own lines; measured crossover 15 MB of 20. | candidate, sweep m*n at fixed m across _L2_BYTES |
