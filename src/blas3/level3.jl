@@ -8655,8 +8655,17 @@ function _symm!(side_left::Bool, up::Bool, herm::Bool, α, β, A, B, C)
         )
         return C
     end
-    Ad = view(nw > 1 ? _symm_scr_mt(T, n) : _symm_scr(T, n), 1:n, 1:n)
-    _symm_materialize!(Ad, up, herm, A, n)
+    # When the matrix unit takes the product it also expands the operand, into a scratch of whole
+    # vectors of rows: it reads a matrix the core has just written slowly. The expansion kernel
+    # is Float64 only.
+    if T === Float64 && !mixed && _strided1(A) && _symm_sme_owns(T, size(C, 1), size(C, 2), n, C, B) &&
+            _SME_SYRK_ENTRY[] !== C_NULL
+        Ad = view(_symm_scr(T, cld(n, _SME_L) * _SME_L), 1:n, 1:n)
+        _sme_symexp!(Ad, up, A, n)
+    else
+        Ad = view(nw > 1 ? _symm_scr_mt(T, n) : _symm_scr(T, n), 1:n, 1:n)
+        _symm_materialize!(Ad, up, herm, A, n)
+    end
     aT = convert(T, α); bT = convert(T, β)  # straight to the dispatch core, both real &
     # ── M4: SPLIT THIS, BECAUSE IT IS A GEMM ────────────────────────────────────────────────────────
     # Once the symmetric operand is materialized, this call is an ordinary NN product — the block above

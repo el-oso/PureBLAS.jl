@@ -507,9 +507,10 @@ end
             P.syr2k!(C, A, B; uplo = u, trans = t, alpha = al, beta = be) :
             P.syrk!(C, A; uplo = u, trans = t, alpha = al, beta = be)
         alloc(f, a...) = (f(a...); @allocated f(a...))
-        # n on and off the tile and at the tile floor; k below one depth block, ragged, and deep.
+        # n on and off the tile, at the floor of one register tile and below it; k below one depth
+        # block, ragged, and deep.
         @testset "two=$two n=$n k=$k $u$t alpha=$al beta=$be" for two in (false, true),
-                n in (32, 50, 97, 128, 200, 257), k in (1, 7, 33, 300), u in ('U', 'L'),
+                n in (9, 16, 17, 32, 50, 97, 128, 200, 257), k in (1, 7, 33, 300), u in ('U', 'L'),
                 t in ('N', 'T'), (al, be) in ((1.0, 0.0), (-1.0, 1.0), (0.5, 0.3))
             A = t == 'N' ? randn(n, k) : randn(k, n); B = randn(size(A)...); C0 = randn(n, n)
             G = t == 'N' ? (two ? A * B' + B * A' : A * A') : (two ? A' * B + B' * A : A' * A)
@@ -520,6 +521,14 @@ end
             P._sme_syrk_owns(Float64, n, C, A, two ? B : A) && @test P._SME_CALLS[] > c0
             @test pick(C) ≈ pick(al * G + be * C0) rtol = 1.0e-12
             @test rest(C) == rest(C0)                      # the other triangle is not written
+            # C inside a parent whose leading dimension is not a whole number of vectors.
+            if k == 7
+                W0 = randn(n + 3, n + 2); W = copy(W0); V = view(W, 2:(n + 1), 2:(n + 1))
+                rk!(V, A, B, two, u, t, al, be)
+                @test pick(V) ≈ pick(al * G + be * W0[2:(n + 1), 2:(n + 1)]) rtol = 1.0e-12
+                @test rest(V) == rest(W0[2:(n + 1), 2:(n + 1)]) && W[1, :] == W0[1, :] &&
+                    W[end, :] == W0[end, :] && W[:, 1] == W0[:, 1] && W[:, end] == W0[:, end]
+            end
             if k == 33 && n in (97, 200)
                 @test alloc(rk!, C, A, B, two, u, t, al, be) == 0
                 bits = map((1, Threads.nthreads())) do nt
@@ -529,6 +538,44 @@ end
                 P.set_num_threads(1)
                 @test bits[1] == bits[2]
             end
+        end
+    end
+end
+
+@testitem "SME symmetric expansion mirrors one triangle and symm reaches it" begin
+    using PureBLAS, LinearAlgebra
+    const P = PureBLAS
+    if !P._SME_F64 || P._SME_SYRK_ENTRY[] === C_NULL
+        @test_skip "no SME on this machine"
+    else
+        @testset "n=$n up=$up" for n in (1, 7, 8, 9, 16, 31, 50, 64, 100), up in (true, false)
+            A = randn(n, n); A[1, 1] = -0.0
+            # The triangle that is not stored holds NaN.
+            for j in 1:n, i in 1:n
+                (up ? i > j : i < j) && (A[i, j] = NaN)
+            end
+            np = cld(n, P._SME_L) * P._SME_L
+            D = fill(7.0, np + 3, n + 1)
+            P._sme_symexp!(view(D, 1:n, 1:n), up, A, n)
+            want = up ? Matrix(Symmetric(A, :U)) : Matrix(Symmetric(A, :L))
+            @test reinterpret(UInt64, D[1:n, 1:n]) == reinterpret(UInt64, want)
+            @test all(==(7.0), D[(np + 1):end, :]) && all(==(7.0), D[:, n + 1])
+        end
+        alloc(f, a...) = (f(a...); @allocated f(a...))
+        sm!(C, A, B, s, u) = P.symm!(C, A, B; side = s, uplo = u, alpha = 0.7, beta = 0.3)
+        @testset "symm n=$n $s$u" for n in (32, 50, 100, 129), s in ('L', 'R'), u in ('U', 'L')
+            A = randn(n, n); S = Matrix(Symmetric(A, Symbol(u)))
+            for j in 1:n, i in 1:n
+                (u == 'U' ? i > j : i < j) && (A[i, j] = NaN)
+            end
+            B = s == 'L' ? randn(n, 40) : randn(40, n); C0 = randn(size(B)...); C = copy(C0)
+            sm!(C, A, B, s, u)
+            @test C ≈ 0.7 * (s == 'L' ? S * B : B * S) + 0.3 * C0 rtol = 1.0e-12
+            @test alloc(sm!, C, A, B, s, u) == 0
+            # Float32 takes the expansion of the core.
+            A4 = Float32.(S); B4 = Float32.(B); C4 = zeros(Float32, size(B)...)
+            P.symm!(C4, A4, B4; side = s, uplo = u)
+            @test C4 ≈ (s == 'L' ? A4 * B4 : B4 * A4) rtol = 1.0f-4
         end
     end
 end
