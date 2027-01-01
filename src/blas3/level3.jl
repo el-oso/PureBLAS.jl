@@ -4869,6 +4869,23 @@ function _trsm_fused_lower!(unit::Bool, A, B, tr::Bool)
     return B
 end
 
+# Whether the plain lower solve of order k with `n` right-side columns (the whole problem's count, at
+# most `_trsm_ncut()`) takes `_trsm_fused_lower!`. `_trsm_dense_L!` has a tiled form from k > `_CHOLW`²
+# and its callers cap k at `_trsm_dbase()`, so with `_trsm_dbase() <= _CHOLW`² (a constant: true for
+# 8 lanes, false for 4) every dense leaf is the untiled rank-1 form, and the fused kernel is faster
+# once the right side repays the copy of the triangle. The column bounds are measured, not derived
+# (req8-ok): Zen4, time of the dense route / time of this route, k × n:
+#     k        n=8    12    16    24    32    48    64
+#     24      1.02  1.09  1.56  1.87  2.12  2.50  2.70
+#     32      1.12  1.05  1.50  1.89  1.97  2.46  2.44
+#     64      0.75  0.83  1.09  1.32  1.43  1.70  1.93
+#     100     0.68  0.79  0.91  1.05  1.22  1.31  1.43
+#     128     0.40  0.45  0.64  0.77  0.94  1.59  1.86
+# Every cell inside the bounds is at 1.12 or above, with a unit diagonal too. Zen5 has the same
+# predicate and is not measured.
+@inline _trsm_lower_untiled(k::Int, n::Int) =
+    _trsm_dbase() <= _CHOLW * _CHOLW && n >= 4 * _CHOLW && 3 * n >= k
+
 # side 'L': B := op(A)⁻¹·B, A k×k (k=size(B,1)), unscaled.
 #
 # `nroute` IS THE WHOLE PROBLEM'S COLUMN COUNT, not this call's. A threaded caller hands each worker a
@@ -4901,8 +4918,9 @@ function _trsm_left!(up::Bool, tr::Bool, cj::Bool, unit::Bool, A, B, nroute::Int
                     _TRSM_FUSED_MIN <= k <= _TRSM_FUSED_BASE && _trsm_fusable(A, B)
                 return _trsm_fused_L!(unit, A, B, tr)
             end
-            if !up && tr && _TRSM_FUSED_ON[] && _TRSM_FUSED_MIN < k <= _TRSM_FUSED_BASE && _trsm_fusable(A, B)
-                return _trsm_fused_lower!(unit, A, B, true)
+            if !up && (tr || _trsm_lower_untiled(k, nrt)) && _TRSM_FUSED_ON[] &&
+                    _TRSM_FUSED_MIN < k <= _TRSM_FUSED_BASE && _trsm_fusable(A, B)
+                return _trsm_fused_lower!(unit, A, B, tr)
             end
             k <= _trsm_dbase() && return _trsm_dense_L!(up, tr, unit, A, B)
         elseif up && !tr && _GT_TRANSPOSE && _TRSM_FULLPACK_ON[] &&
@@ -6148,8 +6166,9 @@ end
             end
             return B
         end
-        if sl && !up && tr && _TRSM_FUSED_ON[] && k > _TRSM_FUSED_MIN && _trsm_fusable(A, B)
-            return _trsm_fused_lower!(unit, A, B, true)
+        if sl && !up && (tr || _trsm_lower_untiled(k, size(B, 2))) && _TRSM_FUSED_ON[] &&
+                k > _TRSM_FUSED_MIN && _trsm_fusable(A, B)
+            return _trsm_fused_lower!(unit, A, B, tr)
         end
         sl && return _trsm_dense_L!(up, tr, unit, A, B)
         # Side-R: the dispatch-skip criterion above is m-DEPENDENT — skipping ~60ns of dispatch only pays
