@@ -57,7 +57,10 @@
         add!("_microkernel2!", P._microkernel2!, Tuple{Pd, Int, Pd, Pd, Pd, Pd, Int, Float64, Int, Int, Int, Bool, V(MR), V(NR), V(:full), V(false)})
         add!("_microkernel_u!", P._microkernel_u!, Tuple{Pd, Int, Pd, Pd, Int, Float64, Int, Int, Int, Bool, V(MR), V(NR), V(:full), V(false)})
         add!("_trsm_tile_L_f64!", P._trsm_tile_L_f64!, Tuple{Bool, Bool, Pd, Int, Pd, Int, Int, Int})
-        add!("_trsm_tile_R_f64!", P._trsm_tile_R_f64!, Tuple{Bool, Bool, Bool, Pd, Int, Pd, Int, Int, Int})
+        # `_trsm_tile_R_f64!` forwards to one body per option set.
+        for unit in (false, true), up in (false, true), tr in (false, true)
+            add!("_trsm_tile_R_body! unit=$unit up=$up tr=$tr", P._trsm_tile_R_body!, Tuple{V(unit), V(up), V(tr), Pd, Int, Pd, Int, Int, Int})
+        end
         add!("_gemmtrsm_u_slab!", P._gemmtrsm_u_slab!, Tuple{Pd, Int, Pd, Int, Pd, Int, Int, V(P._GT_MR), V(P._GT_NRV)})
         add!("_zrt_tile!", P._zrt_tile!, Tuple{V(4), V(false), V(false), Pd, Int, Pd, Int, Pd, Int, Int, Int})
         # L1

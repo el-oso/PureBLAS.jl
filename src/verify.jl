@@ -419,10 +419,18 @@ end
 # return type (gates), and no trim-hostile construct StrictMode's static scan can see (reports).
 # test/trim_tests.jl runs juliac's verifier over the same roots.
 @strict_policy (:typestable, :trim_compatible) only = r"_64_$"
-# The trsm side-R tile: the same register-pressure check as the microkernels above (`:no_spill` gates).
+# The trsm side-R tile: the same register-pressure check as the microkernels above (`:no_spill` gates),
+# on each of the eight bodies `_trsm_tile_R_f64!` forwards to (`Val{unit}`, `Val{up}`, `Val{tr}`).
 @strict_function guarantees = (:no_spill,) signatures = [
-    (Bool, Bool, Bool, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Int),
-] _trsm_tile_R_f64!
+    (Val{false}, Val{false}, Val{false}, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Int),
+    (Val{false}, Val{false}, Val{true}, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Int),
+    (Val{false}, Val{true}, Val{false}, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Int),
+    (Val{false}, Val{true}, Val{true}, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Int),
+    (Val{true}, Val{false}, Val{false}, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Int),
+    (Val{true}, Val{false}, Val{true}, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Int),
+    (Val{true}, Val{true}, Val{false}, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Int),
+    (Val{true}, Val{true}, Val{true}, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Int),
+] _trsm_tile_R_body!
 # Guarantees not checked at load, and why:
 #   `:noalloc` on the C-ABI entries: "proof: no allocation" (test/strict_kernel_tests.jl) proves
 #                       it on the bodies `_body_<name>` that the handler of `@_cabi_lapack` wraps. Under

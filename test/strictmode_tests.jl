@@ -1007,7 +1007,7 @@ end
     @generated ctlg_chase(p::Ptr{Float64}, q::Ptr{Int}, n::Int, ::Val{U}) where {U} = $(QuoteNode(chase_body))
     @strict_function guarantees = (:vectorized,) signatures = [(Ptr{Float64}, Ptr{Int}, Int, Val{1})] ctlg_chase
     end
-    # The same form on a plain concrete method (src/verify.jl, on `_trsm_tile_R_f64!`), in a module that
+    # The same form on a plain concrete method (src/verify.jl, on `_trsm_tile_R_body!`), in a module that
     # also holds a policy.
     @test_throws SV @eval module CtlFnPlainSpill
     using StrictMode

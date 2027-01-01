@@ -5048,12 +5048,21 @@ end
 # the 4 block-cols), then a scalar in-block NC×NC coupling solve. coef(j,l)=A[j,l] (tr) or A[l,j]. Each B
 # element written ~once vs the dense base's ~k passes. Measured Zen3 (trsmR gate, lower-T): +64–113%. Bit-id.
 @inline function _trsm_tile_R_f64!(up::Bool, tr::Bool, unit::Bool, pA::Ptr{Float64}, lda::Int, pB::Ptr{Float64}, ldb::Int, m::Int, k::Int)
-    # One body per diagonal kind, so each is compiled with `unit` constant.
-    return unit ? _trsm_tile_R_body!(Val(true), up, tr, pA, lda, pB, ldb, m, k) :
-        _trsm_tile_R_body!(Val(false), up, tr, pA, lda, pB, ldb, m, k)
+    # One body per combination of the three options, each compiled with them constant and out of line:
+    # the body works on pointers only, so every caller and operand form shares the same eight bodies. A
+    # body inlined with `up` and `tr` as run-time values keeps their branches in its loops, and its
+    # speed then depends on the function it is inlined into (n = 32, side R, lower, transposed: 885 ns
+    # in the entry's body on `Matrix`, 927 ns on `PtrMatrix`, 802 ns for the constant form).
+    if unit
+        return up ? (tr ? _trsm_tile_R_body!(Val(true), Val(true), Val(true), pA, lda, pB, ldb, m, k) : _trsm_tile_R_body!(Val(true), Val(true), Val(false), pA, lda, pB, ldb, m, k)) :
+            (tr ? _trsm_tile_R_body!(Val(true), Val(false), Val(true), pA, lda, pB, ldb, m, k) : _trsm_tile_R_body!(Val(true), Val(false), Val(false), pA, lda, pB, ldb, m, k))
+    else
+        return up ? (tr ? _trsm_tile_R_body!(Val(false), Val(true), Val(true), pA, lda, pB, ldb, m, k) : _trsm_tile_R_body!(Val(false), Val(true), Val(false), pA, lda, pB, ldb, m, k)) :
+            (tr ? _trsm_tile_R_body!(Val(false), Val(false), Val(true), pA, lda, pB, ldb, m, k) : _trsm_tile_R_body!(Val(false), Val(false), Val(false), pA, lda, pB, ldb, m, k))
+    end
 end
-@inline function _trsm_tile_R_body!(::Val{UNIT}, up::Bool, tr::Bool, pA::Ptr{Float64}, lda::Int, pB::Ptr{Float64}, ldb::Int, m::Int, k::Int) where {UNIT}
-    unit = UNIT
+@noinline function _trsm_tile_R_body!(::Val{UNIT}, ::Val{UP}, ::Val{TR}, pA::Ptr{Float64}, lda::Int, pB::Ptr{Float64}, ldb::Int, m::Int, k::Int) where {UNIT, UP, TR}
+    unit = UNIT; up = UP; tr = TR
     W = _CHOLW; NC = 4; nb = k ÷ NC; asc = (up != tr)
     @inline cf(j, l) = tr ? unsafe_load(pA, _clidx(j, l, lda)) : unsafe_load(pA, _clidx(l, j, lda))
     @inline function doblock(j0)                             # block solve-cols j0..j0+3
