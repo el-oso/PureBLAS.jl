@@ -332,6 +332,35 @@ end
 # exists to remove.
 const _PACK_CG = max(1, _L1D_ASSOC >> 1)
 
+# One panel column of `N` vectors, scaled and stored; no loop.
+@inline function _pack_col!(dst::Ptr{T}, src::Ptr{T}, av::Vec{W, T}, ::Val{N}) where {T, W, N}
+    sz = sizeof(T)
+    ntuple(Val(N)) do q
+        vstore(av * vload(Vec{W, T}, src + (q - 1) * W * sz), dst + (q - 1) * W * sz)
+        nothing
+    end
+    return nothing
+end
+
+# The full panels of `_pack_A_simd!` in column-group-outer order, for panels `N` vectors high.
+@inline function _pack_cg!(
+        App::Ptr{T}, Aptr::Ptr{T}, av::Vec{W, T}, ic::Int, pc::Int, lda::Int, nf::Int, kce::Int,
+        vn::Val{N}
+    ) where {T, W, N}
+    sz = sizeof(T); mr = N * W
+    for p0 in 0:_PACK_CG:(kce - 1)
+        pe = min(p0 + _PACK_CG - 1, kce - 1)
+        for pi in 0:(nf - 1)
+            base = pi * mr * kce
+            r0 = ic + pi * mr
+            for p in p0:pe
+                _pack_col!(App + (base + p * mr) * sz, Aptr + (r0 + (pc + p) * lda) * sz, av, vn)
+            end
+        end
+    end
+    return nothing
+end
+
 # SIMD pack for tA='N', dense unit-column-stride A: each full mr-row panel column is a contiguous
 # segment of A, so pack = vector load + scale + vector store. The scalar packing was the measured
 # large-n bottleneck (pack_A ≈ 8.6 GB/s; this lifts it toward memory bandwidth). The partial last panel
@@ -364,9 +393,10 @@ const _PACK_CG = max(1, _L1D_ASSOC >> 1)
     W = _vwidth(T); V = Vec{W, T}; sz = sizeof(T); lda = stride(A, 2)
     np = cld(mce, mr)
     nf = mce ÷ mr                             # full panels; a trailing partial one is handled below
-    # Vectors per panel column (`mr` is a multiple of `W`), counted before the loops: with an offset
-    # loop `while o < mr` in the column-group walk LLVM emits a second copy of the `p0` loop that
-    # holds index arithmetic only.
+    # Vectors per panel column (`mr` is a multiple of `W`). The column-group walk is compiled for a
+    # literal count, so a panel column is straight-line code: with a loop over the vectors of a
+    # column inside that walk LLVM emits a second copy of the `p0` loop that holds index
+    # arithmetic only. Panels higher than 4 vectors take the panel-outer order.
     nv = mr ÷ W
     GC.@preserve A Ap begin
         Aptr = pointer(A); App = pointer(Ap); av = V(alpha)
@@ -374,20 +404,15 @@ const _PACK_CG = max(1, _L1D_ASSOC >> 1)
             # `nf > 0`: with no full panel the column-group walk below copies nothing, yet with
             # `_PACK_CG = 6` (a 12-way L1) LLVM keeps its empty `p0` loop, `kce / 6` idle trips,
             # where with 4 or 8 it deletes it.
-            if nf > 0 && iszero(_EXPINT[14])
-                for p0 in 0:_PACK_CG:(kce - 1)
-                    pe = min(p0 + _PACK_CG - 1, kce - 1)
-                    for pi in 0:(nf - 1)
-                        base = pi * mr * kce
-                        r0 = ic + pi * mr
-                        for p in p0:pe
-                            src = Aptr + (r0 + (pc + p) * lda) * sz
-                            dst = App + (base + p * mr) * sz
-                            for q in 0:(nv - 1)
-                                vstore(av * vload(V, src + q * W * sz), dst + q * W * sz)
-                            end
-                        end
-                    end
+            if nf > 0 && nv <= 4 && iszero(_EXPINT[14])
+                if nv == 1
+                    _pack_cg!(App, Aptr, av, ic, pc, lda, nf, kce, Val(1))
+                elseif nv == 2
+                    _pack_cg!(App, Aptr, av, ic, pc, lda, nf, kce, Val(2))
+                elseif nv == 3
+                    _pack_cg!(App, Aptr, av, ic, pc, lda, nf, kce, Val(3))
+                else
+                    _pack_cg!(App, Aptr, av, ic, pc, lda, nf, kce, Val(4))
                 end
             else
                 for pi in 0:(nf - 1)          # full panel — vectorized column copy + scale
