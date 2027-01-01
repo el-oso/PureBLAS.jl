@@ -254,8 +254,8 @@ const _GEMVN_MINNER_MAXA = @load_preference("gemvn_minner_maxa", 4 * _L3_BYTES):
 # The row-block route is taken when any of these holds:
 #   (a) A is L1-resident, `m·n·sz ≤ _L1_BYTES`: nothing streams, and keeping y in registers beats any
 #       y re-stream.
-#   (b) one row block spans the column, `m ≤ MRmax·W`: the "chunks" are whole columns, so the
-#       row-block reads A as one contiguous stream with no y traffic.
+#   (b) one row block spans the column, `m ≤ _GEMVN_ONEBLOCK·W`: the "chunks" are whole columns, so
+#       the row-block reads A as one contiguous stream with no y traffic.
 #   (c) `n` is at most the panel route's own width — `2·_GEMVN_NP_WIDE` for m-inner, whose column
 #       remainder runs as single-column panels that each re-stream y, and `_GEMV_NP` for the old panel
 #       driver, which below one panel IS a row-block that keeps y in memory instead of registers — and
@@ -285,7 +285,7 @@ const _GEMVN_RB = @load_preference("gemvn_rb", _vwidth(Float64) == 4 ? 64 : 448)
     f >= 0 && return n <= f                      # forced: the plain n cut, for A/B probes
     sz = sizeof(T)
     m * n * sz <= _L1_BYTES && return true                                   # (a)
-    m <= last(_GEMVN_ROWBLOCK_MRS) * _vwidth(T) && return true               # (b)
+    m <= _GEMVN_ONEBLOCK * _vwidth(T) && return true                         # (b)
     aliased = (lda * sz) % _L1_WAY_BYTES == 0
     !aliased && n <= (_gemvn_minner() ? 2 * _GEMVN_NP_WIDE : _GEMV_NP) && return true   # (c)
     # (d): every column start `abase + j·lda·sz` on a line, i.e. the base AND the stride
@@ -384,6 +384,73 @@ end
     end
     push!(body.args, :(return nothing))
     return body
+end
+
+# One row block for the whole column: NV vectors, only the last one masked (`mrows` rows in all), so
+# A is read once, as one contiguous stream when `lda == m`, and no row waits in a remainder block whose
+# single accumulator is one fma chain n long. `y[i]` is the same fma chain over j as in the other
+# row-block kernels.
+#
+# MEASURED, Zen4, time of the 8-vector row blocks (and the panel route where rule (b) of
+# `_gemvn_rowblock_route` does not hold without this kernel) over this kernel, same bits, fresh
+# operands per sample:
+#   Float64  m x n   65x65  72x72  100x100  104x104  127x127  128x128  100x1000  100x4096  128x1000
+#                    1.28   1.07   1.12     1.08     1.19     1.00     1.11      1.27      1.03
+#   Float32  130x130 1.34, 200x200 1.17, 256x256 1.00, 200x1000 1.16
+# With every vector masked instead (`_gemv_n_block_masked!`) a column costs two instructions per
+# vector, and the gain at 100x40 is lost.
+@generated function _gemv_n_block_tail!(
+        yb::Ptr{T}, Ab::Ptr{T}, lda::Int, xp::Ptr{T}, n::Int,
+        α::T, β::T, mrows::Int, ::Val{NV}, ::Val{B0}
+    ) where {T, NV, B0}
+    W = _vwidth(T); V = Vec{W, T}; sz = sizeof(T)
+    c = [Symbol(:c, v) for v in 1:NV]
+    off(v) = (v - 1) * W * sz
+    ld(p, v) = v == NV ? :(vload($V, $p + $(off(v)), k)) : :(vload($V, $p + $(off(v))))
+    return quote
+        k = (Vec{$W, Int}($(Expr(:tuple, (0:(W - 1))...))) + $((NV - 1) * W)) < mrows
+        $(B0 ? :(nothing) : :(bv = $V(β)))
+        $((B0 ? :($(c[v]) = zero($V)) : :($(c[v]) = bv * $(ld(:yb, v))) for v in 1:NV)...)
+        av = $V(α)
+        for j in 0:(n - 1)
+            xj = av * $V(unsafe_load(xp, j + 1)); pj = Ab + j * lda * $sz
+            $((:($(c[v]) = muladd($(ld(:pj, v)), xj, $(c[v]))) for v in 1:NV)...)
+        end
+        $((v == NV ? :(vstore($(c[v]), yb + $(off(v)), k)) : :(vstore($(c[v]), yb + $(off(v)))) for v in 1:NV)...)
+        return nothing
+    end
+end
+
+# The tallest single block: one accumulator per vector of the column. Half of the register file, which
+# is the range measured on AVX-512 (9 to 16 vectors); with 16 registers it equals the tallest height of
+# `_GEMVN_ROWBLOCK_MRS` and `_gemv_n_oneblock!` is never called. Every host with 32 vector registers
+# takes this kernel; it is measured on Zen4 only.
+# PDM: Derived — formula over `_NVREG`
+const _GEMVN_ONEBLOCK = clamp(_NVREG ÷ 2, last(_GEMVN_ROWBLOCK_MRS), 16)   # 16: the last arm below
+@inline function _gemv_n_oneblock!(m::Int, n::Int, α::T, A, x, y, β::T, b0::Val) where {T <: BlasReal}
+    nv = cld(m, _vwidth(T))                                   # 9 to 16
+    GC.@preserve A x y begin
+        ap = pointer(A); lda = stride(A, 2); xp = _ptr(x); yp = _ptr(y)
+        # Each arm is the value of `nv` as a type: the number of vectors of this column, not a tuned one.
+        if nv <= 9
+            _gemv_n_block_tail!(yp, ap, lda, xp, n, α, β, m, Val(9), b0)    # req8-ok: nv as a type
+        elseif nv == 10
+            _gemv_n_block_tail!(yp, ap, lda, xp, n, α, β, m, Val(10), b0)   # req8-ok: nv as a type
+        elseif nv == 11
+            _gemv_n_block_tail!(yp, ap, lda, xp, n, α, β, m, Val(11), b0)   # req8-ok: nv as a type
+        elseif nv == 12
+            _gemv_n_block_tail!(yp, ap, lda, xp, n, α, β, m, Val(12), b0)   # req8-ok: nv as a type
+        elseif nv == 13
+            _gemv_n_block_tail!(yp, ap, lda, xp, n, α, β, m, Val(13), b0)   # req8-ok: nv as a type
+        elseif nv == 14
+            _gemv_n_block_tail!(yp, ap, lda, xp, n, α, β, m, Val(14), b0)   # req8-ok: nv as a type
+        elseif nv == 15
+            _gemv_n_block_tail!(yp, ap, lda, xp, n, α, β, m, Val(15), b0)   # req8-ok: nv as a type
+        else
+            _gemv_n_block_tail!(yp, ap, lda, xp, n, α, β, m, Val(16), b0)   # req8-ok: nv as a type
+        end
+    end
+    return y
 end
 
 # `MR` is a PARAMETER for the same reason `_gemv_n_paneldrv!` takes one: so a calibrator or probe can
@@ -695,7 +762,9 @@ end
         # out, so on a tuned box the row-block height was whatever the panel wanted, and the law's
         # own correctness went unmeasured on exactly the hosts that decide the gate.
         mr = _gemvn_rowblock_mr(m, n, _vwidth(T), T)
-        if mr == 8
+        if last(_GEMVN_ROWBLOCK_MRS) * _vwidth(T) < m <= _GEMVN_ONEBLOCK * _vwidth(T)
+            _gemv_n_oneblock!(m, n, α, A, x, y, β, Val(B0))
+        elseif mr == 8
             _gemv_n_rowblock!(m, n, α, A, x, y, β, Val(B0), Val(8))
         elseif mr == 6
             _gemv_n_rowblock!(m, n, α, A, x, y, β, Val(B0), Val(6))

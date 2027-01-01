@@ -81,6 +81,7 @@
             add!("_gemv_n_block! B0=$B0", P._gemv_n_block!, Tuple{Pd, Pd, Int, Pd, Int, Float64, Float64, V(4), V(B0)})
         end
         add!("_gemv_n_block_masked!", P._gemv_n_block_masked!, Tuple{Pd, Pd, Int, Pd, Int, Float64, Float64, Int, V(2), V(false)})
+        add!("_gemv_n_block_tail!", P._gemv_n_block_tail!, Tuple{Pd, Pd, Int, Pd, Int, Float64, Float64, Int, V(P._GEMVN_ONEBLOCK), V(false)})
         add!("_gemv_n_panel!", P._gemv_n_panel!, Tuple{Pd, Pd, Int, Pd, Int, Int, Int, Float64, V(2)})
         add!("_gemv_n_panel_full!", P._gemv_n_panel_full!, Tuple{Pd, Pd, Int, Pd, Int, Int, Float64, V(4)})
         add!("_gemv_n_panel_minner!", P._gemv_n_panel_minner!, Tuple{Pd, Pd, Int, Pd, Int, Int, Float64, V(4), V(2)})

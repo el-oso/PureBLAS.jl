@@ -1541,6 +1541,8 @@ end
     @test route(P._L1_BYTES ÷ (sz * 64), 64)
     # (b) one row block spans the column
     @test route(last(P._GEMVN_ROWBLOCK_MRS) * W, 4096)
+    @test route(P._GEMVN_ONEBLOCK * W, 4096, P._GEMVN_ONEBLOCK * W + 1, base0 + sz)
+    @test last(P._GEMVN_ROWBLOCK_MRS) <= P._GEMVN_ONEBLOCK <= 16        # `_gemv_n_oneblock!` has arms to 16
     # (c) n within the panel route's width, stride not a multiple of the L1 way (`big` is one)
     @test route(big + 1, cs) && !route(big + 1, cs + 1, big + 1)
     @test route(big, cs) == (P._gemvn_rb() ÷ 4 >= cs)
@@ -1583,6 +1585,11 @@ end
         (553, 200, 553, 1), (553, 200, 560, 1), (768, 100, 769, 1), (64, 300, 64, 1),
         (1031, 9, 1040, 1), (300, 40, 300, 1), (2048, 131, 2048, 1), (767, 100, 768, 2),
         (2879, 300, 2880, 2),
+        # one block past the tallest row-block height (`_gemv_n_oneblock!`), every vector count of both types
+        (65, 40, 65, 1), (73, 9, 80, 2), (81, 33, 81, 1), (89, 20, 89, 1), (100, 100, 100, 1),
+        (105, 17, 105, 1), (113, 30, 120, 2), (128, 50, 128, 1), (129, 40, 129, 1), (150, 33, 150, 1),
+        (161, 20, 161, 1), (180, 9, 180, 1), (200, 50, 200, 1), (209, 17, 216, 2), (230, 30, 230, 1),
+        (256, 40, 256, 1),
     )
     try
         @testset "$T m=$m n=$n lda=$lda r0=$r0" for T in (Float64, Float32), (m, n, lda, r0) in shapes
