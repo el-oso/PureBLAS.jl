@@ -341,22 +341,6 @@ end
     end
 end
 
-@testitem "edge qr: sygvd!/hegvd! agree with LAPACK" begin
-    using PureBLAS, LinearAlgebra, Random
-    import LinearAlgebra.LAPACK as LA
-    Random.seed!(0x0c3b)
-    @testset "$T n=$n" for T in (Float64, ComplexF64), n in (1, 6, 40)
-        X = randn(T, n, n); A = (X + X') / 2
-        Y = randn(T, n, n); B = Y * Y' + n * I
-        f = T <: Complex ? PureBLAS.hegvd! : PureBLAS.sygvd!
-        out = f(1, 'V', 'L', copy(A), copy(B))
-        w = out[1]; Zg = out[2]
-        wl = LA.sygvd!(1, 'N', 'L', copy(A), copy(B))[1]
-        @test w ≈ wl rtol = 1.0e-9
-        @test norm(A * Zg - B * Zg * Diagonal(w)) < 1.0e-9 * norm(A) * norm(B)
-    end
-end
-
 @testitem "edge qr: _syev! on a dual matrix that is not a dense strided array" begin
     using PureBLAS, LinearAlgebra, ForwardDiff, Random
     using ForwardDiff: Dual, value, partials

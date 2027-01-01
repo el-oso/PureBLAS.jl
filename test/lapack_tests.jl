@@ -1693,7 +1693,7 @@ end
     import LinearAlgebra.LAPACK as LA
     Random.seed!(0x5aa5)
     @testset "$T itype=$it uplo=$ul n=$n" for T in (Float64, ComplexF64), it in (1, 2, 3),
-            ul in ('L', 'U'), n in (4, 13, 40)
+            ul in ('L', 'U'), n in (1, 4, 13, 40)
 
         M = randn(T, n, n); A = M + M'                     # Hermitian
         N = randn(T, n, n); B = N * N' + n * I             # Hermitian positive definite
