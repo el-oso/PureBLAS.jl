@@ -1329,6 +1329,14 @@ end
                     P._gbmv_conv!(m, n, k, k, α, AB, x, yc, 0, m)     # what every worker runs
                     @test bitsame(ya, yc)
                 end
+                # An infinite x[j] reaches the rows of column j and no other row, in either kernel.
+                let xi = copy(x), ya = copy(y0), yc = copy(y0), j = n ÷ 2
+                    xi[j] = T(Inf)
+                    P._gbmv_n_simd!(m, n, k, k, α, AB, xi, ya, 0, m)
+                    P._gbmv_conv!(m, n, k, k, α, AB, xi, yc, 0, m)
+                    @test bitsame(ya, yc)
+                    @test findall(!isfinite, yc) == collect((j - k):(j + k))
+                end
                 @testset "beta=$β" for β in (zero(T), one(T), T(2.5))
                     P.set_num_threads(1)
                     want = (t = copy(y0); P.gbmv!(t, AB, x, m, k, k; alpha = α, beta = β); t)
@@ -1339,6 +1347,21 @@ end
                     P.set_num_threads(1)
                 end
             end
+        end
+    end
+end
+
+# The serial kernel of a shape and the convolution kernel, which every worker runs, give the same
+# bits: rectangular both ways, orders that leave no column, one column or a few columns clear of the
+# matrix edge, odd and even bands, and the narrowest ones.
+@testitem "gbmv-N: serial kernel and convolution kernel agree bit for bit over shapes" begin
+    using PureBLAS
+    @testset "$T" for T in (Float64, Float32)
+        for m in (1, 2, 7, 33, 34, 35, 50, 65), n in (1, 3, 17, 33, 36, 51, 67), kl in (0, 1, 2, 8, 16, 17), ku in (0, 1, 5, 16, 19)
+            AB = randn(T, kl + ku + 1, n); x = randn(T, n); y0 = randn(T, m); α = T(0.7)
+            ys = copy(y0); PureBLAS._gbmv_n_simd!(m, n, kl, ku, α, AB, x, ys, 0, m)
+            yc = copy(y0); PureBLAS._gbmv_conv!(m, n, kl, ku, α, AB, x, yc, 0, m)
+            @test all(ys .=== yc)
         end
     end
 end
