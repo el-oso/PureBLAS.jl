@@ -57,7 +57,7 @@
 # while it waits for them. Every entry point that can run a threaded job reaches them, and a static scan
 # has to assume that the scheduler grows a queue. The pool's own code around the two calls is still
 # checked. What the calls allocate is measured instead: a threaded call allocates 0 bytes once warm
-# (the 4-thread rows of test/noalloc_table.jl, and "Pool growth is bounded" in test/strictmode_tests.jl).
+# ("Pool growth is bounded" in test/strictmode_tests.jl).
 #
 # The constructors of `PtrMatrix` and `PtrVector` return an isbits value, which is never on the heap. The
 # scan cannot name the type such a constructor makes, and reports an allocation where one is called out of

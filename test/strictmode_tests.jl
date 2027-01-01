@@ -17,8 +17,8 @@
 # `@strict_exempt :noalloc`. The proof of a driver that reaches one holds only if it accepts those
 # exemptions by name (`allow_exempt = true`), as "registered signatures: proofs" in
 # strict_kernel_tests.jl does for every entry point. The measurement completes it: warm the call, then a
-# second identical call must allocate 0 bytes ("Pool growth is bounded" near the end of this file, and
-# noalloc_table.jl). The registered barriers are listed, with the reason for each, in src/verify.jl.
+# second identical call must allocate 0 bytes ("Pool growth is bounded" near the end of this file).
+# The registered barriers are listed, with the reason for each, in src/verify.jl.
 
 @testitem "StrictMode dogfood: L3 trsm/syrk/symm scratch + driver" tags = [:checks] begin
     using StrictModeTest, StrictMode, LinearAlgebra
