@@ -836,3 +836,19 @@ end
         end
     end
 end
+
+@testitem "dsymm through the C entry at the orders of the matrix unit" begin
+    using LinearAlgebra
+    for (m, n) in ((32, 32), (33, 40), (64, 48), (100, 64), (16, 100)), side in ('L', 'R'), uplo in ('U', 'L')
+        ka = side == 'L' ? m : n
+        S = [sin(i * j + 0.3 * (i + j)) for i in 1:ka, j in 1:ka]
+        A = [(uplo == 'U' ? i <= j : i >= j) ? S[i, j] : NaN for i in 1:ka, j in 1:ka]
+        B = [cos(i + 2j) for i in 1:m, j in 1:n]; C0 = [sin(3i - j) for i in 1:m, j in 1:n]; C = copy(C0)
+        ch = UInt8[side, uplo]; dims = Int64[m, n, ka]; sc = [0.75, -0.5]
+        GC.@preserve A B C ch dims sc PureBLAS.dsymm_64_(
+            pointer(ch, 1), pointer(ch, 2), pointer(dims, 1), pointer(dims, 2), pointer(sc, 1), pointer(A), pointer(dims, 3),
+            pointer(B), pointer(dims, 1), pointer(sc, 2), pointer(C), pointer(dims, 1), Clong(1), Clong(1)
+        )
+        @test C ≈ (side == 'L' ? 0.75 * S * B : 0.75 * B * S) - 0.5 * C0
+    end
+end

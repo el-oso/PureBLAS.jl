@@ -4506,8 +4506,9 @@ end
 end
 
 # `D := ` the symmetric matrix whose `up` or lower triangle `A` stores. `D` has at least
-# `cld(n, _SME_L) * _SME_L` rows.
-@noinline function _sme_symexp!(D::StridedMatrix{Float64}, up::Bool, A::StridedMatrix{Float64}, n::Int)
+# `cld(n, _SME_L) * _SME_L` rows. `D` and `A` are Float64 with unit row stride (`_strided1`): an
+# array, a view or a `PtrMatrix`, which is what a C caller's operand is.
+@noinline function _sme_symexp!(D, up::Bool, A, n::Int)
     GC.@preserve D A begin
         ccall(
             _SME_SYRK_ENTRY[], Cvoid,
