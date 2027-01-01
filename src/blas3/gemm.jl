@@ -4506,11 +4506,11 @@ end
 # written by none; `B` and `C` are partitioned by column; so the only shared state is read-only and the
 # join is the only barrier.
 #
-# WHERE THE SPLIT SITS, AND WHY THAT IS SOUND. Scratch is owned per THREAD (`_l3ws`, `_arena`), and a
+# WHERE THE SPLIT SITS, AND WHY THAT IS SOUND. `_l3ws` is owned per THREAD, and a
 # kernel never yields (`test/yield_lint.jl`), so two tasks can only meet on one thread's scratch at a
 # task-switch point. The DRIVER has two of those — the join below, and `notify`, whose ReentrantLock slow
 # path yields — and at either one the scheduler may run a WORKER TASK ON THE DRIVER'S OWN THREAD, where
-# it claims that thread's `_l3ws` pools (and, should a route ever borrow, that thread's arena).
+# it claims that thread's `_l3ws` pools.
 #
 # This is NOT "above every borrow", and an earlier version of this comment said it was. `gemm!` is
 # routinely reached with a caller's claims LIVE: `getrf!` holds `_LU_PAD` across the trailing update
@@ -4525,11 +4525,9 @@ end
 #       roles the driver's OWN chunk claims on the same thread, i.e. the serial gemm's hazard set, which
 #       `test/workspace_lint.jl`'s "no accessor reachable from inside a live claim of the same role"
 #       already covers. `_LU_PAD` and `_qr_ws` are separate pools no gemm route touches.
-#   (c) the arena is LIFO and growth never moves a live handle: `_arena_exit!` restores `cur`/`off`
-#       ABSOLUTELY from the scope struct, `_arena_grow!` KEEPS every earlier slab, and coalescing runs
-#       only at depth 0, which the caller's outermost scope owns. So a scope a worker opens on top of the
-#       caller's live scope rewinds to exactly the caller's position and invalidates none of its borrows.
-#       No gemm route opens a scope today; (c) is what keeps the design sound if one ever does.
+#   (c) an arena has one owner task at a time (arena.jl): a scope a worker opens on the driver's
+#       thread lands on an arena of the worker's own, so it cannot move the caller's position or
+#       reach its borrows.
 # What (a) does NOT license is a task-switch point INSIDE a chunk body — two chunks would then interleave
 # on one thread's pack buffers. `yield_lint` is the guard, and the split must stay above `_gemm_core!`.
 #
@@ -7004,15 +7002,14 @@ end
     # ONE claim FOR THE WHOLE PROCESS, and a serial fallback if it fails. This is what keeps threading
     # composable: a host that runs `Threads.@threads` over many `mul!` calls has one caller win and every
     # other caller run serially on its own thread, which is the right answer anyway — the machine is
-    # already busy. The claim is shared by the four per-type pools, not held per pool, because two
-    # things that cross element types rely on "one threaded job at a time": the per-thread arena and the
-    # argmax index buffer `_REDI`. (The partials and pack buffers are per element type.) While a
+    # already busy. The claim is shared by the four per-type pools, not held per pool, because the
+    # argmax index buffer `_REDI` crosses element types and relies on "one threaded job at a time".
+    # (The partials and pack buffers are per element type.) While a
     # task holds the claim, every threaded call of every element type and job kind loses it, takes the
     # serial path below and publishes nothing; at most one task in the process is therefore suspended
     # between claim and release (at the join or a `_pool_barrier`).
     # ponytail: a single global claim, not a work-stealing scheduler. Per-caller pools would break the
-    # premises of arena.jl (part (c)) and of `_REDI`; upgrade to them only if a
-    # measurement shows nested callers starving, and make the arena per-task in the same change.
+    # premise of `_REDI`; upgrade to them only if a measurement shows nested callers starving.
     won = !Threads.atomic_cas!(_MT_CLAIM, false, true)
     # `_gemm_core!` returns different things on different routes, so its value is discarded and every path
     # here returns a `T` instead — `zero(T)` where the result is in `C`, the fold for a reduction. What
@@ -7228,19 +7225,16 @@ end
     # migrated across five threads without error. What it does NOT stop: a FORCED interrupt (repeated
     # Ctrl-C) or a `throwto` into this task — those still unwind, and the poison rule below is for them.
     #
-    # PIN THIS TASK TO ITS THREAD FOR THE JOIN. The `yield()` in the join is the one task-switch point
-    # that can sit inside a live arena scope (arena.jl, threading note, parts (a)-(c)), and a yielded
-    # task normally resumes on a DIFFERENT thread — measured 78% of yields. With `_ARENA` per-thread
-    # that would leave the caller's live borrows on the thread it left. `Task.sticky` makes Base's
-    # `enq_work` requeue this task on its own thread instead (measured on the join's shape by
-    # bench/probes/sticky_across_join.jl, 6 threads: 0 of 200000 yields migrated pinned, 151919
-    # unpinned; and bench/probes/arena_pin_control.jl FORCED the unpinned failure — the driver's scope
-    # exit ran on another thread and the next borrow on its old thread overlapped a live one, 131064
-    # elements — while the pinned arm could not exit under the occupying task at all). Restored in the
-    # `finally` so a `@spawn`ed caller goes back to migrating once the join is over; a caller that was
-    # already sticky (the main task, an `@async`) stays sticky. This is what let the
-    # `iszero(_arena().depth)` admission guard go, and with it the 16 routines it serialised.
-    # `_symm!` has no join of its own — it calls this function — so the pin covers it too.
+    # PIN THIS TASK TO ITS THREAD FOR THE JOIN. A yielded task normally resumes on a DIFFERENT thread
+    # (measured 78% of yields). `_lustep_try!` (lu.jl) reads `Threads.threadid()` before it publishes,
+    # and its chunk roles are true for that thread only, so the call must end on the thread it began
+    # on. `Task.sticky` makes Base's `enq_work` requeue this task on its own thread (measured on the
+    # join's shape by bench/probes/sticky_across_join.jl, 6 threads: 0 of 200000 yields migrated
+    # pinned, 151919 unpinned). Restored in the `finally` so a `@spawn`ed caller goes back to
+    # migrating once the join is over; a caller that was already sticky (the main task, an `@async`)
+    # stays sticky. `_symm!` has no join of its own — it calls this function — so the pin covers it
+    # too. The arena does not need the pin: a scope keeps its arena when its task changes thread
+    # (arena.jl).
     #
     # WHAT THE PIN CHANGES ABOUT THE YIELD BELOW, stated because it bit a probe: a sticky task that
     # yields is pushed onto its OWN thread's queue, and the scheduler pops that queue BEFORE the
@@ -8466,14 +8460,9 @@ end
         # Restricted to the real strided path because the pool carries POINTERS (see `GemmPool`), and
         # that is where every gemm large enough to want a thread already lives.
         # ── THREADING INSIDE A LIVE ARENA SCOPE IS ALLOWED ──────────────────────────────────────────
-        # This predicate used to carry `iszero(_arena().depth)`: the join yields, a yielded task usually
-        # resumes on a DIFFERENT thread (39863 of 48000 yields on this box), and a driver holding thread
-        # t1's borrows would finish on t3 while t1's arena was free for another task — measured before
-        # the guard: concurrent `getrf!` 20/96 wrong (some NaN), `geqrf!` 17/96. The guard cured that by
-        # refusing to thread inside any scope, and in doing so silently serialised the 16 routines whose
-        # `gemm!` sits inside their own `@scope` (getri!, trtri!, potri!, gels!, …). `_gemm_threaded!`
-        # now PINS the driver to its thread for the join instead, and arena.jl's threading note gives the
-        # full argument for why a pinned driver plus the process-wide claim keeps the bump stack LIFO.
+        # An arena inside a scope belongs to the task that opened it (arena.jl), so the borrows of a
+        # caller that threads from inside its own `@scope` (getri!, trtri!, potri!, gels!, …) stay its
+        # own across the join.
         #
         # Owners that are NOT arena scopes but ARE handed to workers as operands (`_LU_PAD`, `_QR_WS`,
         # the SVD/eigen pools, the symm twin) are per-TASK and stay so; see their definitions.

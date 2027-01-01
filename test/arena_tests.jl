@@ -143,7 +143,7 @@ end
         a = P._arena()
         @test length(a.slabs) == 1
         @test a.off == 0
-        @test a.depth == 0
+        @test iszero(@atomic a.depth)
     end
 
     # The fold lands on the HIGH-WATER DEMAND, not on the sum of slab capacities. Summing capacities
@@ -180,12 +180,12 @@ end
 
     # depth accounting must survive a throw, or one error leaks the whole arena for the process.
     a = P._arena()
-    d0 = a.depth
+    d0 = @atomic a.depth
     @test_throws ErrorException P.@scope s begin
         P.borrow!(s, Float64, 4, 4)
         error("boom")
     end
-    @test a.depth == d0
+    @test (@atomic a.depth) == d0
 end
 
 @testitem "arena: recursion holds borrows across child calls; scoped helpers stay flat in a loop" begin
@@ -495,9 +495,9 @@ end
     end
 end
 
-# PER-THREAD OWNERSHIP. Every buffer a routine writes during a call — the arena and the eleven pools /
-# workspaces (`_l3ws`, trmm pack, symm scratch, LU/complex-LU pads, QR, SVD, SVD-DC, tridiagonal,
-# eigen-DC, generalized-eigen, trsv reciprocals) — is one per THREAD. Two callers sharing one arena would
+# OWNERSHIP. Every buffer a routine writes during a call has one owner: the thread (the arena, which one
+# task at a time holds; `_l3ws`, the serial symm scratch, the trsv reciprocals) or the task (the pack
+# buffers, the LU, QR, SVD and eigen pools). Two callers sharing one arena would
 # restore each other's positions and hand out overlapping borrows; two callers sharing one pack buffer
 # would pack into the same bytes, and a `resize!` on one side moves memory the other still points into.
 #
@@ -562,7 +562,7 @@ end
         # Every thread's arena is back at depth 0 with its slabs folded into one.
         depths = zeros(Int, nt); slabs = zeros(Int, nt)
         Threads.@threads :static for t in 1:nt
-            a = P._arena(); depths[t] = a.depth; slabs[t] = length(a.slabs)
+            a = P._arena(); depths[t] = @atomic a.depth; slabs[t] = length(a.slabs)
         end
         @test all(iszero, depths)
         @test all(isone, slabs)
@@ -609,5 +609,53 @@ end
     @test a9.high == a1.high
     @test length(a9.slabs) == 1 && length(a9.slabs[1]) == length(a1.slabs[1])
     @test a9.high < 2 * (10_000 + 50_000)
-    @test iszero(a9.carried) && iszero(a9.off) && iszero(a9.depth)
+    @test iszero(a9.carried) && iszero(a9.off) && iszero(@atomic a9.depth)
+end
+
+# The arena of a thread belongs to one task from its outermost entry to the matching exit. `@async`
+# tasks are sticky, so every task here runs on the thread of the test.
+@testitem "arena: a thread's arena has one owner at a time" tags = [:checks] begin
+    using PureBLAS
+    const P = PureBLAS
+    home = P._arena()
+    if !iszero(@atomic home.depth)
+        @test_skip "the test task runs inside a scope"
+    else
+        # A task suspended inside a scope keeps the arena; a second task gets another one.
+        # The address of the first borrow of a fresh scope.
+        function first_borrow()
+            return P.@scope s begin
+                pointer(P.borrow!(s, UInt8, 64))
+            end
+        end
+        first_borrow()   # the slab of a first use is replaced at its exit
+        go = Channel{Nothing}(0); inside = Channel{Nothing}(0)
+        held = @async P.@scope s begin
+            v = P.borrow!(s, UInt8, 64)
+            put!(inside, nothing); take!(go)
+            pointer(v)
+        end
+        take!(inside)
+        @test (@atomic home.owner) === held
+        mine, nested = P.@scope s begin
+            P.@scope r begin
+                pointer(P.borrow!(s, UInt8, 64)), pointer(P.borrow!(r, UInt8, 64))
+            end
+        end
+        put!(go, nothing)
+        theirs = fetch(held)
+        @test mine != theirs && nested != theirs && nested != mine
+        @test iszero(@atomic home.depth) && isnothing(@atomic home.owner)
+        # Free again: the next scope of any task is on the thread's arena.
+        @test fetch(@async first_borrow()) == theirs
+        @test first_borrow() == theirs
+
+        # A task that finished inside a scope (a throw through a `@leafscope` with no `@scope` above it)
+        # does not keep the arena: the next task takes it over at its empty position.
+        lost = @async (s = P._arena_enter!(); P.borrow!(s, UInt8, 64); nothing)
+        wait(lost)
+        @test (@atomic home.depth) == 1 && (@atomic home.owner) === lost
+        @test first_borrow() == theirs
+        @test iszero(@atomic home.depth) && isnothing(@atomic home.owner) && iszero(home.off)
+    end
 end

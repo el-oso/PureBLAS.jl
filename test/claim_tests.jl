@@ -1,11 +1,9 @@
 # The threaded-job claim is ONE claim for the whole process (`_MT_CLAIM`), not one per element-type pool.
 #
-# Three things outside any single pool rely on "one threaded job at a time": the per-thread arena
-# (`src/arena.jl`, part (c)), the shared reduction/argmax partials buffers (`_REDI`, `_red_partials`)
-# and the shared pack buffers. A claim per pool lets a Float64 and a Float32 driver run together: both
-# sit suspended inside an arena scope across their joins and the first to exit rewinds the arena under
-# the other; two argmax reductions write one `_REDI`. These items test the invariant directly and then
-# the failure it prevents.
+# Two things outside any single pool rely on "one threaded job at a time": the shared reduction/argmax
+# partials buffers (`_REDI`, `_red_partials`) and the shared pack buffers. A claim per pool lets a
+# Float64 and a Float32 driver run together, and two argmax reductions then write one `_REDI`. These
+# items test the invariant directly and then the failure it prevents.
 #
 # CI sets `JULIA_NUM_THREADS`; with one thread nothing threads and every item here reports a skip.
 
@@ -158,7 +156,7 @@ end
             P.set_num_threads(nthreads())
             D[T] = (LU, ip, ref)
         end
-        # Both tasks are sticky to this thread, so each is suspended inside its arena scope while the
+        # Both tasks are sticky to this thread, so each is suspended inside its own arena scope while the
         # other runs.
         pairs = ((Float64, Float32), (Float64, ComplexF64), (Float32, ComplexF32), (ComplexF64, ComplexF32))
         @testset "$A + $B" for (A, B) in pairs

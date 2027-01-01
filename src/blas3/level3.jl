@@ -8673,9 +8673,8 @@ function _symm!(side_left::Bool, up::Bool, herm::Bool, α, β, A, B, C)
     end
     # Decide threading BEFORE choosing the buffer: a threaded call must materialize into the PER-TASK
     # twin, because the buffer is handed to workers and the driver's join yields (see `_symm_scr_mt`).
-    # No `iszero(_arena().depth)` admission here, for the same reason `gemm!` dropped it: the join is
-    # `_gemm_threaded!`'s, and that function pins the driver to its thread for its duration, so a
-    # caller's live arena borrows stay on the thread that holds them (arena.jl, threading note).
+    # A caller's live arena borrows stay its own across that join: an arena inside a scope has one
+    # owner task (arena.jl).
     T = eltype(C)
     T <: BlasFloat || return _symm_arena!(side_left, up, herm, convert(T, α), convert(T, β), A, B, C)
     # `eltype(B) === T` because `_gemm_threaded!` takes three `PtrMatrix{T}`; `Ad` is built at `T`, but a
@@ -8757,7 +8756,8 @@ function _symm!(side_left::Bool, up::Bool, herm::Bool, α, β, A, B, C)
     return C
 end
 # `_symm!` for an element type outside the four BLAS types. The expanded operand is an arena borrow; the
-# product may thread inside `gemm!`, whose join pins the driver, so the borrow stays on its thread.
+# product may thread inside `gemm!`; the arena stays this task's until the scope exits, so the borrow
+# stays valid across the join.
 # ESCAPE AUDIT: `Ad` goes to `_symm_materialize!`, which writes it, and to `gemm!` as an operand;
 # neither keeps it.
 function _symm_arena!(side_left::Bool, up::Bool, herm::Bool, α::T, β::T, A, B, C::AbstractMatrix{T}) where {T}

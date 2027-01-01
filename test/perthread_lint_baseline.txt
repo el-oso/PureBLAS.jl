@@ -6,13 +6,10 @@
 # must be `Base.OncePerTask` instead (~13 ns more per lookup, which is nothing on a call large enough
 # to have considered threading).
 #
-#   arena.jl  — `_ARENA` is the arena itself: a bump STACK whose scopes nest. `_gemm_threaded!` pins the
-#               driver task to its thread (the driver's join and barriers are the only yields inside a
-#               scope), so its live borrows stay on the thread that holds them; any other task
-#               scheduled onto that thread opens a NESTED scope above the driver's offset and cannot
-#               itself be suspended (the claim is ONE process-wide claim over all four element-type
-#               pools, held by the driver). Full argument: src/arena.jl threading note (a)-(c).
-#               The earlier `iszero(_arena().depth)` admission guard is gone; it serialised 16 routines.
+#   arena.jl  — `_ARENA` is the arena itself. It records the task inside a scope on it; while that
+#               scope is open, `_arena_enter!` gives every other task an arena of its own
+#               (`_ARENA_TASK`), and the scope token carries the arena to whichever thread the owner
+#               resumes on. Argument: src/arena.jl, at `_ARENA`.
 #
 #   workspace.jl — the L3 pack pools are claimed INSIDE `_gemm_core!`, i.e. inside a chunk body, and a
 #               no chunk holds a per-thread owner across a `_pool_barrier`, its only yield
