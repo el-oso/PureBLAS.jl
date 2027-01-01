@@ -21,6 +21,10 @@
 #
 # `sytrs!`/`hetrs!` solve A·X=B from the factors (mirrors `dsytrs`/`zhetrs`/`zsytrs`).
 
+# LAPACK CABS1: |re|+|im| (== abs on reals).
+@inline _bk_cabs1(x::Real) = abs(x)
+@inline _bk_cabs1(x::Complex) = abs(real(x)) + abs(imag(x))
+
 # LAPACK CABS1 / IDAMAX-IZAMAX magnitude, |re|+|im| (== abs on reals), of the VALUE: a plain real number for a
 # ForwardDiff Dual (`_l1v`). Every pivot COMPARISON uses it, so that the pivot sequence, `ipiv` and
 # `info` are decided by the values alone and do not depend on the partials.
