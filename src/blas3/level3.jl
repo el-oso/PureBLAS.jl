@@ -271,7 +271,9 @@ function _mat_tri!(M, A, k::Int, up::Bool, tr::Bool, unit::Bool)
             @simd for i in 1:(lo - 1)
                 M[i, j] = zero(T)
             end
-            @simd for i in lo:hi
+            # `ivdep`: every caller passes arena memory as `M`, so it cannot overlap `A`. A pointer-backed
+            # `A` carries no such information, and the copy would sit behind a run-time overlap check.
+            @simd ivdep for i in lo:hi
                 M[i, j] = A[i, j]
             end
             @simd for i in (hi + 1):k
