@@ -193,6 +193,12 @@ const _TRI_SME_LEAF = min(4 * _SME_MR, _L3_NB)
     left ? _sme_eligible(Float64, k, other, k, false, false, false, false, B, A, B) :
         _sme_eligible(Float64, other, k, k, false, false, false, false, B, B, A)
 )
+# The matrix-unit route of a real triangular solve with a k×k triangle, from the undivided extent
+# `other`: 2 is one pass (`_sme_trsm!`), 1 is one inverse and one product (`_tri_sme_leaf`), 0 is
+# neither. Every place that solves such a block, whole or in bands, asks here, so a band and the
+# whole call cannot choose differently.
+@inline _tri_sme_route(left::Bool, k::Int, other::Int, A, B) =
+    _sme_trsm_owns(left, k, other, A, B) ? 2 : _tri_sme_leaf(k, other, A, B, left) ? 1 : 0
 # Worker count of a threaded solve whose blocks take that route. Measured on an Apple part with
 # SME, time in microseconds at 1 | 2 | 3 | 4 workers: left 1024 3070 | 2959 | 2904 | 3016,
 # left 2048 24173 | 23609 | 25998 | 28275, right 2048 25044 | 22535 | 23084 | 24373.
@@ -4896,9 +4902,10 @@ end
 function _trsm_left!(up::Bool, tr::Bool, cj::Bool, unit::Bool, A, B, nroute::Int = -1)
     k = size(A, 1)
     nrt = nroute < 0 ? size(B, 2) : nroute
-    if !cj && _sme_trsm_owns(true, k, nrt, A, B)
+    route = cj ? 0 : _tri_sme_route(true, k, nrt, A, B)
+    if route == 2
         return _sme_trsm!(true, up, tr, unit, A, B)
-    elseif !cj && _tri_sme_leaf(k, nrt, A, B, true)
+    elseif route == 1
         return _trsm_base_invL!(up, tr, unit, A, B, nrt)
     elseif !cj && _tri_sme_split(k, nrt, A, B, true)
         # halve: the leaves and the product between them reach the coprocessor
@@ -5464,9 +5471,10 @@ function _trsm_right!(up::Bool, tr::Bool, cj::Bool, unit::Bool, A, B, nroute::In
             mrt > _trsm_ncut_r() && _trsm_r_fuse() < k <= _TRSMR_KMAX
         return _trsmr_tiles!(tr, unit, A, B, Val(_vwidth(Float64)), Val(_TRSMR_NR))
     end
-    if !cj && _sme_trsm_owns(false, k, mrt, A, B)
+    route = cj ? 0 : _tri_sme_route(false, k, mrt, A, B)
+    if route == 2
         return _sme_trsm!(false, up, tr, unit, A, B)
-    elseif !cj && _tri_sme_leaf(k, mrt, A, B, false)
+    elseif route == 1
         return _trsm_base_invR!(up, tr, unit, A, B, mrt)
     end
     sme_recur |= !cj && _tri_sme_split(k, mrt, A, B, false)
