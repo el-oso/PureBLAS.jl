@@ -369,6 +369,28 @@ end
     end
 end
 
+# Past a triangle of `_TRMV_F_SWITCH` L3 sizes the N forms take the narrow panel when the leading
+# dimension is a multiple of the L1 way size and the wide panel otherwise. The first n past that
+# size, once with each kind of leading dimension, against OpenBLAS.
+@testitem "trmv N forms past the L3 switch: aliased and plain leading dimension" begin
+    using PureBLAS, LinearAlgebra
+    import LinearAlgebra.BLAS as B
+    T = Float64
+    n = isqrt(2 * PureBLAS._TRMV_F_SWITCH * PureBLAS._L3_BYTES ÷ sizeof(T)) + 1
+    way = PureBLAS._L1_WAY_BYTES ÷ sizeof(T)
+    if n * n * sizeof(T) > 1 << 29
+        @test_skip "L3 of $(PureBLAS._L3_BYTES) bytes puts the switch at n = $n"
+    else
+        @test (n * (n + 1) ÷ 2) * sizeof(T) > PureBLAS._TRMV_F_SWITCH * PureBLAS._L3_BYTES
+        @testset "lda=$lda $ul $dg" for lda in (cld(n, way) * way, cld(n, way) * way + 1), ul in ('U', 'L'), dg in ('N', 'U')
+            P = randn(T, lda, n); A = view(P, 1:n, :); x0 = randn(T, n)
+            xr = B.trmv!(ul, 'N', dg, Matrix(A), copy(x0))
+            xp = PureBLAS.trmv!(A, copy(x0); uplo = ul, trans = 'N', diag = dg)
+            @test isapprox(xp, xr; rtol = 1.0e3 * eps(T))
+        end
+    end
+end
+
 # `_trmv_fused_min` is the n below which real trmv takes the unblocked `_trmv_simd!`. Its default is 1:
 # the fused sweep at every n, for every element type and cache size.
 @testitem "trmv fused-vs-unblocked threshold: the fused sweep at every n" begin

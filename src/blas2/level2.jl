@@ -3957,7 +3957,7 @@ function _trmv_split!(up::Bool, unit::Bool, n::Int, A, x)
     while ib < n
         m = min(nb, n - ib); J = (ib + 1):(ib + m)
         # NARROW panel, not the `_trmv_fused8!` default. That default picks the wide panel because it
-        # touches x fewer times, and switches to `_TRMV_F_DRAM` past 2*L3 where the stream count binds
+        # touches x fewer times, and switches to `_TRMV_F_DRAM` past 2*L3 at an aliased leading dimension
         # instead. A diagonal block of edge `_TRI_NB` is the OTHER case with no x-traffic advantage to
         # win: its x slice is `_TRI_NB` elements and L1-resident whatever the panel width, so only the
         # ragged-block overhead is left, and the narrow panel carries less of it. Measured on this
@@ -4332,7 +4332,20 @@ end
     # A majority criterion over a derived quantity, not a tuned multiplier: the 2 comes from the 1/2
     # and the fraction comes from cache capacity. Zen3 n=4096 sits exactly AT 2·L3 and keeps F=8,
     # where it measured 0.973 either way — indifferent, so the boundary costs nothing there.
-    return tri > _TRMV_F_SWITCH * _L3_BYTES ? _trmv_fusedF!(Val(_TRMV_F_DRAM), up, unit, n, A, x, x0, r0, r1) :
+    #
+    # AND ONLY AT AN ALIASED LEADING DIMENSION. When `lda * sizeof(T)` is a multiple of the L1 way size,
+    # the F column streams of a panel map to one L1 set, and 8 of them plus the x stream exceed its
+    # `_L1D_ASSOC` ways; 4 fit. At any other leading dimension the columns spread over the sets and the
+    # wide panel keeps its x-traffic advantage in the DRAM regime too. Time of F=4 over F=8, same
+    # process, U and L triangles, two runs each (above 1 the wide panel is faster):
+    #                n=2896      n=4096      n=5000      n=5792      n=7000
+    #     Zen4     1.18-1.27   0.94-1.10   1.08-1.11   1.05-1.10       -
+    #     Zen3     1.06-1.14   0.99-1.04   1.02-1.06   0.88-1.19   0.98-1.01
+    # Of these only n=4096 is aliased (4096 * 8 bytes is 8 ways of a 32 KiB 8-way L1), and it is the
+    # only size where the narrow panel is not behind. Zen5 is not measured at the other sizes; its
+    # n=4096 result in the table above is the case this condition keeps.
+    narrow = tri > _TRMV_F_SWITCH * _L3_BYTES && (stride(A, 2) * sizeof(T)) % _L1_WAY_BYTES == 0
+    return narrow ? _trmv_fusedF!(Val(_TRMV_F_DRAM), up, unit, n, A, x, x0, r0, r1) :
         _trmv_fusedF!(Val(8), up, unit, n, A, x, x0, r0, r1)
 end
 # Largest power of two on the measured plateau (2-6). 4 rather than 6 because the panel arithmetic
