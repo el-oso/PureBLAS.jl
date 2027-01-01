@@ -36,7 +36,7 @@
 #               taken only below `_TRMV_SME_MIN`, where `_trmv_split!` is not; nothing on either path
 #               touches this buffer.)
 #
-#   blas3/level3.jl `_SYMM_SCR*` — the SERIAL symm path only. When `_symm!` threads it materializes into
+#   blas3/level3.jl `_SYMM_SCR_*` — the SERIAL symm path only. When `_symm!` threads it materializes into
 #               the per-TASK twin `_symm_scr_mt` instead (see its definition). Kept per-thread because
 #               the IdDict/Ref lookup was measured at ~130 ns dominating tiny symm, and the serial path
 #               never yields, so it pays nothing and risks nothing.
@@ -48,7 +48,6 @@ blas2/level2.jl:_TRSV_RCP32
 blas3/sme_kernel.jl:_SME_GEMVT_SCR
 blas2/level2.jl:_TRMV_ACC64
 blas2/level2.jl:_TRMV_ACC32
-blas3/level3.jl:_SYMM_SCR
 blas3/level3.jl:_SYMM_SCR_F64
 blas3/level3.jl:_SYMM_SCR_F32
 blas3/level3.jl:_SYMM_SCR_C64

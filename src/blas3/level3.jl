@@ -8109,18 +8109,8 @@ end
 # symm's output C is a FULL matrix (no triangle), so symm = gemm with a materialized full symmetric
 # A — correct flops (NO 2× waste, unlike syrk). Materialize the symmetric/Hermitian A into a dense
 # scratch (O(n²), amortized over the O(n²·m) gemm), then one gemm! carries α and β directly.
-const _SYMM_SCR = Base.OncePerThread{IdDict{DataType, Matrix}}(IdDict{DataType, Matrix})
-function _symm_scr(::Type{T}, n::Int) where {T}
-    d = _SYMM_SCR()
-    m = get(d, T, nothing)
-    if isnothing(m) || size(m, 1) < n
-        m = Matrix{T}(undef, n, n); d[T] = m
-    end
-    return m::Matrix{T}   # the IdDict values are abstract `Matrix` — assert or the view boxes (hemm 160 B)
-end
-# Const-dispatch the gated types (the IdDict get costs ~130 ns — dominates tiny symm/hemm). Complex too:
-# ComplexF64/F32 are the exact types hitting the tiny-n symm/hemm reds, and they were falling through to
-# the generic IdDict method above (~130 ns/call). Owned Refs kill that (GKH ownership, no runtime lookup).
+# One owner for each BLAS type: a field load and a compare. Every other element type borrows from the arena
+# (`_symm_arena!`).
 const _SYMM_SCR_F64 = Base.OncePerThread{Base.RefValue{Matrix{Float64}}}(() -> Ref(Matrix{Float64}(undef, 0, 0)))
 const _SYMM_SCR_F32 = Base.OncePerThread{Base.RefValue{Matrix{Float32}}}(() -> Ref(Matrix{Float32}(undef, 0, 0)))
 const _SYMM_SCR_C64 = Base.OncePerThread{Base.RefValue{Matrix{ComplexF64}}}(() -> Ref(Matrix{ComplexF64}(undef, 0, 0)))
@@ -8129,8 +8119,7 @@ const _SYMM_SCR_C32 = Base.OncePerThread{Base.RefValue{Matrix{ComplexF32}}}(() -
 # to the threaded gemm, whose join YIELDS, and a yielded task usually resumes on a DIFFERENT thread
 # (measured: 39863 of 48000 yields migrated). A per-THREAD buffer can then be claimed by another task
 # while the workers are still reading it — measured 5/96 concurrent `symm!` results wrong, 0/96 serial.
-# Why a twin rather than converting the owners above: the comment above records the IdDict lookup at
-# ~130 ns DOMINATING tiny symm/hemm, and a per-task lookup costs ~13 ns more than a per-thread one. The
+# Why a twin rather than converting the owners above: a per-task lookup costs ~13 ns more than a per-thread one. The
 # threaded branch is by construction a call large enough for 13 ns to be invisible; the serial branch
 # never yields, so it keeps the cheap per-thread owner and pays nothing.
 const _SYMM_SCR_MT_F64 = Base.OncePerTask{Base.RefValue{Matrix{Float64}}}(() -> Ref(Matrix{Float64}(undef, 0, 0)))
@@ -8649,6 +8638,7 @@ function _symm!(side_left::Bool, up::Bool, herm::Bool, α, β, A, B, C)
     # `_gemm_threaded!`'s, and that function pins the driver to its thread for its duration, so a
     # caller's live arena borrows stay on the thread that holds them (arena.jl, threading note).
     T = eltype(C)
+    T <: BlasFloat || return _symm_arena!(side_left, up, herm, convert(T, α), convert(T, β), A, B, C)
     # `eltype(B) === T` because `_gemm_threaded!` takes three `PtrMatrix{T}`; `Ad` is built at `T`, but a
     # mixed-type B would be a MethodError where `_gemm_core!` promotes. (`gemm!` guards the same way.)
     nw = (T === Float64 || T === Float32) && eltype(B) === T &&
@@ -8724,6 +8714,20 @@ function _symm!(side_left::Bool, up::Bool, herm::Bool, α, β, A, B, C)
     else
         side_left ? _gemm_core!(C, Ad, B, aT, bT, false, false, false, false, _RT_NONE, _STR_FLOOR, nw) :
             _gemm_core!(C, B, Ad, aT, bT, false, false, false, false, _RT_NONE, _STR_FLOOR, nw)
+    end
+    return C
+end
+# `_symm!` for an element type outside the four BLAS types. The expanded operand is an arena borrow; the
+# product may thread inside `gemm!`, whose join pins the driver, so the borrow stays on its thread.
+# ESCAPE AUDIT: `Ad` goes to `_symm_materialize!`, which writes it, and to `gemm!` as an operand;
+# neither keeps it.
+function _symm_arena!(side_left::Bool, up::Bool, herm::Bool, α::T, β::T, A, B, C::AbstractMatrix{T}) where {T}
+    n = size(A, 1)
+    @scope arn begin
+        Ad = borrow!(arn, T, n, n)
+        _symm_materialize!(Ad, up, herm, A, n)
+        # `gemm!`, not `_gemm_core!`: only the former sends dual numbers to the real kernels, plane by plane.
+        side_left ? gemm!(C, Ad, B; alpha = α, beta = β) : gemm!(C, B, Ad; alpha = α, beta = β)
     end
     return C
 end

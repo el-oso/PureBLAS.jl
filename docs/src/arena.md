@@ -190,6 +190,6 @@ short-lived tasks each doing one large factorization pays this repeatedly; one t
 pays it once per worker.
 
 Lookup cost is ~14.7 ns per task-keyed fetch against ~1.51 ns per thread-keyed one. That is why the
-hot small-op owners (the trsv reciprocal caches, the serial `_SYMM_SCR`) stayed
+hot small-op owners (the trsv reciprocal caches, the serial `_SYMM_SCR_*`) stayed
 thread-keyed: they are provably never live across a threaded call, and `test/perthread_lint.jl` holds
 each of those claims in a reviewed baseline.

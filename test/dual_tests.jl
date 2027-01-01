@@ -838,7 +838,7 @@ end
     end
 end
 
-@testitem "StrictMode dogfood: dual geev!, ggev!, gges! are type stable and 0 B once warmed" tags = [:checks] begin
+@testitem "StrictMode dogfood: dual geev!, ggev!, gges!, symm! are type stable and 0 B once warmed" tags = [:checks] begin
     using StrictModeTest, StrictMode, PureBLAS, ForwardDiff
     P = PureBLAS
     if !StrictMode.checks_enabled()
@@ -847,10 +847,14 @@ end
         # No `@test_noalloc`: the arena grows at a new high-water mark, which an all-paths proof counts.
         n = 40; D = ForwardDiff.Dual{Nothing, Float64, 1}
         rnd() = ForwardDiff.Dual{Nothing}.(randn(n, n), randn(n, n))
-        A = rnd(); B = rnd(); V = rnd(); Q = rnd(); VL = zeros(D, n, 0)
+        A = rnd(); B = rnd(); C = rnd(); V = rnd(); Q = rnd(); VL = zeros(D, n, 0)
         wr = zeros(D, n); wi = zeros(D, n); be = zeros(D, n); al = zeros(Complex{D}, n)
-        # In a function: at the top level of an item a returned tuple is boxed.
+        @test_typestable P._symm!(true, true, false, one(D), zero(D), A, B, C)
+        @test_steady_state P.symm!(C, A, B)
+        # In functions: at the top level of an item the keywords and a returned tuple are boxed.
+        right!(C, A, B) = (PureBLAS.symm!(C, A, B; side = 'R', uplo = 'L'); nothing)
         schur!(A, B, al, be, Q, V) = (PureBLAS.gges!('V', 'V', A, B, al, be, Q, V); nothing)
+        @test_steady_state right!(C, A, B)
         for v in ('N', 'V')
             @test_typestable P._geev_info!('B', 'N', v, copy(A), wr, wi, VL, V, zeros(D, n))
             # A call overwrites its operands, so the later calls of a window get the Schur form.
@@ -864,6 +868,34 @@ end
         for Z in (V, view(V, 1:n, 1:n))
             ci = only(Base.code_typed(P._schur_firstorder!, typeof.((A, 1, n, al, Z, true))))[1]
             @test !any(t -> t isa Union && !(Nothing <: t), ci.ssavaluetypes)
+        end
+    end
+end
+
+@testitem "symm!/hemm! outside the four BLAS types: both sides and triangles against the dense product" begin
+    using PureBLAS, ForwardDiff, LinearAlgebra, Random
+    using ForwardDiff: Dual, value, partials
+    rng = MersenneTwister(55)
+    parts(x::Real) = x isa Dual ? [value(x); collect(partials(x).values)] : [x]
+    parts(z::Complex) = [parts(real(z)); parts(imag(z))]
+    near(X, Y, n) = all(t -> all(abs.(parts(t[1]) .- parts(t[2])) .<= 1.0e-12 * n), zip(X, Y))
+    rnd(::Val{np}, d...) where {np} = [Dual{Nothing}(randn(rng), ntuple(_ -> randn(rng), np)...) for _ in CartesianIndices(d)]
+    gen = (
+        (d...) -> rnd(Val(1), d...), (d...) -> rnd(Val(3), d...), (d...) -> big.(randn(rng, d...)),
+        (d...) -> complex.(rnd(Val(1), d...), rnd(Val(1), d...)),
+    )
+    for g in gen, (n, m) in ((1, 2), (3, 2), (20, 9), (70, 65)), side in "LR", uplo in "UL", herm in (false, true)
+        T = eltype(g(1, 1))
+        n > 20 && T <: Complex && continue
+        A = g(n, n); B = side == 'L' ? g(n, m) : g(m, n); C = side == 'L' ? g(n, m) : g(m, n)
+        a, b = g(2)
+        # The other triangle, and the imaginary part of a Hermitian diagonal, are not read.
+        t = uplo == 'U' ? triu(A, 1) : tril(A, -1)
+        F = t + (herm ? t' : transpose(t)) + Diagonal(herm ? T.(real.(diag(A))) : diag(A))
+        f! = herm ? PureBLAS.hemm! : PureBLAS.symm!
+        for (al, be) in ((a, b), (one(T), zero(T)))
+            X = f!(copy(C), A, B; side, uplo, alpha = al, beta = be)
+            @test near(X, al * (side == 'L' ? F * B : B * F) + be * C, n * m)
         end
     end
 end
