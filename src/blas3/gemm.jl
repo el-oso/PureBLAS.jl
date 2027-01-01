@@ -324,7 +324,7 @@ end
     return _mk_masked_body(T, MR, NR, B0, true)
 end
 
-# Columns packed together when a panel visit reads exactly ONE line per column (`mr == W`), chosen so
+# Columns packed together in one panel visit of `_pack_A_simd!`, chosen so
 # the lines live simultaneously in an L1 set without evicting each other. A pass needs a slot for the
 # demand line, its prefetched neighbour, and the packed-output store stream, so half the ways is the
 # budget that leaves room for all three. DERIVED from the detected associativity, not a literal: the
@@ -337,11 +337,9 @@ const _PACK_CG = max(1, _L1D_ASSOC >> 1)
 # large-n bottleneck (pack_A ≈ 8.6 GB/s; this lifts it toward memory bandwidth). The partial last panel
 # uses masked loads and is zero-padded.
 #
-# TRAVERSAL ORDER IS KEYED ON `mr == W`, and that is a cache-residency property, not a style choice.
-# When `mr > W` a panel visit copies `mr/W` ADJACENT vectors, so the line a later visit wants is
-# consumed inside the same iteration and panel-outer is right. When `mr == W` a visit copies one line
-# and moves on, so panel-outer reads one line from each of `kce` columns at stride `lda` and only
-# returns to the next line of those columns a whole pass later. If `lda * sizeof(T)` is a multiple of
+# TRAVERSAL ORDER: column-group-outer, and that is a cache-residency property, not a style choice.
+# Panel-outer reads `mr` rows from each of `kce` columns at stride `lda` and only returns to the
+# next rows of those columns a whole pass later. If `lda * sizeof(T)` is a multiple of
 # `_L1_WAY_BYTES` every column of that pass maps to ONE L1 set, the next pass's lines are evicted
 # before use, and in-flight misses to the set are capped by its ways. Measured on Zen4, syrk n=2048
 # (the unified route packs at `mr == W == 8`, `mce == n`, so it is 256 such passes back to back):
@@ -353,6 +351,12 @@ const _PACK_CG = max(1, _L1D_ASSOC >> 1)
 # depends on `lda`. The PACKED BYTES AND THEIR ADDRESSES ARE UNCHANGED — only the order of stores
 # differs — so this is invariant across thread counts by construction (req#11) and the microkernel's
 # k-loop still fixes summation order.
+#
+# With `mr > W` (a visit copies `mr/W` adjacent vectors) the same order pays less but still pays:
+# gemm time against panel-outer, one thread, same process, mr = 2W on Zen4 and Zen3:
+#     n        512     1000    1024    1536    2100
+#     Zen4    0.997   0.993   0.995   0.994   0.999
+#     Zen3    1.006   0.998   0.999   0.996   0.999
 @inline function _pack_A_simd!(
         Ap::AbstractVector{T}, A, ic::Int, pc::Int, mce::Int,
         kce::Int, alpha::T, mr::Int
@@ -366,17 +370,20 @@ const _PACK_CG = max(1, _L1D_ASSOC >> 1)
             # `nf > 0`: with no full panel the column-group walk below copies nothing, yet with
             # `_PACK_CG = 6` (a 12-way L1) LLVM keeps its empty `p0` loop, `kce / 6` idle trips,
             # where with 4 or 8 it deletes it.
-            if mr == W && nf > 0 && iszero(_EXPINT[14])
+            if nf > 0 && iszero(_EXPINT[14])
                 for p0 in 0:_PACK_CG:(kce - 1)
                     pe = min(p0 + _PACK_CG - 1, kce - 1)
                     for pi in 0:(nf - 1)
                         base = pi * mr * kce
                         r0 = ic + pi * mr
                         for p in p0:pe
-                            vstore(
-                                av * vload(V, Aptr + (r0 + (pc + p) * lda) * sz),
-                                App + (base + p * mr) * sz
-                            )
+                            src = Aptr + (r0 + (pc + p) * lda) * sz
+                            dst = App + (base + p * mr) * sz
+                            o = 0
+                            while o < mr
+                                vstore(av * vload(V, src + o * sz), dst + o * sz)
+                                o += W
+                            end
                         end
                     end
                 end

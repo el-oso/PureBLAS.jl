@@ -3955,7 +3955,7 @@ end
 #               more traffic, no barrier. Tests whether the barrier or the traffic dominates when the
 #               operands come from DRAM rather than L3.
 #   _EXPINT[13] witness: 1 = the cooperative branch ran, 2 = the private branch ran
-#   _EXPINT[14] 1 = restore the PANEL-OUTER traversal in `_pack_A_simd!`'s `mr == W` case (A/B arm;
+#   _EXPINT[14] 1 = restore the PANEL-OUTER traversal in `_pack_A_simd!` (A/B arm;
 #               0 ships: column-group-outer, see `_PACK_CG`). With 1, a pass reads one line from each
 #               of `kce` columns at stride `lda`, which folds into one L1 set whenever the byte stride
 #               is a multiple of `_L1_WAY_BYTES`. Tests the traversal against the fold directly.
