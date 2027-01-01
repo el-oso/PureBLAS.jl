@@ -762,3 +762,43 @@ end
         @test abs(d - sum(Float64.(x) .* Float64.(y))) <= 16 * eps(T) * n * (1 + maximum(abs, x) * maximum(abs, y))
     end
 end
+
+# `_copy_simd!` stores half vectors past L1 when `_COPY_HALVES` is set and both operands sit at a
+# multiple of the vector size. `_copy_halves!` is called directly so the half-store loop runs on every
+# machine, and the entry is checked on both sides of each condition.
+@testitem "copy: half-vector stores move the same bytes" begin
+    using PureBLAS
+    P = PureBLAS
+    for T in (Float32, Float64)
+        W = P._vwidth(T); step = 4W
+        for n in (0, 1, step - 1, step, step + 1, 5 * step + 3, 1000)
+            x = randn(T, n + 3); y = fill(T(-7), n + 3)
+            for (ox, oy) in ((0, 0), (1, 0), (0, 1), (1, 1))
+                fill!(y, T(-7))
+                k = GC.@preserve x y P._copy_halves!(n, pointer(x) + ox * sizeof(T), pointer(y) + oy * sizeof(T))
+                @test k == n - n % step
+                @test view(y, (oy + 1):(oy + k)) == view(x, (ox + 1):(ox + k))
+                @test all(==(T(-7)), view(y, (oy + k + 1):(n + 3)))     # nothing past the whole steps
+                @test all(==(T(-7)), view(y, 1:oy))
+            end
+        end
+        # The entry, on both sides of the L1 size, at aligned and unaligned starts, with ragged ends.
+        n1 = P._L1_BYTES ÷ sizeof(T)
+        for n in (n1 - 1, n1, n1 + 1, n1 + step + 3, 3 * n1 + 5), ox in (0, 1, W), oy in (0, 1, W)
+            x = randn(T, n + 2W); y = fill(T(-7), n + 2W)
+            P.blascopy!(view(y, (oy + 1):(oy + n)), view(x, (ox + 1):(ox + n)))
+            @test view(y, (oy + 1):(oy + n)) == view(x, (ox + 1):(ox + n))
+            @test all(==(T(-7)), view(y, 1:oy)) && all(==(T(-7)), view(y, (oy + n + 1):(n + 2W)))
+        end
+        # NaN payloads and signed zeros are bytes like any other.
+        x = collect(reinterpret(T, rand(T === Float64 ? UInt64 : UInt32, 2 * n1))); y = similar(x)
+        P.blascopy!(y, x)
+        @test reinterpret(T === Float64 ? UInt64 : UInt32, y) == reinterpret(T === Float64 ? UInt64 : UInt32, x)
+    end
+    z = randn(ComplexF64, P._L1_BYTES ÷ 8 + 5); w = similar(z)
+    P.blascopy!(w, z)
+    @test w == z
+    alloc(w, z) = @allocated P.blascopy!(w, z)
+    alloc(w, z)
+    @test alloc(w, z) == 0
+end

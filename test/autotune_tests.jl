@@ -186,6 +186,11 @@
     @test P._at_axpy_band(zen3) == 4
     @test P._at_axpy_band(zen5) == 4   # narrow arm measured to LOSE 0.6-1.4% on Zen5
     @test P._at_axpy_band(tigerlake) == 4
+    # Copy with half-vector stores: 32-byte vectors only (measured on Zen3).
+    @test P._at_copy_halves(zen3)
+    @test !P._at_copy_halves(zen4)
+    @test !P._at_copy_halves(zen5)
+    @test !P._at_copy_halves(tigerlake)
     # NO live-machine equality assertion for these two. `test/Project.toml` pins `axpy_unroll = 4` and
     # `axpy_dram = 4`, so under Pkg.test() the consts read 4 while the formula says 208 on Zen4 — a
     # preference beating a default is the system working, not a stale const. (Those pins exist only to

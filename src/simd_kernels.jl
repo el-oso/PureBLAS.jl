@@ -1174,10 +1174,61 @@ end
     end
 end
 
+# Store `v` at `p` as two vectors of half the length, low half first. The stores are volatile: LLVM
+# merges two adjacent plain stores into one store of the whole vector.
+@generated function _vstore_halves(v::Vec{N, T}, p::Ptr{T}) where {N, T <: BlasReal}
+    H = N ÷ 2; lt = T === Float64 ? "double" : "float"
+    idx(r) = join(("i32 $i" for i in r), ", ")
+    ir = """
+    define void @entry(ptr %p, <$N x $lt> %v) #0 {
+      %lo = shufflevector <$N x $lt> %v, <$N x $lt> poison, <$H x i32> <$(idx(0:(H - 1)))>
+      %hi = shufflevector <$N x $lt> %v, <$N x $lt> poison, <$H x i32> <$(idx(H:(N - 1)))>
+      store volatile <$H x $lt> %lo, ptr %p, align $(sizeof(T))
+      %q = getelementptr i8, ptr %p, i64 $(H * sizeof(T))
+      store volatile <$H x $lt> %hi, ptr %q, align $(sizeof(T))
+      ret void
+    }
+    attributes #0 = { alwaysinline }
+    """
+    return quote
+        $(Expr(:meta, :inline))
+        Base.llvmcall(($ir, "entry"), Cvoid, Tuple{Ptr{$T}, NTuple{$N, VecElement{$T}}}, p, v.data)
+    end
+end
+
+# COPY STORES HALF VECTORS PAST L1 where a vector is 32 bytes. Measured on Zen3, Float64, x and y at
+# multiples of 32 bytes, time with whole-vector stores over time with half stores
+# (bench/probes/copy_store_halves.jl):
+#     n = 1000 0.51 | 3000 0.90 | 4000 0.99 | 5000 1.04 | 10000 1.04 | 30000 1.05
+#     65000 1.07 | 100000 1.10 | 300000 1.08 | 1000000 1.08
+# 4000 elements are 32 kB, the L1 size; Float32 crosses at the same number of bytes (0.51 at 8 kB,
+# 1.01 at 32 kB, 1.10 at 2.4 MB). The gain needs both operands at a multiple of the vector size: with
+# y 8 bytes off it is 0.93 at n = 10000 and 1.05 at n = 300000, with both 8 bytes off 0.84 and 0.87.
+# It belongs to a stream that is only written: scal, axpy and complex scal, which load each line
+# before they store it, lose with half stores at every size (0.50 to 0.92).
+# PDM: Derived — half stores where a vector is 32 bytes: `_at_copy_halves(_HW)`
+const _COPY_HALVES = @load_preference("copy_halves", _at_copy_halves(_HW))::Bool
+
+# The whole unrolled steps of `y .= x` with half stores; returns the number of elements copied.
+@inline function _copy_halves!(n::Int, px::Ptr{T}, py::Ptr{T}) where {T <: BlasReal}
+    V = _vec(T); W = _vwidth(T); sz = sizeof(T); step = _UNROLL * W
+    i = 0
+    while i + step <= n
+        o = i * sz
+        _vstore_halves(vload(V, px + o), py + o)
+        _vstore_halves(vload(V, px + o + W * sz), py + o + W * sz)
+        _vstore_halves(vload(V, px + o + 2W * sz), py + o + 2W * sz)
+        _vstore_halves(vload(V, px + o + 3W * sz), py + o + 3W * sz)
+        i += step
+    end
+    return i
+end
+
 @inline function _copy_simd!(n::Int, x, y) # T inferred from the pointer/array element type
     T = _et(x); px = _ptr(x); py = _ptr(y); V = _vec(T); W = _vwidth(T); sz = sizeof(T); step = _UNROLL * W
     GC.@preserve x y begin
-        i = 0
+        i = (_COPY_HALVES && n * sz > _L1_BYTES && (UInt(px) | UInt(py)) % (W * sz) == 0) ?
+            _copy_halves!(n, px, py) : 0
         while i + step <= n
             o = i * sz
             vstore(vload(V, px + o), py + o)

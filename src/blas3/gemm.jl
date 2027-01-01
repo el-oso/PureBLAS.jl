@@ -5867,11 +5867,11 @@ end
     return nothing
 end
 
-# NO ROUTE TOKEN, and that is checked rather than assumed: `_copy_simd!` and `_swap_simd!` are a single
-# unrolled loop plus a scalar tail with no size-keyed predicate — no `_L1_BYTES` cut, no unroll knob — so
-# there is no branch for a worker's own length to steer. They also perform no arithmetic: copy moves
-# bytes and swap exchanges them, so no partition can change a bit and req#11 holds trivially rather than
-# by construction.
+# NO ROUTE TOKEN: `_copy_simd!` and `_swap_simd!` perform no arithmetic — copy moves bytes and swap
+# exchanges them — so no partition can change a bit and req#11 holds trivially rather than by
+# construction. `_swap_simd!` is a single unrolled loop plus a scalar tail with no size-keyed
+# predicate. `_copy_simd!` picks its store width from the slice length and the slice alignment; both
+# widths store the same bytes.
 @noinline function _copy_run_chunk(p::GemmPool{T}, nw::Int, i::Int)::Nothing where {T}
     i0, len = _l1_chunk(p.m, nw, i, T)
     len > 0 || return nothing

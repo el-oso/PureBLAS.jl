@@ -56,6 +56,8 @@ bench/probes/*.bak
 !bench/probes/zgemm32_k_scaling.jl
 # Cited from `_rows_dot_tail_pays` (src/blas3/gemm.jl) as the measurement behind its crossover table.
 !bench/probes/rows_dot_crossover.jl
+# Cited from `_COPY_HALVES` (src/simd_kernels.jl) as the measurement behind its table.
+!bench/probes/copy_store_halves.jl
 
 # local build output and scratch logs
 bench/tools/build/

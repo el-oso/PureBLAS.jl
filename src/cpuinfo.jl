@@ -618,6 +618,13 @@ const _GEMM_SPLIT_S = 2
 # NOTE `_double_pumped` alone is NOT the criterion: it would say Zen3 wants the wide arm, and Zen3
 # measures narrow 6/6. Only the datapath WIDTH separates the three correctly.
 @inline _at_zaxpy_narrow(hw) = _datapath_bytes(hw) <= 32
+# (c4b) Copy with half-vector stores past L1 (`_COPY_HALVES`). A KEYED LITERAL, NOT A DERIVATION: the
+# gain is measured on Zen3 (table at `_COPY_HALVES`), no property of the store path that a detected
+# const reports is known to produce it, and the key is the vector size because that is what sets the
+# two store sizes compared. Every machine with 64-byte or 16-byte vectors keeps whole-vector stores;
+# halves of a 64-byte vector are not measured.
+# req8-ok: keyed literal, measured on Zen3 only
+@inline _at_copy_halves(hw) = hw.simd == 32
 # (c5) gemv-T route mode. ⚠ THIS IS A KEYED LITERAL, NOT A DERIVATION, AND IT IS LABELLED AS ONE.
 # The label is CORRECT, and was re-confirmed the hard way on 2026-08-20: a `_wide_simd` "derivation"
 # was written, argued from a loads-per-cache-line mechanism, and FALSIFIED by measurement before it
