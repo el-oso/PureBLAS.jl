@@ -1,6 +1,6 @@
 # Reviewed task-switch points in src/. A line here is allowed to yield because it is NOT inside a kernel
-# and holds no `@scope`: per-thread scratch ownership (see src/arena.jl) only requires that no scope is
-# live across a task switch.
+# and holds no per-thread buffer: per-thread scratch ownership (see test/perthread_lint.jl) requires
+# that no such buffer is held across a task switch.
 #
 #   lbt.jl   — `activate()`/`status` printing, `activate()`'s warning, and the `show` of the `RoutingStatus` that `activate` and
 #              `deactivate` return. User-facing IO, no scratch, never called from a kernel.
