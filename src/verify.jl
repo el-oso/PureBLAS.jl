@@ -52,11 +52,15 @@
 # and every later call is a lookup). Each must be `@noinline` and be the `:invoke` callee itself to be
 # recognized. Functions that grow a pool to a new high-water mark are not here — they allocate again at
 # each new mark, so they are `@strict_exempt :noalloc` (above) and asserted by measurement.
-const _BARRIER_FUNCTIONS = (_m3ws, _gpackws, _strws, _opt)
-# The registry is process-global and not part of the saved image, so this registration covers only the
-# checks in this file, which run while PureBLAS precompiles. test/strictmode_tests.jl registers (and
-# removes) its own barriers around each proof it runs in the test process.
-foreach(StrictMode.register_alloc_barrier!, _BARRIER_FUNCTIONS)
+#
+# `yield` and `notify` are Base's task scheduler, which the thread pool calls to wake its workers and
+# while it waits for them. Every entry point that can run a threaded job reaches them, and a static scan
+# has to assume that the scheduler grows a queue. The pool's own code around the two calls is still
+# checked. What the calls allocate is measured instead: a threaded call allocates 0 bytes once warm
+# (the 4-thread rows of test/noalloc_table.jl, and "Pool growth is bounded" in test/strictmode_tests.jl).
+const _BARRIER_FUNCTIONS = (_m3ws, _gpackws, _strws, _opt, Base.yield, Base.notify)
+# StrictMode keeps the registration in this module, so it also holds in the test process.
+foreach(f -> StrictMode.register_alloc_barrier!(f; mod = @__MODULE__), _BARRIER_FUNCTIONS)
 
 # A heuristic check below reports by logging a warning instead of throwing: a per-call check logs a
 # message starting `StrictViolation`, a module policy one starting `StrictMode:`. From here to the end

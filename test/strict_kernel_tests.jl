@@ -362,30 +362,56 @@ end
     end
 end
 
-# A test item of its own: the proofs take far longer than all kernel checks together.
+# A test item of its own: the proofs take longer than all kernel checks together.
 @testitem "registered signatures: proofs" tags = [:checks] begin
-    using PureBLAS, StrictMode, StrictModeTest, Test
-    P = PureBLAS
-    # Every signature src/verify.jl registers — the kernels declared with `@strict_function` and every
-    # signature in the `@verify_strict` block — re-proved with its own guarantees. The ones that do not pass
-    # yet are listed in registered_proof_baseline.txt. A failure missing from the list fails here, and
-    # so does a listed one that now passes, so the list only shrinks as the allocations are fixed.
-    # The per-task first-touch accessors are allocation barriers for the proofs, as in
-    # strictmode_tests.jl; the registration is process-global, so it is removed again afterwards.
-    pools = (P._m3ws, P._gpackws, P._strws, P._opt)
-    foreach(StrictMode.register_alloc_barrier!, pools)
-    fs = try
-        filter(f -> f.mod === :PureBLAS, proof_audit(:registered))
-    finally
-        foreach(f -> delete!(StrictMode._ALLOC_BARRIERS, f), pools)   # internal: no public unregister exists
-        StrictMode.clear_cache!()
+    using PureBLAS, StrictMode, StrictModeTest, ForwardDiff, Test
+    const P = PureBLAS
+    # `:typestable` and `:noalloc` of every signature in the `@verify_strict` block of src/verify.jl, by
+    # JET and AllocCheck. The other guarantees declared there have no second engine, so the check at load is
+    # the whole check: `:vectorized` and `:no_spill` stop the build, and loadtime_warnings_tests.jl reads
+    # what `:owned` reports.
+    items = [(it[1], Tuple(it[2]), it[3]) for it in StrictMode._registry_items(; modules = (P,))]
+    @test length(items) >= 200
+    for (f, types, guarantees) in items
+        :typestable in guarantees || continue
+        fs = proof_findings(f, types; guarantees = (:typestable,))
+        any(x -> x.status === :fail, fs) && println(format_findings(fs; format = :text))
+        @test !any(x -> x.status === :fail, fs)
     end
-    key(f) = string(f.guarantee, '\t', f.func, '\t', f.signature)
-    failing = Set(key(f) for f in fs if f.status === :fail)
-    known = Set(filter(!isempty, readlines(joinpath(@__DIR__, "registered_proof_baseline.txt"))))
-    @test sort!(collect(setdiff(failing, known))) == String[]   # new failures
-    @test sort!(collect(setdiff(known, failing))) == String[]   # fixed: remove them from the list
-    @test count(f -> f.status === :pass, fs) >= 9
+
+    # `:noalloc` is proved for all of them at once. AllocCheck compiles everything a signature reaches, and
+    # nearly every signature reaches the thread pool and through it the same kernels; `call_all` calls
+    # each signature once, out of line, so that one proof compiles each function once.
+    @generated function call_all(calls::C) where {C <: Tuple}
+        arg(i, j) = :(getfield(getfield(calls, $i), $j))
+        body = map(1:fieldcount(C)) do i
+            :(@noinline $(arg(i, 1))($((arg(i, j) for j in 2:fieldcount(fieldtype(C, i)))...)))
+        end
+        return Expr(:block, body..., :(return nothing))
+    end
+    calls(sigs) = Tuple{(Tuple{Core.Typeof(f), types...} for (f, types) in sigs)...}
+    prove(sigs) = only(proof_findings(call_all, (calls(sigs),); guarantees = (:noalloc,), allow_exempt = true))
+
+    # Both end in `copyto!(A, Z)` with `Z` a view of the workspace: Base copies `Z` first if the two
+    # share memory, which they never do, and the proof cannot know that.
+    open_sigs = (P.sygvd!, P.hegvd!)
+    sigs = Any[(f, types) for (f, types, guarantees) in items if :noalloc in guarantees && !(f in open_sigs)]
+    # `gemm!` as `mul!(C, A, B, α, β)` calls it and on dual numbers, and the complex QR panel on its own.
+    M = Matrix{Float64}; D = Matrix{ForwardDiff.Dual{Nothing, Float64, 1}}
+    push!(sigs, (Core.kwcall, (@NamedTuple{alpha::Float64, beta::Float64, transB::Char}, typeof(P.gemm!), M, M, M)))
+    push!(sigs, (P.gemm!, (D, D, D)))
+    append!(sigs, [(P.qr_unblocked!, (Matrix{T}, Vector{T})) for T in (ComplexF64, ComplexF32)])
+    # No call was optimized away, so the proof covers each of them.
+    code = only(code_typed(call_all, (calls(sigs),))).first.code
+    @test count(s -> Meta.isexpr(s, :invoke), code) == length(sigs)
+    r = prove(sigs)
+    # The sites that are not inside a growth function exempted by name in src/verify.jl.
+    r.status === :fail && foreach(println, StrictModeTest._exempt_split(StrictModeTest._checked_allocs(call_all, (calls(sigs),))[1], StrictMode._entry_key(call_all, (calls(sigs),)))[1])
+    @test r.status !== :fail
+    @test_broken prove([(f, types) for (f, types, _) in items if f in open_sigs]).status !== :fail
+    # Control: one allocating call among clean ones fails the proof.
+    @noinline fresh!(v, n) = (v[1] = sum(zeros(n)); nothing)
+    @test prove([(P.pttrf!, (P.SIMDBackend, Vector{Float64}, Vector{Float64})), (fresh!, (Vector{Float64}, Int))]).status === :fail
 end
 
 @testitem "kernel: :vectorized / kernel_report" tags = [:checks] setup = [KernelChecks] begin
