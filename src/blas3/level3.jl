@@ -4842,14 +4842,17 @@ const _TRSM_FULLPACK_MIN = @load_preference(
     cld(2 * _L1_BYTES, _GT_NR * sizeof(Float64))
 )::Int
 
-# B := A⁻ᵀ·B for a lower triangular A, real, side 'L'. The transposed triangle is copied into an arena
-# block as an upper triangle and solved by the fused kernel; the direct form reads A along its rows.
-function _trsm_fused_LT!(unit::Bool, A, B)
+# B := op(A)⁻¹·B for a lower triangular A, real, side 'L'. The transposed triangle is copied into an
+# arena block as an upper triangle U = Aᵀ, and the fused kernel solves with U (`tr`) or with Uᵀ (not
+# `tr`). The direct transposed form reads A along its rows; the direct plain form has no fused kernel.
+# The copy and the kernel's packing are a fixed cost per call, so the plain form takes this route for
+# wide right sides only (`_trsm_left!`).
+function _trsm_fused_lower!(unit::Bool, A, B, tr::Bool)
     k = size(A, 1)
     @scope arn begin
         M = borrow!(arn, eltype(B), k, k)
         _mat_tri!(M, A, k, false, true, unit)
-        _trsm_fused_L!(unit, M, B, false)
+        _trsm_fused_L!(unit, M, B, !tr)
     end
     return B
 end
@@ -4887,7 +4890,7 @@ function _trsm_left!(up::Bool, tr::Bool, cj::Bool, unit::Bool, A, B, nroute::Int
                 return _trsm_fused_L!(unit, A, B, tr)
             end
             if !up && tr && _TRSM_FUSED_ON[] && _TRSM_FUSED_MIN < k <= _TRSM_FUSED_BASE && _trsm_fusable(A, B)
-                return _trsm_fused_LT!(unit, A, B)
+                return _trsm_fused_lower!(unit, A, B, true)
             end
             k <= _trsm_dbase() && return _trsm_dense_L!(up, tr, unit, A, B)
         elseif up && !tr && _GT_TRANSPOSE && _TRSM_FULLPACK_ON[] &&
@@ -4902,8 +4905,8 @@ function _trsm_left!(up::Bool, tr::Bool, cj::Bool, unit::Bool, A, B, nroute::Int
             # n≥256 to those k=32 invL leaves instead — the whole AVX2 n≥256 gap (Fable-diagnosed 2026-07-15;
             # AVX-512 was already unrestricted via _GT_TRANSPOSE, so this only changes AVX2).
             return _trsm_fused_L!(unit, A, B, tr)
-        elseif !up && tr && _TRSM_FUSED_ON[] && _TRSM_FUSED_MIN < k <= _TRSM_FUSED_BASE && _trsm_fusable(A, B)
-            return _trsm_fused_LT!(unit, A, B)
+        elseif !up && _TRSM_FUSED_ON[] && _TRSM_FUSED_MIN < k <= _TRSM_FUSED_BASE && _trsm_fusable(A, B)
+            return _trsm_fused_lower!(unit, A, B, tr)
         elseif k <= _trsm_base()
             return _trsm_base_invL!(up, tr, unit, A, B, nrt)
         end
@@ -6130,7 +6133,7 @@ end
             return B
         end
         if sl && !up && tr && _TRSM_FUSED_ON[] && k > _TRSM_FUSED_MIN && _trsm_fusable(A, B)
-            return _trsm_fused_LT!(unit, A, B)
+            return _trsm_fused_lower!(unit, A, B, true)
         end
         sl && return _trsm_dense_L!(up, tr, unit, A, B)
         # Side-R: the dispatch-skip criterion above is m-DEPENDENT — skipping ~60ns of dispatch only pays
