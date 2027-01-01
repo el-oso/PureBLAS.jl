@@ -1662,7 +1662,7 @@ end
     P = PureBLAS
     steady(f::F, args::Vararg{Any, N}) where {F, N} = (f(args...); @allocated f(args...))
     band!(y, AB, x, uplo) = PureBLAS.sbmv!(y, AB, x; uplo, alpha = 0.75, beta = -0.5)
-    for n in (1, 2, 3, 5, 8, 17, 18, 33, 40), k in (0, 1, 2, 3, 4, 7, 16, 17), uplo in ('U', 'L'), pad in (0, 3)
+    for n in (1, 2, 3, 5, 8, 17, 18, 33, 40, 64, 101), k in (0, 1, 2, 3, 4, 7, 16, 17, 31, 46, 47), uplo in ('U', 'L'), pad in (0, 3)
         k < n || k == 0 || continue
         M = [abs(i - j) <= k ? sin(i * j + 0.3 * (i + j)) : 0.0 for i in 1:n, j in 1:n]
         buf = fill(NaN, k + 1 + pad, n); AB = pad == 0 ? buf : view(buf, 1:(k + 1), :)
