@@ -860,3 +860,27 @@ end
     end
     P.set_num_threads(1)
 end
+
+@testitem "trmm and trsm at small orders never use the other triangle" begin
+    using LinearAlgebra
+    P = PureBLAS
+    for T in (Float64, Float32), k in vcat(1:18, 23:25, 31:34, 47:49), up in (true, false), unit in (false, true)
+        A0 = randn(T, k, k) ./ T(k) + T(2) * I
+        tri = up ? (unit ? UnitUpperTriangular(A0) : UpperTriangular(A0)) : (unit ? UnitLowerTriangular(A0) : LowerTriangular(A0))
+        R = Matrix(tri)
+        A = copy(A0)
+        for j in 1:k, i in 1:k
+            ((up ? i > j : i < j) || (unit && i == j)) && (A[i, j] = T(NaN))
+        end
+        uplo = up ? 'U' : 'L'; diag = unit ? 'U' : 'N'; tol = 64 * k * eps(T)
+        for (m, n) in ((k, k), (k, 3), (k, 21))
+            B0 = randn(T, m, n)
+            @test norm(P.trmm!(copy(B0), A; side = 'L', uplo, diag) - R * B0) <= tol * norm(B0) * norm(R)
+            @test norm(P.trmm!(copy(B0), A; side = 'L', uplo, diag, transA = 'T') - R' * B0) <= tol * norm(B0) * norm(R)
+            @test norm(R * P.trsm!(copy(B0), A; side = 'L', uplo, diag) - B0) <= tol * norm(B0) * cond(R)
+            C0 = randn(T, n, m)
+            @test norm(P.trmm!(copy(C0), A; side = 'R', uplo, diag) - C0 * R) <= tol * norm(C0) * norm(R)
+            @test norm(P.trsm!(copy(C0), A; side = 'R', uplo, diag) * R - C0) <= tol * norm(C0) * cond(R)
+        end
+    end
+end

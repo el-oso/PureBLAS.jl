@@ -269,7 +269,32 @@ end
 # diag → 1) and run ONE gemm — 2× the triangle's flops but at gemm throughput, with no per-column calls.
 # OB's trmm base is throughput-bound (a multiply, unlike trsm's sequential solve), so this is the base
 # that keeps up; the recursion's true gemm off-diagonals bound the waste to ~base/k. Real non-conj.
+#
+# At small orders the not-transposed copy is one loop per column over all k rows, which selects
+# between the element of A and zero: the three loops of the general form each pay a vector
+# prologue for a few elements. It reads the other triangle of A, inside the k×k block, and never
+# uses what it reads. Measured on an Apple part, two processes, ns per copy, three loops | select:
+#   Float64  k=4 9.4|6.6  8 29.0|9.2  16 52.2|25.6  24 78.3|54.5  32 108.7|95.5  48 181|208  64 281|382
+#   Float32  k=4 9.5|6.0  8 21.0|12.0  16 55.3|22.4  24 80.1|50.7  32 112|85  48 169|190  64 234|338
+# (the lower triangle reads the same within 10 %). Vectors wider than two Float64 lanes are not
+# measured and keep the general form.
+const _MAT_TRI_SELECT = _vwidth(Float64) == 2   # req8-ok: measured at two lanes only, table above
+const _MAT_TRI_SELECT_MAX = 32   # req8-ok: measured crossover, table above
+# A function of its own, not inlined: the general form below is inlined into its callers and
+# must stay the size it is for them.
+@noinline function _mat_tri_select!(M, A, k::Int, up::Bool, unit::Bool)
+    T = eltype(M)
+    @inbounds for j in 1:k
+        lo = up ? 1 : j; hi = up ? j : k
+        @simd ivdep for i in 1:k
+            M[i, j] = ifelse((i >= lo) & (i <= hi), A[i, j], zero(T))
+        end
+        unit && (M[j, j] = one(T))
+    end
+    return M
+end
 function _mat_tri!(M, A, k::Int, up::Bool, tr::Bool, unit::Bool)
+    (!tr && _MAT_TRI_SELECT && k <= _MAT_TRI_SELECT_MAX) && return _mat_tri_select!(M, A, k, up, unit)
     T = eltype(M)
     @inbounds if !tr
         for j in 1:k                             # N: per column, copy the stored segment + zero the rest

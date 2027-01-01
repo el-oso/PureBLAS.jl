@@ -321,10 +321,10 @@ Each row is identified by its knob key.
 
 ## Tuning constants that are NOT knobs
 
-36 `const _X = <literal>` values in `src/` with no `@load_preference`.
+37 `const _X = <literal>` values in `src/` with no `@load_preference`.
 They are tuning constants that cannot be pinned or set by `tune!()`.
 
-**Tier:** 1 Measured · 32 Literal · 3 Unaudited.
+**Tier:** 1 Measured · 32 Literal · 4 Unaudited.
 
 
 ### BLAS-1 SIMD kernels
@@ -348,6 +348,12 @@ They are tuning constants that cannot be pinned or set by `tune!()`.
 | `_SYMV_NB` | 8 | Literal | a cap; the consumer's `min(_SYMV_NB, _vwidth(T))` gives 8 on AVX-512 and 4 on AVX2. |
 | `_SYMV_NBLK` | 8 | Literal | one value suits every µarch: the shape bound 2/(nblk+1) is arithmetic, and the fold tax table above is flat across nblk on all three boxes. |
 | `_TRSV_T_F` | 8 | Literal | trsv-T fuse factor; the routing bound is expressed as a multiple of it. TUNABLE. |
+
+### BLAS-3 (trmm/trsm/syrk/symm)
+
+| Const | Value | Tier | Why |
+|---|---|---|---|
+| `_MAT_TRI_SELECT_MAX` | 32 | Unaudited | — |
 
 ### CPU detection
 
