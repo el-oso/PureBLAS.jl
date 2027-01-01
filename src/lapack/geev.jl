@@ -322,6 +322,20 @@ function _schur_firstorder!(
         A::AbstractMatrix{T}, ilo::Int, ihi::Int, w::AbstractVector{<:Complex},
         Z::AbstractMatrix{T}, wantz::Bool
     ) where {T <: Real}
+    # The vectors are computed either way. A call for each storage type: one variable for both would have
+    # two possible types, and a view of it would be boxed.
+    wantz && return _schur_firstorder_run!(A, ilo, ihi, w, Z, true)
+    n = size(A, 1)
+    @scope arn begin
+        ZD = borrow!(arn, T, n, n)
+        return _schur_firstorder_run!(A, ilo, ihi, w, ZD, false)
+    end
+end
+# `ZD` is n×n scratch when not `wantz`.
+function _schur_firstorder_run!(
+        A::AbstractMatrix{T}, ilo::Int, ihi::Int, w::AbstractVector{<:Complex},
+        ZD::AbstractMatrix{T}, wantz::Bool
+    ) where {T <: Real}
     n = size(A, 1)
     F = typeof(_l1v(zero(T)))
     info = 0
@@ -330,7 +344,6 @@ function _schur_firstorder!(
         A0 = borrow!(arn, F, n, n); Z0 = borrow!(arn, F, n, n)
         tau = borrow!(arn, F, max(n - 1, 0)); w0 = borrow!(arn, Complex{F}, n)
         Tv = borrow!(arn, T, n, n); W = borrow!(arn, T, n, n)
-        ZD = wantz ? Z : borrow!(arn, T, n, n)
         for j in 1:n, i in 1:n
             A0[i, j] = _eig_fval(A[i, j])
         end

@@ -837,3 +837,33 @@ end
         @test all(isapprox(rf[i].v, rs[i].v; rtol = 100tol, atol = 100tol) && isapprox(rf[i].p, rs[i].p; rtol = 100tol, atol = 100tol) for i in eachindex(rf))
     end
 end
+
+@testitem "StrictMode dogfood: dual geev!, ggev!, gges! are type stable and 0 B once warmed" tags = [:checks] begin
+    using StrictModeTest, StrictMode, PureBLAS, ForwardDiff
+    P = PureBLAS
+    if !StrictMode.checks_enabled()
+        @test_skip StrictMode.checks_enabled()
+    else
+        # No `@test_noalloc`: the arena grows at a new high-water mark, which an all-paths proof counts.
+        n = 40; D = ForwardDiff.Dual{Nothing, Float64, 1}
+        rnd() = ForwardDiff.Dual{Nothing}.(randn(n, n), randn(n, n))
+        A = rnd(); B = rnd(); V = rnd(); Q = rnd(); VL = zeros(D, n, 0)
+        wr = zeros(D, n); wi = zeros(D, n); be = zeros(D, n); al = zeros(Complex{D}, n)
+        # In a function: at the top level of an item a returned tuple is boxed.
+        schur!(A, B, al, be, Q, V) = (PureBLAS.gges!('V', 'V', A, B, al, be, Q, V); nothing)
+        for v in ('N', 'V')
+            @test_typestable P._geev_info!('B', 'N', v, copy(A), wr, wi, VL, V, zeros(D, n))
+            # A call overwrites its operands, so the later calls of a window get the Schur form.
+            @test_steady_state P.geev!('N', v, copy(A), wr, wi, VL, V, zeros(D, n))
+            @test_typestable P._ggev_core!('N', v, copy(A), copy(B), wr, wi, be, VL, V)
+            @test_steady_state P.ggev!('N', v, copy(A), copy(B), wr, wi, be, VL, V)
+        end
+        @test_typestable P._gges_core!(copy(A), copy(B), al, be, Q, V)
+        @test_steady_state schur!(copy(A), copy(B), al, be, Q, V)
+        # The Schur vectors live in the caller's matrix or in scratch, never in a variable of both types.
+        for Z in (V, view(V, 1:n, 1:n))
+            ci = only(Base.code_typed(P._schur_firstorder!, typeof.((A, 1, n, al, Z, true))))[1]
+            @test !any(t -> t isa Union && !(Nothing <: t), ci.ssavaluetypes)
+        end
+    end
+end
