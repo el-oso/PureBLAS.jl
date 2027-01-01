@@ -310,7 +310,9 @@ end
 
     # gges! and ggev! on (A0 + Σ tₖEₖ, B0 + Σ tₖFₖ). Every error is relative to what perturbs it, so one
     # bound serves all pencils: with yᴴ, x the eigenvectors, dλ = yᴴ(E − λF)x / yᴴBx has the condition
-    # ‖y‖‖x‖(‖E‖ + |λ|‖F‖)/|yᴴBx|.
+    # ‖y‖‖x‖(‖E‖ + |λ|‖F‖)/|yᴴBx|. The x and λ that enter dλ are rounded too: their measured residuals
+    # G = Yᴴ(AX − BXΛ) move dλᵢ by Σⱼ (MᵢⱼGⱼᵢ + GᵢⱼMⱼᵢ)/(λᵢ − λⱼ) − GᵢᵢYᵢᴴFxᵢ with M = Yᴴ(E − λᵢF)X, and
+    # twice that much is granted on top.
     function pencilcheck(A0, B0, Es, Fs)
         n = size(A0, 1); ks = eachindex(Es)
         A = dualpencil(A0, Es); B = dualpencil(B0, Fs)
@@ -334,14 +336,17 @@ end
             a, b, _, X = o; lN = oN[1] ./ oN[2]
         end
         l = a ./ b; l0 = val.(l); X0 = val.(X); Yh = inv(B0 * X0)
-        eig = 0.0; vec = 0.0
+        eig = 0.0; vec = 0.0; G = Yh * (A0 * X0 - B0 * X0 * Diagonal(l0))
         for k in ks
             D = diag(Yh * (Es[k] * X0 - Fs[k] * X0 * Diagonal(l0)))
             R = A * X * Diagonal(b) - B * X * Diagonal(a)
+            ME = Yh * Es[k] * X0; MF = Yh * Fs[k] * X0
             for i in 1:n
                 c = norm(Yh[i, :]) * norm(X0[:, i]) * (opnorm(Es[k]) + abs(l0[i]) * opnorm(Fs[k]))
+                M(p, q) = abs(ME[p, q] - l0[i] * MF[p, q])
+                moved = abs(G[i, i] * MF[i, i]) + sum(j -> j == i ? 0.0 : (M(i, j) * abs(G[j, i]) + abs(G[i, j]) * M(j, i)) / abs(l0[i] - l0[j]), 1:n)
                 m = argmin(abs.(val.(lN) .- l0[i]))
-                eig = max(eig, abs(part(l[i], k) - D[i]) / c, abs(part(lN[m], k) - D[i]) / c)
+                eig = max(eig, (abs(part(l[i], k) - D[i]) - 2moved) / c, (abs(part(lN[m], k) - D[i]) - 2moved) / c)
                 vec = max(vec, mx(x -> part(x, k), R[:, i]) / (1 + mx(x -> part(x, k), X[:, i]) + abs(part(a[i], k)) + abs(part(b[i], k))) / (1 + abs(val(a[i])) + abs(val(b[i]))))
             end
         end
