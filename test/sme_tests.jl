@@ -852,3 +852,22 @@ end
         @test C ≈ (side == 'L' ? 0.75 * S * B : 0.75 * B * S) - 0.5 * C0
     end
 end
+
+@testitem "getrf and getri: same bits at one thread and at all threads, orders 64 to 768" begin
+    using Random
+    P = PureBLAS
+    bits(A) = collect(reinterpret(UInt64, vec(A)))
+    nt0 = P.get_num_threads()
+    try
+        for n in (64, 128, 192, 256, 384, 448, 512, 640, 768), m in (n, n + 40)
+            G = randn(Xoshiro(n + m), m, n)
+            lu(nt) = (P.set_num_threads(nt); X = copy(G); ip = zeros(Int, n); P.getrf!(X, ip); (bits(X), ip))
+            @test lu(1) == lu(Threads.nthreads())
+            m == n || continue
+            inv(nt) = (P.set_num_threads(nt); X = copy(G); ip = zeros(Int, n); P.getrf!(X, ip); P.getri!(X, ip); bits(X))
+            @test inv(1) == inv(Threads.nthreads())
+        end
+    finally
+        P.set_num_threads(nt0)
+    end
+end

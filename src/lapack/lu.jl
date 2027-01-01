@@ -864,10 +864,13 @@ function _lustep_try!(A, ipiv, m::Int, n::Int, k::Int, pc::Int, pb::Int, jt0::In
         C = _pm(A); sz = sizeof(T)
         # Where the solve of the whole row block is one inverse and one product
         # (`_tri_sme_leaf`), the inverse is computed here once and every band multiplies by it.
+        # The tests are those of `_trsm_left!`, in its order: a solve the one-pass route owns
+        # (`_sme_trsm_owns`) is one pass in every band too, so the step computes what `trsm!`
+        # computes for the whole block at one thread.
         L11 = PtrMatrix{T}(C.ptr + (pc - 1) * (C.ld + 1) * sz, pb, pb, C.ld)
         U = PtrMatrix{T}(C.ptr + ((jt0 - 1) * C.ld + pc - 1) * sz, pb, wid, C.ld)
         ivM = borrow!(arn, T, _L3_NB, _L3_NB)
-        leaf = _tri_sme_leaf(pb, wid, L11, U, true)
+        leaf = !_sme_trsm_owns(true, pb, wid, L11, U) && _tri_sme_leaf(pb, wid, L11, U, true)
         leaf && _trtri!(view(ivM, 1:pb, 1:pb), L11, pb, false, true)
         lup = LuPanel{T}(leaf ? pointer(ivM) : Ptr{T}(0), 1, g0, pb2, pointer(ipiv), jt0 - 1, jt0 - 1, wid)
         Threads.atomic_add!(_MT_LUSTEPS, 1)
