@@ -507,8 +507,10 @@ function _trmm_cmplx_base_L!(up::Bool, tr::Bool, cj::Bool, unit::Bool, k::Int, A
         cj && @inbounds(Mv .= conj.(Mv))            # 'C' variant: conjugate the materialized op
         Btv = borrow!(arn, T, k, n)                 # EXACT k×n — ld no longer depends on call history
         gemm!(Btv, Mv, B)                           # Btv = M·B  (complex SIMD gemm)
-        @inbounds for j in 1:n, i in 1:k            # B := M·B
-            B[i, j] = Btv[i, j]
+        @inbounds for j in 1:n                      # B := M·B
+            @simd ivdep for i in 1:k                # `Btv` is arena memory: it cannot overlap `B`
+                B[i, j] = Btv[i, j]
+            end
         end
     end
     return B
@@ -524,8 +526,10 @@ function _trmm_cmplx_base_R!(up::Bool, tr::Bool, cj::Bool, unit::Bool, k::Int, A
         cj && @inbounds(Mv .= conj.(Mv))
         Btv = borrow!(arn, T, m, k)                 # EXACT m×k
         gemm!(Btv, B, Mv)                           # Btv = B·M
-        @inbounds for j in 1:k, i in 1:m
-            B[i, j] = Btv[i, j]
+        @inbounds for j in 1:k
+            @simd ivdep for i in 1:m                # `Btv` is arena memory: it cannot overlap `B`
+                B[i, j] = Btv[i, j]
+            end
         end
     end
     return B
@@ -2376,8 +2380,10 @@ function _trsm_cmplx_base_L!(up::Bool, tr::Bool, cj::Bool, unit::Bool, k::Int, A
         _trtri!(Vv, A, k, up, unit)                                  # Vv = A⁻¹ (as-stored, non-conj)
         Btv = borrow!(arn, T, k, n)                                  # EXACT k×n
         _gemm_core!(Btv, Vv, B, one(T), zero(T), tr, false, cj, false)   # Btv = op(A⁻¹)·B
-        @inbounds for j in 1:n, i in 1:k
-            B[i, j] = Btv[i, j]
+        @inbounds for j in 1:n
+            @simd ivdep for i in 1:k                # `Btv` is arena memory: it cannot overlap `B`
+                B[i, j] = Btv[i, j]
+            end
         end
     end
     return B
@@ -2392,8 +2398,10 @@ function _trsm_cmplx_base_R!(up::Bool, tr::Bool, cj::Bool, unit::Bool, k::Int, A
         _trtri!(Vv, A, k, up, unit)
         Btv = borrow!(arn, T, m, k)                                  # EXACT m×k
         _gemm_core!(Btv, B, Vv, one(T), zero(T), false, tr, false, cj)   # Btv = B·op(A⁻¹)
-        @inbounds for j in 1:k, i in 1:m
-            B[i, j] = Btv[i, j]
+        @inbounds for j in 1:k
+            @simd ivdep for i in 1:m                # `Btv` is arena memory: it cannot overlap `B`
+                B[i, j] = Btv[i, j]
+            end
         end
     end
     return B
