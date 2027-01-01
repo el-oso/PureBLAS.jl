@@ -1783,12 +1783,10 @@ end
 # precisely req#8b's tell for Measure tier. Only the LARGE-A tier is common ground: both boxes put the
 # optimum at 3W/2 once A > L3/2, and both put it above the shipping value.
 #
-# SO ONLY THAT TIER MOVES. Below L3/2 the shipping `_CGEMVN_NC` is kept byte-for-byte — no size on
-# either box regresses (Zen4 n=256/512 measure 1.000/0.999 at NC=4). Above it, the value is measured
-# on-host over the DERIVED candidate set {W, 3W/2}. The boundary (L3 residency) is Derive tier; the
-# value inside it is Measure tier. The A ≤ L3/2 tiers are left as a known-unclaimed +7.6% on Zen4 at
-# n=512 rather than shipping a rule that regresses Zen3 — widening the harness to three measured tiers
-# is the follow-up, and it needs its own fleet validation.
+# Above L3/2 the value comes from the DERIVED candidate set {W, 3W/2}. Between 2·L2 and L3/2 the panel
+# is W columns wide where W exceeds `_CGEMVN_NC` (see `_gemv_n_ri_cmplx!`): that is NC = 8 on Zen4 and
+# leaves Zen3, where W equals `_CGEMVN_NC`, on the shipping panel. Up to 2·L2 every host keeps
+# `_CGEMVN_NC`.
 @inline function _cgemvn_abytes(::Type{T}, m::Int, n::Int) where {T}
     return 2 * m * n * sizeof(T)                    # A is complex: two reals per element
 end
@@ -1890,8 +1888,8 @@ end
 # consulting it there would be a probe-regime error even if it were free.
 function _gemv_n_ri_cmplx!(m::Int, n::Int, α::P, A, x, y, β::P, ::Val{B0}) where {P, B0}
     T = _pairvT(P)
-    # Below L3/2 keep the shipping panel byte-for-byte (no size on either box regresses there); above it,
-    # take the measured value. The BOUNDARY is Derive tier (L3 residency), the VALUE inside it is Measure.
+    # Three tiers by the size of A: up to 2·L2 the shipping panel, up to L3/2 a panel of W columns where W
+    # exceeds the shipping width, above L3/2 the measured value. Both boundaries are Derive tier.
     if _cgemvn_abytes(T, m, n) > _L3_BYTES ÷ 2
         nc = _cgemvn_nc_big()
         # `nc` is one of three compile-time-known values, so branch to a specialization rather than
@@ -1905,6 +1903,14 @@ function _gemv_n_ri_cmplx!(m::Int, n::Int, α::P, A, x, y, β::P, ::Val{B0}) whe
         elseif nc == _vwidth(T)
             return _gemv_n_ri_run!(m, n, α, A, x, y, β, Val(B0), Val(_vwidth(T)), Val(false))
         end
+    elseif _cgemvn_abytes(T, m, n) > 2 * _L2_BYTES && _CGEMVN_NC < _vwidth(T) == _vwidth(Float64)
+        # A streams from L3: a panel of W columns keeps W column streams open, one per lane of the x
+        # vector. Only a host whose W exceeds `_CGEMVN_NC` takes this arm, and only for a Float64 real
+        # type, which is what is measured. Below 2·L2 the wider panel loses (0.96 at A = 1.5·L2).
+        # MEASURED, Zen4 (W = 8, L2 = 1 MB), ComplexF64 square, time at `_CGEMVN_NC` = 4 over time at W:
+        #   A (MB)  1.0   1.6   2.0   2.4   3.1   4.0   5.5   7.5   8.0
+        #           0.94  0.96  1.02  1.04  1.09  1.07  1.11  1.10  1.11
+        return _gemv_n_ri_run!(m, n, α, A, x, y, β, Val(B0), Val(_vwidth(T)), Val(false))
     end
     return _gemv_n_ri_ship!(m, n, α, A, x, y, β, Val(B0))
 end

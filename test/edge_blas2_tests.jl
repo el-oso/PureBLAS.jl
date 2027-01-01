@@ -457,6 +457,16 @@ end
     # the default must be one of them.
     W = PureBLAS._vwidth(Float64)
     @test PureBLAS._cgemvn_nc_big() in (3W ÷ 2, W)
+    # A between 2·L2 and L3/2 (where the host has that range) takes the W-column panel on a host whose W
+    # exceeds the shipping width; the result is the column sum either way. n is not a multiple of W.
+    n = isqrt(3 * PureBLAS._L2_BYTES ÷ 16) + 3
+    A = randn(ComplexF64, n, n); x = randn(ComplexF64, n); y0 = randn(ComplexF64, n)
+    α = 0.7 - 0.3im; β = -0.4 + 1.1im
+    yref = β .* y0
+    for j in 1:n
+        yref .+= (α * x[j]) .* view(A, :, j)
+    end
+    @test PureBLAS.gemv!(copy(y0), A, x; alpha = α, beta = β) ≈ yref rtol = 1.0e-12
 end
 
 @testitem "edge L2: dual trmv! and gemv! 'T' are type stable" tags = [:checks] begin
