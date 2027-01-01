@@ -28,6 +28,7 @@ ENV["PUREBLAS_MT_ALL_THREADS"] = "1"
 # CI parallelizes the suite across jobs via PUREBLAS_TEST_GROUP (see .github/workflows/CI.yml):
 #   "checks" → only the inference-heavy dogfood (StrictMode strict contracts, TrimCheck trim-safety,
 #              Aqua quality) — the items tagged `:checks`, which dominate wall-clock via full-inference.
+#   "kernels" → the items that read machine code (`kernel: …`), which need a build made on the same CPU.
 #   "main"   → the correctness suite, further SHARDED across PUREBLAS_NSHARDS parallel runners: shard
 #              PUREBLAS_SHARD (1-based) runs the items whose name lands in its bucket (stable codeunit-sum
 #              partition — deterministic and identical across runners on the same items).
@@ -51,8 +52,10 @@ function _shard_of(nm::AbstractString)
     return mod(sum(codeunits(nm)), _NSHARDS) + 1
 end
 _in_shard(ti) = _NSHARDS <= 1 || _shard_of(ti.name) == _SHARD
+_kernel(ti) = startswith(ti.name, "kernel: ")
 _group_filter =
-    _GROUP == "checks" ? (ti -> :checks in ti.tags && _in_shard(ti)) :
+    _GROUP == "checks" ? (ti -> :checks in ti.tags && !_kernel(ti) && _in_shard(ti)) :
+    _GROUP == "kernels" ? _kernel :
     _GROUP == "main" ? (ti -> !(:checks in ti.tags) && _in_shard(ti)) :
     (ti -> true)
 

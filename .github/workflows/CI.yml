@@ -183,15 +183,39 @@ jobs:
       # full count: `_gemm_workers` needs enough workers to split, and the hosted runners are small
       # enough that oversubscribing slows the suite without covering more. The item "threading
       # guarantees actually ran" fails if this is ever dropped again.
-      #
-      # `-C`: these items inspect machine code. Without it Julia compiles for the runner's own processor,
-      # so a package built for 256-bit vectors would be judged on AVX-512 code that no user gets.
-      - name: Pkg.test()
-        run: julia -C x86-64-v3 --color=yes --project=. -e 'using Pkg; Pkg.test(; julia_args = ["--check-bounds=yes"])'
+      - uses: julia-actions/julia-runtest@v1
+        with:
+          coverage: false
+          check_bounds: 'yes'
         env:
           PUREBLAS_TEST_GROUP: checks
           PUREBLAS_SHARD: ${{ matrix.shard }}
           PUREBLAS_NSHARDS: '3'
+          JULIA_NUM_THREADS: '4'
+
+  # The kernel items read machine code (spills, scalar loops, vectorization). It depends on the exact
+  # processor, not only on its instruction set, and the lists of known findings are from real ones, so
+  # this job builds on the runner that inspects instead of taking the x86-64-v3 build of the shards.
+  kernels:
+    name: Julia 1.13 - kernel machine code (native build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: '1.13'
+      - name: Record CPU model for the cache key
+        run: |
+          echo "CPU_MODEL=$(lscpu | awk -F': *' '/^Model name/{print $2; exit}' | tr -c 'A-Za-z0-9\n' '-')" >> "$GITHUB_ENV"
+      - uses: julia-actions/cache@v2
+        with:
+          cache-name: julia-cache;workflow=${{ github.workflow }};job=${{ github.job }};cpu_model=${{ env.CPU_MODEL }}
+      - uses: julia-actions/julia-runtest@v1
+        with:
+          coverage: false
+          check_bounds: 'yes'
+        env:
+          PUREBLAS_TEST_GROUP: kernels
           JULIA_NUM_THREADS: '4'
 
   # Guard-page sweep for out-of-bounds reads and writes (StrictMode `memsafe_report`). It runs outside
