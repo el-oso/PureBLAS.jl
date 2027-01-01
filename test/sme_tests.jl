@@ -618,6 +618,67 @@ end
     end
 end
 
+@testitem "SME one-pass trsm matches the reference, allocates nothing, ignores the worker count" begin
+    using PureBLAS, LinearAlgebra
+    const P = PureBLAS
+    if !P._SME_F64 || P._SME_TRMM_ENTRY[] === C_NULL
+        @test_skip "no SME on this machine"
+    else
+        ts!(B, A, s, u, t, d, al) = P.trsm!(B, A; side = s, uplo = u, transA = t, diag = d, alpha = al)
+        alloc(f, a...) = (f(a...); @allocated f(a...))
+        # k on and off the tile, one block and several, above the ceiling; `o` is B's extent across
+        # the triangle; `pad` rows of padding make the leading dimensions differ from the extents.
+        @testset "k=$k o=$o $s$u$t$d alpha=$al pad=$pad" for k in (31, 32, 33, 48, 65, 100, 128, 257, 530), o in (8, 32, 45, 100),
+                s in ('L', 'R'), u in ('U', 'L'), t in ('N', 'T'), d in ('N', 'U'), (al, pad) in ((1.0, 0), (0.7, 3))
+            (k > 257 && (o != 45 || d == 'U')) && continue
+            Af = randn(k + pad, k) ./ 2k
+            A = view(Af, 1:k, :)
+            for i in 1:k
+                A[i, i] = 1 + abs(A[i, i])
+            end
+            M = u == 'U' ? triu(A) : tril(A)
+            d == 'U' && (M[diagind(M)] .= 1)
+            # The triangle trsm must not reference holds NaN.
+            for j in 1:k, i in 1:k
+                ((u == 'U' && i > j) || (u == 'L' && i < j)) && (A[i, j] = NaN)
+            end
+            Mo = t == 'N' ? M : Matrix(M')
+            B0 = s == 'L' ? randn(k + pad, o) : randn(o + pad, k)
+            rows = 1:(s == 'L' ? k : o)
+            want = s == 'L' ? al * (Mo \ B0[rows, :]) : al * (B0[rows, :] / Mo)
+            c0 = P._SME_CALLS[]
+            Bf = copy(B0); B = view(Bf, rows, :); ts!(B, A, s, u, t, d, al)
+            P._sme_trsm_owns(s == 'L', k, o, A, B) && @test P._SME_CALLS[] > c0
+            @test B ≈ want rtol = 1.0e-11
+            @test Bf[(last(rows) + 1):end, :] == B0[(last(rows) + 1):end, :]
+            if o == 100 && k in (48, 100) || k == 530
+                @test alloc(ts!, B, A, s, u, t, d, al) == 0
+                bits = map((1, Threads.nthreads())) do nt
+                    P.set_num_threads(nt); B1 = copy(B0); ts!(view(B1, rows, :), A, s, u, t, d, al)
+                    copy(reinterpret(UInt64, B1))
+                end
+                P.set_num_threads(1)
+                @test bits[1] == bits[2]
+            end
+        end
+        # Float32 keeps the routes of the core.
+        A4 = Float32.(triu(randn(64, 64)) + 8I); B4 = randn(Float32, 64, 64); X4 = copy(B4)
+        P.trsm!(X4, A4; side = 'L', uplo = 'U')
+        @test A4 * X4 ≈ B4 rtol = 1.0f-3
+        # A block inverse in both layouts.
+        for nb in (1, 7, 16), up in (true, false), unit in (true, false)
+            T = up ? triu(randn(nb, nb)) + 4I : tril(randn(nb, nb)) + 4I
+            unit && (T[diagind(T)] .= 1)
+            D = fill(NaN, 16, 16)
+            for trn in (false, true)
+                GC.@preserve T D P._sme_trsm_inv!(pointer(D), pointer(T), nb, nb, up, unit, trn)
+                @test (trn ? D[1:nb, 1:nb]' : D[1:nb, 1:nb]) ≈ inv(T) rtol = 1.0e-12
+                @test all(iszero, D[(nb + 1):end, 1:nb])
+            end
+        end
+    end
+end
+
 @testitem "SME streaming packs equal the generic pack and keep one triangle" begin
     using PureBLAS
     const P = PureBLAS

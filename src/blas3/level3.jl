@@ -4843,7 +4843,9 @@ const _TRSM_FULLPACK_MIN = @load_preference(
 function _trsm_left!(up::Bool, tr::Bool, cj::Bool, unit::Bool, A, B, nroute::Int = -1)
     k = size(A, 1)
     nrt = nroute < 0 ? size(B, 2) : nroute
-    if !cj && _tri_sme_leaf(k, nrt, A, B, true)
+    if !cj && _sme_trsm_owns(true, k, nrt, A, B)
+        return _sme_trsm!(true, up, tr, unit, A, B)
+    elseif !cj && _tri_sme_leaf(k, nrt, A, B, true)
         return _trsm_base_invL!(up, tr, unit, A, B, nrt)
     elseif !cj && _tri_sme_split(k, nrt, A, B, true)
         # halve: the leaves and the product between them reach the coprocessor
@@ -5399,7 +5401,9 @@ function _trsm_right!(up::Bool, tr::Bool, cj::Bool, unit::Bool, A, B, nroute::In
             mrt > _trsm_ncut_r() && _trsm_r_fuse() < k <= _TRSMR_KMAX
         return _trsmr_tiles!(tr, unit, A, B, Val(_vwidth(Float64)), Val(_TRSMR_NR))
     end
-    if !cj && _tri_sme_leaf(k, mrt, A, B, false)
+    if !cj && _sme_trsm_owns(false, k, mrt, A, B)
+        return _sme_trsm!(false, up, tr, unit, A, B)
+    elseif !cj && _tri_sme_leaf(k, mrt, A, B, false)
         return _trsm_base_invR!(up, tr, unit, A, B, mrt)
     end
     sme_recur |= !cj && _tri_sme_split(k, mrt, A, B, false)
@@ -6040,7 +6044,8 @@ end
     # normal routing, which still reaches the fused leaf via _trsm_left! when it applies. Gated on the
     # same _TRSM_NCUT the narrow/wide split already uses, so no new tuning constant is introduced.
     if k <= _trsm_dbase() && eltype(B) <: BlasReal && transA != 'C' && _exactone(alpha) &&
-            !(side == 'L' && size(B, 2) > _trsm_ncut())
+            !(side == 'L' && size(B, 2) > _trsm_ncut()) &&
+            !_sme_trsm_owns(side == 'L', k, side == 'L' ? size(B, 2) : size(B, 1), A, B)
         up = uplo == 'U'; tr = transA != 'N'; unit = diag == 'U'
         # SINGLE column, side-L: one trsv beats the dense base even down here. This path returns
         # before the narrow-B branch below, so without this the sweep never fires for k ≤ _TRSM_DBASE
@@ -6228,7 +6233,11 @@ end
     # Measured on Zen4, ComplexF64, uplo 'U', transA 'N': B 41x1024 at alpha=3.7-1.25i and B 48x512 at
     # alpha=1 both diverge bitwise at every worker count 2..6. Square power-of-two B does NOT — every
     # band is then a multiple of the 8-row granule — which is why a square-only check passes it.
-    if !sl && !iszero(alpha) && eltype(B) <: BlasReal && _strided1(A) && _strided1(B) && size(B, 2) == k
+    # A solve the one-pass route on the matrix coprocessor takes (`_sme_trsm_owns`) is not split:
+    # measured with four workers against one at order 64 | 128 | 256 | 512, time in microseconds:
+    # 2.56 | 12.8 | 49.5 | 378 against 2.41 | 9.18 | 54.6 | 353.
+    if !sl && !iszero(alpha) && eltype(B) <: BlasReal && _strided1(A) && _strided1(B) && size(B, 2) == k &&
+            !_sme_trsm_owns(false, k, size(B, 1), A, B)
         nwr = _trsmr_sme_nw(
             eltype(B), _trsm_workers_r(k, size(B, 1), eltype(B)), k,
             size(B, 1), A, B, transA == 'C'

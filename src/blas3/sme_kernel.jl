@@ -477,12 +477,12 @@ end
 # the block's first column minus its first row in the triangular matrix, `isup` selects the upper
 # triangle and `strict` (0 or 1) drops the diagonal too. Column `c` of the block then keeps the
 # depth positions below `c + e + 1 - strict` (upper) or from `c + e + strict` (lower).
-function _sme_packb_ir(T, tri::Bool = false)
+function _sme_packb_ir(T, tri::Bool = false, at::Bool = false)
     L = T.L
     io = IOBuffer()
     print(io, _sme_decls(T))
     args = "ptr %bp, ptr %b, i64 %ldb, i64 %kpad, i64 %kce, i64 %nce, i64 %ncb" *
-        (tri ? ", i64 %e, i64 %isup, i64 %strict" : "")
+        (tri ? ", i64 %e, i64 %isup, i64 %strict" : "") * (at ? ", i64 %kstr" : "")
     print(
         io, """
         define void @entry($args) {
@@ -505,7 +505,7 @@ function _sme_packb_ir(T, tri::Bool = false)
           %cb = phi i64 [ 0, %entry ], [ %cbnext, %cbend ]
           %jp = lshr i64 %cb, 1
           %jblk = and i64 %cb, 1
-          %jpoff = mul nsw i64 %jp, %kpad
+          %jpoff = mul nsw i64 %jp, $(at ? "%kstr" : "%kpad")
           %jpoffn = mul nsw i64 %jpoff, $(T.NR)
           %jbo = mul nsw i64 %jblk, $L
           %dstbase = add nsw i64 %jpoffn, %jbo
@@ -573,6 +573,7 @@ end
 
 const _SME_PACKB = _sme_packb_ir(_SME_T64)
 const _SME_PACKB_TRI = _sme_packb_ir(_SME_T64, true)
+const _SME_PACKB_AT = _sme_packb_ir(_SME_T64, false, true)
 const _SME_PACKB32 = _sme_packb_ir(_SME_T32)
 
 # `kpad` is the panel's depth (a whole number of L), `kce`/`nce` the operand's live depth and
@@ -584,6 +585,19 @@ const _SME_PACKB32 = _sme_packb_ir(_SME_T32)
         (_SME_PACKB, "entry"), Cvoid,
         Tuple{Ptr{Float64}, Ptr{Float64}, Int64, Int64, Int64, Int64, Int64},
         bp, b, Int64(ldb), Int64(kpad), Int64(kce), Int64(nce), Int64(ncb)
+    )
+    return nothing
+end
+
+# `kpad` depth positions of a panel whose column tiles lie `kstr` depth positions apart: `bp` points
+# at the first of them in the first column tile.
+@inline function _sme_packb_at!(
+        bp::Ptr{Float64}, b::Ptr{Float64}, ldb::Int, kpad::Int, kce::Int, nce::Int, ncb::Int, kstr::Int
+    )
+    Base.llvmcall(
+        (_SME_PACKB_AT, "entry"), Cvoid,
+        Tuple{Ptr{Float64}, Ptr{Float64}, Int64, Int64, Int64, Int64, Int64, Int64},
+        bp, b, Int64(ldb), Int64(kpad), Int64(kce), Int64(nce), Int64(ncb), Int64(kstr)
     )
     return nothing
 end
@@ -4378,15 +4392,154 @@ function _sme_trmm_right_k!(
     return nothing
 end
 
+# ── trsm in one pass over the macrokernel ───────────────────────────────────────────────────────
+# B := op(A)⁻¹·B (left) or B := B·op(A)⁻¹ (right), A triangular, unscaled. The triangle is taken in
+# diagonal blocks of one register tile, in the order of the substitution. A block of B first loses
+# the product of its part of op(A) outside the diagonal block with the blocks already solved (one
+# subtracting product over the whole depth), then it is multiplied by the inverse of the diagonal
+# block. `V` holds those inverses, one `MR x MR` slot per block, in the layout the macrokernel reads
+# as a panel (`_sme_trsm_inv!`). `upper` describes op(A).
+#
+# Right: both products read the solved columns of B in place as their left operand; the second
+# one overwrites the tile it reads, which is safe because a tile is read whole before it is stored
+# and the product has one column tile. Rows are taken in blocks of `MC`.
+# Left: the solved rows are the right operand, so they are kept in a packed panel `Bp` at their own
+# depth positions; a block is packed once as the operand of its inverse and once solved.
+function _sme_trsm_right_k!(
+        B::Ptr{Float64}, ldb::Int, A::Ptr{Float64}, lda::Int, m::Int, k::Int,
+        upper::Bool, tr::Bool, V::Ptr{Float64}, Bp::Ptr{Float64}, MC::Int
+    )
+    MR = _SME_MR; NR = _SME_NR; L = _SME_L
+    nj = cld(k, NR)
+    ic = 0
+    while ic < m
+        mce = min(MC, m - ic)
+        nip = cld(mce, MR); mrem = mce - (nip - 1) * MR
+        Bi = B + ic * 8
+        for t in 0:(nj - 1)
+            g = upper ? t : nj - 1 - t
+            j0 = g * NR; nce = min(NR, k - j0)
+            c0 = upper ? 0 : j0 + nce                  # the solved columns
+            kce = upper ? j0 : k - c0
+            if kce > 0
+                if tr
+                    _sme_macro!(
+                        Bi + j0 * ldb * 8, ldb, Bi + c0 * ldb * 8, A + (j0 + c0 * lda) * 8, nip, 1, kce,
+                        MR, ldb, NR, lda, mrem, nce, false, true
+                    )
+                else
+                    kpad = cld(kce, L) * L
+                    _sme_packb!(Bp, A + (c0 + j0 * lda) * 8, lda, kpad, kce, nce, NR ÷ L)
+                    _sme_macro!(
+                        Bi + j0 * ldb * 8, ldb, Bi + c0 * ldb * 8, Bp, nip, 1, kce,
+                        MR, ldb, kpad * NR, NR, mrem, nce, false, true
+                    )
+                end
+            end
+            _sme_macro!(
+                Bi + j0 * ldb * 8, ldb, Bi + j0 * ldb * 8, V + g * MR * NR * 8, nip, 1, nce,
+                MR, ldb, NR, NR, mrem, nce, true
+            )
+        end
+        ic += MC
+    end
+    return nothing
+end
+
+function _sme_trsm_left_k!(
+        B::Ptr{Float64}, ldb::Int, A::Ptr{Float64}, lda::Int, k::Int, n::Int,
+        upper::Bool, tr::Bool, V::Ptr{Float64}, Ap::Ptr{Float64}, Bp::Ptr{Float64}
+    )
+    MR = _SME_MR; NR = _SME_NR; L = _SME_L
+    np = cld(k, MR)
+    njp = cld(n, NR); nrem = n - (njp - 1) * NR
+    kpb = cld(k, L) * L
+    bjp = kpb * NR; ncb = (njp * NR) ÷ L
+    for t in 0:(np - 1)
+        g = upper ? np - 1 - t : t
+        i0 = g * MR; mce = min(MR, k - i0)
+        c0 = upper ? i0 + mce : 0                      # the solved rows
+        kce = upper ? k - c0 : i0
+        if kce > 0
+            if tr
+                kpad = cld(kce, L) * L
+                _sme_packb!(Ap, A + (c0 + i0 * lda) * 8, lda, kpad, kce, mce, MR ÷ L)
+                _sme_macro!(
+                    B + i0 * 8, ldb, Ap, Bp + c0 * NR * 8, 1, njp, kce,
+                    MR, MR, bjp, NR, mce, nrem, false, true
+                )
+            elseif (lda * 8) % (_L1_WAY_BYTES >> 2) == 0
+                # The columns of the strip share four sets of L1 or fewer at this stride. Measured,
+                # time read in place over time packed, order = stride: 128 0.98, 256 1.00,
+                # 512 1.02, 1024 1.06, 2048 1.08; other strides 1.00.
+                kpad = cld(kce, L) * L
+                _sme_pack_A!(Ap, A, lda, i0, c0, mce, kce, kpad, 1.0)
+                _sme_macro!(
+                    B + i0 * 8, ldb, Ap, Bp + c0 * NR * 8, 1, njp, kce,
+                    MR, MR, bjp, NR, mce, nrem, false, true
+                )
+            else
+                _sme_macro!(
+                    B + i0 * 8, ldb, A + (i0 + c0 * lda) * 8, Bp + c0 * NR * 8, 1, njp, kce,
+                    MR, lda, bjp, NR, mce, nrem, false, true
+                )
+            end
+        end
+        kpd = cld(mce, L) * L
+        _sme_packb_at!(Bp + i0 * NR * 8, B + i0 * 8, ldb, kpd, mce, n, ncb, kpb)
+        _sme_macro!(
+            B + i0 * 8, ldb, V + g * MR * NR * 8, Bp + i0 * NR * 8, 1, njp, mce,
+            MR, MR, bjp, NR, mce, nrem, true
+        )
+        t < np - 1 && _sme_packb_at!(Bp + i0 * NR * 8, B + i0 * 8, ldb, kpd, mce, n, ncb, kpb)
+    end
+    return nothing
+end
+
+# The inverse of the `nb x nb` triangular block at `A` (`up`: stored upper triangle), written to
+# `D` with leading dimension `_SME_MR`: column-major, or its transpose when `trn`; zero in the
+# other triangle and in the rows from `nb`. Column `c` of `D` is the substitution of `X·A = I`
+# (`A·X = I` when `trn`) on whole columns of `D`, which are one register tile long.
+function _sme_trsm_inv!(D::Ptr{Float64}, A::Ptr{Float64}, lda::Int, nb::Int, up::Bool, unit::Bool, trn::Bool)
+    V = Vec{_SME_MR, Float64}
+    asc = up != trn
+    for t in 0:(nb - 1)
+        c = asc ? t : nb - 1 - t
+        acc = zero(V)
+        for p in (asc ? 0 : c + 1):(asc ? c - 1 : nb - 1)
+            a = unsafe_load(A + (trn ? c + p * lda : p + c * lda) * 8)
+            acc = muladd(vload(V, D + p * _SME_MR * 8), V(-a), acc)
+        end
+        r = unit ? 1.0 : 1.0 / unsafe_load(A + c * (lda + 1) * 8)
+        vstore(acc * r, D + c * _SME_MR * 8)
+        unsafe_store!(D + c * (_SME_MR + 1) * 8, r)
+    end
+    return nothing
+end
+
 const _SME_TRMM_TRAMPOLINE = Ref{Any}(nothing)
 const _SME_TRMM_ENTRY = Ref{Ptr{Cvoid}}(C_NULL)
 
-# `flags`: bit 0 left, bit 1 op(A) upper, bit 2 transposed, bit 3 unit diagonal.
+# `flags`: bit 0 left, bit 1 op(A) upper, bit 2 transposed, bit 3 unit diagonal, bit 4 solve
+# instead of multiply. The scratch of a solve at `Ap` is three parts: the inverses of the diagonal
+# blocks as the products read them, the panel of A, and the inverses as the core wrote them.
 function _sme_trmm_cabi(
         B::Ptr{Float64}, ldb::Int, A::Ptr{Float64}, lda::Int, m::Int, n::Int, flags::Int,
         Ap::Ptr{Float64}, Bp::Ptr{Float64}, MC::Int
     )
-    if isodd(flags)
+    if isodd(flags >> 4)
+        k = isodd(flags) ? m : n
+        nv = cld(k, _SME_MR) * _SME_MR * _SME_NR
+        pk = Ap + nv * 8
+        V = Ap
+        # The core wrote the inverses; the products read a copy made in streaming mode.
+        _sme_scaled_copy!(V, pk + _SME_MR * cld(k, _SME_L) * _SME_L * 8, nv, 1.0)
+        if isodd(flags)
+            _sme_trsm_left_k!(B, ldb, A, lda, m, n, isodd(flags >> 1), isodd(flags >> 2), V, pk, Bp)
+        else
+            _sme_trsm_right_k!(B, ldb, A, lda, m, n, isodd(flags >> 1), isodd(flags >> 2), V, Bp, MC)
+        end
+    elseif isodd(flags)
         _sme_trmm_left_k!(B, ldb, A, lda, m, n, isodd(flags >> 1), isodd(flags >> 2), isodd(flags >> 3), Ap, Bp, MC)
     else
         _sme_trmm_right_k!(B, ldb, A, lda, m, n, isodd(flags >> 1), isodd(flags >> 2), isodd(flags >> 3), Ap, Bp, MC)
@@ -4441,6 +4594,64 @@ end
                 ),
                 pointer(B) + jc * ldb * sizeof(Float64), ldb, pointer(A), stride(A, 2), m, nce,
                 (left ? 1 : 0) | ((up != tr) ? 2 : 0) | (tr ? 4 : 0) | (unit ? 8 : 0),
+                pointer(Ap), pointer(Bp), MC
+            )
+            jc += nc
+        end
+    end
+    return B
+end
+
+# Whether a real trsm runs as one pass (`_sme_trsm_left_k!`, `_sme_trsm_right_k!`). `k` is the
+# order of the triangle and `other` the undivided extent of B across it, so a band of a threaded
+# call decides as the whole call does.
+# Measured on an Apple part with SME, one thread, time of the other route over time of this one,
+# left upper | right lower transposed, for k x other:
+#   16x16 0.86 | 0.42, 24x24 1.22 | 0.84, 32x32 1.96 | 1.51, 40x40 2.17 | 1.20, 48x48 2.96 | 1.81,
+#   64x64 2.38 | 2.40, 100x100 2.97 | 2.80, 128x128 1.94 | 2.81, 256x256 1.63 | 1.85,
+#   512x512 1.31 | 1.69; 32x8 0.64 | 0.48, 32x16 1.17 | 0.85, 16x32 1.48 | 0.72,
+#   16x100 2.98 | 1.36, 64x16 1.52 | 1.17, 128x16 2.45 | 1.94, 24x100 2.89 | 1.44,
+#   100x24 2.55 | 2.41.
+# The floor is two register tiles in both extents, as for the one-pass trmm. Above the ceiling
+# the recursion halves the triangle down to it: order 1024 as one pass takes 3475 | 2997
+# microseconds, as two halves 3135 | 2718.
+# The right side reads B in place at B's own column stride, and declines a stride that puts every
+# column in one set of L1 (order 2048: 0.31 of the other route).
+# PDM: Measured — floor and ceiling of the one-pass trsm on an Apple part with SME | tune: none (no calibrator yet); by hand: time trsm! against the entry unpublished at the shapes of the table
+const _SME_TRSM_MIN = 2 * _SME_MR    # req8-ok: measured crossover, table above
+const _SME_TRSM_MAX = 32 * _SME_MR   # req8-ok: measured, table above
+@inline _sme_trsm_owns(left::Bool, k::Int, other::Int, A, B) =
+    _SME_F64 && _all_eltype(Float64, B, A, A) && _strided1(A) && _strided1(B) &&
+    k >= _SME_TRSM_MIN && other >= _SME_TRSM_MIN && k <= _SME_TRSM_MAX &&
+    (left || (stride(B, 2) * sizeof(Float64)) % _L1_WAY_BYTES != 0) &&
+    _SME_TRMM_ENTRY[] !== C_NULL
+
+@noinline function _sme_trsm!(left::Bool, up::Bool, tr::Bool, unit::Bool, A, B)
+    Threads.atomic_add!(_SME_CALLS, 1)
+    m = size(B, 1); n = size(B, 2); k = left ? m : n
+    L = _SME_L; MR = _SME_MR; NR = _SME_NR
+    kp = cld(k, L) * L; nv = cld(k, MR) * MR * NR
+    MC = max(MR, (((_L2_BYTES * 3) ÷ 10) ÷ (kp * sizeof(Float64)) ÷ MR) * MR)
+    # Left: columns of B per call, a whole number of tiles whose packed panel fits the budget.
+    nc = left ? min(n, max(NR, (_SME_PANEL_BUDGET ÷ (kp * sizeof(Float64)) ÷ NR) * NR)) : n
+    Ap, Bp = _gemm_scratch(Float64, 2 * nv + MR * kp, left ? cld(nc, NR) * NR * kp : NR * kp)
+    ldb = stride(B, 2); lda = stride(A, 2)
+    GC.@preserve B A Ap Bp begin
+        pa = pointer(A); V = pointer(Ap) + (nv + MR * kp) * 8
+        for g in 0:(cld(k, MR) - 1)
+            _sme_trsm_inv!(V + g * MR * NR * 8, pa + g * MR * (lda + 1) * 8, lda, min(MR, k - g * MR), up, unit, left == tr)
+        end
+        jc = 0
+        while jc < n
+            nce = min(nc, n - jc)
+            ccall(
+                _SME_TRMM_ENTRY[], Cvoid,
+                (
+                    Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Int, Int,
+                    Ptr{Float64}, Ptr{Float64}, Int,
+                ),
+                pointer(B) + jc * ldb * sizeof(Float64), ldb, pa, lda, m, nce,
+                (left ? 1 : 0) | ((up != tr) ? 2 : 0) | (tr ? 4 : 0) | 16,
                 pointer(Ap), pointer(Bp), MC
             )
             jc += nc
