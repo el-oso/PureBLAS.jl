@@ -2802,6 +2802,18 @@ end
 @inline _cgt_ok(A, B) = _ZGT_ON && eltype(B) === ComplexF64 && eltype(A) === ComplexF64 &&
     _strided1(A) && _strided1(B) && stride(A, 2) >= size(A, 1)
 
+# B := A⁻ᵀ·B or A⁻ᴴ·B (`cj`), ComplexF64, side 'L'. op(A)'s triangle is copied into an arena block, where
+# it is a triangle of the other kind, and the register-tiled leaf of the plain solve runs on the copy.
+function _trsm_cgt_T!(up::Bool, cj::Bool, unit::Bool, k::Int, A, B)
+    @scope arn begin
+        M = borrow!(arn, eltype(B), k, k)
+        _mat_tri!(M, A, k, up, true, unit)
+        cj && conj!(M)
+        up ? _trsm_cgt_L!(Val(true), unit, k, M, B) : _trsm_cgt_L!(Val(false), unit, k, M, B)
+    end
+    return B
+end
+
 # n above which trsm-L inverts (trtri) + K-TRIM trmm-on-inverse. At/below it (N case), the direct j-outer
 # solve above; the trtri overhead + extra flops sank small/mid-n. Per-box knob.
 # 64 IS NOT THE ztrsmR@100 GAP — measured, so don't spend the knob on it. Zen3 2026-08-28, PB/AOCL,
@@ -4924,6 +4936,10 @@ function _trsm_left!(up::Bool, tr::Bool, cj::Bool, unit::Bool, A, B, nroute::Int
         # potrs / trtrs lower), which fell to `_trsm_cmplx_dLN!` at ~3× AOCL's time before this branch.
         if !up && !tr && k <= _ZGT_BASE && _cgt_ok(A, B)
             return _trsm_cgt_L!(Val(true), unit, k, A, B)
+        end
+        # Transposed and conjugate-transposed: the same leaf on a copy of op(A)'s triangle.
+        if tr && k <= _ZGT_BASE && _cgt_ok(A, B)
+            return _trsm_cgt_T!(up, cj, unit, k, A, B)
         end
         recbase = nrt <= _fh_ctrsm_ncut() ? _fh_ctrsm_rec_l() : _TRMM_BASE
         if k <= recbase
