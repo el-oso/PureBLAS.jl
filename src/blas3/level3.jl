@@ -4452,9 +4452,11 @@ function _trsm_fused_L!(unit::Bool, A, B, rev::Bool = false)
                         _fusedT_stripe_k!(Val(1), Pp, pB, ldb, jc, pUsrc, lduse, rp, KC, nfull, rem, MR, sz)
                         jc += W; continue
                     end
-                    if useT
+                    # The half-width tail has 4 lanes per row of P: the 4×4 transpose pack moves a 4-column tail
+                    # by vectors, where the 8×8 one has no full group and copies element by element.
+                    if useT && !narrowT
                         _fused_packP_tr!(Pp, pB, ldb, jc, wid, KC, NRp, sz, rev)
-                    elseif useT4                                  # AVX2 vectorized 4×4 transpose pack (lever 2)
+                    elseif useT4 || narrowT                       # vectorized 4×4 transpose pack
                         _fused_packP_tr4!(Pp, pB, ldb, jc, wid, KC, NRp, sz, rev)
                     elseif rowouter                               # contiguous P writes; B read strided (non-aliasing)
                         @inbounds for i in 0:(KC - 1)
@@ -4502,9 +4504,9 @@ function _trsm_fused_L!(unit::Bool, A, B, rev::Bool = false)
                             _gemmtrsm_u_slab!(Pp, NRp, pUsrc, lduse, rp, si * MR, KC, Val(MR), Val(NRV))
                         end
                     end
-                    if useT
+                    if useT && !narrowT
                         _fused_unpackP_tr!(Pp, pB, ldb, jc, wid, KC, NRp, sz, rev)
-                    elseif useT4
+                    elseif useT4 || narrowT
                         _fused_unpackP_tr4!(Pp, pB, ldb, jc, wid, KC, NRp, sz, rev)
                     elseif rowouter
                         @inbounds for i in 0:(KC - 1)                 # unpack P → B row-outer (contiguous P reads)
