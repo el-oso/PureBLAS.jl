@@ -397,19 +397,47 @@ end
     # share memory, which they never do, and the proof cannot know that.
     open_sigs = (P.sygvd!, P.hegvd!)
     sigs = Any[(f, types) for (f, types, guarantees) in items if :noalloc in guarantees && !(f in open_sigs)]
+    # The same routines on dual numbers, where they accept them: src/ cannot name ForwardDiff's type. A
+    # routine that throws for every dual input returns nothing (`Union{}`), and no call after it is reached.
+    D = Matrix{ForwardDiff.Dual{Nothing, Float64, 1}}
+    dual(T) = T === Float64 ? eltype(D) : T isa DataType && !isempty(T.parameters) && !(T <: Function) ?
+        (T <: NamedTuple ? NamedTuple{fieldnames(T), dual(T.parameters[2])} : T.name.wrapper{map(dual, T.parameters)...}) : T
+    duals = Any[(f, map(dual, types)) for (f, types) in sigs if any(T -> dual(T) !== T, types) && !any(T -> occursin("Complex", string(T)), types)]
+    filter!(((f, types),) -> hasmethod(f, types) && Base.return_types(f, types) != [Union{}], duals)
+    # `symm!` keeps its scratch for an open set of types in a dictionary, and `geev!` boxes a view.
+    open_duals = filter(((f, _),) -> f in (P.symm!, P.geev!), duals)
+    @test length(duals) > 100
+    append!(sigs, setdiff(duals, open_duals))
     # `gemm!` as `mul!(C, A, B, α, β)` calls it and on dual numbers, and the complex QR panel on its own.
-    M = Matrix{Float64}; D = Matrix{ForwardDiff.Dual{Nothing, Float64, 1}}
+    M = Matrix{Float64}
     push!(sigs, (Core.kwcall, (@NamedTuple{alpha::Float64, beta::Float64, transB::Char}, typeof(P.gemm!), M, M, M)))
     push!(sigs, (P.gemm!, (D, D, D)))
     append!(sigs, [(P.qr_unblocked!, (Matrix{T}, Vector{T})) for T in (ComplexF64, ComplexF32)])
-    # No call was optimized away, so the proof covers each of them.
-    code = only(code_typed(call_all, (calls(sigs),))).first.code
-    @test count(s -> Meta.isexpr(s, :invoke), code) == length(sigs)
-    r = prove(sigs)
-    # The sites that are not inside a growth function exempted by name in src/verify.jl.
-    r.status === :fail && foreach(println, StrictModeTest._exempt_split(StrictModeTest._checked_allocs(call_all, (calls(sigs),))[1], StrictMode._entry_key(call_all, (calls(sigs),)))[1])
-    @test r.status !== :fail
-    @test_broken prove([(f, types) for (f, types, _) in items if f in open_sigs]).status !== :fail
+    # The C entries behind `activate()`. Not proved are those that build an exception, catch it and report
+    # its index through `info`: the proof counts the exception, which a valid call never makes.
+    throwing = (
+        :bdsqr, :gbtrs, :gecon, :gees, :gels, :gelsd, :geqlf, :gerqf, :gesvx, :getrs, :gtsv, :gttrf,
+        :gttrs, :hetri, :orghr, :orgql, :orgqr, :orgrq, :pbtrf, :pbtrs, :pocon, :potrs, :pptrf, :pptrs,
+        :pstrf, :stebz, :stein, :syconv, :sytri, :trcon, :trevc, :trrfs, :trsen, :trsyl, :trtrs, :unghr,
+        :ungql, :ungqr, :ungrq,
+    )
+    c_entries = [getfield(P, n) for n in names(P; all = true) if endswith(string(n), "_64_") && isdefined(P, n) && getfield(P, n) isa Function]
+    proved = filter(f -> !(Symbol(string(nameof(f))[2:(end - 4)]) in throwing), c_entries)
+    @test length(c_entries) - length(proved) < 150 && length(proved) > 330
+    c_sigs = Any[(f, Tuple(only(methods(f)).sig.parameters[2:end])) for f in proved]
+    complex_c = filter(((f, _),) -> first(string(nameof(f))) in ('c', 'z'), c_sigs)
+    # Three proofs: StrictModeTest reads a call graph of at most 4096 functions, and past that it can excuse no
+    # site inside a barrier or an exempted function. The first graph has 3624, the others 2124 and 2894.
+    for batch in (sigs, setdiff(c_sigs, complex_c), complex_c)
+        # No call was optimized away, so the proof covers each of them.
+        code = only(code_typed(call_all, (calls(batch),))).first.code
+        @test count(s -> Meta.isexpr(s, :invoke), code) == length(batch)
+        r = prove(batch)
+        # The sites that are not inside a growth function exempted by name in src/verify.jl.
+        r.status === :fail && foreach(println, StrictModeTest._exempt_split(StrictModeTest._checked_allocs(call_all, (calls(batch),))[1], StrictMode._entry_key(call_all, (calls(batch),)))[1])
+        @test r.status !== :fail
+    end
+    @test_broken prove(vcat(open_duals, [(f, types) for (f, types, _) in items if f in open_sigs])).status !== :fail
     # Control: one allocating call among clean ones fails the proof.
     @noinline fresh!(v, n) = (v[1] = sum(zeros(n)); nothing)
     @test prove([(P.pttrf!, (P.SIMDBackend, Vector{Float64}, Vector{Float64})), (fresh!, (Vector{Float64}, Int))]).status === :fail

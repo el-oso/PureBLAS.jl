@@ -723,6 +723,68 @@ end
     end
 end
 
+# Every function that is `@strict_exempt :noalloc` in src/verify.jl grows a workspace. Here one driver of each
+# family is called with one shape, and then with two shapes in turn: a workspace that is replaced by the size of
+# the latest call, instead of growing in each dimension, allocates on every call of the second kind.
+@testitem "Steady state: workspaces stop growing, and pointer forms are not boxed" tags = [:checks] begin
+    using PureBLAS, StrictMode, StrictModeTest, LinearAlgebra, Test
+    const P = PureBLAS
+    restore!(::Tuple{}, ::Tuple{}) = nothing
+    restore!(a::Tuple, s::Tuple) = (a[1] isa Array && copyto!(a[1], s[1]); restore!(Base.tail(a), Base.tail(s)))
+    call!(f::F, a, s, kw) where {F} = (restore!(a, s); f(a...; kw...); nothing)
+    turn!(f::F, a, sa, b, sb, kw) where {F} = (call!(f, a, sa, kw); call!(f, b, sb, kw))
+    # Each macro raises when a warmed call allocates.
+    function steady(f, a, b; kw...)
+        sa = map(copy, a); sb = map(copy, b); k = NamedTuple(kw)
+        @test_steady_state call!(f, a, sa, k) warmups = 2 repeats = 2
+        @test_steady_state turn!(f, a, sa, b, sb, k) warmups = 2 repeats = 2
+        return true
+    end
+    function steady(f, a; kw...)
+        sa = map(copy, a); k = NamedTuple(kw)
+        @test_steady_state call!(f, a, sa, k) warmups = 2 repeats = 2
+        return true
+    end
+    P.set_num_threads(1)
+    for T in (Float64, ComplexF64)
+        gen(m, n) = randn(T, m, n)
+        spd(n) = (X = gen(n, n); X * X' + n * I)
+        qr(m, n) = (gen(m, n), zeros(T, min(m, n)))
+        # L3 pools (`_ws_grow!`, `_ws_slot!`) and the arena
+        @test steady(P.gemm!, (gen(150, 20), gen(150, 90), gen(90, 20)), (gen(20, 150), gen(20, 90), gen(90, 150)))
+        @test steady(P.trmm!, (gen(150, 20), gen(150, 150)), (gen(20, 150), gen(20, 20)))
+        # LU pad: a leading dimension that is a multiple of 512
+        @test steady(P.getrf!, (gen(1024, 520), zeros(Int, 520)), (gen(512, 600), zeros(Int, 512)))
+        @test steady(P.geqrf!, qr(150, 40), qr(40, 150); nb = 8)
+        # SVD and its divide and conquer
+        @test steady(P.gesvd!, (gen(150, 40), gen(150, 40), zeros(40), gen(40, 40)), (gen(40, 150), gen(40, 40), zeros(40), gen(40, 150)))
+        @test steady(P.gelsd!, (gen(150, 40), gen(150, 2), 1.0e-6, zeros(40)), (gen(40, 150), gen(150, 2), 1.0e-6, zeros(40)))
+        # Generalized eigenproblem: reduction, tridiagonalization, divide and conquer
+        gvd!(A, B, w) = T <: Real ? P.sygvd!(1, 'V', 'L', A, B, w) : P.hegvd!(1, 'V', 'L', A, B, w)
+        @test steady(gvd!, (spd(100), spd(100), zeros(100)), (spd(60), spd(60), zeros(60)))
+    end
+    # The entries that pass a `Matrix` on as a `PtrMatrix` (`@gated ptr`), and `potrf!`. The proof compiles its
+    # own copy of the code; this runs the one in the package image, where a pointer form can be boxed.
+    n = 64
+    for T in (Float32, Float64, ComplexF32, ComplexF64)
+        A = randn(T, n, n); B = randn(T, n, n); C = randn(T, n, n); S = A * A' + n * I; ipiv = collect(1:n)
+        for (f, args) in ((P.trmm!, (B, S)), (P.trsm!, (B, S)), (P.trtrs!, (S, B)), (P.potrs!, (S, B)), (P.getrs!, (S, ipiv, B)))
+            @test steady(f, args)
+        end
+        for f in (P.syrk!, P.herk!)
+            @test steady(f, (C, A))
+        end
+        for f in (P.syr2k!, P.her2k!)
+            @test steady(f, (C, A, B))
+        end
+        @test steady(P.getrf!, (copy(A), zeros(Int, n)))
+        @test steady(P.geqrf!, (copy(A), zeros(T, n)))
+        for uplo in ('U', 'L')
+            @test steady(P.potrf!, (copy(S),); uplo)
+        end
+    end
+end
+
 # ── COMPILED-SPECIALIZATION BUDGET AND GROWTH ─────────────────────────────────────────────────────
 # WHY THIS ITEM EXISTS, and it is a defect this suite could not catch. Two PRs widened `_trsv_reg!`'s
 # `@generated` ladder from 4 shape combinations x 12 sizes to 8 x 16, which with the array-type pairs

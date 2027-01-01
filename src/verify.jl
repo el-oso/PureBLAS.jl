@@ -345,6 +345,36 @@ const _VecView{T} = SubArray{T, 1, Vector{T}, Tuple{UnitRange{Int}}, true}
     # read-per-column inputs arrive in.
     stebz!(::SIMDBackend, ::Char, ::Char, ::Float64, ::Float64, ::Int, ::Int, ::Float64, ::Vector{Float64}, ::Vector{Float64}, ::Vector{Float64}, ::Vector{Int}, ::Vector{Int})
     stein!(::SIMDBackend, ::Vector{Float64}, ::Vector{Float64}, ::_VecView{Float64}, ::_VecView{Int}, ::_VecView{Int}, ::Matrix{Float64})
+    # ── Solvers with a VECTOR right-hand side. Each takes `B::AbstractVecOrMat`, and a vector compiles code of
+    # its own. (`sytrs!` is listed with a vector above.)
+    potrs!(::SIMDBackend, ::Matrix{Float64}, ::Vector{Float64}; uplo::Char)
+    pptrs!(::SIMDBackend, ::Vector{Float64}, ::Vector{Float64}; uplo::Char)
+    pbtrs!(::SIMDBackend, ::Matrix{Float64}, ::Vector{Float64}; uplo::Char)
+    getrs!(::SIMDBackend, ::Matrix{Float64}, ::Vector{Int}, ::Vector{Float64}; trans::Char)
+    gbtrs!(::SIMDBackend, ::Char, ::Int, ::Int, ::Int, ::Matrix{Float64}, ::Vector{Int}, ::Vector{Float64})
+    trtrs!(::SIMDBackend, ::Matrix{Float64}, ::Vector{Float64}; uplo::Char, trans::Char, diag::Char)
+    trrfs!(::SIMDBackend, ::Char, ::Char, ::Char, ::Matrix{Float64}, ::Vector{Float64}, ::Vector{Float64}, ::Vector{Float64}, ::Vector{Float64})
+    gtsv!(::SIMDBackend, ::Vector{Float64}, ::Vector{Float64}, ::Vector{Float64}, ::Vector{Float64})
+    gttrs!(::SIMDBackend, ::Char, ::Vector{Float64}, ::Vector{Float64}, ::Vector{Float64}, ::Vector{Float64}, ::Vector{Int}, ::Vector{Float64})
+    pttrs!(::SIMDBackend, ::Vector{Float64}, ::Vector{Float64}, ::Vector{Float64}; uplo::Char)
+    ptsv!(::SIMDBackend, ::Vector{Float64}, ::Vector{Float64}, ::Vector{Float64}; uplo::Char)
+    hetrs!(::SIMDBackend, ::Matrix{Float64}, ::Vector{Int}, ::Vector{Float64}; uplo::Char)
+    sysv!(::SIMDBackend, ::Char, ::Matrix{Float64}, ::Vector{Float64}, ::Vector{Int})
+    hesv!(::SIMDBackend, ::Char, ::Matrix{Float64}, ::Vector{Float64}, ::Vector{Int})
+    potrs!(::SIMDBackend, ::Matrix{ComplexF64}, ::Vector{ComplexF64}; uplo::Char)
+    pptrs!(::SIMDBackend, ::Vector{ComplexF64}, ::Vector{ComplexF64}; uplo::Char)
+    pbtrs!(::SIMDBackend, ::Matrix{ComplexF64}, ::Vector{ComplexF64}; uplo::Char)
+    getrs!(::SIMDBackend, ::Matrix{ComplexF64}, ::Vector{Int}, ::Vector{ComplexF64}; trans::Char)
+    gbtrs!(::SIMDBackend, ::Char, ::Int, ::Int, ::Int, ::Matrix{ComplexF64}, ::Vector{Int}, ::Vector{ComplexF64})
+    trtrs!(::SIMDBackend, ::Matrix{ComplexF64}, ::Vector{ComplexF64}; uplo::Char, trans::Char, diag::Char)
+    trrfs!(::SIMDBackend, ::Char, ::Char, ::Char, ::Matrix{ComplexF64}, ::Vector{ComplexF64}, ::Vector{ComplexF64}, ::Vector{Float64}, ::Vector{Float64})
+    gtsv!(::SIMDBackend, ::Vector{ComplexF64}, ::Vector{ComplexF64}, ::Vector{ComplexF64}, ::Vector{ComplexF64})
+    gttrs!(::SIMDBackend, ::Char, ::Vector{ComplexF64}, ::Vector{ComplexF64}, ::Vector{ComplexF64}, ::Vector{ComplexF64}, ::Vector{Int}, ::Vector{ComplexF64})
+    pttrs!(::SIMDBackend, ::Vector{Float64}, ::Vector{ComplexF64}, ::Vector{ComplexF64}; uplo::Char)
+    ptsv!(::SIMDBackend, ::Vector{Float64}, ::Vector{ComplexF64}, ::Vector{ComplexF64}; uplo::Char)
+    hetrs!(::SIMDBackend, ::Matrix{ComplexF64}, ::Vector{Int}, ::Vector{ComplexF64}; uplo::Char)
+    sysv!(::SIMDBackend, ::Char, ::Matrix{ComplexF64}, ::Vector{ComplexF64}, ::Vector{Int})
+    hesv!(::SIMDBackend, ::Char, ::Matrix{ComplexF64}, ::Vector{ComplexF64}, ::Vector{Int})
     # ── SubArray arguments for the families above, same rationale as the L3 SubArray lines.
     gebal!(::SIMDBackend, ::_MatView{Float64}, ::_VecView{Float64}; job::Char)
     gehrd!(::SIMDBackend, ::_MatView{Float64}, ::Int, ::Int, ::_VecView{Float64})
@@ -394,14 +424,19 @@ end
     (Bool, Bool, Bool, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Int),
 ] _trsm_tile_R_f64!
 # Guarantees not checked at load, and why:
-#   `:noalloc` on the C-ABI entries: the value-free scan reports about a third of them as allocating
-#                       (151 of 492 on Zen4), each a warning at every precompile. The backend calls
-#                       under the C ABI carry `:noalloc` in the `@verify_strict` block above.
-#   `:inlined`, `:noboxing`, `:no_scalar_loops`, `:no_threadid_state`: each waits for a measurement of
-#                       the precompile time and memory it adds.
-#   `:owned`            inner functions take their per-task buffer as an argument.
-#   `:concurrency_safe` job operands reach chunk bodies as arguments, not through the shared pool.
-#   `:noescape`         StrictMode treats a borrowed handle passed to an out-of-line callee as escaping.
+#   `:noalloc` on the C-ABI entries: the scan reports an exception that an entry catches and turns into
+#                       `info` as an allocation of every call (358 of 502 entries). "registered signatures:
+#                       proofs" (test/strict_kernel_tests.jl) proves the entries that catch none.
+#   `:noboxing`         a box is an allocation, so `:noalloc` covers it.
+#   `:inlined`          a call from an entry point to its driver is out of line on purpose.
+#   `:no_scalar_loops`  the scan cannot tell the remainder after a vector loop from a hot loop, and much of
+#                       LAPACK is scalar recurrences. The kernels are checked in test/strict_kernel_tests.jl.
+#   `:concurrency_safe` it reports that `getrf!`, `geqrf!` and `geqp3!` write their argument, which is their job.
+#   `:no_threadid_state` no finding on the signatures above, but on the functions they reach: 225 of 2446 hold
+#                       per-thread scratch across a call that can yield. The one claim for threaded jobs in
+#                       the whole process (`_MT_CLAIM`, test/claim_tests.jl) is meant to make that safe, and
+#                       the scan cannot see it. The findings are not reviewed one by one.
+#   `:noescape`         no finding on the signatures above or on the functions they reach.
 #   `:trusted`          StrictMode does not track raw `Ptr` reads.
 
 # The checks are over: put back the logger `_WarnRecorder` wrapped.
