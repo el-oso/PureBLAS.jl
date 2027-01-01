@@ -684,7 +684,10 @@ end
         A[1, 1] *= -1                                       # the pivot is the last row, |2 tiny|
         F = copy(A); ip = zeros(Int, n); PureBLAS.getrf!(F, ip)
         @test ip[1] == n
-        col = A[:, 1]; col[1], col[n] = col[n], col[1]
+        col = A[:, 1]
+        for i in 1:n                                        # every row exchange, later pivots included
+            col[i], col[ip[i]] = col[ip[i]], col[i]
+        end
         @test all(isfinite, F)
         @test F[2:n, 1] ≈ col[2:n] ./ col[1] rtol = 4eps(R)
     end
