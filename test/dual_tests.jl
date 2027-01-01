@@ -899,3 +899,49 @@ end
         end
     end
 end
+
+@testitem "Dual L3: products inside other routines take the plane route: syr2k!, getrf!, getri!" begin
+    using PureBLAS, ForwardDiff, LinearAlgebra, Random
+    using ForwardDiff: Dual, value, partials
+    P = PureBLAS; rng = MersenneTwister(66)
+    rnd(d...) = Dual{Nothing}.(randn(rng, d...), randn(rng, d...))
+    size_(X) = maximum(x -> max(abs(value(x)), abs(partials(x, 1))), X; init = 0.0)
+    for n in (5, 30, 130), k in (1, 7, 60), trans in "NT", uplo in "UL"
+        A = trans == 'N' ? rnd(n, k) : rnd(k, n); B = similar(A); copyto!(B, rnd(length(B))); C = rnd(n, n)
+        a, b = rnd(2)
+        F = trans == 'N' ? A * transpose(B) + B * transpose(A) : transpose(A) * B + transpose(B) * A
+        X = P.syr2k!(copy(C), A, B; uplo, trans, alpha = a, beta = b)
+        keep = uplo == 'U' ? triu : tril
+        @test size_(keep(X - (a * F + b * C))) <= 1.0e-12 * n * k
+        @test X - keep(X) == C - keep(C)                       # the other triangle is not written
+    end
+    # A row permutation of A equals L·U in value and partials.
+    for (m, n) in ((7, 7), (130, 130), (150, 90), (90, 150))
+        A = rnd(m, n); X = copy(A); ip = zeros(Int, min(m, n))
+        P.getrf!(X, ip)
+        L = tril(X, -1)[:, 1:min(m, n)] + Matrix{eltype(A)}(I, m, min(m, n)); U = triu(X)[1:min(m, n), :]
+        p = collect(1:m); foreach(i -> ((p[i], p[ip[i]]) = (p[ip[i]], p[i])), 1:min(m, n))
+        R = L * U - A[p, :]
+        @test size_(R) <= 1.0e-11 * max(m, n) * (1 + size_(L) * size_(U))
+    end
+    A = rnd(130, 130) + 9I
+    ip = zeros(Int, 130); X = copy(A); P.getrf!(X, ip); P.getri!(X, ip)
+    @test size_(X * A - I) <= 1.0e-9
+end
+
+@testitem "StrictMode dogfood: dual syr2k! and getrf! are 0 B once warmed" tags = [:checks] begin
+    using StrictModeTest, StrictMode, PureBLAS, ForwardDiff
+    if !StrictMode.checks_enabled()
+        @test_skip StrictMode.checks_enabled()
+    else
+        for n in (24, 150)
+            rnd() = ForwardDiff.Dual{Nothing}.(randn(n, n), randn(n, n))
+            A = rnd(); B = rnd(); C = rnd(); ip = zeros(Int, n)
+            # In functions: at the top level of an item a returned tuple is boxed.
+            lu!(A, ip) = (PureBLAS.getrf!(A, ip); nothing)
+            r2k!(C, A, B) = (PureBLAS.syr2k!(C, A, B); nothing)
+            @test_steady_state r2k!(C, A, B)
+            @test_steady_state lu!(copy(A), ip)
+        end
+    end
+end

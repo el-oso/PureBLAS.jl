@@ -3696,6 +3696,19 @@ function _gemm_dual3!(tA::Bool, tB::Bool, m::Int, n::Int, k::Int, alpha::P, A, B
     return C
 end
 
+# The route to it, shared by `gemm!` and `_gemm_core!`. `_fh_cgemm_tiny` is reused as the floor below which
+# three real sub-gemms plus the O(n²) split and combine lose to the generic loop; measured for dual numbers
+# in bench/probes/dual_gemm_check.jl. The extents are those of the undivided problem.
+@inline _gemm_pair_ok(C, A, B, m::Int, n::Int, k::Int) =
+    _pairT(eltype(C)) && eltype(A) === eltype(C) && eltype(B) === eltype(C) &&
+    _strided1(C) && _strided1(A) && _strided1(B) && max(m, n, k) > _fh_cgemm_tiny()
+# A frame of its own: `_gemm_core!` is inlined into its callers.
+@noinline function _gemm_pair!(tA::Bool, tB::Bool, m::Int, n::Int, k::Int, alpha::P, A, B, beta::P, C) where {P}
+    rA = _root(A); rB = _root(B); rC = _root(C)
+    GC.@preserve rA rB rC _gemm_dual3!(tA, tB, m, n, k, alpha, _pm(A), _pm(B), beta, _pm(C))
+    return C
+end
+
 # ── DUAL syrk / trmm / trsm: compositions of the REAL routines on the planes (docs/src/dual_l3.md §2.2–2.4) ──
 # Same pool, same split, same combine; the public real entries do the products (so every real fast path — packed
 # syrk, the trsm bases, Strassen inside gemm — is inherited). trsm never divides by a dual: X_p = A_v⁻¹(B_p − A_p X_v).
@@ -4432,6 +4445,8 @@ end
         else
             _gemm_cmplx_blocked!(tA, tB, cA, cB, m, n, k, alpha, A, B, beta, C, nrt)
         end
+    elseif _gemm_pair_ok(C, A, B, mrt, nrt, krt)
+        _gemm_pair!(tA, tB, m, n, k, alpha, A, B, beta, C)
     else
         _gemm_generic!(tA, tB, cA, cB, m, n, k, alpha, A, B, beta, C)
     end
@@ -8467,12 +8482,8 @@ end
         # split (`_strassen_leaf!`). A leaf is bit-identical threaded or serial, so the whole recursion
         # is too.
         _gemm_strided!(C, A, B, T(alpha), T(beta), tA, tB, transA == 'C', transB == 'C', m, n, k, nw)
-    elseif _pairT(T) && _strided1(C) && _strided1(A) && _strided1(B) && eltype(A) === T && eltype(B) === T &&
-            max(m, n, k) > _fh_cgemm_tiny()
-        # Dual planes (dual_l3.md). `_fh_cgemm_tiny` is reused as the floor below which three real sub-gemms plus
-        # the O(n²) split/combine lose to the generic loop; measured for dual in bench/probes/dual_gemm_check.jl.
-        rA = _root(A); rB = _root(B); rC = _root(C)
-        GC.@preserve rA rB rC _gemm_dual3!(tA, tB, m, n, k, convert(T, alpha), _pm(A), _pm(B), convert(T, beta), _pm(C))
+    elseif _gemm_pair_ok(C, A, B, m, n, k)
+        _gemm_pair!(tA, tB, m, n, k, convert(T, alpha), A, B, convert(T, beta), C)
     else
         _gemm_generic!(tA, tB, transA == 'C', transB == 'C', m, n, k, alpha, A, B, beta, C)
     end
