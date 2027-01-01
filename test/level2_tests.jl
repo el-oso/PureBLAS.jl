@@ -1562,3 +1562,26 @@ end
         P._FKR_gemvn_rb[] = -1
     end
 end
+
+@testitem "L2 banded and packed: a view of a larger array works with bounds checks on" begin
+    using PureBLAS, LinearAlgebra
+    P = PureBLAS
+    # Segments of an operand are validated only under --check-bounds=yes; the check must know views.
+    n = 40; k = 6
+    v(x) = (p = zeros(length(x) + 6); p[4:(end - 3)] = x; view(p, 4:(length(x) + 3)))
+    w(A) = (p = zeros(size(A, 1) + 5, size(A, 2) + 2); q = view(p, 3:(size(A, 1) + 2), 2:(size(A, 2) + 1)); q .= A; q)
+    x = [sin(i) for i in 1:n]; y = [cos(i) for i in 1:n]; AP = [sin(3i) for i in 1:(n * (n + 1) ÷ 2)]; AB = [cos(i + 5j) for i in 1:(k + 1), j in 1:n]
+    B = P.SIMDBackend()
+    for uplo in ('L', 'U')
+        @test P.spmv!(B, v(y), v(AP), v(x); uplo, alpha = 0.75, beta = 0.5) ≈ P.spmv!(B, copy(y), AP, x; uplo, alpha = 0.75, beta = 0.5)
+        @test P.sbmv!(B, v(y), w(AB), v(x); uplo, alpha = 0.75, beta = 0.5) ≈ P.sbmv!(B, copy(y), AB, x; uplo, alpha = 0.75, beta = 0.5)
+    end
+    # The check itself: inside passes, one element past either end of the view throws.
+    a = view(collect(1.0:20.0), 5:14)
+    @test isnothing(P._seg_check(a, 0, 10)) && isnothing(P._seg_check(a, 9, 1)) && isnothing(P._seg_check(a, 50, 0))
+    @test_throws BoundsError P._seg_check(a, 1, 10)
+    @test_throws BoundsError P._seg_check(a, -1, 2)
+    m = view(zeros(10, 10), 2:5, 3:6)                              # columns 10 apart, 4 rows: 34 elements
+    @test isnothing(P._seg_check(m, 30, 4))
+    @test_throws BoundsError P._seg_check(m, 31, 4)
+end

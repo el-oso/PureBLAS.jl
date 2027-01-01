@@ -209,6 +209,21 @@ end
     return nothing
 end
 
+# Every other strided carrier (a view, a reshaped or a fixed-size array): `off` counts elements from
+# `pointer(a)`, and the strides span what the array covers in memory.
+@noinline function _seg_check(a::AbstractArray, off::Integer, len::Integer)
+    len <= 0 && return nothing
+    isempty(a) && throw(BoundsError(a, Int(off) + 1))
+    lo = hi = 0
+    for d in 1:ndims(a)
+        e = (size(a, d) - 1) * stride(a, d)
+        e < 0 ? (lo += e) : (hi += e)
+    end
+    lo <= off || throw(BoundsError(a, Int(off) + 1))
+    off + len - 1 <= hi || throw(BoundsError(a, Int(off) + Int(len)))
+    return nothing
+end
+
 @inline _carrier(a) = _CHECKED ? a : nothing
 @inline _cbase(b::Integer) = _CHECKED ? b : 0
 
