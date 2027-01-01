@@ -5017,6 +5017,18 @@ const _SME_TRSM_MAX = 32 * _SME_MR   # req8-ok: measured, table above
     (left || (stride(B, 2) * sizeof(Float64)) % _L1_WAY_BYTES != 0) &&
     _SME_TRMM_ENTRY[] !== C_NULL
 
+# `trsm!` with alpha = 1 for a triangle the core has just written, as a factorization does for the
+# panel it has just factored: where the one-pass route owns the solve, the diagonal blocks are
+# inverted on the core (see `_SME_TRSM_INV_CORE`); every other solve is the public `trsm!`.
+@inline function _trsm_fresh!(B, A; side::Char, uplo::Char, transA::Char, diag::Char)
+    left = side == 'L'
+    if _sme_trsm_owns(left, size(A, 1), left ? size(B, 2) : size(B, 1), A, B)
+        _sme_trsm!(left, uplo == 'U', transA != 'N', diag == 'U', A, B, true)
+        return B
+    end
+    return trsm!(B, A; side, uplo, transA, diag)
+end
+
 @noinline function _sme_trsm!(
         left::Bool, up::Bool, tr::Bool, unit::Bool, A, B, core::Bool = size(A, 1) > _SME_TRSM_INV_CORE
     )

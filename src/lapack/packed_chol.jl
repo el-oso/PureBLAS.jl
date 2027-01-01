@@ -150,7 +150,7 @@ function _pptrf_lower_blocked!(AP::AbstractVector{T}, n::Int, nb::Int, W, V) whe
         # trailing update is A21·A21ᴴ (conjugated B), not the transposes the real case uses. Gating on
         # `T <: BlasFloat` admits ComplexF32/ComplexF64, so getting this wrong is a WRONG ANSWER, not a
         # slowdown — it broke zpptrf at n=64/129 when this path first shipped with 'T'/no-conjugate.
-        m > kb && trsm!(
+        m > kb && _trsm_fresh!(
             view(W, (kb + 1):m, 1:kb), d;
             side = 'R', uplo = 'L', transA = (T <: Complex ? 'C' : 'T'), diag = 'N'
         )
@@ -253,7 +253,7 @@ function _pptrf_upper_blocked!(AP::AbstractVector{T}, n::Int, nb::Int, R, V) whe
             e isa PosDefException ? throw(PosDefException(e.info + k - 1)) : rethrow()
         end
         # U11ᴴ · U12 = A12  (complex is HERMITIAN: 'C', not 'T' — the lower path shipped that bug once)
-        ncols > kb && trsm!(
+        ncols > kb && _trsm_fresh!(
             view(R, 1:kb, (kb + 1):ncols), d;
             side = 'L', uplo = 'U', transA = (T <: Complex ? 'C' : 'T'), diag = 'N'
         )

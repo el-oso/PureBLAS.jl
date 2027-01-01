@@ -354,7 +354,7 @@ function _pbtrf_blocked!(AB::AbstractMatrix{T}, n::Int, kd::Int, nb::Int = _pbtr
                         #               AB(1+IB,I), LDAB-1)          — A21 := A21·L11⁻ᴴ
                         # (L11 read from the dense scratch Sv — same values, contiguous ld.)
                         A21 = _pb_blk(p0, ld2, ldabs, 1 + ib, i, i2, ib)
-                        trsm!(A21, Sv; side = 'R', uplo = 'L', transA = tc, diag = 'N')
+                        _trsm_fresh!(A21, Sv; side = 'R', uplo = 'L', transA = tc, diag = 'N')
                         # dpbtrf: DSYRK('Lower','N', I2, IB, -1, A21, LDAB-1, 1, AB(1,I+IB), LDAB-1)
                         #                                              — A22 -= A21·A21ᴴ
                         A22 = _pb_blk(p0, ld2, ldabs, 1, i + ib, i2, i2)
@@ -375,7 +375,7 @@ function _pbtrf_blocked!(AB::AbstractMatrix{T}, n::Int, kd::Int, nb::Int = _pbtr
                         Wv = PtrMatrix(pw, i3, ib, nb + 1)
                         # dpbtrf: DTRSM('Right','Lower','T','N', I3, IB, 1, A11, LDAB-1, WORK, LDWORK)
                         #                                              — A31 := A31·L11⁻ᴴ (dense, in WORK)
-                        trsm!(Wv, Sv; side = 'R', uplo = 'L', transA = tc, diag = 'N')
+                        _trsm_fresh!(Wv, Sv; side = 'R', uplo = 'L', transA = tc, diag = 'N')
                         if i2 > 0
                             # dpbtrf: DGEMM('N','T', I3, I2, IB, -1, WORK, LDWORK, AB(1+IB,I),
                             #               LDAB-1, 1, AB(1+KD-IB, I+IB), LDAB-1)
@@ -531,7 +531,7 @@ function _pbtrf_blocked_U!(AB::AbstractMatrix{T}, n::Int, kd::Int, nb::Int = _pb
                         # dpbtrf: DTRSM('Left','Upper','T','N', IB, I2, 1, AB(KD+1,I), LDAB-1,
                         #               AB(KD+1-IB,I+IB), LDAB-1)      — A12 := U11⁻ᴴ·A12
                         A12 = _pb_blk(p0, ld2, ldabs, kd + 1 - ib, i + ib, ib, i2)
-                        trsm!(A12, Sv; side = 'L', uplo = 'U', transA = tc, diag = 'N')
+                        _trsm_fresh!(A12, Sv; side = 'L', uplo = 'U', transA = tc, diag = 'N')
                         # dpbtrf: DSYRK('Upper','T', I2, IB, -1, A12, LDAB-1, 1, AB(KD+1,I+IB), LDAB-1)
                         #                                              — A22 -= A12ᴴ·A12
                         A22 = _pb_blk(p0, ld2, ldabs, kd + 1, i + ib, i2, i2)
@@ -553,7 +553,7 @@ function _pbtrf_blocked_U!(AB::AbstractMatrix{T}, n::Int, kd::Int, nb::Int = _pb
                         end
                         Wv = PtrMatrix(pw, ib, i3, nb + 1)
                         # dpbtrf: DTRSM('Left','Upper','T','N', IB, I3, 1, A11, LDAB-1, WORK, LDWORK)
-                        trsm!(Wv, Sv; side = 'L', uplo = 'U', transA = tc, diag = 'N')
+                        _trsm_fresh!(Wv, Sv; side = 'L', uplo = 'U', transA = tc, diag = 'N')
                         if i2 > 0
                             # dpbtrf: DGEMM('T','N', I2, I3, IB, -1, AB(KD+1-IB,I+IB), LDAB-1, WORK,
                             #               LDWORK, 1, AB(1+IB,I+KD), LDAB-1)   — A23 -= A12ᴴ·A13

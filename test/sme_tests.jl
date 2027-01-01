@@ -751,6 +751,18 @@ end
             @test F * G ≈ I rtol = 1.0e-10
             @test alloc(P.getri!, F, ip) == 0
         end
+        # The solve for a triangle the core has just written: the one-pass route where it owns
+        # the shape, the public routine elsewhere, the same solution either way.
+        fr!(B, A, s, u, t) = P._trsm_fresh!(B, A; side = s, uplo = u, transA = t, diag = 'N')
+        for k in (16, 32, 48, 100), s in ('L', 'R'), u in ('U', 'L'), t in ('N', 'T')
+            A = (u == 'U' ? triu(randn(k, k)) : tril(randn(k, k))) + 8I
+            B0 = s == 'L' ? randn(k, 40) : randn(40, k); B = copy(B0); c0 = P._SME_CALLS[]
+            fr!(B, A, s, u, t)
+            @test (P._SME_CALLS[] > c0) == P._sme_trsm_owns(s == 'L', k, 40, A, B)
+            Ao = t == 'N' ? A : Matrix(A')
+            @test (s == 'L' ? Ao * B : B * Ao) ≈ B0 rtol = 1.0e-11
+            @test alloc(fr!, B, A, s, u, t) == 0
+        end
         # Float32 keeps the routes of the core.
         A4 = Float32.(triu(randn(64, 64)) + 8I); B4 = randn(Float32, 64, 64); X4 = copy(B4)
         P.trsm!(X4, A4; side = 'L', uplo = 'U')

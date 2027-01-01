@@ -438,12 +438,7 @@ function _getri!(A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}, nb::Int)
                 )
             end
             Aj = view(A, 1:n, j:(j + jb - 1)); Wj = view(W, j:(j + jb - 1), 1:jb)
-            if _sme_trsm_owns(false, jb, n, Wj, Aj)
-                # The loop above has just written the triangle on the core: see `_SME_TRSM_INV_CORE`.
-                _sme_trsm!(false, false, false, true, Wj, Aj, true)
-            else
-                trsm!(Aj, Wj; side = 'R', uplo = 'L', transA = 'N', diag = 'U', alpha = one(T))
-            end
+            _trsm_fresh!(Aj, Wj; side = 'R', uplo = 'L', transA = 'N', diag = 'U')
             j -= nb
         end
         @inbounds for jj in (n - 1):-1:1                        # 3. undo the column pivots
