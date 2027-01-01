@@ -470,7 +470,7 @@ const _LU_PAD = Base.OncePerTask{Base.RefValue{Matrix{Float64}}}(() -> Ref(Matri
 # `_getrf_core!`, `_getf2!` and `_laswp!` were all already untyped, so the blocked driver, the panel
 # factorisation and the row swaps are shared verbatim. Float64 keeps every fast path it had: with
 # `T === Float64` the guard below is a compile-time constant and folds away.
-@gated function getrf!(A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}; nb::Int = _lu_nb(min(size(A)...))) where {T <: Real}
+@gated ptr function getrf!(A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}; nb::Int = _lu_nb(min(size(A)...))) where {T <: Real}
     Base.require_one_based_indexing(A, ipiv)
     m, n = size(A); k = min(m, n)
     k == 0 && return A, ipiv, 0
@@ -978,7 +978,7 @@ end
 # ponytail: an aliased size falls back to the blocked path (measured faster than aliased-flat at 64/96).
 # Flat on a de-aliased ld=n+pad copy would win a further ~17% there — add it if 64/96 ever matter.
 
-@gated function getrf!(A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}; nb::Int = _clu_nb(min(size(A)...), T)) where {T <: BlasComplex}
+@gated ptr function getrf!(A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}; nb::Int = _clu_nb(min(size(A)...), T)) where {T <: BlasComplex}
     Base.require_one_based_indexing(A, ipiv)
     m, n = size(A); k = min(m, n)
     k == 0 && return A, ipiv, 0
@@ -1014,7 +1014,7 @@ end
 # Convenience: allocate ipiv, return (A overwritten with L\U, ipiv, info).
 # `AbstractMatrix{<:Real}` to match the two-argument method — a Dual/BigFloat caller should not have to
 # hand-allocate ipiv just because its element type is not Float64.
-@gated function getrf!(A::AbstractMatrix{<:Real})
+@gated ptr function getrf!(A::AbstractMatrix{<:Real})
     Base.require_one_based_indexing(A)
     ipiv = Vector{Int}(undef, min(size(A)...))
     return getrf!(A, ipiv)

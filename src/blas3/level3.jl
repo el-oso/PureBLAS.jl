@@ -8887,7 +8887,7 @@ const _SYR2K_SME_MIN = @load_preference("syr2k_sme_min", 2 * _SME_MIN_EXACT)::In
 @inline _syr2k_prefer_packed(::Type{T}, n::Int) where {T} =
     n > _fh_syr2k_pack_cut() && !(_SME_F64 && T === Float64 && n >= _SYR2K_SME_MIN)
 
-@gated function syr2k!(
+@gated ptr function syr2k!(
         C::AbstractMatrix, A::AbstractMatrix, Bm::AbstractMatrix; uplo::Char = 'U',
         trans::Char = 'N', alpha::Number = true, beta::Number = false
     )
@@ -8974,7 +8974,7 @@ const _SYR2K_SME_MIN = @load_preference("syr2k_sme_min", 2 * _SME_MIN_EXACT)::In
     end
     return C
 end
-@gated function her2k!(
+@gated ptr function her2k!(
         C::AbstractMatrix, A::AbstractMatrix, Bm::AbstractMatrix; uplo::Char = 'U',
         trans::Char = 'N', alpha::Number = true, beta::Real = false
     )

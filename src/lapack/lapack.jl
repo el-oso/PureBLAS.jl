@@ -1539,7 +1539,7 @@ end
 # Public: Cholesky factor A in place into its `uplo` triangle. Returns A. Throws PosDefException if A is
 # not positive definite. Float64 lower → faer fast path; complex lower → right-looking blocked; else the
 # generic AD-traceable recursion.
-@gated function potrf!(A::AbstractMatrix; uplo::Char = 'L')
+@gated ptr function potrf!(A::AbstractMatrix; uplo::Char = 'L')
     Base.require_one_based_indexing(A)
     uplo = _upper_ascii(uplo)
     n = size(A, 1)

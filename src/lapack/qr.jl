@@ -581,7 +581,7 @@ end
 # Complex blocked QR (zgeqrf): per nb-panel qr_unblocked! (complex zlarfg), build V + the LAPACK compact-WY
 # T (zlarft: T[c,c]=τ, T[1:c-1,c] = T[1:c-1,1:c-1]·(−τ·G[1:c-1,c]), G=VᴴV), then apply the block Qᴴ to the
 # trailing: C −= V·(Tᴴ·(Vᴴ·C)) — the two big products via complex gemm ('C' = compile-time conj signs).
-@gated function geqrf!(A::AbstractMatrix{T}, tau::AbstractVector{T}; nb::Int = 0) where {T <: BlasComplex}
+@gated ptr function geqrf!(A::AbstractMatrix{T}, tau::AbstractVector{T}; nb::Int = 0) where {T <: BlasComplex}
     Base.require_one_based_indexing(A, tau)
     m, n = size(A); k = min(m, n)
     k == 0 && return A
@@ -749,7 +749,7 @@ end
 # any other real gets the generic panel above and a per-call workspace, and its
 # trailing update goes through `syrk!`/`trmm!`/`gemm!` — which on a `Dual` are the planar real-kernel
 # compositions of dual_l3.md, so a dual QR rides the same BLAS-3 amortisation as potrf/getrf.
-@gated function geqrf!(A::AbstractMatrix{T}, tau::AbstractVector{T}; nb::Int = 0, nbo::Int = -1) where {T <: Real}
+@gated ptr function geqrf!(A::AbstractMatrix{T}, tau::AbstractVector{T}; nb::Int = 0, nbo::Int = -1) where {T <: Real}
     Base.require_one_based_indexing(A, tau)
     m, n = size(A); k = min(m, n)
     k == 0 && return A
@@ -963,7 +963,7 @@ end
 end
 
 # Convenience: allocate tau, return (A overwritten with R + reflectors, tau).
-@gated function geqrf!(A::AbstractMatrix{T}) where {T <: Real}
+@gated ptr function geqrf!(A::AbstractMatrix{T}) where {T <: Real}
     Base.require_one_based_indexing(A)
     tau = Vector{T}(undef, min(size(A)...))
     geqrf!(A, tau)
