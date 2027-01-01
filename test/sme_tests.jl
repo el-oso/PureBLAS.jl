@@ -652,6 +652,50 @@ end
     end
 end
 
+@testitem "SME trmv kernel matches the reference, allocates nothing, ignores the worker count" begin
+    using PureBLAS, LinearAlgebra
+    const P = PureBLAS
+    if !P._SME_F64 || P._SME_GEMV_ENTRY[] === C_NULL
+        @test_skip "no SME on this machine"
+    else
+        tv!(A, x, d) = P.trmv!(A, x; uplo = 'U', trans = 'N', diag = d)
+        alloc(f, a...) = (f(a...); @allocated f(a...))
+        lo = P._SME_TRMV_MIN; hi = P._SME_TRMV_MAX
+        # Both bounds, every block width, orders on and off a whole block; `pad` rows below the
+        # triangle make the column stride differ from the order.
+        @testset "n=$n diag=$d pad=$pad" for n in (lo - 1, lo, 100, 127, 128, 129, 200, 255, 256, 300, 511, 512, 700, 1023, 1030, hi, hi + 1),
+                d in ('N', 'U'), pad in (0, 3)
+            (n > 1030 && (d == 'U' || pad != 0)) && continue
+            B = fill(NaN, n + pad, n); A = view(B, 1:n, :)
+            for j in 1:n, i in 1:j
+                A[i, j] = randn()
+            end
+            M = triu(A[1:n, 1:n]); d == 'U' && (M[diagind(M)] .= 1)
+            xx = randn(n + 16); x = view(xx, 9:(n + 8)); x0 = copy(x); guard = copy(xx)
+            c0 = P._SME_GEMV_CALLS[]
+            tv!(A, x, d)
+            # Past `hi` the two-sweep path runs its cover on the unit as well.
+            n <= hi && @test (P._SME_GEMV_CALLS[] > c0) == (n >= lo)
+            @test x ≈ M * x0 rtol = 1.0e-12
+            @test xx[1:8] == guard[1:8] && xx[(n + 9):end] == guard[(n + 9):end]
+            if pad == 0 && n in (lo, 129, 512)
+                @test alloc(tv!, A, x, d) == 0
+                bits = map((1, Threads.nthreads())) do nt
+                    P.set_num_threads(nt); x1 = copy(x0); tv!(A, x1, d)
+                    copy(reinterpret(UInt64, x1))
+                end
+                P.set_num_threads(1)
+                @test bits[1] == bits[2]
+                # Float32 never reaches the Float64 kernel.
+                A4 = Float32.(M); x4 = Float32.(x0); c1 = P._SME_GEMV_CALLS[]
+                P.trmv!(A4, x4; uplo = 'U', trans = 'N', diag = d)
+                @test P._SME_GEMV_CALLS[] == c1
+                @test x4 ≈ Float32.(M * x0) rtol = 1.0f-3
+            end
+        end
+    end
+end
+
 @testitem "SME one-pass trsm matches the reference, allocates nothing, ignores the worker count" begin
     using PureBLAS, LinearAlgebra
     const P = PureBLAS

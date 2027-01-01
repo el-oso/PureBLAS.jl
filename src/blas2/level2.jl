@@ -4163,6 +4163,10 @@ const _TRMV_SME_MIN = @load_preference("trmv_sme_min", _SME_F64 ? 4 * _TRI_NB : 
     # Two routines, one shape, different crossovers — do not unify them.
     # Same predicate, hoisted into `_trmv_fused_min` so it is forceable — see the note above it.
     n < _trmv_fused_min(eltype(A)) && return _trmv_simd!(up, tr, unit, n, A, x)
+    # Upper, not transposed, on the matrix unit: one kernel for the whole triangle.
+    if !tr && up && _sme_trmvu_eligible(eltype(A), n, A, x)
+        return _sme_trmvu!(n, unit, A, x, _ws_grow!(_trmv_accbuf(Float64), n))
+    end
     # N forms: the fused F=8 panel sweep (see `_trmv_fused8!`) replaces the blocked
     # diagonal + tall-scatter structure. Requires unit-stride columns for the vector loads.
     #

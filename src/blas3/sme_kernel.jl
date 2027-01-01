@@ -2309,10 +2309,233 @@ const _SME_GEMV_RBW = (379, 207, 123, 106, 100)   # req8-ok: measured rate curve
     end
     return best_rb
 end
+# ══ trmv, upper, not transposed, on ZA ═══════════════════════════════════════════════════════
+# `x := U*x` with the mechanism of the gemv above: a block of `rb = 4L*ng` rows of the result
+# lives in ZA while the columns from the block's first row to `n` stream past. A column right of
+# the block's diagonal part is loaded whole. A column `j` inside it is loaded whole for the vector
+# groups above the group that holds row `j`, under a prefix predicate for that group (rows down to
+# `j`, or to `j - 1` for a unit diagonal, whose `x[j]` the kernel adds after the readback), and
+# not at all below it, so the other triangle is never read into the sum.
+# The kernel copies x to `xi` first and reads only the copy, so the blocks store into x itself
+# and the last block, which starts at `n - rb` when `n` is not a whole number of blocks, may
+# overlap the one before it: both compute the shared rows from the same inputs.
+function _trmvu_ir(ng::Int, L::Int = _SME_L)
+    ng <= 2 * L || throw(ArgumentError("SME trmv: $ng slice groups exceeds the $(2L) that ZA can address"))
+    q = Char(34)
+    V = "<vscale x 2 x double>"
+    T4 = "{ $V, $V, $V, $V }"
+    CT = "target($(q)aarch64.svcount$(q))"
+    gb = 4 * L                        # rows of one vector group
+    rb = gb * ng
+    out = String[]
+    push!(
+        out, """
+        declare void @llvm.aarch64.sme.za.enable()
+        declare void @llvm.aarch64.sme.za.disable()
+        declare void @llvm.aarch64.sme.zero(i32)
+        declare $CT @llvm.aarch64.sve.ptrue.c64()
+        declare $CT @llvm.aarch64.sve.whilelt.c64(i64, i64, i32)
+        declare $T4 @llvm.aarch64.sve.ld1.pn.x4.nxv2f64($CT, ptr)
+        declare void @llvm.aarch64.sme.fmla.single.vg1x4.nxv2f64(i32, $V, $V, $V, $V, $V)
+        declare $T4 @llvm.aarch64.sme.read.vg1x4.nxv2f64(i32)
+
+        define void @entry(ptr %xo, ptr %a, i64 %lda, ptr %xi, i64 %n, i64 %isunit) {
+          call void @k(ptr %xo, ptr %a, i64 %lda, ptr %xi, i64 %n, i64 %isunit)
+          ret void
+        }
+
+        define internal void @k(ptr %xo, ptr %a, i64 %lda, ptr %xi, i64 %n, i64 %isunit) #0 {
+        entry:
+          call void @llvm.aarch64.sme.za.enable()
+          %pn = call $CT @llvm.aarch64.sve.ptrue.c64()
+          %unit = icmp ne i64 %isunit, 0
+          %nl = sub nsw i64 %n, $L
+          br label %cpy
+
+        cpy:
+          %ci = phi i64 [ 0, %entry ], [ %cin, %cpy ]
+          %cs = getelementptr inbounds double, ptr %xo, i64 %ci
+          %cv = load $V, ptr %cs, align 8
+          %cd = getelementptr inbounds double, ptr %xi, i64 %ci
+          store $V %cv, ptr %cd, align 8
+          %cin = add nuw nsw i64 %ci, $L
+          %cm = icmp sle i64 %cin, %nl
+          br i1 %cm, label %cpy, label %cpt
+
+        cpt:
+          %ts = getelementptr inbounds double, ptr %xo, i64 %nl
+          %tv = load $V, ptr %ts, align 8
+          %td = getelementptr inbounds double, ptr %xi, i64 %nl
+          store $V %tv, ptr %td, align 8
+          %nb0 = add nsw i64 %n, $(rb - 1)
+          %nb = sdiv i64 %nb0, $rb
+          %rlast = sub nsw i64 %n, $rb
+          br label %blk
+
+        blk:
+          %b = phi i64 [ 0, %cpt ], [ %bn, %rd ]
+          %rowt = mul nsw i64 %b, $rb
+          %rsm = icmp slt i64 %rowt, %rlast
+          %row = select i1 %rsm, i64 %rowt, i64 %rlast
+          %ablk = getelementptr inbounds double, ptr %a, i64 %row
+          %oblk = getelementptr inbounds double, ptr %xo, i64 %row
+          %iblk = getelementptr inbounds double, ptr %xi, i64 %row
+          call void @llvm.aarch64.sme.zero(i32 255)
+          br label %dg0
+        """
+    )
+    # Columns of the diagonal part whose row `j` lies in vector group `gp`.
+    for gp in 0:(ng - 1)
+        nxt = gp == ng - 1 ? "fpre" : "dg$(gp + 1)"
+        prev = gp == 0 ? "blk" : "dg$(gp - 1)"
+        push!(
+            out, """
+
+            dg$gp:
+              %d_c$gp = phi i64 [ 0, %$prev ], [ %d_cn$gp, %dg$gp ]
+              %d_j$gp = add nuw nsw i64 %d_c$gp, $(gb * gp)
+              %d_jr$gp = add nsw i64 %d_j$gp, %row
+              %d_xp$gp = getelementptr inbounds double, ptr %iblk, i64 %d_j$gp
+              %d_xs$gp = load double, ptr %d_xp$gp, align 8
+              %d_e$gp = insertelement $V poison, double %d_xs$gp, i32 0
+              %d_bc$gp = shufflevector $V %d_e$gp, $V poison, <vscale x 2 x i32> zeroinitializer
+              %d_co$gp = mul nsw i64 %d_jr$gp, %lda
+              %d_cp$gp = getelementptr inbounds double, ptr %ablk, i64 %d_co$gp
+              %d_cq$gp = add nuw nsw i64 %d_c$gp, 1
+              %d_cnt$gp = select i1 %unit, i64 %d_c$gp, i64 %d_cq$gp
+              %d_pm$gp = call $CT @llvm.aarch64.sve.whilelt.c64(i64 0, i64 %d_cnt$gp, i32 4)
+            """
+        )
+        for g in 0:gp
+            t = "$(gp)_$g"
+            push!(out, "  %d_p$t = getelementptr inbounds double, ptr %d_cp$gp, i64 $(gb * g)" * "\n")
+            push!(out, "  %d_r$t = call $T4 @llvm.aarch64.sve.ld1.pn.x4.nxv2f64($CT %$(g == gp ? "d_pm$gp" : "pn"), ptr %d_p$t)" * "\n")
+            for k in 0:3
+                push!(out, "  %d_w$(t)_$k = extractvalue $T4 %d_r$t, $k" * "\n")
+            end
+            push!(out, "  call void @llvm.aarch64.sme.fmla.single.vg1x4.nxv2f64(i32 $g," * "\n")
+            push!(out, "    $V %d_w$(t)_0, $V %d_w$(t)_1, $V %d_w$(t)_2, $V %d_w$(t)_3, $V %d_bc$gp)" * "\n")
+        end
+        push!(
+            out, """
+              %d_cn$gp = add nuw nsw i64 %d_c$gp, 1
+              %d_cd$gp = icmp eq i64 %d_cn$gp, $gb
+              br i1 %d_cd$gp, label %$nxt, label %dg$gp
+            """
+        )
+    end
+    push!(
+        out, """
+
+        fpre:
+          %jf = add nsw i64 %row, $rb
+          %anyc = icmp slt i64 %jf, %n
+          br i1 %anyc, label %col, label %rd
+
+        col:
+          %j = phi i64 [ %jf, %fpre ], [ %jn, %col ]
+          %xp = getelementptr inbounds double, ptr %xi, i64 %j
+          %xs = load double, ptr %xp, align 8
+          %e0 = insertelement $V poison, double %xs, i32 0
+          %bc = shufflevector $V %e0, $V poison, <vscale x 2 x i32> zeroinitializer
+          %co = mul nsw i64 %j, %lda
+          %cp = getelementptr inbounds double, ptr %ablk, i64 %co
+        """
+    )
+    for g in 0:(ng - 1)
+        push!(out, "  %p$g = getelementptr inbounds double, ptr %cp, i64 $(gb * g)" * "\n")
+        push!(out, "  %r$g = call $T4 @llvm.aarch64.sve.ld1.pn.x4.nxv2f64($CT %pn, ptr %p$g)" * "\n")
+        for k in 0:3
+            push!(out, "  %w$(g)_$k = extractvalue $T4 %r$g, $k" * "\n")
+        end
+        push!(out, "  call void @llvm.aarch64.sme.fmla.single.vg1x4.nxv2f64(i32 $g," * "\n")
+        push!(out, "    $V %w$(g)_0, $V %w$(g)_1, $V %w$(g)_2, $V %w$(g)_3, $V %bc)" * "\n")
+    end
+    push!(
+        out, """
+          %jn = add nuw nsw i64 %j, 1
+          %cdone = icmp eq i64 %jn, %n
+          br i1 %cdone, label %rd, label %col
+
+        rd:
+        """
+    )
+    for g in 0:(ng - 1)
+        push!(out, "  %o$g = call $T4 @llvm.aarch64.sme.read.vg1x4.nxv2f64(i32 $g)" * "\n")
+        for k in 0:3
+            off = gb * g + L * k
+            push!(out, "  %z$(g)_$k = extractvalue $T4 %o$g, $k" * "\n")
+            push!(out, "  %ip$(g)_$k = getelementptr inbounds double, ptr %iblk, i64 $off" * "\n")
+            push!(out, "  %iv$(g)_$k = load $V, ptr %ip$(g)_$k, align 8" * "\n")
+            push!(out, "  %us$(g)_$k = fadd $V %z$(g)_$k, %iv$(g)_$k" * "\n")
+            push!(out, "  %res$(g)_$k = select i1 %unit, $V %us$(g)_$k, $V %z$(g)_$k" * "\n")
+            push!(out, "  %op$(g)_$k = getelementptr inbounds double, ptr %oblk, i64 $off" * "\n")
+            push!(out, "  store $V %res$(g)_$k, ptr %op$(g)_$k, align 8" * "\n")
+        end
+    end
+    push!(
+        out, """
+          %bn = add nuw nsw i64 %b, 1
+          %bdone = icmp eq i64 %bn, %nb
+          br i1 %bdone, label %fin, label %blk
+
+        fin:
+          call void @llvm.aarch64.sme.za.disable()
+          ret void
+        }
+
+        attributes #0 = { noinline "aarch64_inout_za" "aarch64_pstate_sm_body"
+          "target-features"="+sme,+sme2,+sme-f64f64" }
+        """
+    )
+    return join(out)
+end
+
+# Group counts of the trmv kernel: blocks of 2, 4, 8 and 16 vector groups, as far as ZA addresses
+# them (see `_SME_GEMV_NGMAX`).
+const _SME_TRMV_NGS = Tuple(ng for ng in (2, 4, 8, 16) if ng <= _SME_GEMV_NGMAX)
+for ng in _SME_TRMV_NGS
+    ir = _trmvu_ir(ng)
+    @eval @inline $(Symbol("_sme_trmvu", ng))(xo, a, l, xi, n, u) = Base.llvmcall(
+        ($ir, "entry"), Cvoid,
+        Tuple{Ptr{Float64}, Ptr{Float64}, Int64, Ptr{Float64}, Int64, Int64},
+        xo, a, Int64(l), xi, Int64(n), Int64(u)
+    )
+end
+
+# The orders the trmv kernel takes. Measured on an Apple part with SME, one thread, the vector
+# restored before every call, time of the two-sweep and fused paths over the kernel's:
+#     n      64    72    80   100   128   256   512  1024  1500  2048  2560  3000  3500  4096
+#          1.03  1.12  1.21  1.50  1.97  4.11  3.44  2.49  1.97  1.16  1.05  1.01  0.99  0.85
+# The upper bound is the order whose column stride is one page, 2048 at the 16 KiB pages of that
+# part: beyond it a block's rows of consecutive columns lie in different pages and the result
+# depends on the placement of the matrix (n = 2100 read 1.28 and 1.06 in two processes and 0.81
+# in bench/plots.jl, where n = 2048 read 1.12).
+const _SME_TRMV_MIN = 5 * _SME_MR   # req8-ok: measured crossover, table above
+const _SME_TRMV_MAX = Sys.PAGESIZE ÷ sizeof(Float64)
+
+# The block is the widest with at least two blocks in `n`: a block that covers all of `n` is
+# slower than two of half the width (n = 128: 1.25 against 0.38 microseconds; n = 256: 1.53
+# against 0.62; n = 512: 2.48 against 1.52), and below that wider is faster (n = 1024: 8.8, 5.9,
+# 5.1, 4.9 microseconds at 64, 128, 256, 512 rows).
+@generated function _sme_trmvu_run(xo, a, lda::Int, xi, n::Int, unit::Bool)
+    ex = :(return nothing)
+    for ng in _SME_TRMV_NGS
+        call = :($(Symbol("_sme_trmvu", ng))(xo, a, lda, xi, n, unit))
+        ex = ng == first(_SME_TRMV_NGS) ? call : :(n >= $(2 * ng * _SME_GEMV_BLK) ? $call : $ex)
+    end
+    return ex
+end
+
 function _sme_gemv_cabi(
         y::Ptr{Float64}, a::Ptr{Float64}, lda::Int, x::Ptr{Float64},
         m::Int, n::Int, alpha::Float64, store::Int
     )
+    # `store` 2 or 3: trmv, upper, with `y` the vector, `x` its scratch copy; 3 is a unit diagonal.
+    if store >= 2
+        _sme_trmvu_run(y, a, lda, x, n, store == 3)
+        return nothing
+    end
     st = store != 0
     ib = 0
     # ONE BLOCK SIZE, THEN ONE OVERLAPPING BLOCK — not a halving ladder, whenever the rows are being
@@ -3252,6 +3475,24 @@ const _SME_GEMVT_ENTRY = Ref{Ptr{Cvoid}}(C_NULL)
 # an array: `pointer` covers all but the first, and the `Ptr` identity covers that one.
 @inline _sme_p(v::Ptr{Float64}) = v
 @inline _sme_p(v) = pointer(v)
+
+# x := U*x for an upper triangle of order `n >= 2 * _SME_GEMV_BLK`; `xi` is scratch of `n`
+# elements.
+@inline _sme_trmvu_eligible(::Type{T}, n, A, x) where {T} =
+    T === Float64 && _SME_F64 && eltype(x) === Float64 && _strided1(A) && _dense1(x) &&
+    _SME_TRMV_MIN <= n <= _SME_TRMV_MAX && _SME_GEMV_ENTRY[] !== C_NULL
+
+@noinline function _sme_trmvu!(n::Int, unit::Bool, A, x, xi)
+    Threads.atomic_add!(_SME_GEMV_CALLS, 1)
+    GC.@preserve A x xi begin
+        ccall(
+            _SME_GEMV_ENTRY[], Cvoid,
+            (Ptr{Float64}, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Float64, Int),
+            _sme_p(x), _sme_p(A), stride(A, 2), _sme_p(xi), n, n, 1.0, unit ? 3 : 2
+        )
+    end
+    return x
+end
 
 @noinline function _sme_gemv!(m::Int, n::Int, alpha::Float64, A, x, beta::Float64, y)
     Threads.atomic_add!(_SME_GEMV_CALLS, 1)
