@@ -542,6 +542,44 @@ end
     end
 end
 
+@testitem "SME symmetric expansion mirrors one triangle and symm reaches it" begin
+    using PureBLAS, LinearAlgebra
+    const P = PureBLAS
+    if !P._SME_F64 || P._SME_SYRK_ENTRY[] === C_NULL
+        @test_skip "no SME on this machine"
+    else
+        @testset "n=$n up=$up" for n in (1, 7, 8, 9, 16, 31, 50, 64, 100), up in (true, false)
+            A = randn(n, n); A[1, 1] = -0.0
+            # The triangle that is not stored holds NaN.
+            for j in 1:n, i in 1:n
+                (up ? i > j : i < j) && (A[i, j] = NaN)
+            end
+            np = cld(n, P._SME_L) * P._SME_L
+            D = fill(7.0, np + 3, n + 1)
+            P._sme_symexp!(view(D, 1:n, 1:n), up, A, n)
+            want = up ? Matrix(Symmetric(A, :U)) : Matrix(Symmetric(A, :L))
+            @test reinterpret(UInt64, D[1:n, 1:n]) == reinterpret(UInt64, want)
+            @test all(==(7.0), D[(np + 1):end, :]) && all(==(7.0), D[:, n + 1])
+        end
+        alloc(f, a...) = (f(a...); @allocated f(a...))
+        sm!(C, A, B, s, u) = P.symm!(C, A, B; side = s, uplo = u, alpha = 0.7, beta = 0.3)
+        @testset "symm n=$n $s$u" for n in (32, 50, 100, 129), s in ('L', 'R'), u in ('U', 'L')
+            A = randn(n, n); S = Matrix(Symmetric(A, Symbol(u)))
+            for j in 1:n, i in 1:n
+                (u == 'U' ? i > j : i < j) && (A[i, j] = NaN)
+            end
+            B = s == 'L' ? randn(n, 40) : randn(40, n); C0 = randn(size(B)...); C = copy(C0)
+            sm!(C, A, B, s, u)
+            @test C ≈ 0.7 * (s == 'L' ? S * B : B * S) + 0.3 * C0 rtol = 1.0e-12
+            @test alloc(sm!, C, A, B, s, u) == 0
+            # Float32 takes the expansion of the core.
+            A4 = Float32.(S); B4 = Float32.(B); C4 = zeros(Float32, size(B)...)
+            P.symm!(C4, A4, B4; side = s, uplo = u)
+            @test C4 ≈ (s == 'L' ? A4 * B4 : B4 * A4) rtol = 1.0f-4
+        end
+    end
+end
+
 @testitem "SME one-pass trmm matches the reference, allocates nothing, ignores the worker count" begin
     using PureBLAS, LinearAlgebra
     const P = PureBLAS

@@ -3916,6 +3916,153 @@ const _SME_TRIMOVE2_ACC = _sme_trimove_ir(true, true, _SME_T64)
     return nothing
 end
 
+# ── A symmetric matrix from its stored triangle, in streaming mode ──────────────────────────────
+# `d[i, j] = a[i, j]` on the `upper` or lower triangle of the order-`n` matrix `a` and
+# `d[i, j] = a[j, i]` on the other one. symm hands `d` to the gemm kernel, which reads a matrix
+# that the core has just written slowly, so the expansion runs in streaming mode.
+#
+# The stored triangle is walked in blocks of `L` x `L`. A block is loaded into ZA tile 0 by
+# columns; its columns go to the same block of `d` and its rows to the mirror block. In a diagonal
+# block each column takes the lanes of the other triangle from the row of the same index. Every
+# store is a whole vector, so `d` must hold `cld(n, L) * L` rows; rows from `n` on receive
+# unspecified values.
+function _sme_symexp_ir(T)
+    L = T.L
+    io = IOBuffer()
+    print(io, _sme_decls(T))
+    args = "ptr %d, i64 %ldd, ptr %a, i64 %lda, i64 %n, i64 %isup"
+    print(
+        io, """
+        declare $(T.vec) @llvm.aarch64.sme.read.horiz.$(T.nx)($(T.vec), $(T.pred), i32, i32)
+        declare $(T.vec) @llvm.aarch64.sme.read.vert.$(T.nx)($(T.vec), $(T.pred), i32, i32)
+
+        define void @entry($args) {
+          call void @symexp($args)
+          ret void
+        }
+
+        define internal void @symexp($args) #0 {
+        entry:
+          call void @llvm.aarch64.sme.za.enable()
+          %up = icmp ne i64 %isup, 0
+          %go = icmp sgt i64 %n, 0
+          br i1 %go, label %jb, label %done
+
+        jb:
+          %J = phi i64 [ 0, %entry ], [ %Jn, %jbend ]
+          %Jn = add nuw nsw i64 %J, $L
+          %cleft = sub nsw i64 %n, %J
+          %cfew = icmp slt i64 %cleft, $L
+          %cols = select i1 %cfew, i64 %cleft, i64 $L
+          br label %ib
+
+        ib:
+          %I = phi i64 [ 0, %jb ], [ %In, %ibend ]
+          %In = add nuw nsw i64 %I, $L
+          %su = icmp sgt i64 %I, %J
+          %sl = icmp slt i64 %I, %J
+          %skip = select i1 %up, i1 %su, i1 %sl
+          br i1 %skip, label %ibend, label %blk
+
+        blk:
+          %rleft = sub nsw i64 %n, %I
+          %rfew = icmp slt i64 %rleft, $L
+          %rows = select i1 %rfew, i64 %rleft, i64 $L
+          %prow = call $(T.pred) @$(T.wl)(i64 %I, i64 %n)
+          %ao = mul nsw i64 %J, %lda
+          %ab0 = getelementptr inbounds $(T.ty), ptr %a, i64 %ao
+          %ab = getelementptr inbounds $(T.ty), ptr %ab0, i64 %I
+          %do = mul nsw i64 %J, %ldd
+          %db0 = getelementptr inbounds $(T.ty), ptr %d, i64 %do
+          %db = getelementptr inbounds $(T.ty), ptr %db0, i64 %I
+          br label %ld
+
+        ld:
+          %lc = phi i64 [ 0, %blk ], [ %lcn, %ld ]
+          %lo = mul nsw i64 %lc, %lda
+          %lp = getelementptr inbounds $(T.ty), ptr %ab, i64 %lo
+          %ls = trunc i64 %lc to i32
+          call void @llvm.aarch64.sme.ld1$(T.sfx).vert($(T.pred) %prow, ptr %lp, i32 0, i32 %ls)
+          %lcn = add nuw nsw i64 %lc, 1
+          %ldd1 = icmp slt i64 %lcn, %cols
+          br i1 %ldd1, label %ld, label %pick
+
+        pick:
+          %diag = icmp eq i64 %I, %J
+          br i1 %diag, label %dg, label %sv
+
+        dg:
+          %gc = phi i64 [ 0, %pick ], [ %gcn, %dg ]
+          %gcn = add nuw nsw i64 %gc, 1
+          %gs = trunc i64 %gc to i32
+          %gv = call $(T.vec) @llvm.aarch64.sme.read.vert.$(T.nx)($(T.vec) zeroinitializer, $(T.pred) splat (i1 true), i32 0, i32 %gs)
+          %gb = select i1 %up, i64 %gcn, i64 %gc
+          %gw = call $(T.pred) @$(T.wl)(i64 0, i64 %gb)
+          %gx = xor $(T.pred) %gw, splat (i1 true)
+          %gm = select i1 %up, $(T.pred) %gx, $(T.pred) %gw
+          %gh = call $(T.vec) @llvm.aarch64.sme.read.horiz.$(T.nx)($(T.vec) %gv, $(T.pred) %gm, i32 0, i32 %gs)
+          %go2 = mul nsw i64 %gc, %ldd
+          %gp = getelementptr inbounds $(T.ty), ptr %db, i64 %go2
+          store $(T.vec) %gh, ptr %gp, align $(T.bytes)
+          %gd = icmp slt i64 %gcn, %cols
+          br i1 %gd, label %dg, label %ibend
+
+        sv:
+          %vc = phi i64 [ 0, %pick ], [ %vcn, %sv ]
+          %vcn = add nuw nsw i64 %vc, 1
+          %vs = trunc i64 %vc to i32
+          %vo = mul nsw i64 %vc, %ldd
+          %vp = getelementptr inbounds $(T.ty), ptr %db, i64 %vo
+          call void @llvm.aarch64.sme.st1$(T.sfx).vert($(T.pred) splat (i1 true), ptr %vp, i32 0, i32 %vs)
+          %vd = icmp slt i64 %vcn, %cols
+          br i1 %vd, label %sv, label %shpre
+
+        shpre:
+          %mo = mul nsw i64 %I, %ldd
+          %mb0 = getelementptr inbounds $(T.ty), ptr %d, i64 %mo
+          %mb = getelementptr inbounds $(T.ty), ptr %mb0, i64 %J
+          br label %sh
+
+        sh:
+          %hr = phi i64 [ 0, %shpre ], [ %hrn, %sh ]
+          %hrn = add nuw nsw i64 %hr, 1
+          %hs = trunc i64 %hr to i32
+          %ho = mul nsw i64 %hr, %ldd
+          %hp = getelementptr inbounds $(T.ty), ptr %mb, i64 %ho
+          call void @llvm.aarch64.sme.st1$(T.sfx).horiz($(T.pred) splat (i1 true), ptr %hp, i32 0, i32 %hs)
+          %hd = icmp slt i64 %hrn, %rows
+          br i1 %hd, label %sh, label %ibend
+
+        ibend:
+          %id = icmp slt i64 %In, %n
+          br i1 %id, label %ib, label %jbend
+
+        jbend:
+          %jd = icmp slt i64 %Jn, %n
+          br i1 %jd, label %jb, label %done
+
+        done:
+          call void @llvm.aarch64.sme.za.disable()
+          ret void
+        }
+        """
+    )
+    print(io, _sme_attrs(T))
+    return String(take!(io))
+end
+
+const _SME_SYMEXP = _sme_symexp_ir(_SME_T64)
+
+@inline function _sme_symexp_k!(
+        D::Ptr{Float64}, ldd::Int, A::Ptr{Float64}, lda::Int, n::Int, up::Bool
+    )
+    Base.llvmcall(
+        (_SME_SYMEXP, "entry"), Cvoid, Tuple{Ptr{Float64}, Int64, Ptr{Float64}, Int64, Int64, Int64},
+        D, ldd, A, lda, n, Int64(up)
+    )
+    return nothing
+end
+
 # One block of the triangle. Rank-k: `la·raᵀ`. Rank-2k (`two`): `la·rbᵀ + lb·raᵀ`. `i0`/`j0` are
 # the first row and column tile; `ipa`/`ksa` and `ipb`/`ksb` the strides of the A and B panels.
 @inline function _sme_rk_block!(
@@ -4039,12 +4186,14 @@ end
 const _SME_SYRK_TRAMPOLINE = Ref{Any}(nothing)
 const _SME_SYRK_ENTRY = Ref{Ptr{Cvoid}}(C_NULL)
 
-# `B` is null for rank-k. `flags`: bit 0 upper, bit 1 transposed, bit 2 overwrite.
+# `B` is null for rank-k. `flags`: bit 0 upper, bit 1 transposed, bit 2 overwrite. Bit 3 selects
+# the symmetric expansion instead: `C` (order `n`, `cld(n, L) * L` rows) from the triangle of `A`.
 function _sme_syrk_cabi(
         C::Ptr{Float64}, ldc::Int, A::Ptr{Float64}, lda::Int, B::Ptr{Float64}, ldb::Int,
         n::Int, k::Int, alpha::Float64, flags::Int, P1::Ptr{Float64}, P2::Ptr{Float64},
         MC::Int, KC::Int
     )
+    isodd(flags >> 3) && return _sme_symexp_k!(C, ldc, A, lda, n, isodd(flags))
     _sme_syrk_k!(
         C, ldc, A, lda, B, ldb, n, k, alpha, isodd(flags), isodd(flags >> 1), isodd(flags >> 2),
         P1, P2, MC, KC
@@ -4095,6 +4244,23 @@ end
         )
     end
     return C
+end
+
+# `D := ` the symmetric matrix whose `up` or lower triangle `A` stores. `D` has at least
+# `cld(n, _SME_L) * _SME_L` rows.
+@noinline function _sme_symexp!(D::StridedMatrix{Float64}, up::Bool, A::StridedMatrix{Float64}, n::Int)
+    GC.@preserve D A begin
+        ccall(
+            _SME_SYRK_ENTRY[], Cvoid,
+            (
+                Ptr{Float64}, Int, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Int, Float64, Int,
+                Ptr{Float64}, Ptr{Float64}, Int, Int,
+            ),
+            pointer(D), stride(D, 2), pointer(A), stride(A, 2), Ptr{Float64}(C_NULL), 0, n, 0, 0.0,
+            (up ? 1 : 0) | 8, Ptr{Float64}(C_NULL), Ptr{Float64}(C_NULL), 0, 0
+        )
+    end
+    return D
 end
 
 # ── trmm in one pass over the macrokernel ───────────────────────────────────────────────────────
