@@ -155,6 +155,13 @@ end
                 P.gemm!(C, A, B; transA = ta, transB = tb, alpha = 1.0, beta = 0.0)
                 R = (ta == 'N' ? A : transpose(A)) * (tb == 'N' ? B : transpose(B))
                 @test maximum(abs, C .- R) / maximum(abs, R) < 1.0e-13
+                # alpha == -1 subtracts in the kernel: the same bits as the product, negated.
+                D = fill(NaN, m, n)
+                P.gemm!(D, A, B; transA = ta, transB = tb, alpha = -1.0, beta = 0.0)
+                @test D == -C
+                C0 = randn(m, n); D = copy(C0)
+                P.gemm!(D, A, B; transA = ta, transB = tb, alpha = -1.0, beta = 1.0)
+                @test maximum(abs, D .- (C0 .- R)) / maximum(abs, R) < 1.0e-13
             end
         end
     end

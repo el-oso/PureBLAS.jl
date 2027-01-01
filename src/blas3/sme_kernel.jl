@@ -1229,6 +1229,10 @@ function _sme_gemm!(
         return nothing
     end
     overwrite_first = beta == 0.0
+    # alpha == -1 subtracts in the kernel (`sub` of `_sme_macro!`): no panel carries a scaling, so
+    # either operand may be read in place.
+    sub = alpha == -1.0
+    sub && (alpha = 1.0; bscale = 1.0)
 
     jc = 0
     while jc < n
@@ -1288,7 +1292,7 @@ function _sme_gemm!(
                 nip = mpad ÷ MR
                 _sme_macro!(
                     C + (ic + jc * ldc) * 8, ldc, pa, pb, nip, njp, kce, aip, aks, bjp, bks,
-                    mce - (nip - 1) * MR, nrem, overwrite_first && pc == 0
+                    mce - (nip - 1) * MR, nrem, overwrite_first && pc == 0, sub
                 )
                 ic += MC
             end
@@ -4767,8 +4771,8 @@ const _SME_TRSM_MIN = 2 * _SME_MR    # req8-ok: measured crossover, table above
 const _SME_TRSM_INV_CORE = 4 * _SME_MR   # req8-ok: measured crossover, table above
 const _SME_TRSM_MAX = 32 * _SME_MR   # req8-ok: measured, table above
 @inline _sme_trsm_owns(left::Bool, k::Int, other::Int, A, B) =
-    _SME_F64 && _all_eltype(Float64, B, A, A) && _strided1(A) && _strided1(B) &&
     k >= _SME_TRSM_MIN && other >= _SME_TRSM_MIN && k <= _SME_TRSM_MAX &&
+    _SME_F64 && _all_eltype(Float64, B, A, A) && _strided1(A) && _strided1(B) &&
     (left || (stride(B, 2) * sizeof(Float64)) % _L1_WAY_BYTES != 0) &&
     _SME_TRMM_ENTRY[] !== C_NULL
 
