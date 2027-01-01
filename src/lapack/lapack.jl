@@ -210,8 +210,13 @@ end
 # req#8 DERIVE, and no new knob: reuse `_potrf_needs_pad`'s byte-scaled way-stride test. `n` here is a base
 # block (≤ `_CPOTRF_BASE`), hence always L2-resident, so that predicate's residency clause is trivially
 # true and only the way-stride term survives.
-@inline _potf2_needs_buf(A, n) = A isa SubArray && stride(A, 2) > n &&
-    (stride(A, 2) * sizeof(eltype(A))) % (_L1_WAY_BYTES >> 2) == 0
+# A sub-block is a `SubArray` of an array and a `PtrMatrix` of a `PtrMatrix` (its `view` is one).
+# The copy pays only when more of the block's columns share an L1 set than the cache has ways
+# (`_clu_flat_aliased`, lu.jl): 32 columns at a leading dimension of 64 ComplexF64 lie in 4 positions
+# of a 4096-byte way, 8 to a set, and an 8-way L1 holds them.
+@inline _potf2_needs_buf(A, n) = (A isa SubArray || A isa PtrMatrix) && stride(A, 2) > n &&
+    iszero((stride(A, 2) * sizeof(eltype(A))) % (_L1_WAY_BYTES >> 2)) &&
+    _clu_flat_aliased(stride(A, 2), n, eltype(A))
 #
 # ARENA ESCAPE AUDIT for the three `buf` borrows below (the hazard `@scope` cannot see — a handle stored
 # into a field/global or captured by a closure that outlives the block). `buf` reaches exactly two
