@@ -384,17 +384,21 @@ function _laswp!(A, ipiv, k1::Int, k2::Int, j1::Int, j2::Int)
     end
 end
 
-# Throw unless every pivot in ipiv[1:n] names a row in 1:m. The caller has checked `length(ipiv) >= n`.
-# The scan has no early exit, so valid pivots cost one pass of compares and no per-swap bounds check.
-# `@inbounds` is covered by the `checkbounds` above it and lets the loop vectorize. On Zen4 the scan of 32
+# Whether every pivot in ipiv[1:n] names a row in 1:m. `ipiv` holds at least n entries: `_check_ipiv`
+# tests that, and a C entry wraps exactly n. The scan has no early exit, so valid pivots cost one pass of
+# compares and no per-swap bounds check, and `@inbounds` lets the loop vectorize. On Zen4 the scan of 32
 # pivots takes 5 ns vectorized and 27 ns as a scalar loop, 8 % of a getrs! with one right side.
-@inline function _check_ipiv(routine::Symbol, ipiv::AbstractVector{<:Integer}, n::Int, m::Int)
-    checkbounds(ipiv, 1:n)
+@inline function _ipiv_ok(ipiv::AbstractVector{<:Integer}, n::Int, m::Int)
     bad = false; um = unsigned(m)
     @inbounds @simd for i in 1:n
         bad |= unsigned(Int(ipiv[i]) - 1) >= um            # one compare for p < 1 and p > m
     end
-    bad && _throw_ipiv(routine, m)
+    return !bad
+end
+# Throw unless they do, for a native entry.
+@inline function _check_ipiv(routine::Symbol, ipiv::AbstractVector{<:Integer}, n::Int, m::Int)
+    checkbounds(ipiv, 1:n)
+    _ipiv_ok(ipiv, n, m) || _throw_ipiv(routine, m)
     return nothing
 end
 @noinline _throw_ipiv(routine::Symbol, m::Int) =
@@ -407,10 +411,9 @@ end
 # neighbors: equal negative entries then come in groups of two. That test vectorizes (32 pivots on Zen4:
 # 15 ns, against 54 ns for the exact scan, which is 8 % of a sytrs! with one right side). Two neighboring
 # blocks may share a pivot row, and then the test fails on a valid list, so `_ipiv_bk_valid` decides.
-# `@inbounds` is covered by `checkbounds` and the loop range 2:n-1.
-@inline function _check_ipiv_bk(routine::Symbol, ipiv::AbstractVector{<:Integer}, n::Int)
-    checkbounds(ipiv, 1:n)
-    n < 1 && return nothing
+# `@inbounds` is covered by the n entries `ipiv` holds, as for `_ipiv_ok`, and the loop range 2:n-1.
+@inline function _ipiv_bk_ok(ipiv::AbstractVector{<:Integer}, n::Int)
+    n < 1 && return true
     un = unsigned(n)
     @inbounds begin
         a = Int(ipiv[1]); z = Int(ipiv[n])
@@ -422,7 +425,11 @@ end
             odd |= (unsigned(abs(p) - 1) >= un) | ((p < 0) & ((p == ipiv[i - 1]) == (p == ipiv[i + 1])))
         end
     end
-    odd && (_ipiv_bk_valid(ipiv, n) || _throw_ipiv_bk(routine, n))
+    return !odd || _ipiv_bk_valid(ipiv, n)
+end
+@inline function _check_ipiv_bk(routine::Symbol, ipiv::AbstractVector{<:Integer}, n::Int)
+    checkbounds(ipiv, 1:n)
+    _ipiv_bk_ok(ipiv, n) || _throw_ipiv_bk(routine, n)
     return nothing
 end
 @noinline function _ipiv_bk_valid(ipiv::AbstractVector{<:Integer}, n::Int)

@@ -303,15 +303,21 @@ function _sytri_upper!(
     return A
 end
 
-# dsytri/zhetri: a 1×1 pivot block (ipiv[k] > 0) whose D(k,k) is exactly zero makes A singular, and is
-# reported as SingularException(k) before A is touched. LAPACK scans upward from n for 'U' and downward
-# from 1 for 'L', so with several such blocks 'U' reports the last and 'L' the first.
-function _sytri_check_singular(A::AbstractMatrix, ipiv::AbstractVector{<:Integer}, lower::Bool)
+# Returns the `info` of dsytri/zhetri (`herm`): k > 0 if a 1×1 pivot block (ipiv[k] > 0) has D(k,k)
+# exactly zero, found before A is touched. LAPACK scans upward from n for 'U' and downward from 1 for
+# 'L', so with several such blocks 'U' reports the last and 'L' the first.
+function _sytri_info!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer}, lower::Bool, herm::Bool)
     n = size(A, 1)
     for k in (lower ? (1:1:n) : (n:-1:1))
-        ipiv[k] > 0 && iszero(_l1v(A[k, k])) && throw(SingularException(k))   # on the value, as _throw_if_zero_diag
+        ipiv[k] > 0 && iszero(_l1v(A[k, k])) && return k   # on the value, as _zero_diag
     end
-    return nothing
+    # One arena borrow of length n, passed down as an explicit argument (both engines take `work`),
+    # so the only handle that leaves this scope is `A`, the matrix the caller owns.
+    @scope arn begin
+        work = borrow!(arn, eltype(A), n)
+        lower ? _sytri_lower!(A, ipiv, herm, work) : _sytri_upper!(A, ipiv, herm, work)
+    end
+    return 0
 end
 
 """
@@ -329,13 +335,9 @@ Throws `SingularException(k)`, with A untouched, if a 1×1 block D(k,k) is exact
     length(ipiv) == n || throw(DimensionMismatch("sytri!: length(ipiv) must equal size(A,1)"))
     (uplo == 'L' || uplo == 'U') || throw(ArgumentError("sytri!: uplo must be 'L' or 'U'"))
     _check_ipiv_bk(:sytri!, ipiv, n)
-    _sytri_check_singular(A, ipiv, uplo == 'L')
-    # One arena borrow of length n, threaded down as an explicit argument (both engines take `work`),
-    # so the only handle that leaves this scope is `A` — the matrix the caller owns.
-    @scope arn begin
-        work = borrow!(arn, eltype(A), n)
-        return uplo == 'L' ? _sytri_lower!(A, ipiv, false, work) : _sytri_upper!(A, ipiv, false, work)
-    end
+    info = _sytri_info!(A, ipiv, uplo == 'L', false)
+    iszero(info) || throw(SingularException(info))
+    return A
 end
 
 """
@@ -353,12 +355,9 @@ Throws `SingularException(k)`, with A untouched, if a 1×1 block D(k,k) is exact
     length(ipiv) == n || throw(DimensionMismatch("hetri!: length(ipiv) must equal size(A,1)"))
     (uplo == 'L' || uplo == 'U') || throw(ArgumentError("hetri!: uplo must be 'L' or 'U'"))
     _check_ipiv_bk(:hetri!, ipiv, n)
-    _sytri_check_singular(A, ipiv, uplo == 'L')
-    herm = eltype(A) <: Complex
-    @scope arn begin                       # same single borrow as sytri! — one field, one role, two entries
-        work = borrow!(arn, eltype(A), n)
-        return uplo == 'L' ? _sytri_lower!(A, ipiv, herm, work) : _sytri_upper!(A, ipiv, herm, work)
-    end
+    info = _sytri_info!(A, ipiv, uplo == 'L', eltype(A) <: Complex)
+    iszero(info) || throw(SingularException(info))
+    return A
 end
 
 # ── one-shot solve  A·X = B  (factor + solve) ───────────────────────────────────────────────────────

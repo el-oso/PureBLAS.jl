@@ -551,6 +551,14 @@ function gbtrs!(
     size(B, 1) == n ||
         throw(DimensionMismatch(lazy"gbtrs!: size(B,1) = $(size(B, 1)) must equal n = $n"))
     _check_ipiv(:gbtrs!, ipiv, n, n)
+    return _gbtrs!(notran, cj, Int(kl), Int(ku), AB, ipiv, B)
+end
+# The solve on checked arguments: `notran` for A·X = B, else `cj` chooses Aᴴ over Aᵀ.
+function _gbtrs!(
+        notran::Bool, cj::Bool, kl::Int, ku::Int, AB::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer},
+        B::AbstractVecOrMat{T}
+    ) where {T}
+    n = size(AB, 2)
     kv = ku + kl
     kd = kv + 1                                           # diagonal row; multipliers at rows kd+1..
     Bm = B                                                # a vector is indexed as Bm[i, 1], not reshaped

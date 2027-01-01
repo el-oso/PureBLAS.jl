@@ -96,11 +96,8 @@ end
     ldx < max(1, N) ? -16 : 0
 
 # ── potrf: Cholesky (real SPD; complex Hermitian PD) ─────────────────────────────────────────────────
-# `{s,d,c,z}potrf_64_(uplo, n, A, lda, info, len_uplo)` — 1 char. potrf! throws PosDefException on a
-# non-(S/H)PD input; CATCH it at the boundary and report the failing minor via info>0 (LAPACK convention)
-# rather than letting a Julia exception unwind through the C-ABI. (Note: the Float64 lower faer fast path
-# reports its non-SPD as PosDefException(1) — info=1, not the exact minor; correctness-wise info>0 is all
-# LAPACK asks.) potrf! is generic over the element type, so the complex (Hermitian) path is the same code.
+# `{s,d,c,z}potrf_64_(uplo, n, A, lda, info, len_uplo)` — 1 char. `info` is the order of the first
+# leading minor that is not positive definite, from `_potrf_info!`, the core of `potrf!`.
 for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF64))
     @eval @_cabi_lapack function $(Symbol(p, "potrf_64_"))(
             uplo::Ptr{UInt8}, n::Ptr{Int64}, A::Ptr{$T}, lda::Ptr{Int64},
@@ -110,15 +107,7 @@ for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF
         N = Int(unsafe_load(n)); ld = Int(unsafe_load(lda))
         bad = !_cabi_uplo_ok(ul) ? -1 : N < 0 ? -2 : ld < max(1, N) ? -4 : 0
         iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
-        Av = PtrMatrix(A, N, N, ld)
-        try
-            potrf!(Av; uplo = ul)
-            unsafe_store!(info, Int64(0))
-        catch e
-            e isa PosDefException || rethrow()
-            unsafe_store!(info, Int64(e.info))
-        end
-        return
+        unsafe_store!(info, Int64(_potrf_info!(PtrMatrix(A, N, N, ld), ul == 'U'))); return
     end
 end
 
@@ -821,14 +810,8 @@ for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF
         iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         Am = PtrMatrix(A, N, N, Int(unsafe_load(lda)))
         Bm = PtrMatrix(B, N, R, Int(unsafe_load(ldb)))
-        try
-            trtrs!(Am, Bm; uplo = _cabi_char(uplo), trans = _cabi_char(trans), diag = _cabi_char(diag))
-            unsafe_store!(info, Int64(0))
-        catch e
-            e isa SingularException || rethrow()
-            unsafe_store!(info, Int64(e.info))
-        end
-        return
+        inf = _trtrs_info!(Am, Bm, Bm, _cabi_char(uplo), _cabi_char(trans), _cabi_char(diag))
+        unsafe_store!(info, Int64(inf)); return
     end
 end
 
@@ -846,7 +829,7 @@ for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF
         iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         Am = PtrMatrix(A, N, N, Int(unsafe_load(lda)))
         Bm = PtrMatrix(B, N, R, Int(unsafe_load(ldb)))
-        potrs!(Am, Bm; uplo = _cabi_char(uplo))
+        _potrs!(Am, Bm, Bm, _cabi_char(uplo))
         unsafe_store!(info, Int64(0)); return
     end
 end
@@ -866,7 +849,8 @@ for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF
         Am = PtrMatrix(A, N, N, Int(unsafe_load(lda)))
         Bm = PtrMatrix(B, N, R, Int(unsafe_load(ldb)))
         ip = PtrVector(ipiv, N)
-        getrs!(Am, ip, Bm; trans = tr)
+        _cabi_badpiv!(info, _ipiv_ok(ip, N, N), _throw_ipiv, :getrs!, N) && return
+        _getrs!(Am, ip, Bm, Bm, tr)
         unsafe_store!(info, Int64(0)); return
     end
 end
@@ -889,14 +873,8 @@ for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF
             unsafe_store!(work, one($T)); unsafe_store!(info, Int64(0)); return
         end
         N = Int(unsafe_load(n)); Am = PtrMatrix(A, N, N, Int(unsafe_load(lda))); ip = PtrVector(ipiv, N)
-        try
-            getri!(Am, ip)             # ONE implementation, in lapack/inverses.jl
-            unsafe_store!(info, Int64(0))
-        catch e
-            e isa SingularException || rethrow()
-            unsafe_store!(info, Int64(e.info))
-        end
-        return
+        _cabi_badpiv!(info, _ipiv_ok(ip, N, N), _throw_ipiv, :getri!, N) && return
+        unsafe_store!(info, Int64(_getri_info!(Am, ip, 0))); return    # the core of getri! (lapack/inverses.jl)
     end
 end
 
@@ -925,14 +903,7 @@ for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF
         # dense operand is CORRECT; it costs n³ rather than lauum's n³/3, which is why this lands at
         # 4n³/3 rather than the textbook 2n³/3 — still 1.5× less work than before, with no new kernel.
         # A real `lauum` would take the remaining 2×; that is a separate piece of work.
-        try
-            potri!(Am; uplo = ul)      # ONE implementation, in lapack/inverses.jl
-            unsafe_store!(info, Int64(0))
-        catch e
-            e isa SingularException || rethrow()
-            unsafe_store!(info, Int64(e.info))
-        end
-        return
+        unsafe_store!(info, Int64(_potri_info!(Am, ul == 'U'))); return    # the core of potri! (lapack/inverses.jl)
     end
 end
 
@@ -957,14 +928,7 @@ for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF
         ) && return
         N = Int(unsafe_load(n)); ul = _cabi_char(uplo); dg = _cabi_char(diag)
         Am = PtrMatrix(A, N, N, Int(unsafe_load(lda)))
-        try
-            trtri!(Am; uplo = ul, diag = dg)   # ONE implementation, in lapack/inverses.jl
-            unsafe_store!(info, Int64(0))
-        catch e
-            e isa SingularException || rethrow()
-            unsafe_store!(info, Int64(e.info))
-        end
-        return
+        unsafe_store!(info, Int64(_trtri_info!(Am, ul == 'U', dg == 'U'))); return    # the core of trtri!
     end
 end
 
@@ -1333,10 +1297,10 @@ for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF
         )::Cvoid
         _cabi_bad!(info, _cabi_usolve(_cabi_char(uplo), _ival(n), _ival(nrhs), _ival(lda), _ival(ldb), 8)) && return
         N = Int(unsafe_load(n)); R = Int(unsafe_load(nrhs))
-        sytrs!(
-            PtrMatrix(A, N, N, Int(unsafe_load(lda))), PtrVector(ipiv, N),
-            PtrMatrix(B, N, R, Int(unsafe_load(ldb))); uplo = _cabi_char(uplo)
-        )
+        Am = PtrMatrix(A, N, N, Int(unsafe_load(lda))); ip = PtrVector(ipiv, N)
+        Bm = PtrMatrix(B, N, R, Int(unsafe_load(ldb)))
+        _cabi_badpiv!(info, _ipiv_bk_ok(ip, N), _throw_ipiv_bk, :sytrs!, N) && return
+        _cabi_char(uplo) == 'L' ? _sytrs_lower!(Am, ip, Bm, false) : _sytrs_upper!(Am, ip, Bm, false)
         unsafe_store!(info, Int64(0)); return
     end
 end
@@ -1348,10 +1312,10 @@ for (p, T) in (("c", ComplexF32), ("z", ComplexF64))
         )::Cvoid
         _cabi_bad!(info, _cabi_usolve(_cabi_char(uplo), _ival(n), _ival(nrhs), _ival(lda), _ival(ldb), 8)) && return
         N = Int(unsafe_load(n)); R = Int(unsafe_load(nrhs))
-        hetrs!(
-            PtrMatrix(A, N, N, Int(unsafe_load(lda))), PtrVector(ipiv, N),
-            PtrMatrix(B, N, R, Int(unsafe_load(ldb))); uplo = _cabi_char(uplo)
-        )
+        Am = PtrMatrix(A, N, N, Int(unsafe_load(lda))); ip = PtrVector(ipiv, N)
+        Bm = PtrMatrix(B, N, R, Int(unsafe_load(ldb)))
+        _cabi_badpiv!(info, _ipiv_bk_ok(ip, N), _throw_ipiv_bk, :hetrs!, N) && return
+        _cabi_char(uplo) == 'L' ? _sytrs_lower!(Am, ip, Bm, true) : _sytrs_upper!(Am, ip, Bm, true)
         unsafe_store!(info, Int64(0)); return
     end
 end
@@ -1421,14 +1385,7 @@ for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF
         end
         Am = PtrMatrix(A, M, N, LDA)
         Bm = PtrMatrix(B, max(M, N), R, LDB)
-        try
-            gels!(_cabi_char(trans), Am, Bm)
-            unsafe_store!(info, Int64(0))
-        catch e
-            e isa SingularException || rethrow()
-            unsafe_store!(info, Int64(e.info))
-        end
-        return
+        unsafe_store!(info, Int64(_gels_info!(tr, Am, Bm))); return
     end
 end
 
@@ -1456,8 +1413,9 @@ for (p, T, Tr, IW) in (
         @inbounds for i in 1:N
             idp[i] = i
         end
-        rc = gecon!($Tr(unsafe_load(anorm)), Am, idp; norm = _cabi_char(normtype))
-        unsafe_store!(rcond, $Tr(rc)); unsafe_store!(info, Int64(0)); return
+        an = unsafe_load(anorm)                        # dgecon: rcond = 1 for n = 0, 0 for anorm = 0
+        rc = iszero(N) ? one($Tr) : iszero(an) ? zero($Tr) : $Tr(_gecon(an, Am, idp, nt != 'I'))
+        unsafe_store!(rcond, rc); unsafe_store!(info, Int64(0)); return
     end
 end
 # trcon: (norm, uplo, diag, n, A, lda, rcond, work, iwork|rwork, info, len_norm, len_uplo, len_diag) — 3 chars.
@@ -1475,8 +1433,8 @@ for (p, T, Tr, IW) in (
             !_cabi_diag_ok(_cabi_char(diag)) ? -3 : N < 0 ? -4 : _ival(lda) < max(1, N) ? -6 : 0
         iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         Am = PtrMatrix(A, N, N, Int(unsafe_load(lda)))
-        rc = trcon!(Am; uplo = _cabi_char(uplo), diag = _cabi_char(diag), norm = _cabi_char(norm))
-        unsafe_store!(rcond, $Tr(rc)); unsafe_store!(info, Int64(0)); return
+        rc = iszero(N) ? one($Tr) : $Tr(_trcon(Am, _cabi_char(uplo), _cabi_char(diag), nt != 'I'))
+        unsafe_store!(rcond, rc); unsafe_store!(info, Int64(0)); return
     end
 end
 # pocon: (uplo, n, A, lda, anorm, rcond, work, iwork|rwork, info, len_uplo) — 1 char.
@@ -1494,8 +1452,9 @@ for (p, T, Tr, IW) in (
             unsafe_load(anorm) < 0 ? -5 : 0
         iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         Am = PtrMatrix(A, N, N, Int(unsafe_load(lda)))
-        rc = pocon!($Tr(unsafe_load(anorm)), Am; uplo = _cabi_char(uplo))
-        unsafe_store!(rcond, $Tr(rc)); unsafe_store!(info, Int64(0)); return
+        an = unsafe_load(anorm)
+        rc = iszero(N) ? one($Tr) : iszero(an) ? zero($Tr) : $Tr(_pocon(an, Am, _cabi_char(uplo) == 'L'))
+        unsafe_store!(rcond, rc); unsafe_store!(info, Int64(0)); return
     end
 end
 
@@ -1515,12 +1474,8 @@ for (p, T, Tr) in (
         ) && return
         N = Int(unsafe_load(n))
         Am = PtrMatrix(A, N, N, Int(unsafe_load(lda)))
-        k, l = try
-            gebal!(Am, PtrVector(scale, N); job = _cabi_char(job))
-        catch e
-            e isa ArgumentError || rethrow()
-            unsafe_store!(info, Int64(-3)); return             # dgebal: NaN in A
-        end
+        k, l, nan = _gebal!(Am, PtrVector(scale, N), _cabi_char(job))
+        nan && (unsafe_store!(info, Int64(-3)); return)        # dgebal: NaN in A
         unsafe_store!(ilo, Int64(k)); unsafe_store!(ihi, Int64(l)); unsafe_store!(info, Int64(0)); return
     end
 end
@@ -1558,7 +1513,7 @@ for (nm, T) in (("sorghr", Float32), ("dorghr", Float64), ("cunghr", ComplexF32)
             !_cabi_ilohi_ok(N, Int(unsafe_load(ilo)), Int(unsafe_load(ihi))) ? -3 : _ival(lda) < max(1, N) ? -5 : 0
         iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         Am = PtrMatrix(A, N, N, Int(unsafe_load(lda)))
-        orghr!(Am, Int(unsafe_load(ilo)), Int(unsafe_load(ihi)), PtrVector(tau, max(N - 1, 0)))
+        _orghr!(Am, Int(unsafe_load(ilo)), Int(unsafe_load(ihi)), PtrVector(tau, max(N - 1, 0)))
         unsafe_store!(info, Int64(0)); return
     end
 end
@@ -1678,7 +1633,7 @@ for (p, T) in (("s", Float32), ("d", Float64))
         il, ih, anr, inf = _geev_info!(bl, jl, jr, Am, PtrVector(wr, N), PtrVector(wi, N), VRm, VRm, PtrVector(scale, N))
         jr == 'V' && iszero(inf) && _copy_out!(vr, _ival(ldvr), VRm)   # no eigenvectors when the iteration failed
         unsafe_store!(ilo, Int64(il)); unsafe_store!(ihi, Int64(ih))
-        unsafe_store!(abnrm, $T(anr)); unsafe_store!(info, Int64(inf)); return
+        unsafe_store!(abnrm, $T(anr)); unsafe_store!(info, Int64(inf < 0 ? -6 : inf)); return   # NaN in A
     end
 end
 
@@ -1713,7 +1668,7 @@ for (p, T, R) in (("c", ComplexF32, Float32), ("z", ComplexF64, Float64))
         il, ih, anr, inf = _geev_info!(bl, jl, jr, Am, PtrVector(w, N), VRm, VRm, PtrVector(scale, N))
         jr == 'V' && iszero(inf) && _copy_out!(vr, _ival(ldvr), VRm)   # no eigenvectors when the iteration failed
         unsafe_store!(ilo, Int64(il)); unsafe_store!(ihi, Int64(ih))
-        unsafe_store!(abnrm, $R(anr)); unsafe_store!(info, Int64(inf)); return
+        unsafe_store!(abnrm, $R(anr)); unsafe_store!(info, Int64(inf < 0 ? -6 : inf)); return   # NaN in A
     end
 end
 
@@ -1798,15 +1753,8 @@ for (p, T) in (("s", Float32), ("d", Float64))
             _ival(lda) < max(1, N) ? -6 : _ival(ldb) < max(1, N) ? -8 : 0
         iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         Am = PtrMatrix(A, N, N, Int(unsafe_load(lda))); Bm = PtrMatrix(B, N, N, Int(unsafe_load(ldb)))
-        try
-            sygvd!(it, jz, ul, Am, Bm, PtrVector(w, N))
-            unsafe_store!(info, Int64(0))
-        catch e
-            # LAPACK: info > n is the failed minor of B's Cholesky; 1..n is the eigensolver's.
-            e isa LAPACKException ? unsafe_store!(info, Int64(e.info)) :
-                e isa PosDefException ? unsafe_store!(info, Int64(N + e.info)) : rethrow()
-        end
-        return
+        # LAPACK: info > n is the failed minor of B's Cholesky; 1..n is the eigensolver's.
+        unsafe_store!(info, Int64(_sygvd_info!(it, jz, ul, Am, Bm, PtrVector(w, N)))); return
     end
 end
 # COMPLEX {c,z}hegvd_(itype, jobz, uplo, n, A, lda, B, ldb, w, work, lwork, rwork, lrwork, iwork, liwork,
@@ -1827,14 +1775,7 @@ for (p, Tc, Tr) in (("c", ComplexF32, Float32), ("z", ComplexF64, Float64))
             _ival(lda) < max(1, N) ? -6 : _ival(ldb) < max(1, N) ? -8 : 0
         iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         Am = PtrMatrix(A, N, N, Int(unsafe_load(lda))); Bm = PtrMatrix(B, N, N, Int(unsafe_load(ldb)))
-        try
-            hegvd!(it, jz, ul, Am, Bm, PtrVector(w, N))
-            unsafe_store!(info, Int64(0))
-        catch e
-            e isa LAPACKException ? unsafe_store!(info, Int64(e.info)) :
-                e isa PosDefException ? unsafe_store!(info, Int64(N + e.info)) : rethrow()
-        end
-        return
+        unsafe_store!(info, Int64(_hegvd_info!(it, jz, ul, Am, Bm, PtrVector(w, N)))); return
     end
 end
 
@@ -1851,13 +1792,7 @@ for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF
         N = Int(unsafe_load(n)); R = Int(unsafe_load(nrhs))
         dlv = PtrVector(dl, max(N - 1, 0)); dv = PtrVector(d, N); duv = PtrVector(du, max(N - 1, 0))
         Bm = PtrMatrix(B, N, R, Int(unsafe_load(ldb)))
-        try
-            gtsv!(dlv, dv, duv, Bm); unsafe_store!(info, Int64(0))
-        catch e
-            e isa SingularException || rethrow()
-            unsafe_store!(info, Int64(e.info))
-        end
-        return
+        unsafe_store!(info, Int64(_gtsv_info!(dlv, dv, duv, Bm))); return
     end
 end
 # gttrf_(n, dl, d, du, du2, ipiv, info).
@@ -1870,13 +1805,7 @@ for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF
         N = Int(unsafe_load(n))
         dlv = PtrVector(dl, max(N - 1, 0)); dv = PtrVector(d, N); duv = PtrVector(du, max(N - 1, 0))
         du2v = PtrVector(du2, max(N - 2, 0)); ipv = PtrVector(ipiv, N)
-        try
-            gttrf!(dlv, dv, duv, du2v, ipv); unsafe_store!(info, Int64(0))
-        catch e
-            e isa SingularException || rethrow()
-            unsafe_store!(info, Int64(e.info))
-        end
-        return
+        unsafe_store!(info, Int64(_gttrf_info!(dlv, dv, duv, du2v, ipv))); return
     end
 end
 # gttrs_(trans, n, nrhs, dl, d, du, du2, ipiv, B, ldb, info, l_trans) — 1 char.
@@ -1892,7 +1821,7 @@ for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF
         bad = !_cabi_trans_ok(_cabi_char(trans)) ? -1 : N < 0 ? -2 : R < 0 ? -3 : _ival(ldb) < max(1, N) ? -10 : 0
         iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         Bm = PtrMatrix(B, N, R, Int(unsafe_load(ldb)))
-        gttrs!(_cabi_char(trans), dlv, dv, duv, du2v, ipv, Bm)
+        _gttrs!(_cabi_char(trans) == 'N', _cabi_char(trans) == 'C', dlv, dv, duv, du2v, ipv, Bm)
         unsafe_store!(info, Int64(0)); return
     end
 end
@@ -2019,13 +1948,7 @@ for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF
         bad = !_cabi_uplo_ok(ul) ? -1 : N < 0 ? -2 : KD < 0 ? -3 : Int(unsafe_load(ldab)) < KD + 1 ? -5 : 0
         iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         ABm = PtrMatrix(AB, KD + 1, N, Int(unsafe_load(ldab)))
-        try
-            pbtrf!(ABm; uplo = ul, kd = KD); unsafe_store!(info, Int64(0))
-        catch e
-            e isa PosDefException || rethrow()
-            unsafe_store!(info, Int64(e.info))
-        end
-        return
+        unsafe_store!(info, Int64(_pbtrf_info!(ABm, N, KD, ul == 'U'))); return
     end
 end
 # pbtrs_(uplo, n, kd, nrhs, AB, ldab, B, ldb, info, l_uplo).
@@ -2040,7 +1963,7 @@ for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF
             Int(unsafe_load(ldab)) < KD + 1 ? -6 : _ival(ldb) < max(1, N) ? -8 : 0
         iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         ABm = PtrMatrix(AB, KD + 1, N, Int(unsafe_load(ldab))); Bm = PtrMatrix(B, N, R, Int(unsafe_load(ldb)))
-        pbtrs!(ABm, Bm; uplo = ul, kd = KD)
+        _pbtrs!(ABm, Bm, N, KD, ul == 'U')
         unsafe_store!(info, Int64(0)); return
     end
 end
@@ -2054,13 +1977,7 @@ for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF
         _cabi_bad!(info, !_cabi_uplo_ok(_cabi_char(uplo)) ? -1 : _ival(n) < 0 ? -2 : 0) && return
         ul = _cabi_char(uplo); N = Int(unsafe_load(n))
         APv = PtrVector(AP, (N * (N + 1)) >> 1)
-        try
-            pptrf!(APv; uplo = ul); unsafe_store!(info, Int64(0))
-        catch e
-            e isa PosDefException || rethrow()
-            unsafe_store!(info, Int64(e.info))
-        end
-        return
+        unsafe_store!(info, Int64(_pptrf_info!(APv, N, ul == 'U'))); return
     end
 end
 for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF64))
@@ -2074,7 +1991,7 @@ for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF
         ) && return
         ul = _cabi_char(uplo); N = Int(unsafe_load(n)); R = Int(unsafe_load(nrhs))
         APv = PtrVector(AP, (N * (N + 1)) >> 1); Bm = PtrMatrix(B, N, R, Int(unsafe_load(ldb)))
-        pptrs!(APv, Bm; uplo = ul)
+        _pptrs!(APv, Bm, N, ul == 'U')
         unsafe_store!(info, Int64(0)); return
     end
 end
@@ -2306,7 +2223,8 @@ for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF
         ABm = PtrMatrix(AB, LD, N, LD)
         ip = PtrVector(ipiv, N)
         Bm = PtrMatrix(B, N, R, Int(unsafe_load(ldb)))
-        gbtrs!(_cabi_char(trans), KL, KU, N, ABm, ip, Bm)
+        _cabi_badpiv!(info, _ipiv_ok(ip, N, N), _throw_ipiv, :gbtrs!, N) && return
+        _gbtrs!(_cabi_char(trans) == 'N', _cabi_char(trans) == 'C', KL, KU, ABm, ip, Bm)
         unsafe_store!(info, Int64(0)); return
     end
 end
@@ -2402,7 +2320,7 @@ for (p, T) in (("s", Float32), ("d", Float64))
         ) && return
         N = Int(unsafe_load(n))
         dv_ = PtrVector(dv, N); ev_ = PtrVector(ev, max(N - 1, 0))
-        M, NS, inf = stebz!(
+        M, NS, inf = _stebz!(
             _cabi_char(range), _cabi_char(order), unsafe_load(vl), unsafe_load(vu),
             Int(unsafe_load(il)), Int(unsafe_load(iu)), unsafe_load(abstol), dv_, ev_,
             PtrVector(w, N), PtrVector(iblock, N), PtrVector(isplit, N)
@@ -2427,21 +2345,11 @@ for (p, T) in (("s", Float32), ("d", Float64))
         dv_ = PtrVector(dv, N); ev_ = PtrVector(ev, max(N - 1, 0))
         wv = PtrVector(w, M); ibv = PtrVector(iblock, M); isv = PtrVector(isplit, N)
         # dstein's two order checks: iblock non-decreasing (-6), w ascending within a block (-5). An
-        # iblock entry that names no block of isplit is reported at iblock's position as well.
-        for j in 1:M
-            if !(1 <= ibv[j] <= N) || (j > 1 && ibv[j] < ibv[j - 1])
-                unsafe_store!(info, Int64(-6)); return
-            end
-            if j > 1 && ibv[j] == ibv[j - 1] && wv[j] < wv[j - 1]
-                unsafe_store!(info, Int64(-5)); return
-            end
-        end
-        inf = try
-            _stein_info!(dv_, ev_, wv, ibv, isv, PtrMatrix(z, N, M, Int(unsafe_load(ldz))), PtrVector(ifail, M))
-        catch e
-            e isa ArgumentError || rethrow()
-            unsafe_store!(info, Int64(-7)); return          # isplit: block ends not increasing within 1:n
-        end
+        # iblock entry that names no block of isplit is reported at iblock's position as well, and
+        # block ends in isplit that do not increase within 1:n at isplit's (-7).
+        c = _stein_order(wv, ibv, isv, N, true)
+        iszero(c) || (unsafe_store!(info, Int64(_STEIN_ORDER_INFO[c])); return)
+        inf = _stein_info!(dv_, ev_, wv, ibv, isv, PtrMatrix(z, N, M, Int(unsafe_load(ldz))), PtrVector(ifail, M))
         unsafe_store!(info, Int64(inf)); return
     end
 end
@@ -2462,7 +2370,7 @@ for (p, T, Tr) in (
         N = Int(unsafe_load(n))
         Am = PtrMatrix(A, N, N, Int(unsafe_load(lda)))
         pv = PtrVector(piv, N)
-        _, _, rk, inf = pstrf!(Am, pv, unsafe_load(tol); uplo = _cabi_char(uplo))
+        _, _, rk, inf = _pstrf!(Am, pv, unsafe_load(tol), _cabi_char(uplo) == 'L')
         unsafe_store!(rank, Int64(rk)); unsafe_store!(info, Int64(inf)); return
     end
 end
@@ -2479,7 +2387,7 @@ for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF
             unsafe_store!(work, one($T)); unsafe_store!(info, Int64(0)); return
         end
         M = Int(unsafe_load(m)); N = Int(unsafe_load(n)); k = min(M, N)
-        geqlf!(PtrMatrix(A, M, N, Int(unsafe_load(lda))), PtrVector(tau, k))
+        _geqlf!(PtrMatrix(A, M, N, Int(unsafe_load(lda))), PtrVector(tau, k))
         unsafe_store!(info, Int64(0)); return
     end
 end
@@ -2494,7 +2402,7 @@ for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF
             unsafe_store!(work, one($T)); unsafe_store!(info, Int64(0)); return
         end
         M = Int(unsafe_load(m)); N = Int(unsafe_load(n)); k = min(M, N)
-        gerqf!(PtrMatrix(A, M, N, Int(unsafe_load(lda))), PtrVector(tau, k))
+        _gerqf!(PtrMatrix(A, M, N, Int(unsafe_load(lda))), PtrVector(tau, k))
         unsafe_store!(info, Int64(0)); return
     end
 end
@@ -2510,7 +2418,7 @@ for (nm, T) in (("sorgql", Float32), ("dorgql", Float64), ("cungql", ComplexF32)
             unsafe_store!(work, one($T)); unsafe_store!(info, Int64(0)); return
         end
         M = Int(unsafe_load(m)); N = Int(unsafe_load(n)); K = Int(unsafe_load(k))
-        orgql!(PtrMatrix(A, M, N, Int(unsafe_load(lda))), PtrVector(tau, K))
+        _orgql!(PtrMatrix(A, M, N, Int(unsafe_load(lda))), PtrVector(tau, K))
         unsafe_store!(info, Int64(0)); return
     end
 end
@@ -2526,7 +2434,7 @@ for (nm, T) in (("sorgrq", Float32), ("dorgrq", Float64), ("cungrq", ComplexF32)
             unsafe_store!(work, one($T)); unsafe_store!(info, Int64(0)); return
         end
         M = Int(unsafe_load(m)); N = Int(unsafe_load(n)); K = Int(unsafe_load(k))
-        orgrq!(PtrMatrix(A, M, N, Int(unsafe_load(lda))), PtrVector(tau, K))
+        _orgrq!(PtrMatrix(A, M, N, Int(unsafe_load(lda))), PtrVector(tau, K))
         unsafe_store!(info, Int64(0)); return
     end
 end
@@ -2734,7 +2642,8 @@ for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF
         Bm = PtrMatrix(B, N, R, Int(unsafe_load(ldb)))
         ip = PtrVector(ipiv, N)
         inf = sytrf!(Am, ip; uplo = ul)
-        iszero(inf) && sytrs!(Am, ip, Bm; uplo = ul)    # dsysv: no solve when D is singular
+        # dsysv: no solve when D is singular
+        iszero(inf) && (ul == 'L' ? _sytrs_lower!(Am, ip, Bm, false) : _sytrs_upper!(Am, ip, Bm, false))
         unsafe_store!(info, Int64(inf)); return
     end
 end
@@ -2754,7 +2663,8 @@ for (p, T) in (("c", ComplexF32), ("z", ComplexF64))
         Bm = PtrMatrix(B, N, R, Int(unsafe_load(ldb)))
         ip = PtrVector(ipiv, N)
         inf = hetrf!(Am, ip; uplo = ul)
-        iszero(inf) && hetrs!(Am, ip, Bm; uplo = ul)    # zhesv: no solve when D is singular
+        # zhesv: no solve when D is singular
+        iszero(inf) && (ul == 'L' ? _sytrs_lower!(Am, ip, Bm, true) : _sytrs_upper!(Am, ip, Bm, true))
         unsafe_store!(info, Int64(inf)); return
     end
 end
@@ -2769,14 +2679,9 @@ for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF
         _cabi_bad!(info, _cabi_unld(_cabi_char(uplo), _ival(n), _ival(lda))) && return
         N = Int(unsafe_load(n))
         Am = PtrMatrix(A, N, N, Int(unsafe_load(lda)))
-        try
-            sytri!(Am, PtrVector(ipiv, N); uplo = _cabi_char(uplo))
-            unsafe_store!(info, Int64(0))
-        catch e
-            e isa SingularException || rethrow()
-            unsafe_store!(info, Int64(e.info))
-        end
-        return
+        ip = PtrVector(ipiv, N)
+        _cabi_badpiv!(info, _ipiv_bk_ok(ip, N), _throw_ipiv_bk, :sytri!, N) && return
+        unsafe_store!(info, Int64(_sytri_info!(Am, ip, _cabi_char(uplo) == 'L', false))); return
     end
 end
 # {c,z}hetri_64_ — Hermitian variant (complex only).
@@ -2788,14 +2693,9 @@ for (p, T) in (("c", ComplexF32), ("z", ComplexF64))
         _cabi_bad!(info, _cabi_unld(_cabi_char(uplo), _ival(n), _ival(lda))) && return
         N = Int(unsafe_load(n))
         Am = PtrMatrix(A, N, N, Int(unsafe_load(lda)))
-        try
-            hetri!(Am, PtrVector(ipiv, N); uplo = _cabi_char(uplo))
-            unsafe_store!(info, Int64(0))
-        catch e
-            e isa SingularException || rethrow()
-            unsafe_store!(info, Int64(e.info))
-        end
-        return
+        ip = PtrVector(ipiv, N)
+        _cabi_badpiv!(info, _ipiv_bk_ok(ip, N), _throw_ipiv_bk, :hetri!, N) && return
+        unsafe_store!(info, Int64(_sytri_info!(Am, ip, _cabi_char(uplo) == 'L', true))); return
     end
 end
 
@@ -2823,7 +2723,7 @@ for (p, T, Tr) in (
         Am = PtrMatrix(A, M, M, Int(unsafe_load(lda)))
         Bm = PtrMatrix(B, N, N, Int(unsafe_load(ldb)))
         Cm = PtrMatrix(C, M, N, Int(unsafe_load(ldc)))
-        _, sc, inf = _trsyl_info!(_cabi_char(transa), _cabi_char(transb), ig, Am, Bm, Cm)
+        _, sc, inf = _trsyl_dispatch!(ta, tb, ig, Am, Bm, Cm)
         unsafe_store!(scale, $Tr(sc)); unsafe_store!(info, Int64(inf)); return
     end
 end
@@ -2941,14 +2841,8 @@ for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF
         Am = PtrMatrix(A, M, N, Int(unsafe_load(lda)))
         Bm = PtrMatrix(B, P, N, Int(unsafe_load(ldb)))
         cv = PtrVector(cc, M); dv = PtrVector(dd, P)
-        try
-            gglse!(Am, cv, Bm, dv, PtrVector(X, N))
-            unsafe_store!(info, Int64(0))
-        catch e
-            e isa LAPACKException || rethrow()
-            unsafe_store!(info, Int64(e.info))
-        end
-        return
+        inf, _ = _gglse_info!(Am, cv, Bm, dv, PtrVector(X, N))
+        unsafe_store!(info, Int64(inf)); return
     end
 end
 

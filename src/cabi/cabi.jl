@@ -198,6 +198,14 @@ end
 # a caller that tests `info < 0` treats the call as failed; larger in magnitude than any argument
 # position, so it cannot be read as one.
 const _CABI_INFO_THROWN = Int64(-1000)
+# Data from the caller that LAPACK does not test and the cores rely on. Pivots: one that names a row
+# outside the matrix would send a solver outside the caller's memory; `ok` is the answer of `_ipiv_ok`
+# or `_ipiv_bk_ok` (lu.jl). The τ of orgqr: `ok` is false for a non-finite entry.
+# If `ok` is false, `info` receives `_CABI_INFO_THROWN` and the result is `true`, on which the entry
+# returns; after `activate()` the caller is Julia and gets the exception of the native routine, from
+# `thrower` (`_throw_ipiv`, `_throw_ipiv_bk` or `_throw_orgqr_tau`).
+@inline _cabi_badpiv!(info::Ptr{Int64}, ok::Bool, thrower::F, routine::Symbol, n::Int) where {F} =
+    ok ? false : (_ACTIVE[] && thrower(routine, n); unsafe_store!(info, _CABI_INFO_THROWN); true)
 
 # The LAPACK entries, `name => argument types`, in the order they are defined. Each is an ordinary
 # function of this package. The extensions PureBLASLapack1Ext and PureBLASLapack2Ext compile them, each
@@ -236,6 +244,11 @@ end
 # stack, an interrupt included. The argument checks at the top of each entry are what report an invalid
 # argument by its position; the handler is for what they do not cover.
 #
+# The body is a function of its own, `_body_<name>`, with the entry's arguments, inlined into the
+# handler. An invalid argument and a numerical failure are `info` values it stores and no exceptions, so
+# the proof that it allocates nothing ("registered signatures: proofs", test/strict_kernel_tests.jl)
+# reads it as it reads a native routine: a throw that no valid call reaches is not an allocation.
+#
 # An entry that needs scratch writes `borrow!(arn, T, m, n)`: a body that mentions `arn` runs inside
 # `@scope arn` (arena.jl), so an entry allocates nothing once the arena holds its largest request.
 _cabi_mentions(ex, s::Symbol) = ex === s || (ex isa Expr && any(a -> _cabi_mentions(a, s), ex.args))
@@ -243,16 +256,23 @@ macro _cabi_lapack(fdef)
     (fdef isa Expr && fdef.head === :function) || error("@_cabi_lapack: expected a function definition")
     body = fdef.args[2]
     _cabi_mentions(body, :arn) && (body = :(@scope arn $body))
+    call = fdef.args[1].args[1]
+    inner = Expr(:call, Symbol(:_body_, call.args[1]), call.args[2:end]...)
     fdef.args[2] = quote
         try
-            $body
+            $(Expr(:call, inner.args[1], (a.args[1] for a in call.args[2:end])...))
         catch
             _ACTIVE[] && rethrow()
             unsafe_store!(info, _CABI_INFO_THROWN)
         end
         return
     end
-    return esc(:(@_cabi_entry $fdef))
+    return esc(
+        quote
+            @inline $(Expr(:function, inner, Expr(:block, body, :(return))))
+            @_cabi_entry $fdef
+        end
+    )
 end
 
 # Pointer→matrix bridge: wrap each operand as an isbits `PtrMatrix` (ptr, rows, cols, ld) — a

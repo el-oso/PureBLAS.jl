@@ -44,9 +44,17 @@ function syconv!(
     length(work) >= n || throw(DimensionMismatch("syconv!: length(work) must be at least size(A,1)"))
     (uplo == 'U' || uplo == 'L') || throw(ArgumentError("syconv!: uplo must be 'U' or 'L'"))
     Base.mightalias(work, A) && throw(ArgumentError("syconv!: `work` must not alias `A`"))
-    ZERO = zero(T)
-    n == 0 && return A, work
+    iszero(n) && return A, work
     _check_ipiv_bk(:syconv!, ipiv, n)
+    return _syconv!(uplo, A, ipiv, work)
+end
+# The conversion on checked arguments, n ≥ 1.
+function _syconv!(
+        uplo::AbstractChar, A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer},
+        work::AbstractVector{T}
+    ) where {T}
+    n = size(A, 1)
+    ZERO = zero(T)
     @inbounds if uplo == 'U'
         i = n
         work[1] = ZERO

@@ -70,6 +70,10 @@ function geqlf!(A::AbstractMatrix{T}, tau::AbstractVector{T}) where {T}
     Base.require_one_based_indexing(A, tau)
     m, n = size(A); k = min(m, n)
     length(tau) >= k || throw(DimensionMismatch("geqlf!: length(tau) < min(size(A))"))
+    return _geqlf!(A, tau)
+end
+function _geqlf!(A::AbstractMatrix{T}, tau::AbstractVector{T}) where {T}
+    m, n = size(A); k = min(m, n)
     @inbounds for i in k:-1:1
         s = m - k + i; c = n - k + i                         # corner element A[s,c]; α at the bottom
         xr = view(A, s:-1:1, c)                              # reversed → α=xr[1], essential below
@@ -98,6 +102,10 @@ function orgql!(A::AbstractMatrix{T}, tau::AbstractVector{T}) where {T}
     m, n = size(A); k = length(tau)
     n <= m || throw(DimensionMismatch("orgql!: cols(A) > rows(A)"))
     k <= n || throw(DimensionMismatch("orgql!: length(tau) > cols(A)"))
+    return _orgql!(A, tau)
+end
+function _orgql!(A::AbstractMatrix{T}, tau::AbstractVector{T}) where {T}
+    m, n = size(A); k = length(tau)
     @inbounds begin
         for j in 1:(n - k)                                       # init leading n−k columns to unit columns of I
             for l in 1:m
@@ -176,6 +184,10 @@ function gerqf!(A::AbstractMatrix{T}, tau::AbstractVector{T}) where {T}
     Base.require_one_based_indexing(A, tau)
     m, n = size(A); k = min(m, n)
     length(tau) >= k || throw(DimensionMismatch("gerqf!: length(tau) < min(size(A))"))
+    return _gerqf!(A, tau)
+end
+function _gerqf!(A::AbstractMatrix{T}, tau::AbstractVector{T}) where {T}
+    m, n = size(A); k = min(m, n)
     @inbounds for i in k:-1:1
         r = m - k + i; t = n - k + i                         # corner element A[r,t]; α at the right end
         for jj in 1:t
@@ -208,6 +220,10 @@ function orgrq!(A::AbstractMatrix{T}, tau::AbstractVector{T}) where {T}
     m, n = size(A); k = length(tau)
     m <= n || throw(DimensionMismatch("orgrq!: rows(A) > cols(A)"))
     k <= m || throw(DimensionMismatch("orgrq!: length(tau) > rows(A)"))
+    return _orgrq!(A, tau)
+end
+function _orgrq!(A::AbstractMatrix{T}, tau::AbstractVector{T}) where {T}
+    m, n = size(A); k = length(tau)
     @inbounds begin
         if k < m                                             # init leading m−k rows to unit rows of I
             for j in 1:n, l in 1:(m - k)

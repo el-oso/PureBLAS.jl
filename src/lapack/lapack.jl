@@ -1,22 +1,20 @@
 using LinearAlgebra: PosDefException, SingularException, LAPACKException
 
-# Throw SingularException(i) for the first i ≤ r with A[i,i] exactly zero — the info>0 contract of
-# dtrtrs/dtrtri/dgels. "Zero" is judged on the value (`_l1v`): a ForwardDiff Dual with value 0 and
-# nonzero partials is not `iszero`, yet dividing by it is the same division by zero. The scan has no early exit, so a nonsingular A (the common case) pays one
-# compare per diagonal element and no per-element branch; `checkbounds` once makes the `@inbounds`
-# provable for every i in 1:r.
-function _throw_if_zero_diag(A::AbstractMatrix, r::Int)
-    r <= 0 && return nothing
-    checkbounds(A, r, r)
+# The first i ≤ r with A[i,i] exactly zero, or 0 — the info>0 of dtrtrs/dtrtri/dgels. The caller has
+# checked that A holds r rows and columns. "Zero" is judged on the value (`_l1v`): a ForwardDiff Dual with
+# value 0 and nonzero partials is not `iszero`, yet dividing by it is the same division by zero. The scan
+# has no early exit, so a nonsingular A (the common case) pays one compare per diagonal element and no
+# per-element branch.
+function _zero_diag(A::AbstractMatrix, r::Int)
     bad = false
     @inbounds for i in 1:r
         bad |= iszero(_l1v(A[i, i]))
     end
-    bad || return nothing
-    for i in 1:r
-        iszero(_l1v(A[i, i])) && throw(SingularException(i))
+    bad || return 0
+    @inbounds for i in 1:r
+        iszero(_l1v(A[i, i])) && return i
     end
-    return nothing
+    return 0
 end
 
 # LAPACK-level routines built on the gated Level-3 BLAS. First: Cholesky (potrf).
@@ -517,22 +515,9 @@ function _chol_hyb_upper_f64!(M, n::Int, base::Int, pad)
         # back to the transpose lever HERE, where it is cheap — the block is `base`-sized, so the
         # round-trip is O(base²) per leaf, i.e. O(n·base) total rather than O(n²) once.
         #
-        # THE CATCH IS LOAD-BEARING, not defensive. The lever's inner `_potrf_f64_lower!` THROWS
-        # PosDefException on a non-positive-definite block, and its `info` is the failing index within
-        # THIS LEAF. Letting that propagate skips the recursion's `h + f` lifting below, so the index
-        # the caller finally sees is leaf-local rather than global. Measured: at n=257, uplo='U', PB
-        # reported info=128 and 129 where LAPACK reports 256 and 257 — exactly one missing `h = n÷2`.
-        # Returning it instead lets the lifting run. This was latent until `_potrf_unative_min` was
-        # re-derived to the base (aaf2bd1): before that these n took the lever directly and never
-        # entered this recursion, so CI had never exercised the path.
-        f = 0
-        try
-            _potrf_upper_lever_real!(view(M, 1:n, 1:n), n, pad)
-        catch e
-            e isa PosDefException || rethrow()
-            f = e.info
-        end
-        return f
+        # The lever returns the failing column within THIS LEAF; the `h + f` below lifts it to the
+        # column of the whole matrix (n=257, uplo='U': LAPACK reports 256 and 257, the leaf 128 and 129).
+        return _potrf_upper_lever_real!(view(M, 1:n, 1:n), n, pad)
     end
     h = n ÷ 2
     f = _chol_hyb_upper_f64!(view(M, 1:h, 1:h), h, base, pad)
@@ -555,9 +540,10 @@ end
 @inline function _potrf_upper_lever_real!(A::AbstractMatrix{T}, n::Int, M) where {T}
     ldM = stride(M, 2); lda = stride(A, 2)
     GC.@preserve A M _tri_upper_to_lowerT!(pointer(M), ldM, pointer(A), lda, n)
-    _potrf_f64_lower!(view(M, 1:n, 1:n))            # M lower ← L (throws ⇒ A upper unchanged)
+    f = _potrf_f64_lower!(view(M, 1:n, 1:n))        # M lower ← L
+    iszero(f) || return f                           # A upper unchanged
     GC.@preserve A M _tri_lowerT_to_upper!(pointer(A), lda, pointer(M), ldM, n)
-    return nothing
+    return 0
 end
 # Lever C (complex Hermitian): U = Lᴴ, so the transpose CONJUGATES (Val(true)) and column j of U is
 # column j of L — the index carries across unchanged. RETURNS the failing column (0 = success); the
@@ -674,15 +660,7 @@ function _potrf_gen!(A, n::Int, base::Int, up::Bool)
     # the gate does not sample (LAPACK sizes are 8, 32, 128, …).
     # PDM: MEASURE tier, pinned conservatively. Not derived — see the cost model above for why it
     # cannot be. Re-measure with that probe before tightening it.
-    #
-    # NOTE `_potrf_upper!` RETURNS the failing column; every caller of `_potrf_gen!` ignores its return
-    # value and relies on a thrown PosDefException, so the throw has to happen here or a non-positive-
-    # definite matrix would report success.
-    if up && n <= _potrf_udirect(T)
-        f = _potrf_upper!(A, n, base)
-        f == 0 || throw(PosDefException(f))
-        return A
-    end
+    up && n <= _potrf_udirect(T) && return _potrf_upper!(A, n, base)
     # Lever A: real (F64/F32) UPPER factored via the gating faer LOWER kernels. U = Lᵀ exactly (UᵀU = LLᵀ = A).
     # faer gates at ALL sizes (incl. small-n, where the generic recursion's trsm!/syrk! overhead loses) and self-
     # pads po2 strides — so this closes real-upper's small-n + AVX2 mid-n gaps by reuse, portably. Transpose A's
@@ -712,26 +690,18 @@ function _potrf_gen!(A, n::Int, base::Int, up::Bool)
             lb = min(n, fb)
             @scope arn begin
                 pad = borrow!(arn, T, lb, lb, _offway_ld(lb, T))
-                f = _chol_hyb_upper_f64!(A, n, fb, pad)
-                f == 0 || throw(PosDefException(f))
+                return _chol_hyb_upper_f64!(A, n, fb, pad)
             end
-            return A
         end
         @scope arn begin
-            _potrf_upper_lever_real!(A, n, borrow!(arn, T, n, n, _offway_ld(n, T)))
+            return _potrf_upper_lever_real!(A, n, borrow!(arn, T, n, n, _offway_ld(n, T)))
         end
-        return A
     end
     # Lever C: complex Hermitian UPPER via the gating _cpotrf_lower!. U = Lᴴ exactly (UᴴU = LLᴴ = A), so the
     # transpose CONJUGATES (Val(true)). Mirrors Lever A — closes zpotrf-upper's small/mid-n gap (the generic
     # _potrf_upper! recursion's trsm!/herk! overhead loses there; _cpotrf_lower! gates). Conj-transpose A's
     # upper into the scratch lower, factor, conj-transpose Lᴴ back into A's upper.
-    if up && T <: BlasComplex && _strided1(A)
-        let f = _potrf_upper_lever_cmplx!(A, n)
-            f == 0 || throw(PosDefException(f))     # throw before transposing back ⇒ A upper unchanged
-        end
-        return A
-    end
+    up && T <: BlasComplex && _strided1(A) && return _potrf_upper_lever_cmplx!(A, n)
     # THE THIRD padf CLAIM, and it is legal alongside the two levers above for the reason
     # test/workspace_lint_baseline.txt records: Lever A (`T === Float64 || T === Float32`) and Lever C
     # (`T <: BlasComplex`) are early RETURNS on DISJOINT element types, so this line is reached only when
@@ -757,21 +727,17 @@ function _potrf_gen!(A, n::Int, base::Int, up::Bool)
                     up ? unsafe_copyto!(pb + (j * ldb) * sz, pa + (j * lda) * sz, j + 1) :
                         unsafe_copyto!(pb + (j * ldb + j) * sz, pa + (j * lda + j) * sz, n - j)
                 end
-                let f = up ? _potrf_upper!(b, n, base) : _potrf_lower!(b, n, base)
-                    f == 0 || throw(PosDefException(f))    # throw before copy-back ⇒ A unchanged
-                end
-                @inbounds for j in 0:(n - 1)          # factored triangle back; the opposite triangle of A is untouched (throws skip copy-back)
+                f = up ? _potrf_upper!(b, n, base) : _potrf_lower!(b, n, base)
+                iszero(f) || return f                 # no copy-back ⇒ A unchanged
+                @inbounds for j in 0:(n - 1)          # factored triangle back; the opposite triangle of A is untouched
                     up ? unsafe_copyto!(pa + (j * lda) * sz, pb + (j * ldb) * sz, j + 1) :
                         unsafe_copyto!(pa + (j * lda + j) * sz, pb + (j * ldb + j) * sz, n - j)
                 end
             end
         end
-        return A
+        return 0
     end
-    let f = up ? _potrf_upper!(A, n, base) : _potrf_lower!(A, n, base)
-        f == 0 || throw(PosDefException(f))
-    end
-    return A
+    return up ? _potrf_upper!(A, n, base) : _potrf_lower!(A, n, base)
 end
 
 # ─────────────────────────────────────────────────────────────────────────────────────────────────
@@ -1468,7 +1434,7 @@ end
 function _potrf_f64_lower!(A, base::Int = _chol_rl_max(eltype(A)))
     T = eltype(A)
     n = size(A, 1)
-    n == 0 && return A
+    iszero(n) && return 0
     # EVERY ISA REACHES THIS HYBRID AT EVERY n. A second driver — a fused panel factorization —
     # used to take AVX2 above `_chol_rl_max`, on a measurement that did not survive its toolchain:
     # under 1.12/LLVM 18 it beat the hybrid at every size, and under 1.13/LLVM 20 it lost to it by
@@ -1487,8 +1453,7 @@ function _potrf_f64_lower!(A, base::Int = _chol_rl_max(eltype(A)))
     # are `_chol_rl_f64!` (raw
     # pointer + ld), `trsm!` and `syrk!` over `view`s that stay `PtrMatrix`. None of them stores an
     # operand — the L3 paths pack into their own buffers — and none captures it in a closure. Nothing
-    # escapes: the copy-back is inside the block, and the PosDefException throw exits through the
-    # scope's `finally`, which only rewinds the bump pointer.
+    # escapes: the copy-back is inside the block.
     #
     # ld = n+8, the field's exact rule ("faer potrf po2-ld whole-matrix pad, ld=n+8"), and now EXACT: the
     # old `ldb = size(b, 1)` read the GROWN field, so a call following a larger one factored at that
@@ -1513,15 +1478,13 @@ function _potrf_f64_lower!(A, base::Int = _chol_rl_max(eltype(A)))
                 # (~16 MB at n=1024), so this lifts the po2-input gate directly (2n²→n² moved).
                 _tricopy_mt!(pb, ldb, pa, lda, n, false)
                 f = _chol_hyb_f64!(Mw, n, base)
-                f == 0 || throw(PosDefException(f))        # throw BEFORE copy-back: A stays untouched
+                iszero(f) || return f                      # no copy-back: A stays untouched
                 _tricopy_mt!(pa, lda, pb, ldb, n, false)
             end
         end
-    else
-        f = _chol_hyb_f64!(A, n, base)
-        f == 0 || throw(PosDefException(f))
+        return 0
     end
-    return A
+    return _chol_hyb_f64!(A, n, base)
 end
 
 # Recursive right-looking blocked complex Hermitian Cholesky (lower). Panel width nb ∝ n/4 (OpenBLAS's own
@@ -1553,25 +1516,35 @@ function _cpotrf_lower!(A, n::Int)
 end
 
 # Public: Cholesky factor A in place into its `uplo` triangle. Returns A. Throws PosDefException if A is
-# not positive definite. Float64 lower → faer fast path; complex lower → right-looking blocked; else the
-# generic AD-traceable recursion.
+# not positive definite.
 @gated ptr function potrf!(A::AbstractMatrix; uplo::Char = 'L')
     Base.require_one_based_indexing(A)
     uplo = _upper_ascii(uplo)
-    n = size(A, 1)
-    size(A, 2) == n || throw(DimensionMismatch("potrf!: A must be square"))
+    size(A, 2) == size(A, 1) || throw(DimensionMismatch("potrf!: A must be square"))
     (uplo == 'L' || uplo == 'U') || throw(ArgumentError("potrf!: uplo must be 'L' or 'U'"))
-    if uplo == 'L' && _strided1(A)
+    f = _potrf_info!(A, uplo != 'L')
+    iszero(f) || throw(PosDefException(f))
+    return A
+end
+# THE RULE FOR EVERY LAPACK ROUTINE WITH A C ENTRY: one core does the numerical work on arguments that
+# are already checked. It is named `_<routine>_info!` and RETURNS LAPACK's `info` where the routine can
+# fail numerically (not positive definite, zero pivot, no convergence), and `_<routine>!` where it
+# cannot. A core throws for no numerical outcome and checks no argument. The native entry checks its
+# arguments, calls the core and throws the documented exception for a nonzero `info`; the C entry
+# (src/cabi) checks its arguments as LAPACK does, calls the same core and stores `info`. A core that
+# needs another routine calls that routine's core. src/cabi has one `catch`, in `@_cabi_lapack`.
+#
+# The factorization of a square A, `up` for the upper triangle. Returns 0, or the order of the first
+# leading minor that is not positive definite. Float64 lower → faer fast path; complex lower →
+# right-looking blocked; else the generic AD-traceable recursion.
+@inline function _potrf_info!(A::AbstractMatrix, up::Bool)
+    n = size(A, 1)
+    if !up && _strided1(A)
         (eltype(A) === Float64 || eltype(A) === Float32) && return _potrf_f64_lower!(A)
         # n≤base: one vectorized base call (fast ≤64, single contiguous factor). n>base: right-looking
         # blocked (small-nb panels → big amortizing trailing herks). Splitting n≤64 into panels regressed it.
-        if eltype(A) <: BlasComplex                                    # recursive nb=n/4 (base handled inside)
-            f = _cpotrf_lower!(A, n)
-            f == 0 || throw(PosDefException(f))
-            return A
-        end
+        eltype(A) <: BlasComplex && return _cpotrf_lower!(A, n)        # recursive nb=n/4 (base handled inside)
     end
     base = eltype(A) <: Complex ? _CPOTRF_BASE : _potrf_base(eltype(A))   # complex→_CPOTRF_BASE; F32→halved (Lever B); F64/Dual→_POTRF_BASE
-    _potrf_gen!(A, n, base, uplo != 'L')                       # pads po2-aliased strides (see _potrf_needs_pad)
-    return A
+    return _potrf_gen!(A, n, base, up)                         # pads po2-aliased strides (see _potrf_needs_pad)
 end

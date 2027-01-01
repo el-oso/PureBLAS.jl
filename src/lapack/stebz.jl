@@ -106,14 +106,23 @@ function stebz!(
             Base.mightalias(iblock, isplit)
     ) &&
         throw(ArgumentError("stebz!: `w`, `iblock` and `isplit` must not alias `d`, `e` or each other"))
-    if n == 0
+    if n > 0 && range == 'I' && (il < 1 || il > iu || iu > n)
+        throw(ArgumentError("stebz!: require 1 ≤ il ≤ iu ≤ n"))
+    end
+    return _stebz!(range, order, vl, vu, Int(il), Int(iu), abstol, d, e, w, iblock, isplit)
+end
+# stebz! on checked arguments.
+function _stebz!(
+        range::AbstractChar, order::AbstractChar, vl::T, vu::T, il::Int, iu::Int,
+        abstol::Real, d::AbstractVector{T}, e::AbstractVector{T},
+        w::AbstractVector{T}, iblock::AbstractVector{<:Integer}, isplit::AbstractVector{<:Integer}
+    ) where {T <: Real}
+    n = length(d)
+    if iszero(n)
         return 0, 0, 0
     end
     if range == 'V' && vl >= vu
         return 0, 0, 0
-    end
-    if range == 'I' && (il < 1 || il > iu || iu > n)
-        throw(ArgumentError("stebz!: require 1 ≤ il ≤ iu ≤ n"))
     end
 
     ulp = eps(T)                       # DLAMCH('P') relative machine precision
@@ -415,58 +424,70 @@ function stein!(
         Z::AbstractMatrix{T}
     ) where {T <: Real}
     Base.require_one_based_indexing(d, e, w, iblock, isplit, Z)
-    info = _stein_info!(d, e, w, iblock, isplit, Z, nothing)
-    info > 0 && throw(LAPACKException(info))
-    return Z
-end
-
-# dstein with its status. Returns `info`: 0, or the number of eigenvectors whose inverse iteration did
-# not meet the stopping criterion within 5 iterations (their columns hold the last iterate). `ifail`
-# is `nothing` or a vector of length ≥ length(w): its first `info` entries receive the indices of those
-# eigenvectors and the rest of its first length(w) entries are zero, as dstein's IFAIL.
-# Invalid input throws, where dstein returns `info < 0`: `iblock` must be non-decreasing with entries
-# naming blocks of `isplit` (dstein −6), and `w` ascending within a block (dstein −5).
-function _stein_info!(
-        d::AbstractVector{T}, e::AbstractVector{T}, w::AbstractVector{T},
-        iblock::AbstractVector{<:Integer}, isplit::AbstractVector{<:Integer},
-        Z::AbstractMatrix{T}, ifail::Union{Nothing, AbstractVector{<:Integer}}
-    ) where {T <: Real}
-    Base.require_one_based_indexing(d, e, w, iblock, isplit, Z)
     n = length(d)
     m = length(w)
     length(e) >= n - 1 || throw(DimensionMismatch("stein!: e must have length ≥ n-1"))
     length(iblock) >= m || throw(DimensionMismatch("stein!: iblock must have length ≥ length(w)"))
     (size(Z, 1) >= n && size(Z, 2) >= m) ||
         throw(DimensionMismatch("stein!: Z must be at least n × length(w)"))
-    (isnothing(ifail) || length(ifail) >= m) ||
-        throw(DimensionMismatch("stein!: ifail must have length ≥ length(w)"))
     (
         Base.mightalias(Z, d) || Base.mightalias(Z, e) || Base.mightalias(Z, w) ||
             Base.mightalias(Z, iblock) || Base.mightalias(Z, isplit)
     ) &&
         throw(ArgumentError("stein!: `Z` must not alias `d`, `e`, `w`, `iblock` or `isplit`"))
-    # The block loop below reads d, e and Z under `@inbounds` at positions taken from `iblock` and
-    # `isplit`, and finds each block's eigenvalues as one contiguous run of `w`.
+    c = _stein_order(w, iblock, isplit, n, false)
+    iszero(c) || throw(ArgumentError(_STEIN_ORDER_MSG[c]))
+    info = _stein_info!(d, e, w, iblock, isplit, Z, nothing)
+    info > 0 && throw(LAPACKException(info))
+    return Z
+end
+
+# The order that `_stein_info!` relies on: it reads d, e and Z under `@inbounds` at positions taken from
+# `iblock` and `isplit`, and finds each block's eigenvalues as one contiguous run of `w`. Returns 0, or
+# the index in `_STEIN_ORDER_MSG` (and `_STEIN_ORDER_INFO`, dstein's `info`) of the first violation.
+# `nanok` is dstein's test of `w`, `w[j] < w[j-1]`, which a NaN passes; `stein!` rejects a NaN.
+function _stein_order(
+        w::AbstractVector, iblock::AbstractVector{<:Integer}, isplit::AbstractVector{<:Integer}, n::Int,
+        nanok::Bool
+    )
+    m = length(w)
     bprev = 1; send = 0
     for j in 1:m
         b = Int(iblock[j])
-        (1 <= b <= length(isplit)) ||
-            throw(ArgumentError("stein!: iblock entries must name a block of isplit"))
+        (1 <= b <= length(isplit)) || return 1
         if j > 1
-            b >= bprev || throw(
-                ArgumentError("stein!: iblock must be non-decreasing (eigenvalues ordered by block, as stebz! returns for order = 'B')")
-            )
-            (b > bprev || w[j] >= w[j - 1]) ||
-                throw(ArgumentError("stein!: w must be ascending within each block"))
+            b >= bprev || return 2
+            (b > bprev || (nanok ? !(w[j] < w[j - 1]) : w[j] >= w[j - 1])) || return 3
         end
         bprev = b
     end
     for b in 1:(m > 0 ? Int(iblock[m]) : 0)
         s = Int(isplit[b])
-        (send < s <= n) ||
-            throw(ArgumentError("stein!: isplit must hold increasing block ends, each ≤ length(d)"))
+        (send < s <= n) || return 4
         send = s
     end
+    return 0
+end
+const _STEIN_ORDER_MSG = (
+    "stein!: iblock entries must name a block of isplit",
+    "stein!: iblock must be non-decreasing (eigenvalues ordered by block, as stebz! returns for order = 'B')",
+    "stein!: w must be ascending within each block",
+    "stein!: isplit must hold increasing block ends, each ≤ length(d)",
+)
+const _STEIN_ORDER_INFO = (-6, -6, -5, -7)
+
+# dstein with its status, on arguments that pass `_stein_order`. Returns `info`: 0, or the number of
+# eigenvectors whose inverse iteration did not meet the stopping criterion within 5 iterations (their
+# columns hold the last iterate). `ifail` is `nothing` or a vector of length ≥ length(w): its first
+# `info` entries receive the indices of those eigenvectors and the rest of its first length(w) entries
+# are zero, as dstein's IFAIL.
+function _stein_info!(
+        d::AbstractVector{T}, e::AbstractVector{T}, w::AbstractVector{T},
+        iblock::AbstractVector{<:Integer}, isplit::AbstractVector{<:Integer},
+        Z::AbstractMatrix{T}, ifail::Union{Nothing, AbstractVector{<:Integer}}
+    ) where {T <: Real}
+    n = length(d)
+    m = length(w)
     @inbounds for j in 1:m, i in 1:n
         Z[i, j] = zero(T)
     end

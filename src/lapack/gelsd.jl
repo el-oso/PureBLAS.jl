@@ -126,21 +126,25 @@ end
 # `(rank, info)` instead, with LAPACK's `info` (0, or > 0 for that failure; B is then not a solution).
 @gated function gelsd!(A::AbstractMatrix{T}, B::AbstractMatrix{T}, rcond::Real, s::AbstractVector{<:Real}) where {T <: BlasFloat}
     Base.require_one_based_indexing(A, B, s)
+    _gelsd_chk(A, B, s)
     rank, info = _gelsd_info!(A, B, rcond, s)
     iszero(info) || throw(LAPACKException(info))
     return B, rank, s
+end
+@inline function _gelsd_chk(A::AbstractMatrix, B::AbstractMatrix, s::AbstractVector)
+    m, n = size(A)
+    size(B, 1) >= max(m, n) || _throw_brows_mn(:gelsd!, size(B, 1), max(m, n))
+    length(s) >= min(m, n) || throw(ArgumentError("gelsd!: length(s) must be ≥ min(m,n)"))
+    (Base.mightalias(s, A) || Base.mightalias(s, B)) &&
+        throw(ArgumentError("gelsd!: `s` must not alias `A` or `B`"))
+    return nothing
 end
 
 function _gelsd_info!(
         A::AbstractMatrix{T}, B::AbstractMatrix{T}, rcond::Real,
         s::AbstractVector{<:Real}
     ) where {T <: BlasFloat}
-    Base.require_one_based_indexing(A, B, s)
     m, n = size(A); mn = min(m, n); R = real(T); nrhs = size(B, 2)
-    size(B, 1) >= max(m, n) || _throw_brows_mn(:gelsd!, size(B, 1), max(m, n))
-    length(s) >= mn || throw(ArgumentError("gelsd!: length(s) must be ≥ min(m,n)"))
-    (Base.mightalias(s, A) || Base.mightalias(s, B)) &&
-        throw(ArgumentError("gelsd!: `s` must not alias `A` or `B`"))
     iszero(mn) && return 0, 0
     # Full-rank, well-conditioned, real, m ≥ n ⇒ solve the bidiagonal directly and skip both singular
     # vector sets (see `_gelsd_fast!`). It returns 0 — having touched only `s` — when it declines.
@@ -213,17 +217,13 @@ end
 # inside this one — perfectly nested, so its borrows sit above these and rewind first.
 @gated function gelsd!(A::AbstractMatrix{Float32}, B::AbstractMatrix{Float32}, rcond::Real, s::AbstractVector{<:Real})
     Base.require_one_based_indexing(A, B, s)
+    _gelsd_chk(A, B, s)
     rank, info = _gelsd_info!(A, B, rcond, s)
     iszero(info) || throw(LAPACKException(info))
     return B, rank, s
 end
 function _gelsd_info!(A::AbstractMatrix{Float32}, B::AbstractMatrix{Float32}, rcond::Real, s::AbstractVector{<:Real})
-    Base.require_one_based_indexing(A, B, s)
     m, n = size(A); mn = min(m, n); nrhs = size(B, 2); mb = max(m, n)
-    size(B, 1) >= mb || _throw_brows_mn(:gelsd!, size(B, 1), mb)
-    length(s) >= mn || throw(ArgumentError("gelsd!: length(s) must be ≥ min(m,n)"))
-    (Base.mightalias(s, A) || Base.mightalias(s, B)) &&
-        throw(ArgumentError("gelsd!: `s` must not alias `A` or `B`"))
     iszero(mn) && return 0, 0
     @scope arn begin
         Ad0 = borrow!(arn, Float64, mb, n)

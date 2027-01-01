@@ -20,7 +20,9 @@ for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF
         N = Int(unsafe_load(n))
         Am = PtrMatrix(A, N, N, Int(unsafe_load(lda)))
         ip = PtrVector(ipiv, N)
-        syconv!(_cabi_char(uplo), Am, ip, PtrVector(work, N))   # kernel does WAY='C'; `way` arg is always 'C' here
+        _cabi_badpiv!(info, _ipiv_bk_ok(ip, N), _throw_ipiv_bk, :syconv!, N) && return
+        # The kernel does WAY='C', the one value the check above admits.
+        iszero(N) || _syconv!(_cabi_char(uplo), Am, ip, PtrVector(work, N))
         unsafe_store!(info, Int64(0)); return
     end
 end
@@ -43,7 +45,7 @@ for (p, T) in (("s", Float32), ("d", Float64))
         Am = PtrMatrix(A, N, N, Int(unsafe_load(lda)))
         Bm = PtrMatrix(B, N, R, Int(unsafe_load(ldb)))
         Xm = PtrMatrix(X, N, R, Int(unsafe_load(ldx)))
-        trrfs!(
+        _trrfs!(
             _cabi_char(uplo), _cabi_char(trans), _cabi_char(diag), Am, Bm, Xm,
             PtrVector(Ferr, R), PtrVector(Berr, R)
         )
@@ -67,7 +69,7 @@ for (p, T, Tr) in (("c", ComplexF32, Float32), ("z", ComplexF64, Float64))
         Am = PtrMatrix(A, N, N, Int(unsafe_load(lda)))
         Bm = PtrMatrix(B, N, R, Int(unsafe_load(ldb)))
         Xm = PtrMatrix(X, N, R, Int(unsafe_load(ldx)))
-        trrfs!(
+        _trrfs!(
             _cabi_char(uplo), _cabi_char(trans), _cabi_char(diag), Am, Bm, Xm,
             PtrVector(Ferr, R), PtrVector(Berr, R)
         )
@@ -183,6 +185,10 @@ let  # dgesvx (native Float64) + sgesvx (mixed-precision) share the REAL ABI (rp
                 _ival(ldx)
             )
         ) && return
+        _cabi_badpiv!(                                  # the pivots are an input for fact = 'F' alone
+            info, _cabi_char(fact) != 'F' || _ipiv_ok(PtrVector(ipiv, _ival(n)), _ival(n), _ival(n)),
+            _throw_ipiv, :gesvx!, _ival(n)
+        ) && return
         _gesvx_real!(
             Float64, fact, trans, n, nrhs, A, lda, AF, ldaf, ipiv, equed, R, C, B, ldb, X, ldx,
             rcond, ferr, berr, work, info
@@ -202,6 +208,10 @@ let  # dgesvx (native Float64) + sgesvx (mixed-precision) share the REAL ABI (rp
                 _cabi_char(fact), _cabi_char(trans), _ival(n), _ival(nrhs), _ival(lda), _ival(ldaf), _cabi_char(equed), _ival(ldb),
                 _ival(ldx)
             )
+        ) && return
+        _cabi_badpiv!(                                  # the pivots are an input for fact = 'F' alone
+            info, _cabi_char(fact) != 'F' || _ipiv_ok(PtrVector(ipiv, _ival(n)), _ival(n), _ival(n)),
+            _throw_ipiv, :gesvx!, _ival(n)
         ) && return
         _gesvx_f32_mixed!(
             fact, trans, n, nrhs, A, lda, AF, ldaf, ipiv, equed, R, C, B, ldb, X, ldx,
@@ -224,6 +234,10 @@ for (p, T, Tr) in (("c", ComplexF32, Float32), ("z", ComplexF64, Float64))
                 _cabi_char(fact), _cabi_char(trans), _ival(n), _ival(nrhs), _ival(lda), _ival(ldaf), _cabi_char(equed), _ival(ldb),
                 _ival(ldx)
             )
+        ) && return
+        _cabi_badpiv!(                                  # the pivots are an input for fact = 'F' alone
+            info, _cabi_char(fact) != 'F' || _ipiv_ok(PtrVector(ipiv, _ival(n)), _ival(n), _ival(n)),
+            _throw_ipiv, :gesvx!, _ival(n)
         ) && return
         _gesvx_cplx!(
             $T, $Tr, fact, trans, n, nrhs, A, lda, AF, ldaf, ipiv, equed, R, C, B, ldb, X, ldx,
@@ -295,7 +309,7 @@ for (p, T, Tr) in (("c", ComplexF32, Float32), ("z", ComplexF64, Float64))
             _ival(ldvt) < (NCVT > 0 ? max(1, N) : 1) ? -9 : _ival(ldu) < max(1, NRU) ? -11 :
             _ival(ldc) < (NCC > 0 ? max(1, N) : 1) ? -13 : 0
         iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
-        unsafe_store!(info, Int64(_bdsqr_info!(ul, dv, ev, Vtm, Um, Cm))); return
+        unsafe_store!(info, Int64(_bdsqr_core!(ul == 'L', dv, ev, Vtm, Um, Cm))); return
     end
 end
 

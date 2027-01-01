@@ -51,7 +51,14 @@ function gtsv!(dl::AbstractVector, d::AbstractVector, du::AbstractVector, B::Abs
     (length(dl) == max(n - 1, 0) && length(du) == max(n - 1, 0)) ||
         throw(DimensionMismatch("gtsv!: expected length(dl)=length(du)=n-1"))
     _gt_nrow(B) == n || throw(DimensionMismatch("gtsv!: size(B,1) must equal n"))
-    iszero(n) && return B                                 # dgtsv quick return; `d[n]` below needs n ≥ 1
+    info = _gtsv_info!(dl, d, du, B)
+    iszero(info) || throw(SingularException(info))
+    return B
+end
+# Returns dgtsv's `info`: i > 0 if U[i,i] is exactly zero, and then B holds no solution.
+function _gtsv_info!(dl::AbstractVector, d::AbstractVector, du::AbstractVector, B::AbstractVecOrMat)
+    n = length(d)
+    iszero(n) && return 0                                 # dgtsv quick return; `d[n]` below needs n ≥ 1
     nrhs = _gt_nc(B)
     Z = zero(eltype(dl))
     # The zero-pivot test is DEFERRED out of the loop (see gttrf! below for the full rationale): a
@@ -122,7 +129,7 @@ function gtsv!(dl::AbstractVector, d::AbstractVector, du::AbstractVector, B::Abs
     @inbounds bad |= _valzero(d[n])
     if bad
         @inbounds for i in 1:n
-            _valzero(d[i]) && throw(SingularException(i))
+            _valzero(d[i]) && return i
         end
     end
     # Back-solve U·x = b. With no interchange anywhere, every dl[i] is EXACTLY Z, so the b[i+2] term is a
@@ -144,7 +151,7 @@ function gtsv!(dl::AbstractVector, d::AbstractVector, du::AbstractVector, B::Abs
             end
         end
     end
-    return B
+    return 0
 end
 
 # ── gttrf!: LU factorization with partial pivoting (dgttrf.f) ─────────────────────────────────────
@@ -162,6 +169,16 @@ function gttrf!(
             length(ipiv) == n
     ) ||
         throw(DimensionMismatch("gttrf!: dl,du length n-1; du2 length n-2; ipiv length n"))
+    info = _gttrf_info!(dl, d, du, du2, ipiv)
+    iszero(info) || throw(SingularException(info))
+    return dl, d, du, du2, ipiv
+end
+# Returns dgttrf's `info`: i > 0 if U[i,i] is exactly zero. The factorization is complete either way.
+function _gttrf_info!(
+        dl::AbstractVector, d::AbstractVector, du::AbstractVector,
+        du2::AbstractVector, ipiv::AbstractVector{<:Integer}
+    )
+    n = length(d)
     Z = zero(eltype(du2))
     # Three departures from dgttrf.f, none of them arithmetic. As shipped by the reference this loop runs
     # at ~32 cyc/elem against a ~19.5-cycle divide→multiply→subtract latency bound; the three together
@@ -231,10 +248,10 @@ function gttrf!(
     end
     if bad
         @inbounds for i in 1:n
-            _valzero(d[i]) && throw(SingularException(i))
+            _valzero(d[i]) && return i
         end
     end
-    return dl, d, du, du2, ipiv
+    return 0
 end
 
 # ── gttrs!: solve using the gttrf! factorization (dgtts2.f), trans ∈ {'N','T','C'} ─────────────────
@@ -254,6 +271,14 @@ function gttrs!(
     conjtr = trans == 'C' || trans == 'c'
     (notran || conjtr || trans == 'T' || trans == 't') ||
         throw(ArgumentError(lazy"gttrs!: trans must be 'N', 'T' or 'C', got '$trans'"))
+    return _gttrs!(notran, conjtr, dl, d, du, du2, ipiv, B)
+end
+# The solve on checked arguments: `notran` for A·X = B, else `conjtr` chooses Aᴴ over Aᵀ.
+function _gttrs!(
+        notran::Bool, conjtr::Bool, dl::AbstractVector, d::AbstractVector, du::AbstractVector,
+        du2::AbstractVector, ipiv::AbstractVector{<:Integer}, B::AbstractVecOrMat
+    )
+    n = length(d)
     Bm = B                                                # a vector is indexed as Bm[i, 1], not reshaped
     nrhs = size(Bm, 2)
     iszero(n) && return B

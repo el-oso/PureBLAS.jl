@@ -102,11 +102,20 @@ end
     size(A, 2) == n || throw(DimensionMismatch("trtri!: A must be square"))
     (uplo == 'L' || uplo == 'U') || throw(ArgumentError("trtri!: uplo must be 'L' or 'U'"))
     (diag == 'N' || diag == 'U') || throw(ArgumentError("trtri!: diag must be 'N' or 'U'"))
-    n == 0 && return A
-    # dtrtri: an exact zero on a non-unit diagonal is reported as SingularException(i), the first such
-    # i, before A is touched. getri! and potri! reach this first, so they inherit the same contract.
-    diag == 'N' && _throw_if_zero_diag(A, n)
-    return _trtri_ip!(A, uplo == 'U', diag == 'U')
+    info = _trtri_info!(A, uplo == 'U', diag == 'U')
+    iszero(info) || throw(SingularException(info))
+    return A
+end
+# Returns dtrtri's `info`: i > 0 for an exact zero A[i,i] on a non-unit diagonal, the first such i, found
+# before A is touched. `_getri_info!` and `_potri_info!` reach this first and return the same.
+function _trtri_info!(A::AbstractMatrix, up::Bool, unit::Bool)
+    n = size(A, 1)
+    if !unit
+        i = _zero_diag(A, n)
+        iszero(i) || return i
+    end
+    iszero(n) || _trtri_ip!(A, up, unit)
+    return 0
 end
 
 # ── lauum: in-place triangular product (dlauum.f) ────────────────────────────────────────────────
@@ -231,11 +240,15 @@ end
     n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("potri!: A must be square"))
     (uplo == 'L' || uplo == 'U') || throw(ArgumentError("potri!: uplo must be 'L' or 'U'"))
-    n == 0 && return A
-    up = uplo == 'U'
-    trtri!(A; uplo = uplo, diag = 'N')     # A := M, the factor's inverse (in place, n³/3)
-    _lauum!(A, up)                         # A := MᴴM (lower) / MMᴴ (upper), n³/3
+    info = _potri_info!(A, uplo == 'U')
+    iszero(info) || throw(SingularException(info))
     return A
+end
+function _potri_info!(A::AbstractMatrix, up::Bool)
+    info = _trtri_info!(A, up, false)      # A := M, the factor's inverse (in place, n³/3)
+    iszero(info) || return info
+    iszero(size(A, 1)) || _lauum!(A, up)   # A := MᴴM (lower) / MMᴴ (upper), n³/3
+    return 0
 end
 
 # ── getri: A⁻¹ from the LU factors in A (dgetri.f) ────────────────────────────────────────────────
@@ -294,7 +307,8 @@ end
 @inline _gs_st!(v, q::Ptr, full::Bool, m) = full ? vstore(v, q) : vstore(v, q, m)
 function _getri_small!(A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}, n::Int, ::Val{W}) where {T <: BlasReal, W}
     V = Vec{W, T}
-    _throw_if_zero_diag(A, n)
+    i0 = _zero_diag(A, n)
+    iszero(i0) || return i0
     iota = Vec{W, Int}(ntuple(identity, Val(W)))
     two = n > W                                   # rows W+1:n exist
     f0 = n >= W; f1 = n == 2W                     # the vector covers W rows of A, so it needs no mask
@@ -355,7 +369,7 @@ function _getri_small!(A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}, n:
             end
         end
     end
-    return A
+    return 0
 end
 # PUBLIC ENTRY: positional only. The block width hook lives on the internal `_getri!` below, NOT as a
 # keyword on this method — at n=8 the whole call is ~400 ns, so a keyword-sorting frame on the public
@@ -363,15 +377,19 @@ end
 # across the fleet). A probe knob must not cost the shipped path anything.
 @gated function getri!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer})
     Base.require_one_based_indexing(A, ipiv)
-    return _getri!(A, ipiv, 0)
-end
-
-function _getri!(A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}, nb::Int) where {T}
     n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("getri!: A must be square"))
     length(ipiv) >= n || throw(DimensionMismatch("getri!: ipiv shorter than n"))
     _check_ipiv(:getri!, ipiv, n, n)
-    n == 0 && return A
+    info = _getri_info!(A, ipiv, 0)
+    iszero(info) || throw(SingularException(info))
+    return A
+end
+
+# Returns dgetri's `info`: i > 0 if U[i,i] is exactly zero, the first such i, with A untouched.
+function _getri_info!(A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}, nb::Int) where {T}
+    n = size(A, 1)
+    iszero(n) && return 0
     # `nb == 0` is every caller but a probe: an explicit width keeps the blocked form reachable.
     if nb == 0 && T <: BlasReal && n <= _getri_small_max(T) && _strided1(A)
         # A column of at most one vector goes as two halves on wide units: whole half vectors where the
@@ -379,7 +397,8 @@ function _getri!(A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}, nb::Int)
         W = _vwidth(T)
         return W >= 8 && n <= W ? _getri_small!(A, ipiv, n, Val(W ÷ 2)) : _getri_small!(A, ipiv, n, Val(W))
     end
-    trtri!(A; uplo = 'U', diag = 'N')                       # 1. inv(U), in place
+    info = _trtri_info!(A, true, false)                     # 1. inv(U), in place
+    iszero(info) || return info
     # `nb` is a parameter ONLY so a probe can A/B the block width against the real routine in one
     # process; `nb = 0` means "use the default" and is what every caller passes. The default is
     # `_lu_nb`, which is tuned for GETRF's shapes (a panel factor plus a square-ish trailing gemm),
@@ -449,6 +468,6 @@ function _getri!(A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}, nb::Int)
                 end
             end
         end
-        return A
+        return 0
     end
 end

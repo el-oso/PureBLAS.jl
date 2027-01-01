@@ -147,7 +147,14 @@ function gebal!(
         A::AbstractMatrix{T}, scale::AbstractVector{<:Real}; job::Char = 'B'
     ) where {T <: Number}
     Base.require_one_based_indexing(A, scale)
-    R = real(T)
+    _gebal_chk(A, scale, job)
+    k, l, nan = _gebal!(A, scale, job)
+    nan && _throw_gebal_nan()
+    return k, l
+end
+@noinline _throw_gebal_nan() = throw(ArgumentError("gebal!: A contains NaN"))
+# The caller has required one-based `A` and `scale`.
+function _gebal_chk(A::AbstractMatrix, scale::AbstractVector, job::Char)
     n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("gebal!: A must be square"))
     (job === 'N' || job === 'P' || job === 'S' || job === 'B') ||
@@ -156,13 +163,20 @@ function gebal!(
     # `scale` is written while A is both read and written for the whole routine — an overlapping buffer
     # corrupts both silently (see syconv!'s `work`). PtrVector/PtrMatrix are invisible to mightalias.
     Base.mightalias(scale, A) && throw(ArgumentError("gebal!: `scale` must not alias `A`"))
+    return nothing
+end
+# Returns `(ilo, ihi, nan)` on checked arguments. `nan` is true if a norm of A is NaN, where dgebal
+# returns info = -3; the balancing is then incomplete.
+function _gebal!(A::AbstractMatrix{T}, scale::AbstractVector{<:Real}, job::Char) where {T <: Number}
+    R = real(T)
+    n = size(A, 1)
     @inbounds for i in 1:n                          # sane default for the degenerate l==1 / 'N' exits
         scale[i] = one(R)
     end
-    k = 1; l = n
-    n == 0 && return k, l
+    k = 1; l = n; nan = false
+    iszero(n) && return k, l, nan
     if job === 'N'
-        return k, l                                 # scale already all-ones; ilo=1, ihi=n
+        return k, l, nan                            # scale already all-ones; ilo=1, ihi=n
     end
 
     if job !== 'S'
@@ -220,7 +234,10 @@ function gebal!(
             ra = _bal_rowamax(A, i, k, n)
             (_valzero(c) || _valzero(r)) && continue    # guard against underflow-zero C or R
             # A NaN norm makes every exit test of the loops below false. dgebal returns info = -3 here.
-            isnan(c + ca + r + ra) && throw(ArgumentError("gebal!: A contains NaN"))
+            if isnan(c + ca + r + ra)
+                nan = true
+                @goto finish
+            end
             g = r / sclfac
             f = one(R)
             s = c + r
@@ -253,7 +270,7 @@ function gebal!(
     end
 
     @label finish
-    return k, l
+    return k, l, nan
 end
 
 # Allocating convenience form — unchanged behaviour and return value.
@@ -681,16 +698,27 @@ function orghr!(
     Base.require_one_based_indexing(A, tau)
     n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("orghr!: A must be square"))
-    # Arena borrow (arena.jl), not the old owned `orghrq` field: the n×n accumulation target. Exact ld (= n)
-    # — the field it replaces named no anti-aliasing stride — and no fill! here, because `_orghr_into!`'s
-    # first statement is its own fill!(Q, 0) + unit-diagonal write.
-    # NOTHING ESCAPES. `Q` reaches exactly two callees: `_orghr_into!` (below — it writes Q and returns it,
-    # and that return value is discarded here) and `copyto!`, which reads it. `_orghr_into!` opens its own
+    _orghr_chk(n, ilo, ihi, tau)
+    return _orghr!(A, Int(ilo), Int(ihi), tau)
+end
+@inline function _orghr_chk(n::Int, ilo::Integer, ihi::Integer, tau::AbstractVector)
+    _chk_ilohi("orghr!", n, ilo, ihi)
+    # Only tau[ilo:ihi-1] is read.
+    length(tau) >= Int(ihi) - 1 || throw(DimensionMismatch(lazy"orghr!: length(tau) = $(length(tau)) < ihi-1 = $(Int(ihi) - 1)"))
+    return nothing
+end
+# orghr! on checked arguments.
+function _orghr!(A::AbstractMatrix{T}, ilo::Int, ihi::Int, tau::AbstractVector{T}) where {T <: Number}
+    n = size(A, 1)
+    # Arena borrow (arena.jl): the n×n accumulation target. Exact ld (= n), and no fill! here, because
+    # `_orghr_q!`'s first statement is its own fill!(Q, 0) + unit-diagonal write.
+    # NOTHING ESCAPES. `Q` reaches exactly two callees: `_orghr_q!` (below — it writes Q and returns it,
+    # and that return value is discarded here) and `copyto!`, which reads it. `_orghr_q!` opens its own
     # nested @scope for its `v`, whose borrow is released before this one; it retains nothing across the
     # call. By the time this block exits the values live in the caller's `A`, and the handle dies here.
     @scope arn begin
         Q = borrow!(arn, T, n, n)
-        _orghr_into!(Q, A, ilo, ihi, tau)
+        _orghr_q!(Q, A, ilo, ihi, tau)
         copyto!(A, Q)
     end
     return A                                   # A now HOLDS Q; the borrow itself is dead past the @scope.
@@ -707,10 +735,15 @@ function _orghr_into!(
     n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("orghr!: A must be square"))
     (size(Q, 1) == n && size(Q, 2) == n) || throw(DimensionMismatch("orghr!: Q must be n×n"))
-    _chk_ilohi("orghr!", n, ilo, ihi)
-    # Only tau[ilo:ihi-1] is read.
-    length(tau) >= Int(ihi) - 1 || throw(DimensionMismatch(lazy"orghr!: length(tau) = $(length(tau)) < ihi-1 = $(Int(ihi) - 1)"))
+    _orghr_chk(n, ilo, ihi, tau)
     Base.mightalias(Q, A) && throw(ArgumentError("orghr!: Q must not alias A (the reflectors are read from A while Q is written)"))
+    return _orghr_q!(Q, A, Int(ilo), Int(ihi), tau)
+end
+# `_orghr_into!` on checked arguments: Q is n×n and does not alias A.
+function _orghr_q!(
+        Q::AbstractMatrix{T}, A::AbstractMatrix{T}, ilo::Int, ihi::Int, tau::AbstractVector{T}
+    ) where {T <: Number}
+    n = size(A, 1)
     fill!(Q, zero(T))
     @inbounds for i in 1:n
         Q[i, i] = one(T)

@@ -36,17 +36,27 @@ function gebak!(
     _chk_ilohi("gebak!", n, ilo, ihi)
     length(scale) >= n || throw(DimensionMismatch(lazy"gebak!: length(scale) = $(length(scale)) < n = $n"))
     lo = Int(ilo); hi = Int(ihi)
-    # The permutation entries are used as row indices, so they are checked before V is written.
-    if job === 'P' || job === 'B'
-        for i in 1:n
-            (lo <= i <= hi) && continue
-            (1 <= round(Int, scale[i]) <= n) ||
-                throw(ArgumentError(lazy"gebak!: scale[$i] = $(scale[i]) is not a row index in 1:$n"))
-        end
+    i = _gebak_badscale(job, lo, hi, scale, n)
+    iszero(i) || throw(ArgumentError(lazy"gebak!: scale[$i] = $(scale[i]) is not a row index in 1:$n"))
+    return _gebak!(job, side === 'R', lo, hi, scale, V)
+end
+# The permutation entries of `scale` are used as row indices, so they are checked before V is written:
+# the first position that holds no row index in 1:n, or 0. A NaN compares false and is reported.
+function _gebak_badscale(job::AbstractChar, lo::Int, hi::Int, scale::AbstractVector{<:Real}, n::Int)
+    (job === 'P' || job === 'B') || return 0
+    for i in 1:n
+        (lo <= i <= hi) && continue
+        (1 <= round(scale[i]) <= n) || return i
     end
+    return 0
+end
+# The back-transformation on checked arguments; `rightv` for right vectors.
+function _gebak!(
+        job::AbstractChar, rightv::Bool, lo::Int, hi::Int, scale::AbstractVector{<:Real}, V::AbstractMatrix
+    )
+    n, m = size(V)
     iszero(m) && return V
     job === 'N' && return V
-    rightv = side === 'R'
     # backward balance (scaling) — skipped when ilo == ihi (no scaled block)
     if (job === 'S' || job === 'B') && lo != hi
         @inbounds for i in lo:hi
@@ -62,7 +72,7 @@ function gebak!(
             i = ii
             (i >= lo && i <= hi) && continue
             i < lo && (i = lo - ii)
-            k = round(Int, scale[i])
+            k = unsafe_trunc(Int, round(scale[i]))        # in 1:n, by `_gebak_badscale`
             k == i && continue
             for j in 1:m
                 V[i, j], V[k, j] = V[k, j], V[i, j]
@@ -433,7 +443,7 @@ function _schur_firstorder_strip!(
                 A[r, j] = zero(T)
             end
         else
-            _, scale, sinfo = _trsyl_info!('N', 'N', -1, view(Tv, s:e, s:e), view(Tv, jb:je, jb:je), view(A, s:e, jb:je))
+            _, scale, sinfo = _trsyl_dispatch!('N', 'N', -1, view(Tv, s:e, s:e), view(Tv, jb:je, jb:je), view(A, s:e, jb:je))
             (iszero(sinfo) && _exactone(scale)) || return false
             for j in jb:je, r in s:e
                 xmax = max(xmax, _eig_fval(_dpart(A[r, j])))
@@ -580,8 +590,10 @@ function _geev_core!(
     _geev_check("geev!", n, min(length(wr), length(wi)), VR, wantvr, scale)
     iszero(n) && return 1, 0, zero(T), 0
     back = _eig_scale!(A)
-    ilo, ihi = gebal!(A, scale; job = balanc)
+    _gebal_chk(A, scale, balanc)
+    ilo, ihi, nan = _gebal!(A, scale, balanc)
     abnrm = _geev_lange1(A) * back
+    nan && return ilo, ihi, abnrm, -4              # NaN in A: see `_geev_run!`
     info = 0
     # Arena borrows (arena.jl). All three are taken at ENTRY and live to the end of the pipeline: `tau` is
     # live ACROSS the gehrd!→_orghr_into! pair, and `w` across hseqr!→the wr/wi split. `Z0` is the n×0
@@ -636,12 +648,16 @@ end
 
 # `_geev_run!` is `_geev_info!` for callers with no `info` to report: it throws `LAPACKException(info)`
 # when the QR iteration did not converge and returns the same values without the trailing `info`.
+#
+# A negative `info` is -4 and means a NaN in A, which balancing finds (dgebal's info = -3): the position
+# of A among dgeev's arguments. The `geevx` entries store the position among theirs, -6.
 function _geev_run!(
         balanc::Char, jobvl::Char, jobvr::Char, A::AbstractMatrix{T},
         wr::AbstractVector{T}, wi::AbstractVector{T}, VL::AbstractMatrix{T},
         VR::AbstractMatrix{T}, scale::AbstractVector{<:Real}
     ) where {T <: Real}
     ilo, ihi, abnrm, info = _geev_info!(balanc, jobvl, jobvr, A, wr, wi, VL, VR, scale)
+    info < 0 && _throw_gebal_nan()
     info > 0 && throw(LAPACKException(info))
     return ilo, ihi, abnrm
 end
@@ -651,6 +667,7 @@ function _geev_run!(
         scale::AbstractVector{<:Real}
     ) where {T <: Complex}
     ilo, ihi, abnrm, info = _geev_info!(balanc, jobvl, jobvr, A, w, VL, VR, scale)
+    info < 0 && _throw_gebal_nan()
     info > 0 && throw(LAPACKException(info))
     return ilo, ihi, abnrm
 end
@@ -671,8 +688,10 @@ function _geev_info!(
     _geev_check("geev!", n, length(w), VR, wantvr, scale)
     iszero(n) && return 1, 0, zero(R), 0
     back = _eig_scale!(A)
-    ilo, ihi = gebal!(A, scale; job = balanc)
+    _gebal_chk(A, scale, balanc)
+    ilo, ihi, nan = _gebal!(A, scale, balanc)
     abnrm = _geev_lange1(A) * back
+    nan && return ilo, ihi, abnrm, -4              # NaN in A: see `_geev_run!`
     info = 0
     # Arena borrows, same contract as the real method above — no `w` here, the caller owns it (T is already
     # complex). `tau` is live across gehrd!→_orghr_into!; `Z0` is the n×0 placeholder hseqr! ignores under
@@ -750,14 +769,10 @@ function _gees_info!(
         VS::AbstractMatrix{T}, scale::AbstractVector{<:Real}
     ) where {T <: Real}
     n = size(A, 1)
-    size(A, 2) == n || throw(DimensionMismatch("gees!: A must be square"))
-    (jobvs === 'N' || jobvs === 'V') || throw(ArgumentError("gees!: jobvs must be 'N' or 'V'"))
-    Base.mightalias(VS, A) && throw(ArgumentError("gees!: VS must not alias A (A is reduced destructively after Q is formed into VS)"))
     wantvs = jobvs === 'V'
-    _geev_check("gees!", n, length(w), VS, wantvs, scale)
     iszero(n) && return 0
     back = _eig_scale!(A)
-    ilo, ihi = gebal!(A, scale; job = 'P')
+    ilo, ihi, _ = _gebal!(A, scale, 'P')                     # no NaN test for job = 'P'
     info = 0
     # Arena borrows, as in `_geev_info!`. `w` is the CALLER's (complex for a real T), so only the gehrd τ
     # and the n×0 Z placeholder are borrowed. ESCAPE AUDIT: `tau` reaches gehrd! and _orghr_into!, `Z0`
@@ -772,13 +787,13 @@ function _gees_info!(
         fo || gehrd!(A, ilo, ihi, tau)
         if fo
             info = _schur_firstorder!(A, ilo, ihi, w, VS, wantvs)
-            wantvs && gebak!('P', 'R', ilo, ihi, scale, VS)
+            wantvs && _gebak!('P', true, ilo, ihi, scale, VS)
         elseif wantvs
-            _orghr_into!(VS, A, ilo, ihi, tau)
+            _orghr_q!(VS, A, ilo, ihi, tau)
             mix && _eig_mix_rows!(VS, ilo, ihi, 1:n)
             _geev_clear_hess!(A, ilo, ihi)
             info = hseqr!('S', 'V', A, ilo, ihi, w, VS)
-            gebak!('P', 'R', ilo, ihi, scale, VS)
+            _gebak!('P', true, ilo, ihi, scale, VS)
         else
             _geev_clear_hess!(A, ilo, ihi)
             info = hseqr!('S', 'N', A, ilo, ihi, w, Z0)
@@ -794,14 +809,10 @@ function _gees_info!(
         VS::AbstractMatrix{T}, scale::AbstractVector{<:Real}
     ) where {T <: Complex}
     n = size(A, 1)
-    size(A, 2) == n || throw(DimensionMismatch("gees!: A must be square"))
-    (jobvs === 'N' || jobvs === 'V') || throw(ArgumentError("gees!: jobvs must be 'N' or 'V'"))
-    Base.mightalias(VS, A) && throw(ArgumentError("gees!: VS must not alias A (A is reduced destructively after Q is formed into VS)"))
     wantvs = jobvs === 'V'
-    _geev_check("gees!", n, length(w), VS, wantvs, scale)
     iszero(n) && return 0
     back = _eig_scale!(A)
-    ilo, ihi = gebal!(A, scale; job = 'P')
+    ilo, ihi, _ = _gebal!(A, scale, 'P')                     # no NaN test for job = 'P'
     info = 0
     # Same borrows and the same escape audit as the real `_gees_info!` above: `tau` is live across
     # gehrd!→_orghr_into!, `Z0` is the n×0 Z that hseqr!('S','N', …) never touches, and neither handle is
@@ -813,11 +824,11 @@ function _gees_info!(
         mix && _eig_mix!(A, ilo, ihi)
         gehrd!(A, ilo, ihi, tau)
         if wantvs
-            _orghr_into!(VS, A, ilo, ihi, tau)
+            _orghr_q!(VS, A, ilo, ihi, tau)
             mix && _eig_mix_rows!(VS, ilo, ihi, 1:n)
             _geev_clear_hess!(A, ilo, ihi)
             info = hseqr!('S', 'V', A, ilo, ihi, w, VS)
-            gebak!('P', 'R', ilo, ihi, scale, VS)
+            _gebak!('P', true, ilo, ihi, scale, VS)
         else
             _geev_clear_hess!(A, ilo, ihi)
             info = hseqr!('S', 'N', A, ilo, ihi, w, Z0)
@@ -830,6 +841,11 @@ end
 # `_gees_run!` is `_gees_info!` for callers with no `info` to report: it throws `LAPACKException(info)`
 # when the QR iteration did not converge, and returns `(w, VS)`.
 function _gees_run!(jobvs::Char, A::AbstractMatrix, w::AbstractVector, VS::AbstractMatrix, scale::AbstractVector)
+    n = size(A, 1)
+    size(A, 2) == n || throw(DimensionMismatch("gees!: A must be square"))
+    (jobvs === 'N' || jobvs === 'V') || throw(ArgumentError("gees!: jobvs must be 'N' or 'V'"))
+    Base.mightalias(VS, A) && throw(ArgumentError("gees!: VS must not alias A (A is reduced destructively after Q is formed into VS)"))
+    _geev_check("gees!", n, length(w), VS, jobvs === 'V', scale)
     info = _gees_info!(jobvs, A, w, VS, scale)
     info > 0 && throw(LAPACKException(info))
     return w, VS

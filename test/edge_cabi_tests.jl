@@ -545,6 +545,167 @@ end
     end
 end
 
+@testitem "C interface: a numerical failure is info for C and the exception of that index for Julia" begin
+    using PureBLAS, LinearAlgebra
+    using LinearAlgebra: LAPACKException
+    P = PureBLAS
+    function lap(f, args...)                     # as in the item above
+        boxes = Any[a isa Char ? UInt8[a] : a isa Int ? Int64[a] : a for a in args]
+        info = Int64[77]
+        ptrs = Any[b isa Array ? pointer(b) : Clong(1) for b in boxes]
+        hid = findfirst(isnothing, boxes)
+        at = isnothing(hid) ? length(ptrs) + 1 : hid
+        insert!(ptrs, at, pointer(info))
+        GC.@preserve boxes info f(ptrs...)
+        return info[1]
+    end
+    # The identity with a -1 (Cholesky) or a 0 (triangular, LU) at diagonal position k.
+    eye(T, n, k, v) = (A = Matrix{T}(I, n, n); A[k, k] = v; A)
+    for (T, pre) in ((Float64, "d"), (ComplexF64, "z")), ul in ('L', 'U'), (n, k) in ((4, 3), (200, 150))
+        c(r) = getfield(P, Symbol(pre, r, "_64_"))
+        # potrf, posv: the leading minor of order k is not positive definite.
+        A = eye(T, n, k, -1)
+        @test lap(c("potrf"), ul, n, copy(A), n, nothing) == k
+        @test_throws PosDefException(k) P.potrf!(copy(A); uplo = ul)
+        B = ones(T, n, 2)
+        @test lap(c("posv"), ul, n, 2, copy(A), n, B, n, nothing) == k
+        @test all(isone, B)
+        # pbtrf: the same matrix in band storage, narrow and wide.
+        for kd in (1, min(40, n - 1))
+            AB = zeros(T, kd + 1, n); AB[ul == 'L' ? 1 : kd + 1, :] .= 1; AB[ul == 'L' ? 1 : kd + 1, k] = -1
+            @test lap(c("pbtrf"), ul, n, kd, copy(AB), kd + 1, nothing) == k
+            @test_throws PosDefException(k) P.pbtrf!(copy(AB); uplo = ul)
+        end
+        # pptrf: the same matrix in packed storage.
+        AP = zeros(T, n * (n + 1) ÷ 2)
+        for j in 1:n
+            AP[ul == 'L' ? 1 + (j - 1) * (2n - j + 2) ÷ 2 : j * (j + 1) ÷ 2] = j == k ? -1 : 1
+        end
+        @test lap(c("pptrf"), ul, n, copy(AP), nothing) == k
+        @test_throws PosDefException(k) P.pptrf!(copy(AP); uplo = ul)
+        # potri, trtri, trtrs: an exact zero on the diagonal of the factor.
+        Z = eye(T, n, k, 0)
+        @test lap(c("potri"), ul, n, copy(Z), n, nothing) == k
+        @test_throws SingularException(k) P.potri!(copy(Z); uplo = ul)
+        @test lap(c("trtri"), ul, 'N', n, copy(Z), n, nothing, nothing) == k
+        @test_throws SingularException(k) P.trtri!(copy(Z); uplo = ul)
+        @test lap(c("trtrs"), ul, 'N', 'N', n, 2, copy(Z), n, copy(B), n, nothing, nothing, nothing) == k
+        @test_throws SingularException(k) P.trtrs!(copy(Z), copy(B); uplo = ul)
+        # getri: U[k,k] = 0.
+        ip = collect(Int64, 1:n)
+        @test lap(c("getri"), n, copy(Z), n, ip, zeros(T, n), n) == k
+        @test_throws SingularException(k) P.getri!(copy(Z), ip)
+        # sytri (and hetri): a 1×1 block D[k,k] = 0.
+        @test lap(c("sytri"), ul, n, copy(Z), n, ip, zeros(T, n), nothing) == k
+        @test_throws SingularException(k) P.sytri!(copy(Z), ip; uplo = ul)
+        if T <: Complex
+            @test lap(c("hetri"), ul, n, copy(Z), n, ip, zeros(T, n), nothing) == k
+            @test_throws SingularException(k) P.hetri!(copy(Z), ip; uplo = ul)
+        end
+        # gtsv, gttrf: a zero pivot of the tridiagonal identity.
+        tri() = (zeros(T, n - 1), [j == k ? zero(T) : one(T) for j in 1:n], zeros(T, n - 1))
+        @test lap(c("gtsv"), n, 2, tri()..., copy(B), n) == k
+        @test_throws SingularException(k) P.gtsv!(tri()..., copy(B))
+        @test lap(c("gttrf"), n, tri()..., zeros(T, n - 2), zeros(Int64, n)) == k
+        @test_throws SingularException(k) P.gttrf!(tri()..., zeros(T, n - 2), zeros(Int64, n))
+        # sygvd / hegvd: B is not positive definite at minor k, which LAPACK reports as n + k.
+        if n == 4
+            gv = T <: Complex ? "hegvd" : "sygvd"
+            S = Matrix{T}(I, n, n); w = zeros(real(T), n); wk = zeros(T, 1); iw = zeros(Int64, 1)
+            rest = T <: Complex ? (zeros(real(T), 1), 1, iw, 1) : (iw, 1)
+            @test lap(c(gv), 1, 'V', ul, n, copy(S), n, copy(A), n, w, wk, 1, rest..., nothing, nothing) == n + k
+            @test_throws PosDefException(k) getfield(P, Symbol(gv, "!"))(1, 'V', ul, copy(S), copy(A), w)
+        end
+    end
+    for (T, pre) in ((Float64, "d"), (ComplexF64, "z"))
+        c(r) = getfield(P, Symbol(pre, r, "_64_"))
+        # gels: R of the QR factorization has an exact zero at (2, 2).
+        A = zeros(T, 3, 2); A[1, 1] = 1; B = ones(T, 3, 1)
+        @test lap(c("gels"), 'N', 3, 2, 1, copy(A), 3, copy(B), 3, zeros(T, 8), 8, nothing) == 2
+        @test_throws SingularException(2) P.gels!('N', copy(A), copy(B))
+        # gglse: B without full row rank is code 1, [A; B] without full column rank is code 2.
+        for (Bc, code) in ((zeros(T, 1, 2), 1), (T[0 1], 2))
+            Ag = zeros(T, 2, 2); Ag[:, 2] .= 1
+            @test lap(c("gglse"), 2, 2, 1, copy(Ag), 2, copy(Bc), 1, ones(T, 2), ones(T, 1), zeros(T, 2), zeros(T, 8), 8) == code
+            @test_throws LAPACKException(code) P.gglse!(copy(Ag), ones(T, 2), copy(Bc), ones(T, 1), zeros(T, 2))
+        end
+        # gebal: a NaN in A is dgebal's info = -3.
+        An = ones(T, 3, 3); An[2, 3] = NaN
+        @test lap(c("gebal"), 'B', 3, copy(An), 3, 0, 0, zeros(real(T), 3), nothing) == -3
+        @test_throws "A contains NaN" P.gebal!(copy(An), zeros(real(T), 3))
+        # geev: the same NaN, reported at A's position among dgeev's arguments.
+        w = T <: Complex ? (zeros(T, 3),) : (zeros(T, 3), zeros(T, 3))
+        rw = T <: Complex ? (zeros(real(T), 6),) : ()
+        @test lap(c("geev"), 'N', 'N', 3, copy(An), 3, w..., zeros(T, 1, 1), 1, zeros(T, 1, 1), 1, zeros(T, 64), 64, rw..., nothing, nothing) == -4
+        @test_throws "A contains NaN" P.geev!('N', 'N', copy(An))
+    end
+end
+
+@testitem "C interface: a failing call allocates nothing" begin
+    using PureBLAS, LinearAlgebra, StrictModeTest
+    P = PureBLAS
+    # The arguments of an entry as pointers, `info` at the place of `nothing`; `keep` holds their memory.
+    function cargs(args...)
+        keep = Any[a isa Char ? UInt8[a] : a isa Int ? Int64[a] : a for a in args]
+        info = Int64[77]
+        ptrs = Any[b isa Array ? pointer(b) : Clong(1) for b in keep]
+        hid = findfirst(isnothing, keep)
+        insert!(ptrs, isnothing(hid) ? length(ptrs) + 1 : hid, pointer(info))
+        return Tuple(ptrs), info, keep
+    end
+    run!(f::F, ptrs::Tuple) where {F} = (f(ptrs...); nothing)
+    # Every case leaves its arguments as they were, so the repeated calls fail in the same way. An
+    # exception built and caught inside an entry would be an allocation of each of these calls.
+    function failing(f, want, args...)
+        ptrs, info, keep = cargs(args...)
+        GC.@preserve keep begin
+            @test_steady_state run!(f, ptrs)
+        end
+        return @test info[1] == want
+    end
+    eye(T, n, k, v) = (A = Matrix{T}(I, n, n); A[k, k] = v; A)
+    for (T, pre) in ((Float64, "d"), (ComplexF64, "z")), ul in ('L', 'U'), (n, k) in ((4, 3), (200, 150))
+        c(r) = getfield(P, Symbol(pre, r, "_64_"))
+        A = eye(T, n, k, -1); Z = eye(T, n, k, 0); B = ones(T, n, 2); ip = collect(Int64, 1:n)
+        failing(c("potrf"), k, ul, n, A, n, nothing)
+        failing(c("potrf"), -2, ul, -1, A, n, nothing)                       # an invalid argument
+        failing(c("posv"), k, ul, n, 2, A, n, B, n, nothing)
+        kd = min(40, n - 1)
+        AB = zeros(T, kd + 1, n); AB[ul == 'L' ? 1 : kd + 1, :] .= 1; AB[ul == 'L' ? 1 : kd + 1, k] = -1
+        failing(c("pbtrf"), k, ul, n, kd, AB, kd + 1, nothing)
+        failing(c("pbtrf"), -3, ul, n, -1, AB, kd + 1, nothing)
+        AP = zeros(T, n * (n + 1) ÷ 2)
+        for j in 1:n
+            AP[ul == 'L' ? 1 + (j - 1) * (2n - j + 2) ÷ 2 : j * (j + 1) ÷ 2] = j == k ? -1 : 1
+        end
+        failing(c("pptrf"), k, ul, n, AP, nothing)
+        failing(c("potri"), k, ul, n, Z, n, nothing)
+        failing(c("trtri"), k, ul, 'N', n, Z, n, nothing, nothing)
+        failing(c("trtrs"), k, ul, 'N', 'N', n, 2, Z, n, B, n, nothing, nothing, nothing)
+        failing(c("trtrs"), -4, ul, 'N', 'N', -1, 2, Z, n, B, n, nothing, nothing, nothing)
+        failing(c("getri"), k, n, Z, n, ip, zeros(T, n), n)
+        failing(c("getri"), -1, -1, Z, n, ip, zeros(T, n), n)
+        failing(c("sytri"), k, ul, n, Z, n, ip, zeros(T, n), nothing)
+        T <: Complex && failing(c("hetri"), k, ul, n, Z, n, ip, zeros(T, n), nothing)
+        tri = (zeros(T, n - 1), [j == k ? zero(T) : one(T) for j in 1:n], zeros(T, n - 1))
+        failing(c("gtsv"), k, n, 2, tri..., B, n)
+        failing(c("gttrf"), k, n, tri..., zeros(T, n - 2), zeros(Int64, n))
+        gv = T <: Complex ? "hegvd" : "sygvd"
+        S = Matrix{T}(I, n, n); lw = 2n * n + 6n + 1; liw = 5n + 3
+        rest = T <: Complex ? (zeros(real(T), lw), lw, zeros(Int64, liw), liw) : (zeros(Int64, liw), liw)
+        failing(c(gv), n + k, 1, 'V', ul, n, S, n, A, n, zeros(real(T), n), zeros(T, lw), lw, rest..., nothing, nothing)
+    end
+    for (T, pre) in ((Float64, "d"), (ComplexF64, "z"))
+        c(r) = getfield(P, Symbol(pre, r, "_64_"))
+        # gglse: B without full row rank, found before A or c is used for the solution.
+        Ag = zeros(T, 2, 2); Ag[:, 2] .= 1
+        failing(c("gglse"), 1, 2, 2, 1, Ag, 2, zeros(T, 1, 2), 1, zeros(T, 2), ones(T, 1), zeros(T, 2), zeros(T, 8), 8)
+        # gebal: a NaN in A.
+        An = ones(T, 3, 3); An[2, 3] = NaN
+        failing(c("gebal"), -3, 'B', 3, An, 3, 0, 0, zeros(real(T), 3), nothing)
+    end
+end
+
 @testitem "activate(): undone with no library to reload" begin
     using PureBLAS, LinearAlgebra
     fwd(name) = BLAS.lbt_get_forward(name, Int32(BLAS.LBT_INTERFACE_ILP64), Int32(BLAS.LBT_F2C_PLAIN))

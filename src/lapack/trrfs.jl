@@ -40,7 +40,18 @@ are not modified.
     (trans == 'N' || trans == 'T' || trans == 'C') ||
         throw(ArgumentError("trrfs!: trans must be 'N', 'T' or 'C'"))
     (diag == 'N' || diag == 'U') || throw(ArgumentError("trrfs!: diag must be 'N' or 'U'"))
-    if n == 0 || nrhs == 0
+    return _trrfs!(uplo, trans, diag, A, B, X, Ferr, Berr)
+end
+# trrfs! on checked arguments.
+function _trrfs!(
+        uplo::AbstractChar, trans::AbstractChar, diag::AbstractChar,
+        A::AbstractMatrix{T}, B::AbstractVecOrMat{T}, X::AbstractVecOrMat{T},
+        Ferr::AbstractVector{<:Real}, Berr::AbstractVector{<:Real}
+    ) where {T}
+    R = real(T)
+    n = size(A, 2)
+    nrhs = size(B, 2)
+    if iszero(n) || iszero(nrhs)
         fill!(Ferr, zero(R)); fill!(Berr, zero(R))
         return Ferr, Berr
     end

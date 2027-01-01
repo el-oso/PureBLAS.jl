@@ -33,14 +33,20 @@
     kd >= 0 || throw(ArgumentError(lazy"pbtrf!: kd = $kd must be ≥ 0"))
     size(AB, 1) >= kd + 1 || throw(DimensionMismatch("pbtrf!: size(AB,1) must be ≥ kd+1"))
     (uplo == 'L' || uplo == 'U') || throw(ArgumentError("pbtrf!: uplo must be 'L' or 'U'"))
+    info = _pbtrf_info!(AB, n, Int(kd), uplo == 'U')
+    iszero(info) || throw(PosDefException(info))
+    return AB
+end
+# Returns dpbtrf's `info`: 0, or the order of the first leading minor that is not positive definite. So
+# do the kernels below.
+@inline function _pbtrf_info!(AB::AbstractMatrix, n::Int, kd::Int, up::Bool)
     T = eltype(AB)
-    if T <: BlasFloat && _strided1(AB) && n > 1 && Int(kd) >= _pbtrf_cross(T)
-        uplo == 'L' && return _pbtrf_blocked!(AB, n, Int(kd))
+    if T <: BlasFloat && _strided1(AB) && n > 1 && kd >= _pbtrf_cross(T)
+        up || return _pbtrf_blocked!(AB, n, kd)
         # Two upper kernels; the winner inverts with kd (see _pbtrf_ucross).
-        return Int(kd) >= _pbtrf_ucross(T) ? _pbtrf_blocked_U!(AB, n, Int(kd)) :
-            _pbtrf_repack_U!(AB, n, Int(kd))
+        return kd >= _pbtrf_ucross(T) ? _pbtrf_blocked_U!(AB, n, kd) : _pbtrf_repack_U!(AB, n, kd)
     end
-    return uplo == 'L' ? _pbtf2_L!(AB, n, Int(kd)) : _pbtf2_U!(AB, n, Int(kd))
+    return up ? _pbtf2_U!(AB, n, kd) : _pbtf2_L!(AB, n, kd)
 end
 
 # Is a Cholesky pivot positive? Judged on the VALUE: a ForwardDiff Dual whose value is 0 is not a
@@ -54,7 +60,7 @@ end
 function _pbtf2_L!(AB::AbstractMatrix, n::Int, kd::Int)
     @inbounds for j in 1:n
         ajj = real(AB[1, j])                          # diagonal is real (Hermitian)
-        _pospiv(ajj) || throw(PosDefException(j))
+        _pospiv(ajj) || return j
         ajj = sqrt(ajj); AB[1, j] = ajj; invd = inv(ajj)
         kn = min(kd, n - j)
         for i in 1:kn                                 # scale L[j+1:j+kn, j] by 1/√ajj
@@ -67,12 +73,12 @@ function _pbtf2_L!(AB::AbstractMatrix, n::Int, kd::Int)
             end
         end
     end
-    return AB
+    return 0
 end
 function _pbtf2_U!(AB::AbstractMatrix, n::Int, kd::Int)
     @inbounds for j in 1:n
         ajj = real(AB[kd + 1, j])
-        _pospiv(ajj) || throw(PosDefException(j))
+        _pospiv(ajj) || return j
         ajj = sqrt(ajj); AB[kd + 1, j] = ajj; invd = inv(ajj)
         kn = min(kd, n - j)
         for ir in 1:kn                                # scale row U[j, j+1:j+kn] by 1/√ajj
@@ -85,7 +91,7 @@ function _pbtf2_U!(AB::AbstractMatrix, n::Int, kd::Int)
             end
         end
     end
-    return AB
+    return 0
 end
 
 # ── panel width nb — DERIVE tier ──────────────────────────────────────────────────────────────────
@@ -324,14 +330,7 @@ function _pbtrf_blocked!(AB::AbstractMatrix{T}, n::Int, kd::Int, nb::Int = _pbtr
                     end
                 end
                 Sv = PtrMatrix(ps, ib, ib, nb)
-                ok = true
-                try
-                    potrf!(Sv; uplo = 'L')
-                catch e
-                    e isa PosDefException || rethrow()
-                    ok = false
-                end
-                if !ok
+                if !iszero(_potrf_info!(Sv, false))
                     # dpbtrf: IF(II≠0) INFO = I+II-1. Band data is still pristine — recover the exact
                     # failing column with the scalar dpotf2-ordered factor (reference dpbtrf runs
                     # potf2 on the diagonal block, so this IS the reference pivot sequence). If the
@@ -341,7 +340,7 @@ function _pbtrf_blocked!(AB::AbstractMatrix{T}, n::Int, kd::Int, nb::Int = _pbtr
                         S[p, q] = AB[1 + p - q, i + q - 1]
                     end
                     col = _potf2L_col!(S, ib)
-                    col != 0 && throw(PosDefException(i - 1 + col))
+                    iszero(col) || return i - 1 + col
                 end
                 @inbounds for q in 1:ib, p in q:ib      # factor back into the band
                     AB[1 + p - q, i + q - 1] = S[p, q]
@@ -404,7 +403,7 @@ function _pbtrf_blocked!(AB::AbstractMatrix{T}, n::Int, kd::Int, nb::Int = _pbtr
             end
         end
     end
-    return AB
+    return 0
 end
 
 # ── uplo='U': TWO kernels, split at a measured bandwidth crossover ────────────────────────────────
@@ -446,9 +445,7 @@ function _pbtrf_repack_U!(AB::AbstractMatrix{T}, n::Int, kd::Int) where {T}
     # ESCAPE AUDIT: `ABL` is handed DOWN to `_pbtrf_blocked!`, which opens its OWN nested `@scope` (whose
     # borrows sit above ours in the bump and rewind on its exit, leaving ABL live), takes `pointer`/
     # `stride` of it, and passes `_pb_blk` views over it to potrf!/trsm!/syrk!/herk!/_gemm_core! — all
-    # in-place kernels that retain nothing. `_pbtrf_blocked!` returns its own `AB` argument, i.e. `ABL`
-    # itself, and that return value is DISCARDED here; this function returns the caller's `AB`. A
-    # PosDefException thrown out of the factor unwinds through the scope's `finally`, which rewinds.
+    # in-place kernels that retain nothing. `_pbtrf_blocked!` returns an `Int`.
     @scope arn begin
         ABL = borrow!(arn, T, kd + 1, n)               # conj-transposed lower band, ld == kd+1
         @inbounds for j in 1:n                         # pack: ABU → conj-transposed lower band
@@ -456,14 +453,15 @@ function _pbtrf_repack_U!(AB::AbstractMatrix{T}, n::Int, kd::Int) where {T}
                 ABL[1 + d, j] = conj(AB[kd + 1 - d, j + d])
             end
         end
-        _pbtrf_blocked!(ABL, n, kd)                    # may throw PosDefException(global col) — correct as-is
+        info = _pbtrf_blocked!(ABL, n, kd)             # the column is that of AB: the pack keeps columns
+        iszero(info) || return info                    # AB unchanged
         @inbounds for j in 1:n                         # unpack: L factor → ABU (U = Lᴴ)
             for d in 0:min(kd, j - 1)
                 AB[kd + 1 - d, j] = conj(ABL[1 + d, j - d])
             end
         end
     end
-    return AB
+    return 0
 end
 
 # Same `_pb_blk` ld-1 trick as the lower kernel: in uplo='U' storage AB[kd+1+(i-j), j] = A[i,j], so a
@@ -499,14 +497,7 @@ function _pbtrf_blocked_U!(AB::AbstractMatrix{T}, n::Int, kd::Int, nb::Int = _pb
                     end
                 end
                 Sv = PtrMatrix(ps, ib, ib, nb)
-                ok = true
-                try
-                    potrf!(Sv; uplo = 'U')
-                catch e
-                    e isa PosDefException || rethrow()
-                    ok = false
-                end
-                if !ok
+                if !iszero(_potrf_info!(Sv, true))
                     # Band data is still pristine — recover the exact failing column with the scalar
                     # potf2-ordered factor (the reference's pivot sequence). If it succeeds (a blocked-vs-
                     # scalar roundoff tie on a borderline pivot) keep ITS factor and continue.
@@ -519,7 +510,7 @@ function _pbtrf_blocked_U!(AB::AbstractMatrix{T}, n::Int, kd::Int, nb::Int = _pb
                         end
                     end
                     col = _potf2U_col!(S, ib)
-                    col != 0 && throw(PosDefException(i - 1 + col))
+                    iszero(col) || return i - 1 + col
                 end
                 @inbounds for q in 1:ib, p in 1:q       # factor back into the band
                     AB[kd + 1 + p - q, i + q - 1] = S[p, q]
@@ -577,7 +568,7 @@ function _pbtrf_blocked_U!(AB::AbstractMatrix{T}, n::Int, kd::Int, nb::Int = _pb
             end
         end
     end
-    return AB
+    return 0
 end
 
 
@@ -593,9 +584,14 @@ function pbtrs!(
     size(AB, 1) >= kd + 1 ||
         throw(DimensionMismatch(lazy"pbtrs!: size(AB,1) = $(size(AB, 1)) must be ≥ kd+1 = $(kd + 1)"))
     size(B, 1) == n || throw(DimensionMismatch("pbtrs!: size(B,1) must equal n"))
+    (uplo == 'L' || uplo == 'U') || throw(ArgumentError("pbtrs!: uplo must be 'L' or 'U'"))
+    return _pbtrs!(AB, B, n, Int(kd), uplo == 'U')
+end
+# The solve on checked arguments.
+function _pbtrs!(AB::AbstractMatrix, B::AbstractVecOrMat, n::Int, kd::Int, up::Bool)
     Bm = B                                                # a vector is indexed as Bm[i, 1], not reshaped
     nrhs = size(Bm, 2)
-    if uplo == 'L'
+    if !up
         @inbounds for j in 1:nrhs
             for k in 1:n                                  # L·y = b (forward)
                 yk = Bm[k, j] / AB[1, k]; Bm[k, j] = yk
@@ -611,7 +607,7 @@ function pbtrs!(
                 Bm[k, j] = s / AB[1, k]                   # L[k,k] real
             end
         end
-    elseif uplo == 'U'
+    else
         @inbounds for j in 1:nrhs
             for k in 1:n                                  # Uᴴ·y = b (forward)
                 yk = Bm[k, j] / AB[kd + 1, k]; Bm[k, j] = yk
@@ -627,8 +623,6 @@ function pbtrs!(
                 Bm[k, j] = s / AB[kd + 1, k]                # U[k,k] real
             end
         end
-    else
-        throw(ArgumentError("pbtrs!: uplo must be 'L' or 'U'"))
     end
     return B
 end

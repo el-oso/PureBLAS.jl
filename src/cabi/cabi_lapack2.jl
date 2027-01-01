@@ -73,22 +73,9 @@ for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF
         N = Int(unsafe_load(n)); R = Int(unsafe_load(nrhs))
         Am = PtrMatrix(A, N, N, Int(unsafe_load(lda)))
         Bm = PtrMatrix(B, N, R, Int(unsafe_load(ldb)))
-        try
-            potrf!(Am; uplo = ul)
-            ct = $(T <: Complex ? 'C' : 'T')
-            if ul == 'L'
-                trsm!(Bm, Am; side = 'L', uplo = 'L', transA = 'N', alpha = one($T))
-                trsm!(Bm, Am; side = 'L', uplo = 'L', transA = ct, alpha = one($T))
-            else
-                trsm!(Bm, Am; side = 'L', uplo = 'U', transA = ct, alpha = one($T))
-                trsm!(Bm, Am; side = 'L', uplo = 'U', transA = 'N', alpha = one($T))
-            end
-            unsafe_store!(info, Int64(0))
-        catch e
-            e isa PosDefException || rethrow()
-            unsafe_store!(info, Int64(e.info))
-        end
-        return
+        inf = _potrf_info!(Am, ul == 'U')
+        iszero(inf) && _potrs!(Am, Bm, Bm, ul)          # dposv: no solve when A is not positive definite
+        unsafe_store!(info, Int64(inf)); return
     end
 end
 
@@ -214,14 +201,11 @@ for (p, T, Tr) in (
         iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         Vm = PtrMatrix(V, N, M, Int(unsafe_load(ldv)))
         sc = PtrVector(scale, N)
-        try
-            gebak!(jb, sd, Int(unsafe_load(ilo)), Int(unsafe_load(ihi)), sc, Vm)
-            unsafe_store!(info, Int64(0))
-        catch e
-            e isa ArgumentError || rethrow()
-            unsafe_store!(info, Int64(-6))                 # scale holds an index outside 1:n
-        end
-        return
+        lo = Int(unsafe_load(ilo)); hi = Int(unsafe_load(ihi))
+        # scale holds an index outside 1:n
+        iszero(_gebak_badscale(jb, lo, hi, sc, N)) || (unsafe_store!(info, Int64(-6)); return)
+        _gebak!(jb, sd == 'R', lo, hi, sc, Vm)
+        unsafe_store!(info, Int64(0)); return
     end
 end
 
@@ -307,9 +291,8 @@ for (p, T) in (("s", Float32), ("d", Float64))
             _ival(ldvl) < 1 ? -8 : _ival(ldvr) < max(1, N) ? -10 : _ival(mm) < N ? -11 : 0
         iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         Tmat = PtrMatrix(Tm_, N, N, Int(unsafe_load(ldt)))
-        VLm = PtrMatrix(VL, N, N, max(Int(unsafe_load(ldvl)), 1))
         VRm = PtrMatrix(VR, N, N, Int(unsafe_load(ldvr)))
-        trevc!('R', hn, Tmat, VLm, VRm)
+        _trevc_dispatch!(hn == 'B', Tmat, VRm)
         unsafe_store!(m, Int64(N)); unsafe_store!(info, Int64(0)); return
     end
 end
@@ -326,9 +309,8 @@ for (p, T, R) in (("c", ComplexF32, Float32), ("z", ComplexF64, Float64))
             _ival(ldvl) < 1 ? -8 : _ival(ldvr) < max(1, N) ? -10 : _ival(mm) < N ? -11 : 0
         iszero(bad) || (unsafe_store!(info, Int64(bad)); return)
         Tmat = PtrMatrix(Tm_, N, N, Int(unsafe_load(ldt)))
-        VLm = PtrMatrix(VL, N, N, max(Int(unsafe_load(ldvl)), 1))
         VRm = PtrMatrix(VR, N, N, Int(unsafe_load(ldvr)))
-        trevc!('R', hn, Tmat, VLm, VRm)
+        _trevc_dispatch!(hn == 'B', Tmat, VRm)
         unsafe_store!(m, Int64(N)); unsafe_store!(info, Int64(0)); return
     end
 end
@@ -569,7 +551,8 @@ for (p, T) in (("s", Float32), ("d", Float64))
         M = Int(unsafe_load(m)); N = Int(unsafe_load(n)); K = Int(unsafe_load(k))
         Am = PtrMatrix(A, M, N, Int(unsafe_load(lda)))
         tm = PtrVector(tau, K)
-        orgqr!(Am, tm, K)
+        _cabi_badpiv!(info, all(isfinite, tm), _throw_orgqr_tau, :orgqr!, K) && return
+        _orgqr!(Am, tm, K)
         unsafe_store!(info, Int64(0)); return
     end
 end
@@ -586,7 +569,8 @@ for (p, T) in (("c", ComplexF32), ("z", ComplexF64))
         M = Int(unsafe_load(m)); N = Int(unsafe_load(n)); K = Int(unsafe_load(k))
         Am = PtrMatrix(A, M, N, Int(unsafe_load(lda)))
         tm = PtrVector(tau, K)
-        ungqr!(Am, tm, K)
+        _cabi_badpiv!(info, all(isfinite, tm), _throw_orgqr_tau, :orgqr!, K) && return
+        _orgqr!(Am, tm, K)
         unsafe_store!(info, Int64(0)); return
     end
 end

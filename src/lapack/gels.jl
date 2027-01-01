@@ -88,13 +88,20 @@ end
         _throw_trans_ntc(:gels!, trans)
     (T <: Complex && trans === 'T') &&
         throw(ArgumentError("gels!: trans='T' invalid for complex element type — use 'C'"))
+    size(B, 1) >= max(size(A)...) || _throw_brows_opa(:gels!, size(B, 1), max(size(A)...))
+    info = _gels_info!(trans, A, B)
+    iszero(info) || throw(SingularException(info))
+    return A, B
+end
+# Returns dgels's `info`: i > 0 if the triangular factor has an exact zero at (i, i), found before B is
+# touched. `trans` is 'N', 'T' or 'C', and B has at least max(size(A)...) rows.
+function _gels_info!(trans::Char, A::AbstractMatrix{T}, B::AbstractMatrix{T}) where {T}
     # M = op(A), p×q, on borrowed arena scratch. (A itself is left untouched — LAPACK overwrites A, we don't;
     # that promise is exactly what forces M to exist even for trans='N'.)
     ma, na = size(A)
     p = trans === 'N' ? ma : na
     q = trans === 'N' ? na : ma
     k = min(p, q)
-    size(B, 1) >= max(p, q) || _throw_brows_opa(:gels!, size(B, 1), max(p, q))
     nrhs = size(B, 2)
     # M and Mh are borrowed at EXACTLY p×q / q×p with ld = the row count. Criterion for taking the
     # default (exact) ld rather than `_odd_ld`: it reproduces today's stride. `_wsgrow` hands back the
@@ -124,12 +131,13 @@ end
             @inbounds for j in 1:nrhs, r in 1:max(p, q)
                 B[r, j] = zero(T)
             end
-            return A, B
+            return 0
         end
         if p >= q
             # overdetermined:  x = R⁻¹·(Qᴴ·b)[1:q]
             _gels_factor!(M, tau)
-            _throw_if_zero_diag(M, q)                      # dgels: rank-deficient R, before B is touched
+            i0 = _zero_diag(M, q)                          # dgels: rank-deficient R, before B is touched
+            iszero(i0) || return i0
             _apply_Qh!(M, tau, view(B, 1:p, :), k)
             trsm!(view(B, 1:q, :), view(M, 1:q, 1:q); side = 'L', uplo = 'U', transA = 'N', diag = 'N')
         else
@@ -139,7 +147,8 @@ end
                 Mh[i, j] = conj(M[j, i])
             end
             _gels_factor!(Mh, tau)                         # R_r = Mh[1:p,1:p] upper
-            _throw_if_zero_diag(Mh, p)                     # dgels: rank-deficient R_r, before B is touched
+            i0 = _zero_diag(Mh, p)                         # dgels: rank-deficient R_r, before B is touched
+            iszero(i0) || return i0
             tc = T <: Complex ? 'C' : 'T'
             trsm!(view(B, 1:p, :), view(Mh, 1:p, 1:p); side = 'L', uplo = 'U', transA = tc, diag = 'N')  # w = R_r⁻ᴴ·b
             @inbounds for j in 1:nrhs, r in (p + 1):q
@@ -147,6 +156,6 @@ end
             end
             _apply_Q!(Mh, tau, view(B, 1:q, :), k)         # x = Q_r·[w; 0]
         end
-        return A, B
+        return 0
     end
 end

@@ -424,9 +424,10 @@ end
     (Bool, Bool, Bool, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Int),
 ] _trsm_tile_R_f64!
 # Guarantees not checked at load, and why:
-#   `:noalloc` on the C-ABI entries: the scan reports an exception that an entry catches and turns into
-#                       `info` as an allocation of every call (358 of 502 entries). "registered signatures:
-#                       proofs" (test/strict_kernel_tests.jl) proves the entries that catch none.
+#   `:noalloc` on the C-ABI entries: "registered signatures: proofs" (test/strict_kernel_tests.jl) proves
+#                       it on the bodies `_body_<name>` that the handler of `@_cabi_lapack` wraps. Under
+#                       the handler the proof counts every throw as an allocation, one that no valid call
+#                       reaches included.
 #   `:noboxing`         a box is an allocation, so `:noalloc` covers it.
 #   `:inlined`          a call from an entry point to its driver is out of line on purpose.
 #   `:no_scalar_loops`  the scan cannot tell the remainder after a vector loop from a hot loop, and much of

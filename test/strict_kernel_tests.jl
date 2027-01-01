@@ -413,19 +413,16 @@ end
     push!(sigs, (Core.kwcall, (@NamedTuple{alpha::Float64, beta::Float64, transB::Char}, typeof(P.gemm!), M, M, M)))
     push!(sigs, (P.gemm!, (D, D, D)))
     append!(sigs, [(P.qr_unblocked!, (Matrix{T}, Vector{T})) for T in (ComplexF64, ComplexF32)])
-    # The C entries behind `activate()`. Not proved are those that build an exception, catch it and report
-    # its index through `info`: the proof counts the exception, which a valid call never makes.
-    throwing = (
-        :bdsqr, :gbtrs, :gecon, :gees, :gels, :gelsd, :geqlf, :gerqf, :gesvx, :getrs, :gtsv, :gttrf,
-        :gttrs, :hetri, :orghr, :orgql, :orgqr, :orgrq, :pbtrf, :pbtrs, :pocon, :potrs, :pptrf, :pptrs,
-        :pstrf, :stebz, :stein, :syconv, :sytri, :trcon, :trevc, :trrfs, :trsen, :trsyl, :trtrs, :unghr,
-        :ungql, :ungqr, :ungrq,
-    )
-    c_entries = [getfield(P, n) for n in names(P; all = true) if endswith(string(n), "_64_") && isdefined(P, n) && getfield(P, n) isa Function]
-    proved = filter(f -> !(Symbol(string(nameof(f))[2:(end - 4)]) in throwing), c_entries)
-    @test length(c_entries) - length(proved) < 150 && length(proved) > 330
-    c_sigs = Any[(f, Tuple(only(methods(f)).sig.parameters[2:end])) for f in proved]
-    complex_c = filter(((f, _),) -> first(string(nameof(f))) in ('c', 'z'), c_sigs)
+    # The C entries behind `activate()`, every one. A LAPACK entry is proved as its body `_body_<name>`,
+    # which `@_cabi_lapack` runs inside the handler for an unforeseen error: an invalid argument and a
+    # numerical failure are `info` values, so no call builds an exception on purpose ("C interface: a
+    # failing call allocates nothing", test/edge_cabi_tests.jl).
+    c_names = [n for n in names(P; all = true) if endswith(string(n), "_64_") && !startswith(string(n), "_") && isdefined(P, n) && getfield(P, n) isa Function]
+    @test length(c_names) >= 502
+    c_entries = [getfield(P, isdefined(P, Symbol(:_body_, n)) ? Symbol(:_body_, n) : n) for n in c_names]
+    @test count(f -> startswith(string(nameof(f)), "_body_"), c_entries) == length(P._CABI_LAPACK)
+    c_sigs = Any[(f, Tuple(only(methods(f)).sig.parameters[2:end])) for f in c_entries]
+    complex_c = filter(((f, _),) -> replace(string(nameof(f)), "_body_" => "")[1] in ('c', 'z'), c_sigs)
     # Three proofs: StrictModeTest reads a call graph of at most 4096 functions, and past that it can excuse no
     # site inside a barrier or an exempted function. The first graph has 3624, the others 2124 and 2894.
     for batch in (sigs, setdiff(c_sigs, complex_c), complex_c)

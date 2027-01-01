@@ -91,7 +91,8 @@ end
         # only for 1 < NB ≤ KD, and nb = min(nb_tuned, kd) here).
         if uplo == 'U' && T <: PureBLAS.BlasFloat && kd >= 4
             for k! in (PureBLAS._pbtrf_repack_U!, PureBLAS._pbtrf_blocked_U!)
-                Fk = k!(copy(AB), n, kd)
+                Fk = copy(AB)
+                @test iszero(k!(Fk, n, kd))
                 Fkd = dense_from_band(Fk, n, kd, 'U')
                 @test maximum(abs, Fkd' * Fkd - Afull) < sqrt(eps(R)) * 50 * (norm(Afull) + 1)
             end
@@ -2726,7 +2727,8 @@ end
         for n in 1:(P._getri_small_max(T) + 2), piv in (false, true)
             A = piv ? randn(T, n, n) : Matrix{T}(randn(T, n, n) + n * I)
             F = copy(A); ip = zeros(Int, n); P.getrf!(F, ip)
-            X = P.getri!(copy(F), ip); B = P._getri!(copy(F), ip, n)
+            X = P.getri!(copy(F), ip); B = copy(F)
+            @test iszero(P._getri_info!(B, ip, n))
             @test norm(X - B) <= 2000 * eps(T) * cond(A) * norm(B)
             Pv = randn(T, n + 2, n + 1); P0 = copy(Pv); V = view(Pv, 2:(n + 1), 1:n); V .= F
             @test P.getri!(V, ip) == X

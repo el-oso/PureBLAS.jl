@@ -340,12 +340,17 @@ with P defined by `piv`.
 """
 @gated function pstrf!(A::AbstractMatrix{T}, piv::AbstractVector{<:Integer}, tol::Real; uplo::Char = 'L') where {T}
     Base.require_one_based_indexing(A, piv)
-    R = real(T); n = size(A, 1)
+    n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("pstrf!: A must be square"))
     length(piv) >= n || throw(DimensionMismatch("pstrf!: length(piv) < n"))
     lower = uplo == 'L'
     lower || uplo == 'U' || throw(ArgumentError("pstrf!: uplo must be 'L' or 'U'"))
-    n == 0 && return A, piv, 0, 0
+    return _pstrf!(A, piv, tol, lower)
+end
+# The factorization on checked arguments: A square, `piv` of at least n entries.
+function _pstrf!(A::AbstractMatrix{T}, piv::AbstractVector{<:Integer}, tol::Real, lower::Bool) where {T}
+    R = real(T); n = size(A, 1)
+    iszero(n) && return A, piv, 0, 0
     @inbounds for i in 1:n
         piv[i] = i
     end

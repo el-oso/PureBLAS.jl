@@ -229,22 +229,6 @@ its `!` and never allocates them. The second allocates the three and delegates.
         ferr::AbstractVector{Tr}, berr::AbstractVector{Tr}
     ) where {T <: BlasFloat, Tr <: Real}
     Base.require_one_based_indexing(A, AF, ipiv, R, C, B, X, ferr, berr)
-    X, equed, rcond, ferr, berr, rpgf, info =
-        _gesvx_info!(fact, trans, A, AF, ipiv, equed, R, C, B, X, ferr, berr)
-    info > 0 && throw(SingularException(info))
-    return X, equed, rcond, ferr, berr, rpgf
-end
-
-# gesvx! plus dgesvx's `info` for an exact zero pivot U(i,i): info = i, with X, ferr and berr left
-# unset, rcond = 0 and rpgf the reciprocal pivot growth of the first i columns, as in dgesvx. The
-# C-ABI shims read it here so they can still return equed/R/C/AF/ipiv on that path.
-function _gesvx_info!(
-        fact::Char, trans::Char, A::AbstractMatrix{T}, AF::AbstractMatrix{T},
-        ipiv::AbstractVector{<:Integer}, equed::Char, R::AbstractVector{Tr},
-        C::AbstractVector{Tr}, B::AbstractMatrix{T}, X::AbstractMatrix{T},
-        ferr::AbstractVector{Tr}, berr::AbstractVector{Tr}
-    ) where {T <: BlasFloat, Tr <: Real}
-    Base.require_one_based_indexing(A, AF, ipiv, R, C, B, X, ferr, berr)
     n = size(A, 1); nrhs = size(B, 2)
     size(A, 2) == n || throw(DimensionMismatch("gesvx!: A must be square"))
     size(AF) == (n, n) || throw(DimensionMismatch("gesvx!: size(AF) ≠ size(A)"))
@@ -259,14 +243,29 @@ function _gesvx_info!(
         throw(ArgumentError("gesvx!: fact must be 'F', 'N' or 'E'"))
     (trans == 'N' || trans == 'T' || trans == 'C') ||
         throw(ArgumentError("gesvx!: trans must be 'N', 'T' or 'C'"))
-    # `equed`, `R` and `C` are inputs only for fact='F'; otherwise they are outputs, as in dgesvx.
     if fact == 'F'
         (equed == 'N' || equed == 'R' || equed == 'C' || equed == 'B') ||
             throw(ArgumentError("gesvx!: equed must be 'N', 'R', 'C' or 'B' when fact = 'F'"))
         _check_ipiv(:gesvx!, ipiv, n, n)
-    else
-        equed = 'N'
     end
+    X, equed, rcond, ferr, berr, rpgf, info =
+        _gesvx_info!(fact, trans, A, AF, ipiv, equed, R, C, B, X, ferr, berr)
+    info > 0 && throw(SingularException(info))
+    return X, equed, rcond, ferr, berr, rpgf
+end
+
+# gesvx! on checked arguments, plus dgesvx's `info` for an exact zero pivot U(i,i): info = i, with X,
+# ferr and berr left unset, rcond = 0 and rpgf the reciprocal pivot growth of the first i columns, as in
+# dgesvx. The C-ABI shims read it here so they can still return equed/R/C/AF/ipiv on that path.
+function _gesvx_info!(
+        fact::Char, trans::Char, A::AbstractMatrix{T}, AF::AbstractMatrix{T},
+        ipiv::AbstractVector{<:Integer}, equed::Char, R::AbstractVector{Tr},
+        C::AbstractVector{Tr}, B::AbstractMatrix{T}, X::AbstractMatrix{T},
+        ferr::AbstractVector{Tr}, berr::AbstractVector{Tr}
+    ) where {T <: BlasFloat, Tr <: Real}
+    n = size(A, 1); nrhs = size(B, 2)
+    # `equed`, `R` and `C` are inputs only for fact='F'; otherwise they are outputs, as in dgesvx.
+    fact == 'F' || (equed = 'N')
     iszero(n) && return X, equed, one(Tr), ferr, berr, one(Tr), 0
 
     # 1) equilibrate (fact='E'): compute R,C, scale A, choose equed. An exactly zero row or column

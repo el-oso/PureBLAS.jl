@@ -78,6 +78,11 @@ Only `ipiv[1:n]` is used. Returns 1 for an empty matrix and 0 when `normA` is 0,
     iszero(n) && return one(real(T))
     normA <= 0 && return zero(real(T))
     _check_ipiv(:gecon!, ipiv, n, n)
+    return _gecon(normA, A_lu, ipiv, one1)
+end
+# The three estimates on checked arguments, n ≥ 1; `one1` for the 1-norm.
+function _gecon(normA::Real, A_lu::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}, one1::Bool) where {T}
+    n = size(A_lu, 1)
 
     # A⁻¹·y = U⁻¹ L⁻¹ P y ; A⁻ᴴ·y = Pᵀ L⁻ᴴ U⁻ᴴ y
     solveA!(x) = (
@@ -140,6 +145,10 @@ diagonal if `diag='U'`). `‖A‖` is computed directly; `‖A⁻¹‖` via the 
     (diag == 'N' || diag == 'U') || throw(ArgumentError("trcon!: diag must be 'N' or 'U'"))
     one1 = _cond_onenorm(norm)
     iszero(n) && return one(real(T))
+    return _trcon(A, uplo, diag, one1)
+end
+function _trcon(A::AbstractMatrix{T}, uplo::Char, diag::Char, one1::Bool) where {T}
+    n = size(A, 1)
     anorm = _cond_trnorm(A, uplo, diag, one1)
     anorm <= 0 && return zero(real(T))
 
@@ -167,11 +176,13 @@ factor (`A_chol`: `A = L·Lᴴ` if `uplo='L'`, `A = Uᴴ·U` if `uplo='U'`). `no
     _cond_onenorm(norm)                                # validates the letter; both norms coincide here
     iszero(n) && return one(real(T))
     normA <= 0 && return zero(real(T))
-
+    return _pocon(normA, A_chol, uplo == 'L')
+end
+function _pocon(normA::Real, A_chol::AbstractMatrix{T}, lower::Bool) where {T}
+    n = size(A_chol, 1)
     # A⁻¹ = L⁻ᴴ L⁻¹ (lower) or U⁻¹ U⁻ᴴ (upper); Hermitian ⇒ same operator for op and opᴴ.
     # One closure type: a ternary choosing between two lambdas has a `Union` type, which `_lacn2_estimate`
     # then dispatches on at run time.
-    lower = uplo == 'L'
     function applyop!(x, _kase)
         if lower
             trsv!(A_chol, x; uplo = 'L', trans = 'N', diag = 'N')

@@ -16,14 +16,15 @@
 # Overwrites B with X.
 @gated ptr function potrs!(A::AbstractMatrix, B::AbstractVecOrMat; uplo::AbstractChar = 'L')
     Base.require_one_based_indexing(A, B)
-    return GC.@preserve B _potrs!(A, B, _gt_asmat(B), _upper_ascii(Char(uplo)))
-end
-# `Bm` is `B` as a matrix (`_gt_asmat`), here and in the two functions below.
-function _potrs!(A::AbstractMatrix{T}, B::AbstractVecOrMat, Bm::AbstractMatrix, uplo::Char) where {T}
-    n = size(A, 1)
+    uplo = _upper_ascii(Char(uplo)); n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("potrs!: A must be square"))
-    size(Bm, 1) == n || throw(DimensionMismatch("potrs!: size(B,1) must equal n"))
+    _gt_nrow(B) == n || throw(DimensionMismatch("potrs!: size(B,1) must equal n"))
     (uplo == 'L' || uplo == 'U') || throw(ArgumentError("potrs!: uplo must be 'L' or 'U'"))
+    return GC.@preserve B _potrs!(A, B, _gt_asmat(B), uplo)
+end
+# The solves below on checked arguments: the native entry above each and the C entry call them. `Bm` is
+# `B` as a matrix (`_gt_asmat`).
+function _potrs!(A::AbstractMatrix{T}, B::AbstractVecOrMat, Bm::AbstractMatrix, uplo::Char) where {T}
     ct = T <: Complex ? 'C' : 'T'
     if uplo == 'L'
         trsm!(Bm, A; side = 'L', uplo = 'L', transA = 'N', alpha = one(T))
@@ -41,29 +42,34 @@ end
         uplo::AbstractChar = 'U', trans::AbstractChar = 'N', diag::AbstractChar = 'N'
     )
     Base.require_one_based_indexing(A, B)
-    return GC.@preserve B _trtrs!(
-        A, B, _gt_asmat(B), _upper_ascii(Char(uplo)), _upper_ascii(Char(trans)), _upper_ascii(Char(diag))
-    )
-end
-function _trtrs!(
-        A::AbstractMatrix{T}, B::AbstractVecOrMat, Bm::AbstractMatrix, uplo::Char, trans::Char, diag::Char
-    ) where {T}
+    uplo = _upper_ascii(Char(uplo)); trans = _upper_ascii(Char(trans)); diag = _upper_ascii(Char(diag))
     n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("trtrs!: A must be square"))
-    size(Bm, 1) == n || throw(DimensionMismatch("trtrs!: size(B,1) must equal n"))
+    _gt_nrow(B) == n || throw(DimensionMismatch("trtrs!: size(B,1) must equal n"))
     (uplo == 'U' || uplo == 'L') || throw(ArgumentError("trtrs!: uplo must be 'U' or 'L'"))
     (trans == 'N' || trans == 'T' || trans == 'C') ||
         throw(ArgumentError("trtrs!: trans must be 'N', 'T' or 'C'"))
     (diag == 'N' || diag == 'U') || throw(ArgumentError("trtrs!: diag must be 'N' or 'U'"))
-    # dtrtrs: an exact zero on a non-unit diagonal is reported as SingularException(i), the first such
-    # i, before any solve, so B is left untouched. The C-ABI shim turns it into info = i.
+    info = GC.@preserve B _trtrs_info!(A, B, _gt_asmat(B), uplo, trans, diag)
+    iszero(info) || throw(SingularException(info))
+    return B
+end
+# Returns dtrtrs's `info`: i > 0 if A[i,i] is exactly zero on a non-unit diagonal, the first such i, found
+# before any solve, so B is left untouched.
+function _trtrs_info!(
+        A::AbstractMatrix{T}, B::AbstractVecOrMat, Bm::AbstractMatrix, uplo::Char, trans::Char, diag::Char
+    ) where {T}
+    n = size(A, 1)
     # A single real right side is solved first by `_trsv_screened!`, whose test of the diagonal
     # covers the zero: it solves only when no entry is zero and otherwise leaves B as it is.
     if size(Bm, 2) == 1 && T <: BlasReal && stride(Bm, 1) == 1
         _trsv_screened!(uplo == 'U', trans != 'N', diag == 'U', n, A, B isa AbstractVector ? B : view(Bm, :, 1)) &&
-            return B
+            return 0
     end
-    diag != 'U' && _throw_if_zero_diag(A, n)
+    if diag != 'U'
+        i = _zero_diag(A, n)
+        iszero(i) || return i
+    end
     # SINGLE RHS -> trsv, and hand it the VECTOR rather than `view(Bm, :, 1)`. Both halves matter and
     # both were measured separately on getrs: `trsm!`'s own `nrhs == 1 -> trsv!` path is nested inside
     # its `k <= _trsm_dbase()` tiny-k bypass so it never fires above k~32, and passing a SubArray of
@@ -85,11 +91,11 @@ function _trtrs!(
     # evidence, had to be reverted.
     if size(Bm, 2) == 1 && T <: BlasReal && stride(Bm, 1) == 1
         b = B isa AbstractVector ? B : view(Bm, :, 1)
-        _trsv!(uplo == 'U', trans != 'N', trans == 'C', diag == 'U', n, A, b, 1)      # sizes checked above
-        return B
+        _trsv!(uplo == 'U', trans != 'N', trans == 'C', diag == 'U', n, A, b, 1)      # sizes checked by the caller
+        return 0
     end
     trsm!(Bm, A; side = 'L', uplo = uplo, transA = trans, diag = diag, alpha = one(T))
-    return B
+    return 0
 end
 
 # ── getrs: A·X = B given P·A = L·U from getrf (dgetrs.f) ──────────────────────────────────────────
@@ -101,16 +107,18 @@ end
         A::AbstractMatrix, ipiv::AbstractVector{<:Integer}, B::AbstractVecOrMat; trans::AbstractChar = 'N'
     )
     Base.require_one_based_indexing(A, ipiv, B)
-    return GC.@preserve B _getrs!(A, ipiv, B, _gt_asmat(B), _upper_ascii(Char(trans)))
+    trans = _upper_ascii(Char(trans)); n = size(A, 1)
+    size(A, 2) == n || throw(DimensionMismatch("getrs!: A must be square"))
+    length(ipiv) >= n || throw(DimensionMismatch("getrs!: length(ipiv) < n"))
+    _check_ipiv(:getrs!, ipiv, n, n)
+    _gt_nrow(B) == n || throw(DimensionMismatch("getrs!: size(B,1) must equal n"))
+    (trans == 'N' || trans == 'T' || trans == 'C') || throw(ArgumentError("getrs!: trans must be 'N', 'T' or 'C'"))
+    return GC.@preserve B _getrs!(A, ipiv, B, _gt_asmat(B), trans)
 end
 function _getrs!(
         A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}, B::AbstractVecOrMat, Bm::AbstractMatrix, trans::Char
     ) where {T}
     n = size(A, 1)
-    size(A, 2) == n || throw(DimensionMismatch("getrs!: A must be square"))
-    length(ipiv) >= n || throw(DimensionMismatch("getrs!: length(ipiv) < n"))
-    _check_ipiv(:getrs!, ipiv, n, n)
-    size(Bm, 1) == n || throw(DimensionMismatch("getrs!: size(B,1) must equal n"))
     nrhs = size(Bm, 2)
     if trans == 'N'
         # SINGLE RHS: two trsv beat two blocked trsm. `trsm!` has an `nrhs == 1 -> trsv!` fast path
@@ -159,7 +167,7 @@ function _getrs!(
         _laswp!(Bm, ipiv, 1, n, 1, nrhs)                                              # P·B
         trsm!(Bm, A; side = 'L', uplo = 'L', transA = 'N', diag = 'U', alpha = one(T)) # L·Y = P·B
         trsm!(Bm, A; side = 'L', uplo = 'U', transA = 'N', diag = 'N', alpha = one(T)) # U·X = Y
-    elseif trans == 'T' || trans == 'C'
+    else
         trsm!(Bm, A; side = 'L', uplo = 'U', transA = trans, diag = 'N', alpha = one(T))
         trsm!(Bm, A; side = 'L', uplo = 'L', transA = trans, diag = 'U', alpha = one(T))
         @inbounds for i in n:-1:1
@@ -170,8 +178,6 @@ function _getrs!(
                 end
             end
         end
-    else
-        throw(ArgumentError("getrs!: trans must be 'N', 'T' or 'C'"))
     end
     return B
 end

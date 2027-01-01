@@ -67,7 +67,7 @@ end
 # on the row makes e/R come out right for complex).
 function _ggl_gerq2_accumG!(B::AbstractMatrix{T}, G::AbstractMatrix{T}) where {T}
     p, n = size(B)
-    p <= n || throw(DimensionMismatch("_ggl_gerq2_accumG!: need rows ≤ cols"))
+    # p ≤ n: the caller has checked it.
     @inbounds for j in 1:n, i in 1:n
         G[i, j] = (i == j) ? one(T) : zero(T)
     end   # G := I
@@ -89,14 +89,6 @@ function _ggl_gerq2_accumG!(B::AbstractMatrix{T}, G::AbstractMatrix{T}) where {T
     return B, G
 end
 
-# dgglse reports a rank-deficient problem as info = 1 (B) or 2 ([A; B]), a code and not a position, so it
-# travels as LAPACKException(code), as from `LinearAlgebra.LAPACK.gglse!`, rather than SingularException.
-function _gglse_check_rank(R::AbstractMatrix, r::Int, code::Int)
-    for i in 1:r
-        iszero(_l1v(R[i, i])) && throw(LAPACKException(code))
-    end
-    return nothing
-end
 
 """
     gglse!(A, c, B, d) -> (x, res)
@@ -126,6 +118,18 @@ nothing. `x` must not alias `A` or `c`.
     length(x) >= n || throw(DimensionMismatch("gglse!: length(x) must be ≥ cols(A)"))
     (Base.mightalias(x, A) || Base.mightalias(x, c)) &&
         throw(ArgumentError("gglse!: `x` must not alias `A` or `c`"))
+    info, res = _gglse_info!(A, c, B, d, x)
+    iszero(info) || throw(LAPACKException(info))
+    return x, res
+end
+# Returns `(info, res)` with dgglse's `info` for a rank-deficient problem: 1 (B) or 2 ([A; B]). It is a
+# code and not a position, so the native entry raises it as LAPACKException(info), as
+# `LinearAlgebra.LAPACK.gglse!` does, rather than SingularException.
+function _gglse_info!(
+        A::AbstractMatrix{T}, c::AbstractVector{T}, B::AbstractMatrix{T},
+        d::AbstractVector{T}, x::AbstractVector{T}
+    ) where {T}
+    m, n = size(A); p = size(B, 1)
     np = n - p                                           # y₁ length
     # Five borrows live across the whole driver. `ĉ` stays an m×1 MATRIX, not a vector: `_ggl_apply_Zh!`
     # wants a matrix, and taking one directly avoids a `reshape` — `reshape(::SubArray, m, 1)` routes to
@@ -134,6 +138,7 @@ nothing. `x` must not alias `A` or `c`.
     # new high-water mark, so this reproduces today's stride and makes it independent of call history;
     # `_odd_ld` padding would be a new stride and is not taken without a measurement. None of the five
     # escapes — `x` is the caller's buffer and the returned residual is a scalar.
+    info = 0; res = zero(real(T))
     @scope arn begin
         G = borrow!(arn, T, n, n)
         Atil = borrow!(arn, T, m, n)
@@ -155,54 +160,59 @@ nothing. `x` must not alias `A` or `c`.
         _ggl_apply_Zh!(Atil, tauz, ĉ, min(m, n))
 
         # dgglse info=1: R has an exact zero on its diagonal, so B does not have full row rank.
-        _gglse_check_rank(view(B, 1:p, (np + 1):n), p, 1)
+        iszero(_zero_diag(view(B, 1:p, (np + 1):n), p)) || (info = 1)
+        if iszero(info)
 
-        # 4) y₂ = R⁻¹·d   (R = B[1:p, np+1:n], p×p upper-tri).  y[np+1:n] = y₂.
-        @inbounds for i in 1:p
-            y[np + i] = d[i]
-        end
-        _ggl_trsv_upper!(view(B, 1:p, (np + 1):n), view(y, (np + 1):n), p)
-
-        # 5) ĉ₁ := ĉ₁ − T₁₂·y₂   (T₁₂ = Ã[1:np, np+1:n]).
-        @inbounds for i in 1:np
-            s = ĉ[i, 1]
-            for j in 1:p
-                s -= Atil[i, np + j] * y[np + j]
+            # 4) y₂ = R⁻¹·d   (R = B[1:p, np+1:n], p×p upper-tri).  y[np+1:n] = y₂.
+            @inbounds for i in 1:p
+                y[np + i] = d[i]
             end
-            ĉ[i, 1] = s
-        end
+            _ggl_trsv_upper!(view(B, 1:p, (np + 1):n), view(y, (np + 1):n), p)
 
-        # 6) y₁ = T₁₁⁻¹·ĉ₁   (T₁₁ = Ã[1:np,1:np] upper-tri).  y[1:np] = y₁.
-        if np > 0
-            # dgglse info=2: T₁₁ has an exact zero on its diagonal, so [A; B] does not have full column rank.
-            _gglse_check_rank(Atil, np, 2)
+            # 5) ĉ₁ := ĉ₁ − T₁₂·y₂   (T₁₂ = Ã[1:np, np+1:n]).
             @inbounds for i in 1:np
-                y[i] = ĉ[i, 1]
+                s = ĉ[i, 1]
+                for j in 1:p
+                    s -= Atil[i, np + j] * y[np + j]
+                end
+                ĉ[i, 1] = s
             end
-            _ggl_trsv_upper!(view(Atil, 1:np, 1:np), view(y, 1:np), np)
-        end
 
-        # 7) c on exit, as dgglse leaves it: c[1:np] = y₁ and c[np+1:m] = (Zᴴc − T·y)[np+1:m]. Z is unitary
-        #    and rows 1:np of Zᴴc − T·y are zero, so the sum of squares of c[np+1:m] is ‖A·x − c‖₂².
-        #    T is upper triangular; below its diagonal Ã stores the reflectors, hence j ≥ i.
-        res = zero(real(T))
-        @inbounds for i in 1:np
-            c[i] = y[i]
+            # dgglse info=2: T₁₁ has an exact zero on its diagonal, so [A; B] does not have full column rank.
+            iszero(_zero_diag(Atil, np)) || (info = 2)
         end
-        @inbounds for i in (np + 1):m
-            s = ĉ[i, 1]
-            for j in i:n
-                s -= Atil[i, j] * y[j]
+        if iszero(info)
+            # 6) y₁ = T₁₁⁻¹·ĉ₁  (T₁₁ = Ã[1:np,1:np] upper-tri).  y[1:np] = y₁.
+            if np > 0
+                @inbounds for i in 1:np
+                    y[i] = ĉ[i, 1]
+                end
+                _ggl_trsv_upper!(view(Atil, 1:np, 1:np), view(y, 1:np), np)
             end
-            c[i] = s
-            res += abs2(s)
-        end
 
-        # 8) x = Qᴴ·y = G·y.   (gemv! wants an exactly-n destination, so take the leading block of x.)
-        xv = view(x, 1:n)
-        gemv!(xv, G, y)
-        return x, sqrt(res)
+            # 7) c on exit, as dgglse leaves it: c[1:np] = y₁ and c[np+1:m] = (Zᴴc − T·y)[np+1:m]. Z is unitary
+            #    and rows 1:np of Zᴴc − T·y are zero, so the sum of squares of c[np+1:m] is ‖A·x − c‖₂².
+            #    T is upper triangular; below its diagonal Ã stores the reflectors, hence j ≥ i.
+            res = zero(real(T))
+            @inbounds for i in 1:np
+                c[i] = y[i]
+            end
+            @inbounds for i in (np + 1):m
+                s = ĉ[i, 1]
+                for j in i:n
+                    s -= Atil[i, j] * y[j]
+                end
+                c[i] = s
+                res += abs2(s)
+            end
+
+            # 8) x = Qᴴ·y = G·y.   (gemv! wants an exactly-n destination, so take the leading block of x.)
+            xv = view(x, 1:n)
+            gemv!(xv, G, y)
+            res = sqrt(res)
+        end
     end
+    return info, res
 end
 
 # Allocating convenience form — identical behaviour and return value to the pre-workspace gglse!.

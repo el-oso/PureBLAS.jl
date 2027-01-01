@@ -415,8 +415,8 @@ end
         end
     else
         @inbounds for i in eachindex(x)
-            s = x[i] >= zero(R) ? one(R) : -one(R)
-            x[i] = s; isgn[i] = round(Int, s)
+            pos = x[i] >= zero(R)
+            x[i] = pos ? one(R) : -one(R); isgn[i] = pos ? 1 : -1
         end
     end
 end

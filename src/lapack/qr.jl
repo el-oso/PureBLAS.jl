@@ -1029,12 +1029,18 @@ function orgqr!(A::AbstractMatrix{T}, tau::AbstractVector{T}, k::Int = length(ta
     k <= length(tau) || _throw_orm_dim(:orgqr!, "k", k, "length(tau)", length(tau))
     # Fail fast on faer's τ rather than returning a NaN Q: LAPACK τ is always finite (0 ⇒ identity),
     # while faer marks an identity reflector with Inf.
-    all(isfinite, tau) || throw(
-        ArgumentError(
-            "orgqr!: τ contains a non-finite entry. Real `geqrf!` stores faer τ (1/τ_LAPACK, Inf ⇒ " *
-                "identity); convert it with `geqrf_tau_lapack!(tau)` before calling."
-        )
+    all(isfinite, tau) || _throw_orgqr_tau(:orgqr!, k)
+    return _orgqr!(A, tau, k)
+end
+@noinline _throw_orgqr_tau(::Symbol, ::Int) = throw(
+    ArgumentError(
+        "orgqr!: τ contains a non-finite entry. Real `geqrf!` stores faer τ (1/τ_LAPACK, Inf ⇒ " *
+            "identity); convert it with `geqrf_tau_lapack!(tau)` before calling."
     )
+)
+# Q on checked arguments: 0 ≤ k ≤ n ≤ m, k ≤ length(tau), tau finite.
+function _orgqr!(A::AbstractMatrix{T}, tau::AbstractVector{T}, k::Int) where {T}
+    m, n = size(A)
     @inbounds begin
         for j in (k + 1):n
             for l in 1:m
