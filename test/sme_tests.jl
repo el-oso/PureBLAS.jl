@@ -350,6 +350,33 @@ end
     end
 end
 
+@testitem "Transposed trsv takes the blocked path where the matrix unit runs its product" begin
+    using PureBLAS, LinearAlgebra
+    P = PureBLAS
+    steady(f, args...; kw...) = (f(args...; kw...); @allocated f(args...; kw...))
+    for n in (P._TRSVT_SME_MIN - 1, P._TRSVT_SME_MIN, P._TRSVT_SME_MIN + 61), ul in ('U', 'L'), dg in ('N', 'U')
+        M = randn(n, n) ./ n
+        for i in 1:n
+            M[i, i] = 2.0
+        end
+        A = ul == 'U' ? triu(M) : tril(M)
+        T = dg == 'U' ? (ul == 'U' ? UnitUpperTriangular(A) : UnitLowerTriangular(A)) :
+            (ul == 'U' ? UpperTriangular(A) : LowerTriangular(A))
+        b = randn(n)
+        x = copy(b)
+        calls = P._SME_GEMVT_CALLS[]
+        P.trsv!(A, x; uplo = ul, trans = 'T', diag = dg)
+        @test norm(transpose(T) * x - b) <= 1.0e-12 * norm(b)
+        # The matrix unit runs exactly at and above the floor, and only where it exists.
+        @test (P._SME_GEMVT_CALLS[] > calls) == (P._SME_F64 && n >= P._TRSVT_SME_MIN)
+        @test steady(P.trsv!, A, x; uplo = ul, trans = 'T', diag = dg) == 0
+        xf = Float32.(b)
+        calls = P._SME_GEMVT_CALLS[]
+        P.trsv!(Float32.(A), xf; uplo = ul, trans = 'T', diag = dg)
+        @test P._SME_GEMVT_CALLS[] == calls          # Float32 never reaches the Float64 kernel
+    end
+end
+
 # ── Float32 route ──────────────────────────────────────────────────────────────────────────────
 @testitem "SME Float32 geometry follows the detected lane count" begin
     using PureBLAS

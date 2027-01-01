@@ -3679,6 +3679,15 @@ const _TRI_NB = @load_preference("tri_nb", clamp(_round_dn(isqrt(_L1_BYTES ÷ 8)
 # PDM: Literal — unblocked/blocked crossover for the transpose path; blocking fixes a measured regression above it. | tune: candidate
 const _TRI_T_UNB = @load_preference("tri_t_unb", 512)::Int
 @inline _fh_tri_t_unb() = (f = _FKR_tri_t_unb[]; f >= 0 ? f : _TRI_T_UNB)
+# The order from which a transposed solve takes the blocked path on a machine whose matrix unit
+# runs that path's off-diagonal product (`_tri_scatT!`); below it, and on every other machine, the
+# fused panel sweep runs. Measured on an Apple part with SME, one thread, Float64, non-unit
+# diagonal, time of the fused sweep over the blocked path, upper | lower:
+#     n       513    640    768   1000   1024   1500   2048   2100   4096
+#     upper  1.04   1.25   1.41   1.65   1.72   1.89   1.73   1.78   1.49
+#     lower  0.82   1.05   1.21   1.41   1.55   1.73   1.50   1.33   1.45
+# At n <= 512 the blocked path is the per-column kernel and the sweep wins: 0.39 to 0.82.
+const _TRSVT_SME_MIN = max(640, _TRI_T_UNB + 1)
 #                          trmv-T blocks at _TRI_NB (its unblocked L-form dips mid-n); N forms at _TRI_NB.
 
 # Reciprocal-of-diagonal scratch for REAL trsv (per type; single-thread — no MT here). Same mechanism the
@@ -5418,6 +5427,11 @@ function _trsv!(up::Bool, tr::Bool, cj::Bool, unit::Bool, n::Integer, A, x, incx
         # Lower bound is 2F (two panels): the tall region must span at least one full panel beyond the
         # 8x8 triangle for the fused sweep to amortise it.
         if tr && ni >= 2 * _TRSV_T_F
+            # Where the matrix unit runs the transposed product, the blocked path takes the large
+            # orders: see `_TRSVT_SME_MIN`.
+            if ni >= _TRSVT_SME_MIN && _sme_gemvt_eligible(eltype(A), ni, 1, true, false, A, x, x, 1, 1)
+                return @noinline _trsv_blk!(up, true, unit, ni, A, x)
+            end
             reg = _trsvt_regtri(eltype(A), ni)
             vt = Val(true); vf = Val(false)
             return reg ? (@noinline _trsv_fused8_t!(up, unit, ni, A, x, vt)) :
