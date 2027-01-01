@@ -352,6 +352,23 @@ end
     end
 end
 
+# Both triangles take the fused panel sweep for the T forms from two panels up. Every panel count and
+# ragged last panel from there to five panels, and the first size on each side of the register
+# block's residency bound, against the substitution of LinearAlgebra.
+@testitem "trsv T forms: fused panel sweep for both triangles" begin
+    using PureBLAS, LinearAlgebra
+    @testset "$T $ul $dg" for T in (Float32, Float64), ul in ('U', 'L'), dg in ('N', 'U')
+        nres = findlast(n -> PureBLAS._trsvt_regtri(T, n), 1:3000)
+        for n in (16:41..., nres, nres + 1)
+            A = randn(T, n, n) ./ T(2n) + I; b = randn(T, n)
+            x = PureBLAS.trsv!(A, copy(b); uplo = ul, trans = 'T', diag = dg)
+            M = ul == 'U' ? UpperTriangular(A) : LowerTriangular(A)
+            dg == 'U' && (M = ul == 'U' ? UnitUpperTriangular(A) : UnitLowerTriangular(A))
+            @test isapprox(x, transpose(M) \ b; rtol = 200 * eps(T))
+        end
+    end
+end
+
 # `_trmv_fused_min` is the n below which real trmv takes the unblocked `_trmv_simd!`. Its default is 1:
 # the fused sweep at every n, for every element type and cache size.
 @testitem "trmv fused-vs-unblocked threshold: the fused sweep at every n" begin

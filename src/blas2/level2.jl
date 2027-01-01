@@ -4752,13 +4752,22 @@ const _TRSV_T_F = 8
                         end
                     end
                 end
-                for j in lo:hi                    # F×F triangle: chain is F, not n
-                    cp = Ap + (j - 1) * lda * sz
-                    s = unsafe_load(xp, j)
-                    for i in lo:(j - 1)
-                        s -= unsafe_load(cp, i) * unsafe_load(xp, i)
+                solved = false
+                if REG && hi - lo + 1 == 8
+                    dblk = PtrMatrix{T}(Ap + ((lo - 1) * lda + lo - 1) * sz, 8, 8, lda)
+                    xo = xp + (lo - 1) * sz
+                    solved = unit ? _trsv_reg!(Val(8), Val(true), Val(true), Val(true), dblk, xo) :
+                        _trsv_reg!(Val(8), Val(true), Val(true), Val(false), dblk, xo)
+                end
+                if !solved                        # also a full panel whose diagonal `_trsv_reg!` rejects
+                    for j in lo:hi                # F×F triangle: chain is F, not n
+                        cp = Ap + (j - 1) * lda * sz
+                        s = unsafe_load(xp, j)
+                        for i in lo:(j - 1)
+                            s -= unsafe_load(cp, i) * unsafe_load(xp, i)
+                        end
+                        unsafe_store!(xp, unit ? s : s / unsafe_load(cp + (j - 1) * sz), j)
                     end
-                    unsafe_store!(xp, unit ? s : s / unsafe_load(cp + (j - 1) * sz), j)
                 end
                 lo = hi + 1
             end
@@ -5384,22 +5393,18 @@ function _trsv!(up::Bool, tr::Bool, cj::Bool, unit::Bool, n::Integer, A, x, incx
             return x
         end
         # T FORMS: the fused F=8 panel sweep (`_trsv_fused8_t!`) is the transpose of what the N forms
-        # have had all along — 8 independent dot accumulators over the already-solved region instead of
-        # 8 fused axpys. Per-pass measurement showed the T form running at ~half the N form's bandwidth
-        # on the same bytes, which is the whole potrsL miss; blocking was measured at only 1.00-1.05 and
-        # is not it. LOWER ONLY, and that restriction is MEASURED, not cautious. Fused-vs-dots by shape
-        # (Zen4):
-        #   n            16     32     64    128    256    512   1024   2048
-        #   L,non-unit  1.03   1.48   1.48   1.53   1.39   1.22   1.23   1.82
-        #   L,unit      1.66   1.85   1.86   1.88   1.66   1.27   1.25   1.97
-        #   U,non-unit  0.95   0.76   0.79   0.87   0.99   1.01   1.04   1.43   <-- LOSES below n=512
-        #   U,unit      0.91   0.96   0.97   1.03   1.03   1.00   1.06   1.44
-        # Applying it to BOTH uplo would have shipped a 13.5% regression on U/non-unit at n=128 — caught
-        # only by timing the shape the change was NOT motivated by. Upper keeps its existing routing.
-        # `potrs` uses the lower form; `getrs(trans='T')` uses the upper form and is left alone.
+        # use — 8 independent dot accumulators over the already-solved region instead of 8 fused
+        # axpys — with each full panel's 8×8 diagonal block solved in registers while the triangle is
+        # L3-resident (`_trsvt_regtri`). Both triangles take it. Fused over the per-column and blocked
+        # kernels, time on Zen4 with the register block:
+        #   n            17     32     64    128    256    512   1024   2100   4096
+        #   U,non-unit  0.70   0.68   0.75   0.80   0.85   0.96   0.93   0.90   1.00
+        #   U,unit      0.75   0.71   0.76   0.81   0.88   0.94   0.95   0.89
+        # With the block solved in memory instead, U,non-unit reads 1.15-1.36 at n = 17 to 128: the
+        # register block is what makes the sweep pay below n = 300.
         # Lower bound is 2F (two panels): the tall region must span at least one full panel beyond the
-        # 8x8 triangle for the fused sweep to amortise it. Measured safe — L wins at n=16 already.
-        if tr && !up && ni >= 2 * _TRSV_T_F
+        # 8x8 triangle for the fused sweep to amortise it.
+        if tr && ni >= 2 * _TRSV_T_F
             reg = _trsvt_regtri(eltype(A), ni)
             vt = Val(true); vf = Val(false)
             return reg ? (@noinline _trsv_fused8_t!(up, unit, ni, A, x, vt)) :
