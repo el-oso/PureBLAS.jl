@@ -1171,6 +1171,20 @@ function _trsm_right_lower_f64!(p00::Ptr{T}, p10::Ptr{T}, bs::Int, m::Int, ld::I
     return nothing
 end
 
+# The panel solve of `_chol_rl_f64!` as the one-pass solve of the matrix coprocessor, when that
+# route owns the shape; false when it does not. The diagonal block is inverted on the core, which
+# has just written it (`_SME_TRSM_INV_CORE`). Out of line: the driver's own body carries only the
+# two comparisons of its call. Measured on an Apple part with SME, time of
+# `_trsm_right_lower_f64!` over time of this, whole potrf at order 100, 128, 256, 512: 1.01, 1.13,
+# 1.09, 1.04; with the block inverted in streaming mode 0.84, 0.91, 0.98, 0.99.
+@noinline function _chol_panel_sme!(p::Ptr{T}, j::Int, bs::Int, m::Int, ld::Int) where {T}
+    L11 = PtrMatrix{T}(_cvptr(p, j + 1, j + 1, ld), bs, bs, ld)
+    L21 = PtrMatrix{T}(_cvptr(p, j + bs + 1, j + 1, ld), m, bs, ld)
+    _sme_trsm_owns(false, bs, m, L11, L21) || return false
+    _sme_trsm!(false, false, true, false, L11, L21, true)
+    return true
+end
+
 # right-looking recursive driver (faer cholesky_recursion_right_looking).
 function _chol_rl_f64!(p::Ptr{T}, n::Int, ld::Int, block_size::Int, threshold::Int) where {T}
     W = _vwidth(T); V = Vec{W, T}
@@ -1185,7 +1199,9 @@ function _chol_rl_f64!(p::Ptr{T}, n::Int, ld::Int, block_size::Int, threshold::I
         m = n - j - bs
         if m > 0
             p10 = _cvptr(p, j + bs + 1, j + 1, ld); p11 = _cvptr(p, j + bs + 1, j + bs + 1, ld)
-            _trsm_right_lower_f64!(_cvptr(p, j + 1, j + 1, ld), p10, bs, m, ld)
+            if !(bs >= _SME_TRSM_MIN && m >= _SME_TRSM_MIN && _chol_panel_sme!(p, j, bs, m, ld))
+                _trsm_right_lower_f64!(_cvptr(p, j + 1, j + 1, ld), p10, bs, m, ld)
+            end
             # THE TRAILING UPDATE GOES THROUGH THE PUBLIC `syrk!`, WHICH THREADS. This driver owns
             # every size at or below `_chol_rl_max`, so a private kernel here means potrf does not
             # thread at all there — 1.00x at n=1024 on AVX-512, against 2.73x on AVX2, whose smaller
