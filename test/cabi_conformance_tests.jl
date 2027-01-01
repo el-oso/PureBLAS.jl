@@ -788,7 +788,7 @@
     #         per-column axpy arms at L1 and two streams against L3;
     #   symv  the column panel `min(_SYMV_NB, W)` and the block grid `_symv_nblk`, which changes
     #         at n²·sizeof/2 = `_L1_MT_MIN` and 2·L3; hemv's panel `_ZHEMV_NB`;
-    #   trmv/trsv  `_TRSV_REG_MAX`, 2·`_TRSV_T_F`, `_TRI_NB`, `_TRI_T_UNB`, `_TRI_C_BLK_MIN`,
+    #   trmv/trsv  `_TRSV_REG_MAX`, 2·`_TRSV_T_F`, `_TRI_NB`, `_TRI_T_UNB`, `_TRI_C_BLK_MIN`, `_TRI_C_BLK_MIN_N`,
     #         `_TRI_C_T_UNB`, the 512-entry complex reciprocal buffer, and trmv's F switch at
     #         n(n+1)/2·sizeof = `_TRMV_F_SWITCH`·L3;
     #   packed  spmv's panel route at n(n+1)/2·sizeof = `_SPMV_PANEL_MINAP`;
@@ -846,7 +846,7 @@
         small = unique!([1, 2, 3, 7, 8, 9, 15, 16, 17, nb - 1, nb + 1, 2nb + 3])
         cuts = T <: Real ?
             [P._TRSV_REG_MAX, 2 * P._TRSV_T_F, nb, P._TRI_T_UNB, max(nb, P._TRI_T_UNB) + nb] :
-            [P._TRI_C_BLK_MIN, P._TRI_C_T_UNB, 512, nb]
+            [P._TRI_C_BLK_MIN, P._TRI_C_BLK_MIN_N, P._TRI_C_T_UNB, 512, nb]
         ns = Any[(n, true) for n in small]
         for v in cuts, n in straddle(v)
             push!(ns, (n, false))

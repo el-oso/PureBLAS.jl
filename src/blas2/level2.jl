@@ -3803,13 +3803,28 @@ const _TRMV_ACC32 = Base.OncePerThread{Vector{Float32}}(() -> Float32[])
 # against staircase 1.17x. The crossover sits between, at twice L2.
 # PDM: Derived — formula over detected consts: `2 * _L2_BYTES`
 const _TRMV_SPLIT_RECMAX = @load_preference("trmv_split_recmax", 2 * _L2_BYTES)::Int
-# COMPLEX tri unblocked threshold. The blocked off-diagonal scatter goes through the complex gemv; on
-# AVX-512 its per-call/shuffle overhead made per-column faster ≤1024. On AVX2 the scatter now uses the
-# fast OB-structure ri gemv (see _tri_scat_cmplx!), so blocking wins earlier — the unblocked column-axpy
-# re-streams x and dips at n=1024–2048 (0.83–0.86); route those to blocked+ri. n≤512 stays unblocked
-# (gates 0.96–1.53). Sweep the crossover per box via the knob.
-# PDM: Derived — formula over detected consts: `_vwidth(Float64) == 4 ? 256 : 1024`
-const _TRI_C_BLK_MIN = @load_preference("tri_c_blk_min", _vwidth(Float64) == 4 ? 256 : 1024)::Int
+# COMPLEX trmv/trsv: the n up to which the unblocked per-column kernel runs; above it the blocked form
+# (diagonal blocks of edge `_TRI_NB`, off-diagonal through the complex gemv). The per-column kernel
+# re-reads x once per column; the blocked form pays one gemv call per block. N forms: blocked from
+# more than two diagonal blocks; T/C forms of trmv: from more than four (trsv T/C has its own
+# `_TRI_C_T_UNB`). Time of blocked over unblocked, one thread, same process, U / L triangle:
+#              n     96         128        160        256        512        1000
+#   trsv N  Zen4  1.00/1.01  0.98/1.09  0.96/0.91  0.94/0.85  0.94/0.84  0.86/0.78
+#           Zen3  1.02/1.07  0.95/0.99  0.94/0.93  0.89/0.88      -          -
+#   trmv N  Zen4  1.04/1.03  0.99/0.96  0.98/0.94  0.94/0.84  0.92/0.81  0.90/0.80
+#           Zen3  1.05/1.08  1.03/0.98  1.00/0.92  0.91/0.89      -          -
+#   trmv T  Zen4      -      1.06/0.97      -      1.02/0.89  1.03/0.86  0.95/0.83
+#           Zen3      -      1.07/1.08      -      0.98/1.03  0.96/0.96  0.86/0.82
+#   trmv C  Zen4      -      1.07/0.98      -      1.01/0.89  1.01/0.93  0.78/0.81
+#           Zen3      -      0.99/0.99      -      1.00/1.10  0.99/0.98  0.92/0.91
+# An Apple part with two-lane vectors, range over both triangles and two processes: trsv N 0.92-0.99
+# (128), 0.89-0.96 (160), 0.84-0.92 (256); trmv N 0.89-0.95 (128), 0.84-0.88 (256); trmv T 0.86-0.93
+# (256), 0.82-0.86 (512), 0.80-0.84 (1000); trmv C 0.89-0.92 (256), 0.80-0.83 (1000); at n = 64 and
+# 96 the N forms are 1.00-1.08 there as well.
+# PDM: Derived — formula over detected consts: `4 * _TRI_NB`, a measured multiple of the L1-resident block edge
+const _TRI_C_BLK_MIN = @load_preference("tri_c_blk_min", 4 * _TRI_NB)::Int
+# PDM: Derived — formula over detected consts: `2 * _TRI_NB`, a measured multiple of the L1-resident block edge
+const _TRI_C_BLK_MIN_N = @load_preference("tri_c_blk_min_n", 2 * _TRI_NB)::Int
 # COMPLEX trsv-T unblocked threshold — SEPARATE from real `_TRI_T_UNB` (which the real-only fleet A/B retuned
 # to 512). Kept at 1024 (the pre-retune value) so the complex path is byte-unchanged: complex ztrsv-T stays
 # unblocked ≤1024 as before. A complex-specific crossover sweep (the AVX2 n=1024–2048 dip noted above) is
@@ -5352,7 +5367,7 @@ end
 # (cache-resident), off-diagonal via the gating complex gemv (reads A once, no re-stream, not serialized).
 @inline function _trmv_cmplx_blk!(up::Bool, tr::Bool, cj::Bool, unit::Bool, n::Int, A, x)
     NB = _TRI_NB
-    n <= _TRI_C_BLK_MIN && return _trmv_cmplx!(up, tr, cj, unit, n, A, x)
+    n <= (tr ? _TRI_C_BLK_MIN : _TRI_C_BLK_MIN_N) && return _trmv_cmplx!(up, tr, cj, unit, n, A, x)
     T = eltype(A)
     @inbounds if !tr && up               # U,N: J ascending; tall scatter UP then diag
         ib = 0
@@ -5392,7 +5407,7 @@ end
 
 @inline function _trsv_cmplx_blk!(up::Bool, tr::Bool, cj::Bool, unit::Bool, n::Int, A, x)
     NB = _TRI_NB
-    (n <= _TRI_C_BLK_MIN || (tr && n <= _fh_tri_c_t_unb())) && return _trsv_cmplx!(up, tr, cj, unit, n, A, x)
+    n <= (tr ? max(_TRI_C_BLK_MIN, _fh_tri_c_t_unb()) : _TRI_C_BLK_MIN_N) && return _trsv_cmplx!(up, tr, cj, unit, n, A, x)
     T = eltype(A)
     @inbounds if !tr && up               # U,N back: J descending; solve diag then tall scatter UP (−)
         ib = (cld(n, NB) - 1) * NB
