@@ -929,20 +929,42 @@ end
     @test size_(X * A - I) <= 1.0e-9
 end
 
-@testitem "StrictMode dogfood: dual syr2k! and getrf! are 0 B once warmed" tags = [:checks] begin
+@testitem "StrictMode dogfood: dual syr2k!, getrf!, pptrf!, sytrf! and gbtrf! are 0 B once warmed" tags = [:checks] begin
     using StrictModeTest, StrictMode, PureBLAS, ForwardDiff
     if !StrictMode.checks_enabled()
         @test_skip StrictMode.checks_enabled()
     else
+        # An allocating call is an error, so the passes below mean something.
+        @test_throws StrictMode.StrictViolation @test_steady_state zeros(8)
         for n in (24, 150)
             rnd() = ForwardDiff.Dual{Nothing}.(randn(n, n), randn(n, n))
             A = rnd(); B = rnd(); C = rnd(); ip = zeros(Int, n)
             # In functions: at the top level of an item a returned tuple is boxed.
             lu!(A, ip) = (PureBLAS.getrf!(A, ip); nothing)
             r2k!(C, A, B) = (PureBLAS.syr2k!(C, A, B); nothing)
-            @test_steady_state r2k!(C, A, B)
-            @test_steady_state lu!(copy(A), ip)
+            @test isnothing(@test_steady_state r2k!(C, A, B))
+            @test isnothing(@test_steady_state lu!(copy(A), ip))
         end
+        # The blocked drivers, each call on the same matrix.
+        n = 200; kl = 40; ku = 32
+        AP = zeros(ForwardDiff.Dual{Nothing, Float64, 1}, n * (n + 1) ÷ 2)
+        S = ForwardDiff.Dual{Nothing}.(randn(n, n), randn(n, n)); ip = zeros(Int, n)
+        G = ForwardDiff.Dual{Nothing}.(randn(2kl + ku + 1, n), randn(2kl + ku + 1, n))
+        function packed!(AP, n, uplo)
+            fill!(AP, zero(eltype(AP)))
+            for j in 1:n
+                AP[uplo == 'U' ? j * (j + 1) ÷ 2 : (j - 1) * (2n - j + 2) ÷ 2 + 1] = ForwardDiff.Dual{Nothing}(4.0, 1.0)
+            end
+            PureBLAS.pptrf!(AP; uplo)
+            return nothing
+        end
+        bk!(X, S, ip, uplo) = (copyto!(X, S); PureBLAS.sytrf!(X, ip; uplo); nothing)
+        band!(X, G, ip, kl, ku, n) = (copyto!(X, G); PureBLAS.gbtrf!(kl, ku, n, X, ip); nothing)
+        for uplo in ('U', 'L')
+            @test isnothing(@test_steady_state packed!(AP, n, uplo))
+            @test isnothing(@test_steady_state bk!(similar(S), S, ip, uplo))
+        end
+        @test isnothing(@test_steady_state band!(similar(G), G, ip, kl, ku, n))
     end
 end
 
