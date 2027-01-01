@@ -2937,6 +2937,13 @@ end
 
 # PDM: Literal — a cap; the consumer's `min(_SYMV_NB, _vwidth(T))` gives 8 on AVX-512 and 4 on AVX2.
 const _SYMV_NB = 8   # symv column-panel width (= # of gemv-T dot accumulators in the microkernel)
+# Columns per dense symv panel: one dot accumulator per column, and as many of them as keep
+# `_ILP_TARGET` lanes in flight, so 8 columns at two lanes, 4 at four and 8 at eight. A panel wider
+# than one vector takes its diagonal block in `cld(NB, W)` vectors. Apple, two lanes, ns per call
+# of the upper product with 2 | 4 | 8 columns per panel: order 64 315 | 248 | 228, 128 1099 |
+# 767 | 660, 256 4532 | 3258 | 2859, 1024 91306 | 52064 | 44024; gate cells, 2 against 8 columns:
+# order 50 1.38, 64 1.47, 100 1.43, 128 1.60, 256 1.56, 512 1.14, 1000 1.14, 2048 1.03.
+@inline _symv_nb(::Type{T}) where {T} = min(_SYMV_NB, max(_vwidth(T), _ILP_TARGET ÷ _vwidth(T)))
 # symv row-panel height in vectors — its OWN const, NOT _GEMV_MR: symv's off-block fuses NB axpy +
 # NB dot accumulators per column, so it is far more register-hungry than plain gemv-N. 4 fits AVX2's
 # 16 ymm; the gemv-N MR=8 bump spilled symv (Zen3 1.13→0.86). AVX-512 kept 4 before, keeps 4 here.
@@ -3009,6 +3016,32 @@ end
 # 0:NB-1, one masked vector) feeds the SAME d_c vector accumulators as the off-diagonal rectangle
 # (rows NB:M-1) → ONE reduction per column and a vectorized diagonal (the small-n win). The diagonal
 # entry is taken once via the axpy (mask r≥c); the dot (mask r>c) is strictly-lower. α in xj_c.
+# The NB x NB diagonal block of a symv panel wider than one vector, rows `r0` to `r0 + NB - 1` of the
+# panel: vector v holds rows (v-1)W to vW-1 of the block. Column c adds to y the rows on its stored
+# side of the diagonal (the diagonal included) and takes the rows strictly on that side into its dot.
+# The other rows of a vector are loaded (they lie inside A) and masked out.
+function _symv_diag_vectors!(body, W, V, sz, NB, up::Bool, r0)
+    K = cld(NB, W)
+    for v in 1:K
+        o = (v - 1) * W
+        push!(body.args, :($(Symbol(:mb, v)) = (lanes + $o) < $NB))
+        push!(body.args, :($(Symbol(:yb, v)) = vload($V, yp + ($r0 + $o) * $sz, $(Symbol(:mb, v)))))
+        push!(body.args, :($(Symbol(:xb, v)) = vload($V, xp + ($r0 + $o) * $sz, $(Symbol(:mb, v)))))
+    end
+    for c in 1:NB, v in (up ? (1:cld(c, W)) : ((fld(c - 1, W) + 1):K))
+        o = (v - 1) * W; yb = Symbol(:yb, v); d = Symbol(:d, c)
+        push!(body.args, :(acd = vload($V, Ap + ($r0 + $o + $(c - 1) * lda) * $sz, $(Symbol(:mb, v)))))
+        ymask = up ? :((lanes + $o) <= $(c - 1)) : :((lanes + $o) >= $(c - 1))
+        dmask = up ? :((lanes + $o) < $(c - 1)) : :((lanes + $o) > $(c - 1))
+        push!(body.args, :($yb = vifelse($ymask, muladd($(Symbol(:xj, c)), acd, $yb), $yb)))
+        push!(body.args, :($d = muladd(vifelse($dmask, acd, zv), $(Symbol(:xb, v)), $d)))
+    end
+    for v in 1:K
+        push!(body.args, :(vstore($(Symbol(:yb, v)), yp + ($r0 + $((v - 1) * W)) * $sz, $(Symbol(:mb, v)))))
+    end
+    return body
+end
+
 @generated function _symv_lowerpanel!(
         M::Int, α::T, Ap::Ptr{T}, lda::Int, xp::Ptr{T}, yp::Ptr{T},
         ::Val{MR}, ::Val{NB}
@@ -3021,15 +3054,19 @@ end
         push!(body.args, :($(Symbol(:xj, c)) = $V(α * unsafe_load(xp, $c))))
         push!(body.args, :($(Symbol(:d, c)) = zero($V)))
     end
-    push!(body.args, :(mblk = lanes < $NB))
-    push!(body.args, :(yblk = vload($V, yp, mblk)))
-    push!(body.args, :(xblk = vload($V, xp, mblk)))
-    for c in 1:NB
-        push!(body.args, :(acd = vload($V, Ap + $(c - 1) * lda * $sz, mblk)))
-        push!(body.args, :(yblk = vifelse(lanes >= $(c - 1), muladd($(Symbol(:xj, c)), acd, yblk), yblk)))
-        push!(body.args, :($(Symbol(:d, c)) = muladd(vifelse(lanes > $(c - 1), acd, zv), xblk, $(Symbol(:d, c)))))
+    if NB <= W
+        push!(body.args, :(mblk = lanes < $NB))
+        push!(body.args, :(yblk = vload($V, yp, mblk)))
+        push!(body.args, :(xblk = vload($V, xp, mblk)))
+        for c in 1:NB
+            push!(body.args, :(acd = vload($V, Ap + $(c - 1) * lda * $sz, mblk)))
+            push!(body.args, :(yblk = vifelse(lanes >= $(c - 1), muladd($(Symbol(:xj, c)), acd, yblk), yblk)))
+            push!(body.args, :($(Symbol(:d, c)) = muladd(vifelse(lanes > $(c - 1), acd, zv), xblk, $(Symbol(:d, c)))))
+        end
+        push!(body.args, :(vstore(yblk, yp, mblk)))
+    else
+        _symv_diag_vectors!(body, W, V, sz, NB, false, :(0))
     end
-    push!(body.args, :(vstore(yblk, yp, mblk)))
     push!(
         body.args, :(
             i = $NB; nfull = M - rem(M - $NB, $mr); while i < nfull
@@ -3088,15 +3125,19 @@ end
             end
         )
     )
-    push!(body.args, :(mblk = lanes < $NB))
-    push!(body.args, :(yblk = vload($V, yp + dboff * $sz, mblk)))
-    push!(body.args, :(xblk = vload($V, xp + dboff * $sz, mblk)))
-    for c in 1:NB
-        push!(body.args, :(acd = vload($V, Ap + (dboff + $(c - 1) * lda) * $sz, mblk)))
-        push!(body.args, :(yblk = vifelse(lanes <= $(c - 1), muladd($(Symbol(:xj, c)), acd, yblk), yblk)))
-        push!(body.args, :($(Symbol(:d, c)) = muladd(vifelse(lanes < $(c - 1), acd, zv), xblk, $(Symbol(:d, c)))))
+    if NB <= W
+        push!(body.args, :(mblk = lanes < $NB))
+        push!(body.args, :(yblk = vload($V, yp + dboff * $sz, mblk)))
+        push!(body.args, :(xblk = vload($V, xp + dboff * $sz, mblk)))
+        for c in 1:NB
+            push!(body.args, :(acd = vload($V, Ap + (dboff + $(c - 1) * lda) * $sz, mblk)))
+            push!(body.args, :(yblk = vifelse(lanes <= $(c - 1), muladd($(Symbol(:xj, c)), acd, yblk), yblk)))
+            push!(body.args, :($(Symbol(:d, c)) = muladd(vifelse(lanes < $(c - 1), acd, zv), xblk, $(Symbol(:d, c)))))
+        end
+        push!(body.args, :(vstore(yblk, yp + dboff * $sz, mblk)))
+    else
+        _symv_diag_vectors!(body, W, V, sz, NB, true, :dboff)
     end
-    push!(body.args, :(vstore(yblk, yp + dboff * $sz, mblk)))
     for c in 1:NB
         push!(body.args, :(unsafe_store!(yp, muladd(α, sum($(Symbol(:d, c))), unsafe_load(yp, dboff + $c)), dboff + $c)))
     end
@@ -3221,7 +3262,7 @@ The fold order is `y`, then block 2, then block 3 … which is why the threaded 
 same block order rather than by worker.
 """
 function _symv_blocked!(up::Bool, n::Int, α::T, A, x, y, nblk::Int) where {T <: BlasReal}
-    NB = min(_SYMV_NB, _vwidth(T))
+    NB = _symv_nb(T)
     j0, j1 = _symv_cols(1, nblk, n, NB)
     j1 > j0 && _symv_simd_cols!(up, n, α, A, x, y, j0, j1)
     nblk <= 1 && return y
@@ -3273,7 +3314,7 @@ end
     # invisible in a DRAM roofline comparison and yet dominates here.
     # The Zen3-vs-Zen4 gap therefore remains UNEXPLAINED, and both NB and MR are at their
     # measured optima. Do not re-chase stream count.
-    NB = min(_SYMV_NB, _vwidth(T))
+    NB = _symv_nb(T)
     GC.@preserve A x y begin
         base = pointer(A); xp = _ptr(x); yp = _ptr(y); lda = stride(A, 2); sz = sizeof(T)
         jb = j0

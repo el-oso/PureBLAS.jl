@@ -5797,7 +5797,7 @@ end
 @noinline function _symv_run_chunk(p::GemmPool{T}, nw::Int, i::Int)::Nothing where {T}
     n = p.m
     nblk = _symv_nblk(n, T)
-    NB = min(_SYMV_NB, _vwidth(T))
+    NB = _symv_nb(T)
     part = _red_partials(T)
     npad = _symv_npad(n, T)
     Am = PtrMatrix{T}(p.Cp, n, n, p.ldc)
@@ -7420,7 +7420,7 @@ end
         if _is_symv(kind)
             n = C.m
             nblk = _symv_nblk(n, T)
-            NB = min(_SYMV_NB, _vwidth(T))
+            NB = _symv_nb(T)
             part = _red_partials(T)
             npad = _symv_npad(n, T)
             yp = B.ptr

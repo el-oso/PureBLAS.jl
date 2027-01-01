@@ -1661,3 +1661,21 @@ end
         @test y ≈ 0.75 * (M * x) - 0.5 * y0
     end
 end
+
+@testitem "symv reads only its triangle at every order" begin
+    dense!(y, A, x, uplo) = PureBLAS.symv!(y, A, x; uplo, alpha = 0.75, beta = -0.5)
+    # From four lanes on a panel is as wide as one vector, capped at `_SYMV_NB`.
+    for T in (Float64, Float32)
+        W = PureBLAS._vwidth(T)
+        @test PureBLAS._symv_nb(T) == (W >= 4 ? min(PureBLAS._SYMV_NB, W) : PureBLAS._SYMV_NB)
+    end
+    steady(f::F, args::Vararg{Any, N}) where {F, N} = (f(args...); @allocated f(args...))
+    for T in (Float64, Float32), n in vcat(1:40, 63:65, 127:129), uplo in ('U', 'L')
+        M = T[sin(i * j + 0.3 * (i + j)) for i in 1:n, j in 1:n]
+        A = T[(uplo == 'U' ? i <= j : i >= j) ? M[i, j] : NaN for i in 1:n, j in 1:n]
+        x = T[cos(2i) for i in 1:n]; y0 = T[sin(5i) for i in 1:n]; y = copy(y0)
+        dense!(y, A, x, uplo)
+        @test y ≈ T(0.75) * (M * x) - T(0.5) * y0
+        @test steady(dense!, y, A, x, uplo) == 0
+    end
+end
