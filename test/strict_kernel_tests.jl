@@ -493,7 +493,13 @@ end
         for (name, f, T) in KERNELS
             r = info(name)
             @testset "$name" begin
-                @test 0 < r.zmm_used <= 32
+                # A half-width kernel does its work in ymm registers. LLVM may join its results in a zmm
+                # register after the loop, or not (`prefer-256-bit` CPUs), so only the body is checked.
+                if occursin(" half ", name)
+                    @test r.vectorized && r.vfma >= 1 && r.zmm_used <= 32
+                else
+                    @test 0 < r.zmm_used <= 32
+                end
             end
         end
         # The packed real microkernel keeps its tile in registers with room to spare.
