@@ -366,7 +366,7 @@ end
 # large-n bottleneck (pack_A ≈ 8.6 GB/s; this lifts it toward memory bandwidth). The partial last panel
 # uses masked loads and is zero-padded.
 #
-# TRAVERSAL ORDER: column-group-outer, and that is a cache-residency property, not a style choice.
+# TRAVERSAL ORDER: column-group-outer for `mr == W`, and that is a cache-residency property, not a style choice.
 # Panel-outer reads `mr` rows from each of `kce` columns at stride `lda` and only returns to the
 # next rows of those columns a whole pass later. If `lda * sizeof(T)` is a multiple of
 # `_L1_WAY_BYTES` every column of that pass maps to ONE L1 set, the next pass's lines are evicted
@@ -381,11 +381,12 @@ end
 # differs — so this is invariant across thread counts by construction (req#11) and the microkernel's
 # k-loop still fixes summation order.
 #
-# With `mr > W` (a visit copies `mr/W` adjacent vectors) the same order pays less but still pays:
-# gemm time against panel-outer, one thread, same process, mr = 2W on Zen4 and Zen3:
-#     n        512     1000    1024    1536    2100
-#     Zen4    0.997   0.993   0.995   0.994   0.999
-#     Zen3    1.006   0.998   0.999   0.996   0.999
+# With `mr > W` (a visit copies `mr/W` adjacent vectors) the order is column-group-outer only where a
+# vector fills a cache line. Time of column-group-outer against panel-outer, one thread, same process:
+#     n                     50      100     256     512     1000    1024
+#     Zen4 gemm  (64 B)      -       -       -     0.997   0.991   0.991
+#     Zen3 gemm  (32 B)      -     1.010   1.006   1.002   1.002   1.000
+#     Zen3 syrk  (32 B)    1.04    1.020   1.015   1.005   1.006   1.003
 @inline function _pack_A_simd!(
         Ap::AbstractVector{T}, A, ic::Int, pc::Int, mce::Int,
         kce::Int, alpha::T, mr::Int
@@ -396,7 +397,7 @@ end
     # Vectors per panel column (`mr` is a multiple of `W`). The column-group walk is compiled for a
     # literal count, so a panel column is straight-line code: with a loop over the vectors of a
     # column inside that walk LLVM emits a second copy of the `p0` loop that holds index
-    # arithmetic only. Panels higher than 4 vectors take the panel-outer order.
+    # arithmetic only. The other panel heights take the panel-outer order.
     nv = mr ÷ W
     GC.@preserve A Ap begin
         Aptr = pointer(A); App = pointer(Ap); av = V(alpha)
@@ -404,7 +405,7 @@ end
             # `nf > 0`: with no full panel the column-group walk below copies nothing, yet with
             # `_PACK_CG = 6` (a 12-way L1) LLVM keeps its empty `p0` loop, `kce / 6` idle trips,
             # where with 4 or 8 it deletes it.
-            if nf > 0 && nv <= 4 && iszero(_EXPINT[14])
+            if nf > 0 && (nv == 1 || (W * sz == _CACHELINE && nv <= 4)) && iszero(_EXPINT[14])
                 if nv == 1
                     _pack_cg!(App, Aptr, av, ic, pc, lda, nf, kce, Val(1))
                 elseif nv == 2
