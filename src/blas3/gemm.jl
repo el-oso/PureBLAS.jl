@@ -412,7 +412,7 @@ end
                 elseif nv == 3
                     _pack_cg!(App, Aptr, av, ic, pc, lda, nf, kce, Val(3))
                 else
-                    _pack_cg!(App, Aptr, av, ic, pc, lda, nf, kce, Val(4))
+                    _pack_cg!(App, Aptr, av, ic, pc, lda, nf, kce, Val(4))   # req8-ok: nv as a type
                 end
             else
                 for pi in 0:(nf - 1)          # full panel — vectorized column copy + scale
