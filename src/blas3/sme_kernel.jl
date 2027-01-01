@@ -4496,11 +4496,147 @@ function _sme_trsm_left_k!(
     return nothing
 end
 
-# The inverse of the `nb x nb` triangular block at `A` (`up`: stored upper triangle), written to
-# `D` with leading dimension `_SME_MR`: column-major, or its transpose when `trn`; zero in the
-# other triangle and in the rows from `nb`. Column `c` of `D` is the substitution of `X·A = I`
-# (`A·X = I` when `trn`) on whole columns of `D`, which are one register tile long.
-function _sme_trsm_inv!(D::Ptr{Float64}, A::Ptr{Float64}, lda::Int, nb::Int, up::Bool, unit::Bool, trn::Bool)
+# The inverses of the diagonal blocks of a triangular matrix of order `k`, one register tile each
+# (the last one smaller), in streaming mode. Block `g` goes to `d + g * MR * NR` with leading
+# dimension `MR`: column-major, or transposed when `istrn`; zero in the other triangle and in the
+# rows past the block. `isup`: the stored triangle is the upper one. Column `c` of a slot is the
+# substitution of `X·A = I` (`A·X = I` when transposed) on whole columns of the slot, in the order
+# in which the columns it needs are complete, and it takes the column stored last as its last
+# term. The diagonal of a unit triangle is not used.
+# The core does not write the slots: the products read them next, and a streaming region reads
+# memory the core has just written slowly.
+function _sme_trinv_ir(T)
+    L = T.L
+    V = T.vec; Pd = T.pred
+    args = "ptr %d, ptr %a, i64 %lda, i64 %k, i64 %isup, i64 %isunit, i64 %istrn"
+    return _sme_decls(T) * """
+        declare $V @llvm.fma.$(T.nx)($V, $V, $V)
+
+        define void @entry($args) {
+          call void @trinv($args)
+          ret void
+        }
+
+        define internal void @trinv($args) #0 {
+        entry:
+          call void @llvm.aarch64.sme.za.enable()
+          %up = icmp ne i64 %isup, 0
+          %unit = icmp ne i64 %isunit, 0
+          %trn = icmp ne i64 %istrn, 0
+          %asc = xor i1 %up, %trn
+          %nblk0 = add nsw i64 %k, $(T.MR - 1)
+          %nblk = sdiv i64 %nblk0, $(T.MR)
+          %dstep = add nsw i64 %lda, 1
+          %go = icmp sgt i64 %k, 0
+          br i1 %go, label %gloop, label %done
+
+        gloop:
+          %g = phi i64 [ 0, %entry ], [ %gn, %gend ]
+          %g16 = mul nsw i64 %g, $(T.MR)
+          %rem = sub nsw i64 %k, %g16
+          %small = icmp slt i64 %rem, $(T.MR)
+          %nb = select i1 %small, i64 %rem, i64 $(T.MR)
+          %aoff = mul nsw i64 %g16, %dstep
+          %ag = getelementptr inbounds $(T.ty), ptr %a, i64 %aoff
+          %doff = mul nsw i64 %g, $(T.MR * T.NR)
+          %dg = getelementptr inbounds $(T.ty), ptr %d, i64 %doff
+          %nbm1 = add nsw i64 %nb, -1
+          br label %tloop
+
+        tloop:
+          %t = phi i64 [ 0, %gloop ], [ %tn, %fin ]
+          %cdesc = sub nsw i64 %nbm1, %t
+          %c = select i1 %asc, i64 %t, i64 %cdesc
+          %cl = mul nsw i64 %c, %lda
+          %has = icmp sgt i64 %t, 0
+          br i1 %has, label %ploop, label %fin
+
+        ploop:
+          %q = phi i64 [ 0, %tloop ], [ %qn, %ploop ]
+          %acc0 = phi $V [ zeroinitializer, %tloop ], [ %n0, %ploop ]
+          %acc1 = phi $V [ zeroinitializer, %tloop ], [ %n1, %ploop ]
+          %pd = sub nsw i64 %nbm1, %q
+          %p = select i1 %asc, i64 %q, i64 %pd
+          %pl = mul nsw i64 %p, %lda
+          %i1 = add nsw i64 %c, %pl
+          %i2 = add nsw i64 %p, %cl
+          %ix = select i1 %trn, i64 %i1, i64 %i2
+          %ap = getelementptr inbounds $(T.ty), ptr %ag, i64 %ix
+          %av = load $(T.ty), ptr %ap, align $(T.bytes)
+          %ins = insertelement $V poison, $(T.ty) %av, i64 0
+          %spl = shufflevector $V %ins, $V poison, <vscale x $(T.v) x i32> zeroinitializer
+          %yo = mul nsw i64 %p, $(T.MR)
+          %y0 = getelementptr inbounds $(T.ty), ptr %dg, i64 %yo
+          %y1 = getelementptr inbounds $(T.ty), ptr %y0, i64 $L
+          %v0 = load $V, ptr %y0, align $(T.bytes)
+          %v1 = load $V, ptr %y1, align $(T.bytes)
+          %w0 = fneg $V %v0
+          %w1 = fneg $V %v1
+          %n0 = call $V @llvm.fma.$(T.nx)($V %w0, $V %spl, $V %acc0)
+          %n1 = call $V @llvm.fma.$(T.nx)($V %w1, $V %spl, $V %acc1)
+          %qn = add nuw nsw i64 %q, 1
+          %qd = icmp eq i64 %qn, %t
+          br i1 %qd, label %fin, label %ploop
+
+        fin:
+          %f0 = phi $V [ zeroinitializer, %tloop ], [ %n0, %ploop ]
+          %f1 = phi $V [ zeroinitializer, %tloop ], [ %n1, %ploop ]
+          %dix = mul nsw i64 %c, %dstep
+          %dp = getelementptr inbounds $(T.ty), ptr %ag, i64 %dix
+          %dv = load $(T.ty), ptr %dp, align $(T.bytes)
+          %di = insertelement $V poison, $(T.ty) %dv, i64 0
+          %ds = shufflevector $V %di, $V poison, <vscale x $(T.v) x i32> zeroinitializer
+          %rd = fdiv $V splat ($(T.ty) 1.0), %ds
+          %rs = select i1 %unit, $V splat ($(T.ty) 1.0), $V %rd
+          %s0 = fmul $V %f0, %rs
+          %s1 = fmul $V %f1, %rs
+          %c1 = add nsw i64 %c, 1
+          %ma = call $Pd @$(T.wl)(i64 0, i64 %c1)
+          %mb = call $Pd @$(T.wl)(i64 0, i64 %c)
+          %m0 = xor $Pd %ma, %mb
+          %c8 = sub nsw i64 %c, $L
+          %c9 = add nsw i64 %c8, 1
+          %mc = call $Pd @$(T.wl)(i64 0, i64 %c9)
+          %md = call $Pd @$(T.wl)(i64 0, i64 %c8)
+          %m1 = xor $Pd %mc, %md
+          %o0 = select $Pd %m0, $V %rs, $V %s0
+          %o1 = select $Pd %m1, $V %rs, $V %s1
+          %xo = mul nsw i64 %c, $(T.MR)
+          %x0 = getelementptr inbounds $(T.ty), ptr %dg, i64 %xo
+          %x1 = getelementptr inbounds $(T.ty), ptr %x0, i64 $L
+          store $V %o0, ptr %x0, align $(T.bytes)
+          store $V %o1, ptr %x1, align $(T.bytes)
+          %tn = add nuw nsw i64 %t, 1
+          %td = icmp eq i64 %tn, %nb
+          br i1 %td, label %gend, label %tloop
+
+        gend:
+          %gn = add nuw nsw i64 %g, 1
+          %gd = icmp eq i64 %gn, %nblk
+          br i1 %gd, label %done, label %gloop
+
+        done:
+          call void @llvm.aarch64.sme.za.disable()
+          ret void
+        }
+        """ * _sme_attrs(T)
+end
+
+const _SME_TRINV = _sme_trinv_ir(_SME_T64)
+
+@inline function _sme_trsm_inv!(
+        D::Ptr{Float64}, A::Ptr{Float64}, lda::Int, k::Int, up::Bool, unit::Bool, trn::Bool
+    )
+    Base.llvmcall(
+        (_SME_TRINV, "entry"), Cvoid,
+        Tuple{Ptr{Float64}, Ptr{Float64}, Int64, Int64, Int64, Int64, Int64},
+        D, A, Int64(lda), Int64(k), Int64(up), Int64(unit), Int64(trn)
+    )
+    return nothing
+end
+
+# One block of `_sme_trsm_inv!` on the core: the `nb x nb` block at `A` to the slot `D`.
+function _sme_trsm_inv_core!(D::Ptr{Float64}, A::Ptr{Float64}, lda::Int, nb::Int, up::Bool, unit::Bool, trn::Bool)
     V = Vec{_SME_MR, Float64}
     asc = up != trn
     for t in 0:(nb - 1)
@@ -4521,8 +4657,8 @@ const _SME_TRMM_TRAMPOLINE = Ref{Any}(nothing)
 const _SME_TRMM_ENTRY = Ref{Ptr{Cvoid}}(C_NULL)
 
 # `flags`: bit 0 left, bit 1 op(A) upper, bit 2 transposed, bit 3 unit diagonal, bit 4 solve
-# instead of multiply. The scratch of a solve at `Ap` is three parts: the inverses of the diagonal
-# blocks as the products read them, the panel of A, and the inverses as the core wrote them.
+# instead of multiply, bit 5 the caller has inverted the diagonal blocks. A solve keeps those
+# inverses at `Ap` and uses the memory behind them as the panel of A.
 function _sme_trmm_cabi(
         B::Ptr{Float64}, ldb::Int, A::Ptr{Float64}, lda::Int, m::Int, n::Int, flags::Int,
         Ap::Ptr{Float64}, Bp::Ptr{Float64}, MC::Int
@@ -4532,8 +4668,8 @@ function _sme_trmm_cabi(
         nv = cld(k, _SME_MR) * _SME_MR * _SME_NR
         pk = Ap + nv * 8
         V = Ap
-        # The core wrote the inverses; the products read a copy made in streaming mode.
-        _sme_scaled_copy!(V, pk + _SME_MR * cld(k, _SME_L) * _SME_L * 8, nv, 1.0)
+        left = isodd(flags); tr = isodd(flags >> 2)
+        isodd(flags >> 5) || _sme_trsm_inv!(V, A, lda, k, isodd(flags >> 1) != tr, isodd(flags >> 3), left == tr)
         if isodd(flags)
             _sme_trsm_left_k!(B, ldb, A, lda, m, n, isodd(flags >> 1), isodd(flags >> 2), V, pk, Bp)
         else
@@ -4605,13 +4741,13 @@ end
 # Whether a real trsm runs as one pass (`_sme_trsm_left_k!`, `_sme_trsm_right_k!`). `k` is the
 # order of the triangle and `other` the undivided extent of B across it, so a band of a threaded
 # call decides as the whole call does.
-# Measured on an Apple part with SME, one thread, time of the other route over time of this one,
-# left upper | right lower transposed, for k x other:
-#   16x16 0.86 | 0.42, 24x24 1.22 | 0.84, 32x32 1.96 | 1.51, 40x40 2.17 | 1.20, 48x48 2.96 | 1.81,
-#   64x64 2.38 | 2.40, 100x100 2.97 | 2.80, 128x128 1.94 | 2.81, 256x256 1.63 | 1.85,
-#   512x512 1.31 | 1.69; 32x8 0.64 | 0.48, 32x16 1.17 | 0.85, 16x32 1.48 | 0.72,
-#   16x100 2.98 | 1.36, 64x16 1.52 | 1.17, 128x16 2.45 | 1.94, 24x100 2.89 | 1.44,
-#   100x24 2.55 | 2.41.
+# Measured in a fresh process on an idle Apple part with SME, one thread, time of the other route
+# over time of this one, left upper | right lower transposed, for k x other:
+#   16x16 0.67 | 0.32, 24x24 1.03 | 0.67, 32x32 1.52 | 1.13, 40x40 1.85 | 0.99, 48x48 2.32 | 1.38,
+#   64x64 2.20 | 2.15, 32x64 2.38 | 1.73, 64x32 2.53 | 1.66, 32x512 1.67 | 2.20,
+#   128x32 2.79 | 1.79, 16x64 2.11 | 0.95, 64x16 1.13 | 0.79, 24x100 2.60 | 1.27,
+#   100x24 2.03 | 1.90; gate cells, order 100, 128, 256, 512: 2.75 | 2.44, 1.98 | 2.71,
+#   1.63 | 1.96, 1.39 | 1.70.
 # The floor is two register tiles in both extents, as for the one-pass trmm. Above the ceiling
 # the recursion halves the triangle down to it: order 1024 as one pass takes 3475 | 2997
 # microseconds, as two halves 3135 | 2718.
@@ -4619,6 +4755,16 @@ end
 # column in one set of L1 (order 2048: 0.31 of the other route).
 # PDM: Measured — floor and ceiling of the one-pass trsm on an Apple part with SME | tune: none (no calibrator yet); by hand: time trsm! against the entry unpublished at the shapes of the table
 const _SME_TRSM_MIN = 2 * _SME_MR    # req8-ok: measured crossover, table above
+# Largest order whose diagonal blocks are inverted in streaming mode. The first streaming read of
+# inverses the core has just written costs a call about 0.6 microseconds on an otherwise idle
+# machine; a block inverted in streaming mode costs about 0.15 microseconds more than on the core.
+# The same cost falls on the streaming inversion of a triangle the core has just written, so a
+# caller that has just written it asks for the core (`core` of `_sme_trsm!`).
+# Measured in a fresh process on an idle Apple part with SME, microseconds per call, inverted by
+# the core | in streaming mode, left upper and right lower transposed, k x other:
+#   16x16 1.10 1.08 | 0.46 0.48, 32x32 1.35 1.21 | 0.99 0.87, 48x48 1.91 1.59 | 1.77 1.44,
+#   64x64 3.28 2.49 | 3.18 2.44, 128x32 4.53 3.69 | 5.11 4.10, 256x16 7.16 6.12 | 9.78 8.23.
+const _SME_TRSM_INV_CORE = 4 * _SME_MR   # req8-ok: measured crossover, table above
 const _SME_TRSM_MAX = 32 * _SME_MR   # req8-ok: measured, table above
 @inline _sme_trsm_owns(left::Bool, k::Int, other::Int, A, B) =
     _SME_F64 && _all_eltype(Float64, B, A, A) && _strided1(A) && _strided1(B) &&
@@ -4626,7 +4772,9 @@ const _SME_TRSM_MAX = 32 * _SME_MR   # req8-ok: measured, table above
     (left || (stride(B, 2) * sizeof(Float64)) % _L1_WAY_BYTES != 0) &&
     _SME_TRMM_ENTRY[] !== C_NULL
 
-@noinline function _sme_trsm!(left::Bool, up::Bool, tr::Bool, unit::Bool, A, B)
+@noinline function _sme_trsm!(
+        left::Bool, up::Bool, tr::Bool, unit::Bool, A, B, core::Bool = size(A, 1) > _SME_TRSM_INV_CORE
+    )
     Threads.atomic_add!(_SME_CALLS, 1)
     m = size(B, 1); n = size(B, 2); k = left ? m : n
     L = _SME_L; MR = _SME_MR; NR = _SME_NR
@@ -4634,12 +4782,15 @@ const _SME_TRSM_MAX = 32 * _SME_MR   # req8-ok: measured, table above
     MC = max(MR, (((_L2_BYTES * 3) ÷ 10) ÷ (kp * sizeof(Float64)) ÷ MR) * MR)
     # Left: columns of B per call, a whole number of tiles whose packed panel fits the budget.
     nc = left ? min(n, max(NR, (_SME_PANEL_BUDGET ÷ (kp * sizeof(Float64)) ÷ NR) * NR)) : n
-    Ap, Bp = _gemm_scratch(Float64, 2 * nv + MR * kp, left ? cld(nc, NR) * NR * kp : NR * kp)
+    Ap, Bp = _gemm_scratch(Float64, nv + MR * kp, left ? cld(nc, NR) * NR * kp : NR * kp)
     ldb = stride(B, 2); lda = stride(A, 2)
     GC.@preserve B A Ap Bp begin
-        pa = pointer(A); V = pointer(Ap) + (nv + MR * kp) * 8
-        for g in 0:(cld(k, MR) - 1)
-            _sme_trsm_inv!(V + g * MR * NR * 8, pa + g * MR * (lda + 1) * 8, lda, min(MR, k - g * MR), up, unit, left == tr)
+        pa = pointer(A); V = pointer(Ap)
+        # Few blocks are inverted in streaming mode, many by the core: see `_SME_TRSM_INV_CORE`.
+        if core
+            for g in 0:(cld(k, MR) - 1)
+                _sme_trsm_inv_core!(V + g * MR * NR * 8, pa + g * MR * (lda + 1) * 8, lda, min(MR, k - g * MR), up, unit, left == tr)
+            end
         end
         jc = 0
         while jc < n
@@ -4651,7 +4802,7 @@ const _SME_TRSM_MAX = 32 * _SME_MR   # req8-ok: measured, table above
                     Ptr{Float64}, Ptr{Float64}, Int,
                 ),
                 pointer(B) + jc * ldb * sizeof(Float64), ldb, pa, lda, m, nce,
-                (left ? 1 : 0) | ((up != tr) ? 2 : 0) | (tr ? 4 : 0) | 16,
+                (left ? 1 : 0) | ((up != tr) ? 2 : 0) | (tr ? 4 : 0) | (unit ? 8 : 0) | 16 | (core ? 32 : 0),
                 pointer(Ap), pointer(Bp), MC
             )
             jc += nc

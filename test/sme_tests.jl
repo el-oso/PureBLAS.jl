@@ -651,6 +651,11 @@ end
             P._sme_trsm_owns(s == 'L', k, o, A, B) && @test P._SME_CALLS[] > c0
             @test B ≈ want rtol = 1.0e-11
             @test Bf[(last(rows) + 1):end, :] == B0[(last(rows) + 1):end, :]
+            if al == 1.0 && P._sme_trsm_owns(s == 'L', k, o, A, B)
+                # Inverses from the core at an order that inverts in streaming mode by default.
+                B2 = copy(B0); P._sme_trsm!(s == 'L', u == 'U', t == 'T', d == 'U', A, view(B2, rows, :), true)
+                @test view(B2, rows, :) ≈ want rtol = 1.0e-11
+            end
             if o == 100 && k in (48, 100) || k == 530
                 @test alloc(ts!, B, A, s, u, t, d, al) == 0
                 bits = map((1, Threads.nthreads())) do nt
@@ -661,19 +666,31 @@ end
                 @test bits[1] == bits[2]
             end
         end
+        # getri solves with a triangle it has just written (inverses from the core).
+        for n in (32, 40, 64)
+            G = randn(n, n) + n * I; F = copy(G); ip = zeros(Int, n)
+            P.getrf!(F, ip); P.getri!(F, ip)
+            @test F * G ≈ I rtol = 1.0e-10
+            @test alloc(P.getri!, F, ip) == 0
+        end
         # Float32 keeps the routes of the core.
         A4 = Float32.(triu(randn(64, 64)) + 8I); B4 = randn(Float32, 64, 64); X4 = copy(B4)
         P.trsm!(X4, A4; side = 'L', uplo = 'U')
         @test A4 * X4 ≈ B4 rtol = 1.0f-3
-        # A block inverse in both layouts.
-        for nb in (1, 7, 16), up in (true, false), unit in (true, false)
-            T = up ? triu(randn(nb, nb)) + 4I : tril(randn(nb, nb)) + 4I
-            unit && (T[diagind(T)] .= 1)
-            D = fill(NaN, 16, 16)
-            for trn in (false, true)
-                GC.@preserve T D P._sme_trsm_inv!(pointer(D), pointer(T), nb, nb, up, unit, trn)
-                @test (trn ? D[1:nb, 1:nb]' : D[1:nb, 1:nb]) ≈ inv(T) rtol = 1.0e-12
-                @test all(iszero, D[(nb + 1):end, 1:nb])
+        # The inverses of the diagonal blocks in both layouts; the other triangle holds NaN.
+        for k in (1, 7, 16, 39), up in (true, false), unit in (true, false), trn in (false, true)
+            T = up ? triu(randn(k, k)) + 4I : tril(randn(k, k)) + 4I
+            Tn = copy(T)
+            for j in 1:k, i in 1:k
+                (up ? i > j : i < j) && (Tn[i, j] = NaN)
+            end
+            unit && (T[diagind(T)] .= 1; Tn[diagind(Tn)] .= NaN)
+            nblk = cld(k, 16); D = fill(NaN, 16, 16 * nblk)
+            GC.@preserve Tn D P._sme_trsm_inv!(pointer(D), pointer(Tn), k, k, up, unit, trn)
+            for g in 0:(nblk - 1)
+                r = (16g + 1):min(k, 16g + 16); nb = length(r); S = D[:, (16g + 1):(16g + 16)]
+                @test (trn ? S[1:nb, 1:nb]' : S[1:nb, 1:nb]) ≈ inv(T[r, r]) rtol = 1.0e-12
+                @test all(iszero, S[(nb + 1):end, 1:nb])
             end
         end
     end
