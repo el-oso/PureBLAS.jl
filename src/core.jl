@@ -32,7 +32,13 @@ end
 # `@gated function f(args...; kw...) ... end` defines the method as written under the name
 # `_gated_f`, and `f` with the same signature (defaults, `where`, return annotation, docstring) as an
 # inlined forward to it through `_gate`. Method errors and keyword errors therefore name `f`.
-macro gated(def)
+#
+# `@gated ptr function ...` forwards through `_pcall` (ptrmat.jl) as well: dense BLAS-float arrays
+# reach `_gated_f` as `PtrMatrix`/`PtrVector`, the types the C entry points pass, so both ways into
+# the library run one compiled copy of the kernels.
+macro gated(opts...)
+    def = last(opts); ptr = length(opts) == 2 && opts[1] === :ptr
+    (length(opts) == 1 || ptr) || error("@gated: expected `@gated [ptr] <method definition>`")
     Meta.isexpr(def, :macrocall) && (def = macroexpand(__module__, def; recursive = false))   # `@inline function …`
     Meta.isexpr(def, (:function, :(=))) || error("@gated: not a method definition")
     call = def.args[1]
@@ -48,8 +54,8 @@ macro gated(def)
     f = call.args[1]; impl = Symbol(:_gated_, f)
     kws = Meta.isexpr(call.args[2], :parameters) ? call.args[2].args : []
     pos = map(forward, call.args[(isempty(kws) ? 2 : 3):end])
-    body = isempty(kws) ? :(_gate($impl, $(pos...))) :
-        :(_gate(Core.kwcall, (; $(map(forward, kws)...)), $impl, $(pos...)))
+    callee = isempty(kws) ? Any[impl, pos...] : Any[:(Core.kwcall), :((; $(map(forward, kws)...))), impl, pos...]
+    body = ptr ? :(_gate(_pcall, $(callee...))) : :(_gate($(callee...)))
     wrapper = Expr(:function, deepcopy(def.args[1]), Expr(:block, Expr(:meta, :inline), __source__, body))
     call.args[1] = impl
     return esc(Expr(:block, def, :(Base.@__doc__ $wrapper)))

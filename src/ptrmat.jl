@@ -232,3 +232,78 @@ end
     p = parent(A)
     return p === A ? A : _root(p)
 end
+
+# ── POINTER FORM AT THE NATIVE ENTRY POINTS (`@gated ptr`, core.jl) ─────────────────────────────────
+#
+# `_pcall(f, args...)` is `f(args...)` with every dense BLAS-float array passed as a `PtrMatrix` or
+# `PtrVector` (integer vectors such as `ipiv` too), under `GC.@preserve` of the arrays that own the
+# memory; a pointer form among the results is replaced by the argument it was made from, so the
+# caller gets its own array back. `f` sees the same memory, sizes and leading dimensions as before.
+#
+# The call is left as it is, decided from the argument types alone, when
+#   * an array argument is anything else: another element type (duals, mixed types), a lazy wrapper,
+#     an array type outside `StridedArray` (no `pointer` is asked of those);
+#   * two arrays of different types would get the same pointer type: the result could then be either
+#     of them, and its type would no longer be inferred;
+# and at run time when a view has a row step (`_strided1`/`_dense1` are false), so that such a view
+# keeps the route it has in `f`.
+#
+# An empty array gets its argument position as the pointer. Nothing reads through it, and it keeps
+# the pointer forms of two empty arrays apart: Julia gives all empty arrays of one type the same
+# address, and the result could otherwise be mapped back to the wrong one of them.
+@inline _pform(A::PtrMatrix, ::Int) = A
+@inline _pform(x::PtrVector, ::Int) = x
+@inline _pform(A::AbstractMatrix{T}, i::Int) where {T} =
+    isempty(A) ? PtrMatrix{T}(Ptr{T}(i), size(A, 1), size(A, 2), Int(stride(A, 2))) : _pm(A)
+@inline _pform(x::AbstractVector{T}, i::Int) where {T} = PtrVector{T}(isempty(x) ? Ptr{T}(i) : pointer(x), length(x))
+
+# What `_pcall` does with an argument of type `A`: :mat/:vec are converted, :ptr and :other pass, :bad
+# leaves the whole call as it is.
+function _pkind(A)
+    A <: Union{PtrMatrix, PtrVector} && return :ptr
+    A <: AbstractArray || return :other
+    A <: StridedMatrix && eltype(A) <: BlasFloat && return :mat
+    A <: StridedVector && isbitstype(eltype(A)) && eltype(A) <: Union{BlasFloat, Integer} && return :vec
+    return :bad
+end
+_ptype(A, kind) = kind === :mat ? PtrMatrix{eltype(A)} : kind === :vec ? PtrVector{eltype(A)} : A
+
+@generated function _pcall(f::F, args::Vararg{Any, N}) where {F, N}
+    plain = Expr(:block, Expr(:meta, :inline), :(f($((:(args[$i]) for i in eachindex(args))...))))
+    kinds = map(_pkind, args)
+    conv = [i for i in eachindex(args) if kinds[i] in (:mat, :vec)]
+    (isempty(conv) || :bad in kinds) && return plain
+    mats = unique!([eltype(args[i]) for i in eachindex(args) if args[i] <: AbstractMatrix])
+    length(mats) <= 1 || return plain
+    for i in eachindex(args)   # a BLAS-float vector belongs to the matrices' element type or its real type
+        (kinds[i] === :vec && eltype(args[i]) <: BlasFloat && !isempty(mats)) || continue
+        eltype(args[i]) in (mats[1], real(mats[1])) || return plain
+    end
+    for i in conv, j in conv
+        (_ptype(args[i], kinds[i]) === _ptype(args[j], kinds[j]) && args[i] !== args[j]) && return plain
+    end
+    ok = Any[:($(kinds[i] === :mat ? :_strided1 : :_dense1)(args[$i])) for i in conv if !(args[i] <: Array)]
+    roots = [Symbol(:r, i) for i in conv]; ps = [Symbol(:p, i) for i in conv]
+    setup = Any[]
+    for (k, i) in pairs(conv)
+        push!(setup, :($(roots[k]) = _root(args[$i])), :($(ps[k]) = _pform(args[$i], $i)))
+    end
+    passed = Any[:(args[$i]) for i in eachindex(args) if kinds[i] === :ptr]   # returned as they are
+    pargs = Any[(k = findfirst(==(i), conv); isnothing(k) ? :(args[$i]) : ps[k]) for i in eachindex(args)]
+    fast = Expr(
+        :block, setup...,
+        :(res = $(Expr(:gc_preserve, :(f($(pargs...))), roots...))),
+        :(return _back(res, ($(ps...), $(passed...)), ($((:(args[$i]) for i in conv)...), $(passed...))))
+    )
+    return Expr(:block, Expr(:meta, :inline), isempty(ok) ? fast : Expr(:if, foldl((a, b) -> :($a && $b), ok), fast), plain.args[2])
+end
+
+# A pointer form among the results goes back as the array it was made from; an argument that came in
+# pointer form goes back as it is. Any other pointer result is an error.
+@inline _back(r, ps::Tuple, os::Tuple) = r
+@inline _back(r::Tuple, ps::Tuple, os::Tuple) = map(x -> _back(x, ps, os), r)
+@inline _back(r::Union{PtrMatrix, PtrVector}, ps::Tuple, os::Tuple) = _back1(r, ps, os)
+@inline _back1(r::P, ps::Tuple{P, Vararg{Any}}, os::Tuple) where {P} = r === ps[1] ? os[1] : _back1(r, Base.tail(ps), Base.tail(os))
+@inline _back1(r, ps::Tuple{Any, Vararg{Any}}, os::Tuple) = _back1(r, Base.tail(ps), Base.tail(os))
+@inline _back1(r, ::Tuple{}, ::Tuple{}) = _throw_back(r)
+@noinline _throw_back(r) = throw(ArgumentError(lazy"PureBLAS: a $(typeof(r)) result is none of the arguments"))

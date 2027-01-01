@@ -1714,7 +1714,7 @@ function _l3_scale_full!(C, β)
 end
 
 # Public: B := α·op(A)·B (side 'L') or α·B·op(A) (side 'R'); A k×k triangular (uplo/transA/diag).
-@gated function trmm!(
+@gated ptr function trmm!(
         B::AbstractMatrix, A::AbstractMatrix; side::Char = 'L', uplo::Char = 'U',
         transA::Char = 'N', diag::Char = 'N', alpha::Number = true
     )
@@ -6009,7 +6009,7 @@ end
 #
 # NOT applied when B's eltype is outside BlasFloat: that is the generic/AD path (e.g. Float64 A with
 # ForwardDiff.Dual B), which is type-generic scalar code and handles the mixture itself.
-@gated function trsm!(
+@gated ptr function trsm!(
         B::AbstractMatrix, A::AbstractMatrix; side::Char = 'L', uplo::Char = 'U',
         transA::Char = 'N', diag::Char = 'N', alpha::Number = true
     )
@@ -7988,7 +7988,7 @@ _syrk_dims(C, A, trans) = (
     (trans == 'N' ? size(A, 1) : size(A, 2)) == n || throw(DimensionMismatch("syrk!: op(A) rows ≠ n")); (n, k)
 )
 
-@gated function syrk!(
+@gated ptr function syrk!(
         C::AbstractMatrix, A::AbstractMatrix; uplo::Char = 'U', trans::Char = 'N',
         alpha::Number = true, beta::Number = false
     )
@@ -8066,7 +8066,7 @@ end
 # NOTE `herk!` (the Hermitian, complex sibling) is NOT threaded and still calls `_syrk_blocked!`
 # directly. That is a gap, not an oversight: complex cannot reach a threaded kernel at all today
 # (`gemm!`'s guard is `Float64 || Float32`), so there is nothing for it to route to.
-@gated function herk!(
+@gated ptr function herk!(
         C::AbstractMatrix, A::AbstractMatrix; uplo::Char = 'U', trans::Char = 'N',
         alpha::Real = true, beta::Real = false
     )
