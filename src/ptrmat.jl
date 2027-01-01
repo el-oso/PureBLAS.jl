@@ -298,6 +298,13 @@ _ptype(A, kind) = kind === :mat ? PtrMatrix{eltype(A)} : kind === :vec ? PtrVect
     return Expr(:block, Expr(:meta, :inline), isempty(ok) ? fast : Expr(:if, foldl((a, b) -> :($a && $b), ok), fast), plain.args[2])
 end
 
+# These forwards nest: an entry calls kernels that call other entries. Inference takes the same method
+# again below itself for a recursion and may widen its arguments or its result; the nesting ends with
+# the kernels, so it is told not to.
+for g in (_gate, _pcall), m in methods(g)
+    m.recursion_relation = Returns(true)
+end
+
 # A pointer form among the results goes back as the array it was made from; an argument that came in
 # pointer form goes back as it is. Any other pointer result is an error.
 @inline _back(r, ps::Tuple, os::Tuple) = r
