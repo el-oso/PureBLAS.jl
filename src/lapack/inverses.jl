@@ -250,7 +250,7 @@ end
 # Step 2 walks block columns right-to-left: stash the strict-lower part of the block (that is L), zero
 # it in A, subtract the already-computed columns to the right via one gemm, then a right-side unit-lower
 # trsm against the block's own diagonal. The workspace is n×nb, not n×n — nb from `_lu_nb`, the same
-# validated LU panel width, reused exactly as `_pstrf_nb` reuses it — and it is an ARENA BORROW,
+# validated LU panel width — and it is an ARENA BORROW,
 # so getri! allocates nothing. Safe against a reused buffer: each block column writes rows j:n of its
 # jb columns (the jb×jb diagonal zeroing plus the strict-lower stash) and reads only rows j:n; rows
 # 1:j−1 are never read, so no stale value from a previous call can be consumed.

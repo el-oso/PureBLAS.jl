@@ -78,10 +78,24 @@ end
     return herk!(C, B; uplo = LOWER ? 'L' : 'U', trans = LOWER ? 'N' : 'C', alpha = -one(real(T)), beta = one(real(T)))
 end
 
-# Panel width. PDM: Derive — same physical criterion as getrf's pivoted panel (this IS getrf's shape:
-# a BLAS-2 pivoted panel amortized against a rank-nb BLAS-3 trailing update), so it reuses that
-# already-fleet-validated derived width rather than introducing a second, unvalidated formula.
-_pstrf_nb(n::Int) = _lu_nb(n)
+# Panel width. The panel is an unblocked BLAS-2 sweep (diagonal pivoting needs every trailing
+# diagonal entry current, so it cannot recurse the way getrf's panel does): over the factorization
+# it does nb*n^2/2 element updates at the gemv rate, which grows with nb, while the trailing
+# syrk/herk pays a per-panel cost n/nb times. The sum of a term in nb and a term in 1/nb has its
+# minimum at nb proportional to sqrt(n).
+# PDM: Derive for the sqrt(n) shape; the factor under the root (1 real, 4 complex), the grid of 16
+# and the complex floor `_LU_NB` are measured. `_lu_nb(n)` stays as the upper bound.
+# Best nb of {32, 48, 64, 96, 128, 192}, one thread, time of the best against nb = `_lu_nb(n)`:
+#     Float64      n=512 L   n=1000 U/L    n=2100 U/L    n=3000 U/L    n=4096 U/L   formula
+#     Zen4        32 0.91   32-48 0.95/0.91  32-48 0.89/0.92     -       64 0.95/0.98  32,32,48,64,64
+#     Zen3        32 0.94   32-48 0.88/0.94  32-64 0.91/0.97  32-64 0.96/0.98     -
+#     ComplexF64   n=512 L   n=1000 U/L    n=2100 U/L
+#     Zen4        48 0.96   64 0.99/0.99   96-128 0.99/1.00                          48,64,96
+#     Zen3        48 0.99   64 0.99/0.99   96-128 1.00/0.99
+# Real U at n = 512 is flat in nb on both. Complex below the floor: nb = 16 costs U 10 % at n = 32
+# and 7 % at n = 64 on Zen4, so the complex width does not go under `_LU_NB`.
+_pstrf_nb(::Type{T}, n::Int) where {T} =
+    min(_lu_nb(n), max(T <: Complex ? _LU_NB : 16, cld(isqrt((T <: Complex ? 4 : 1) * n), 16) * 16))
 
 # UPPER panel row-update variant selector. The output row A[j,j+1:n] is STRIDED (lda), so its L entries
 # touch L distinct cache lines — footprint L·_CACHELINE. Two equivalent formulations, and which wins is a
@@ -374,7 +388,7 @@ with P defined by `piv`.
         # nb is CAPPED at n so small matrices take the same driver with a single panel and no trailing syrk:
         # that still replaces the unblocked kernel's scalar rank-(j-1) column update with the SIMD `_gemv!`
         # (identical algorithm — with k=1 the panel spans the full history and the swap deferral is a no-op).
-        nb = min(_pstrf_nb(n), n)
+        nb = min(_pstrf_nb(T, n), n)
         if T <: Union{BlasReal, BlasComplex}
             scr = borrow!(arn, T, nb + 2n)  # +n: UPPER contiguous row cache (see rowb in _pstrf_blocked!)
             rank = if lower
