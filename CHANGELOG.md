@@ -124,6 +124,9 @@ Routines:
 - Complex `bdsqr!` returns `(d, Vt, U, C)`. Generic real `gesvd_vals!`/`bdsqr!` run the `dbdsqr`
   iteration, and `gesvd_vals!` requires `length(S) ≥ min(m, n)`. Complex `hseqr!` returns a real
   `info`; `hseqr!` with job `'S'` clears the part below the Schur form.
+- Dual numbers, real or complex, in `ggev!`, `gges!` and `hgeqz!`: the partials are first-order
+  corrections of the generalized Schur form of the values, nested dual numbers included. A repeated
+  eigenvalue without a derivative is a `LAPACKException`.
 - Dual numbers: a pivot whose value is zero is singular whatever its partials; `nrm2` handles zero and
   NaN values; `scal!`/`axpy!` with a dual alpha keep Inf values.
 - `libpureblas.so` checks the processor when it is loaded. If the processor lacks an instruction set

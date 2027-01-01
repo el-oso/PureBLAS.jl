@@ -427,6 +427,9 @@ end
 # ═══════════════════════════════════════════════════════════════════════════════════════════════════════
 #  tgevc (COMPLEX) — right generalized eigenvectors (ztgevc, SIDE='R')
 # ═══════════════════════════════════════════════════════════════════════════════════════════════════════
+# The diagonal of P is real. For dual numbers it is real in value: where the value is zero, no factor of
+# modulus one makes every partial real, and the whole number is used.
+@inline _tgevc_pdiag(z::Complex{R}) where {R} = _plainfloat(R) ? real(z) : z
 function _tgevc_right!(
         ilback::Bool, S::AbstractMatrix{C}, P::AbstractMatrix{C},
         VR::AbstractMatrix{C}
@@ -434,10 +437,11 @@ function _tgevc_right!(
     R = real(C); n = size(S, 1)
     # ztgevc reads only the real part of diag(P), so a complex diagonal would give wrong vectors.
     for j in 1:n
-        iszero(imag(P[j, j])) || throw(ArgumentError("tgevc!: the diagonal of a complex P must be real"))
+        _valzero(imag(P[j, j])) || throw(ArgumentError("tgevc!: the diagonal of a complex P must be real"))
     end
     ONE = one(R); ZERO = zero(R); CZERO = zero(C); CONE = one(C)
-    cabs1(z) = abs(real(z)) + abs(imag(z))
+    cabs1(z::Real) = abs(z)
+    cabs1(z::Complex) = abs(real(z)) + abs(imag(z))
     safmin = _qz_safmin(R); ulp = eps(R)
     small = safmin * n / ulp; big = ONE / small; bignum = ONE / (safmin * n)
     # No fill! on either borrow, exactly as the accessors had none: `work[1:n]` is written for every jr
@@ -468,29 +472,29 @@ function _tgevc_right!(
         ieig = n + 1
         @inbounds for je in n:-1:1
             ieig -= 1
-            if cabs1(S[je, je]) <= safmin && abs(real(P[je, je])) <= safmin
+            if cabs1(S[je, je]) <= safmin && cabs1(_tgevc_pdiag(P[je, je])) <= safmin
                 for jr in 1:n
                     VR[jr, ieig] = CZERO
                 end
                 VR[ieig, ieig] = CONE
                 continue
             end
-            temp = ONE / max(cabs1(S[je, je]) * ascale, abs(real(P[je, je])) * bscale, safmin)
+            temp = ONE / max(cabs1(S[je, je]) * ascale, cabs1(_tgevc_pdiag(P[je, je])) * bscale, safmin)
             salpha = (temp * S[je, je]) * ascale
-            sbeta = (temp * real(P[je, je])) * bscale
+            sbeta = (temp * _tgevc_pdiag(P[je, je])) * bscale
             acoeff = sbeta * ascale
             bcoeff = salpha * bscale
-            lsa = abs(sbeta) >= safmin && abs(acoeff) < small
+            lsa = cabs1(sbeta) >= safmin && cabs1(acoeff) < small
             lsb = cabs1(salpha) >= safmin && cabs1(bcoeff) < small
             scale = ONE
-            lsa && (scale = (small / abs(sbeta)) * min(anorm, big))
+            lsa && (scale = (small / cabs1(sbeta)) * min(anorm, big))
             lsb && (scale = max(scale, (small / cabs1(salpha)) * min(bnorm, big)))
             if lsa || lsb
-                scale = min(scale, ONE / (safmin * max(ONE, abs(acoeff), cabs1(bcoeff))))
+                scale = min(scale, ONE / (safmin * max(ONE, cabs1(acoeff), cabs1(bcoeff))))
                 acoeff = lsa ? ascale * (scale * sbeta) : scale * acoeff
                 bcoeff = lsb ? bscale * (scale * salpha) : scale * bcoeff
             end
-            acoefa = abs(acoeff); bcoefa = cabs1(bcoeff)
+            acoefa = cabs1(acoeff); bcoefa = cabs1(bcoeff)
             xmax = ONE
             for jr in 1:n
                 work[jr] = CZERO
@@ -589,5 +593,33 @@ function tgevc!(
     _qz_square(:tgevc!, "S", S, n); _qz_square(:tgevc!, "P", P, n); _qz_square(:tgevc!, "VR", VR, n)
     iszero(n) && return 0
     ilback = howmny === 'B'
+    isnothing(_dualV(real(T))) || return _gate(_tgevc_dual!, ilback, S, P, VR)::Int
     return _tgevc_right!(ilback, S, P, VR)
+end
+
+# Dual numbers: the back-substitution runs on a copy of the pencil, for two reasons. The drivers bring
+# float matrices into the range it is safe in and leave dual ones alone, so the copy is scaled here. And in
+# a 2×2 block of a real pencil P is diagonal in value only (`_qz_firstorder!`, qz.jl), while the
+# back-substitution reads just its diagonal: a multiple of the block's second row, subtracted from the
+# first in both matrices, clears P[j,j+1]. Neither changes the right eigenvectors.
+function _tgevc_dual!(ilback::Bool, S::AbstractMatrix{T}, P::AbstractMatrix{T}, VR::AbstractMatrix{T}) where {T}
+    n = size(S, 1)
+    @scope arn begin
+        Sc = borrow!(arn, T, n, n); Pc = borrow!(arn, T, n, n)
+        fa = convert(real(T), _qzfo_scale(S)); fb = convert(real(T), _qzfo_scale(P))
+        for j in 1:n, i in 1:n
+            Sc[i, j] = S[i, j] * fa; Pc[i, j] = P[i, j] * fb
+        end
+        if T <: Real
+            for j in 1:(n - 1)
+                (_qzfo_two(Sc, j + 1) && !_valzero(Pc[j + 1, j + 1])) || continue
+                f = Pc[j, j + 1] / Pc[j + 1, j + 1]
+                for k in j:n
+                    Sc[j, k] -= f * Sc[j + 1, k]; Pc[j, k] -= f * Pc[j + 1, k]
+                end
+                Pc[j, j + 1] = zero(T)
+            end
+        end
+        return _tgevc_right!(ilback, Sc, Pc, VR)
+    end
 end

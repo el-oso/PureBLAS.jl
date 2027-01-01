@@ -72,6 +72,10 @@ end
 @inline _zladiv(x::T, y::T) where {T <: Complex} =
     (p = _ladiv(real(x), imag(x), real(y), imag(y)); Complex(p[1], p[2]))
 
+# The rotation that clears g in [f; g] has no derivative where f and g are zero in value and g is not zero in
+# its partials.
+@noinline _lartg_throw() = throw(ArgumentError("the plane rotation of two dual numbers of value zero has no derivative: the Hessenberg-triangular form of this pencil is not differentiable. ggev! and gges! accept such a pencil"))
+
 # ── DLARTG (real plane rotation), Reference-LAPACK dlartg.f90 — [c s; -s c][f;g]=[r;0], c≥0 ─────────────
 @inline function _lartg(f::R, g::R) where {R <: Real}
     safmin = _qz_safmin(R); safmax = one(R) / safmin
@@ -83,6 +87,8 @@ end
         return one(R), zero(R), f
     elseif _exactzero(f)
         return zero(R), copysign(one(R), g), g1
+    elseif !_plainfloat(R) && _valzero(f) && _valzero(g)
+        _lartg_throw()
     elseif f1 > rtmin && f1 < rtmax && g1 > rtmin && g1 < rtmax
         d = sqrt(f * f + g * g)
         c = f1 / d
@@ -108,6 +114,8 @@ end
     czero = zero(T)
     if g == czero
         return one(R), czero, f
+    elseif !_plainfloat(R) && _valzero(f) && _valzero(g)
+        _lartg_throw()
     elseif f == czero
         if real(g) == zero(R)
             r = abs(imag(g)); return zero(R), conj(g) / r, complex(r)
@@ -1034,6 +1042,12 @@ when accumulated) are n×n and `alpha`, `beta` hold at least n elements.
 
 REAL `T<:Real`: `alpha::Vector{<:Complex}` (real+imag parts, conjugate pairs), `beta::Vector{<:Real}`.
 COMPLEX `T<:Complex`: `alpha,beta::Vector{T}`.
+
+DUAL numbers (real or complex): the Schur form of the values, corrected to first order, for both `job`
+letters. A positive `info` is that of the iteration on the values, or the last row of a diagonal block
+whose eigenvalue equals that of an earlier block while the partials couple the two: such an eigenvalue
+has no derivative. `alpha` and `beta` are then all zero. In a 2×2 block `T` is diagonal in value and upper
+triangular in the partials.
 """
 function hgeqz!(
         job::AbstractChar, compq::AbstractChar, compz::AbstractChar, H::AbstractMatrix{R},
@@ -1051,6 +1065,7 @@ function hgeqz!(
     length(alpha) >= n || _qz_throw_len(:hgeqz!, "alpha", n, length(alpha))
     length(beta) >= n || _qz_throw_len(:hgeqz!, "beta", n, length(beta))
     _qz_range(:hgeqz!, Int(ilo), Int(ihi), n)
+    isnothing(_dualV(R)) || return _gate(_hgeqz_dual!, compq, compz, H, T, Int(ilo), Int(ihi), alpha, beta, Q, Z)::Int
     _qz_init_qz!(compq, Q, n); _qz_init_qz!(compz, Z, n)
     # The real/imag halves of the eigenvalues, split because `_hgeqz!` is the DHGEQZ transcription and
     # writes them separately; they are recombined into `alpha` below. Arena borrows (arena.jl) of exact
@@ -1374,6 +1389,369 @@ function hgeqz!(
     length(alpha) >= n || _qz_throw_len(:hgeqz!, "alpha", n, length(alpha))
     length(beta) >= n || _qz_throw_len(:hgeqz!, "beta", n, length(beta))
     _qz_range(:hgeqz!, Int(ilo), Int(ihi), n)
+    isnothing(_dualV(real(C))) || return _gate(_hgeqz_dual!, compq, compz, H, T, Int(ilo), Int(ihi), alpha, beta, Q, Z)::Int
     _qz_init_qz!(compq, Q, n); _qz_init_qz!(compz, Z, n)
     return _zhgeqz!(wantt, wantq, wantz, H, T, Int(ilo), Int(ihi), alpha, beta, Q, Z)
+end
+
+# ═══════════════════════════════════════════════════════════════════════════════════════════════════════
+#  Dual numbers: the generalized Schur form of the values, corrected to first order
+# ═══════════════════════════════════════════════════════════════════════════════════════════════════════
+# The QZ iteration is not a way to a derivative. It converges on the values: an entry that is negligible
+# in value is dropped with its partials, and a bulge can become zero in value while its partials are not.
+# The rotation of two such entries is 0/0, and one NaN ends the iteration. Whether it happens depends on
+# rounding. For a real or complex dual element type `hgeqz!`, `ggev!` and `gges!` do this instead (geev.jl
+# has the same construction for the standard problem):
+#   1. A0 = Q0·S0·Z0ᴴ, B0 = Q0·P0·Z0ᴴ := the generalized Schur form of the values, in their arithmetic.
+#   2. A := Q0ᴴ·A·Z0, B := Q0ᴴ·B·Z0 in dual arithmetic. The values are S0 and P0; the partials E and F
+#      fill both matrices.
+#   3. For every pair of diagonal blocks I > J solve, for X and Y with partials only,
+#          S0[I,I]·X[I,J] − Y[I,J]·S0[J,J] = −E[I,J] − Σ S0[I,K]·X[K,J] + Σ Y[I,K]·S0[K,J]
+#      and the same with P0 and F; the sums run over K > I and K < J.
+#   4. A := (I − (Y − Yᴴ))·A·(I + (X − Xᴴ)), B likewise, Q := Q0·(I + Y − Yᴴ), Z := Z0·(I + X − Xᴴ).
+#      These factors are unitary to first order, which in dual arithmetic is exact, and they clear the
+#      partials below the diagonal blocks.
+# The values may be dual numbers themselves: step 1 then calls this same code one level down, so nested
+# dual numbers of any depth are covered.
+# The callers go through `_gate` (core.jl): without a concrete element type inference would follow that
+# recursion through every type it can form.
+#
+# The equations of step 3 are singular when I and J share an eigenvalue. `_qzfo_solve!` then tells
+# whether they still have a solution (the partials do not couple the two blocks); if not, the eigenvalue
+# has no derivative and `info` is positive.
+#
+# `_dualV(T)`: the type of the value of a dual number type `T`, `nothing` for every other type. The pair
+# protocol defines it here, the ForwardDiff extension for `Dual` with any partials and any value type.
+@inline _dualV(::Type{T}) where {T} = _pairT(T) ? pair_eltype(T) : nothing
+@inline _dualvalue(x) = first(pair_parts(x))
+@inline _dualvalue(z::Complex) = Complex(_dualvalue(real(z)), _dualvalue(imag(z)))
+# x with the value v: its partials are kept as they are.
+@inline _setvalue(x::T, v) where {T <: Number} = (x - convert(T, _dualvalue(x))) + convert(T, v)
+# Σ|partials| of a number whose value is zero.
+@inline _dsize(x::Real) = _dpart(x)
+@inline _dsize(z::Complex) = _dsize(real(z)) + _dsize(imag(z))
+@inline _qzfo_two(S0, e::Int) = e > 1 && !_valzero(S0[e, e - 1])      # is row e the second of a 2×2 block?
+
+# The power of two that brings the 1-norm of the values of `M` into [1/2, 1), limited so that neither it
+# nor its inverse overflows.
+function _qzfo_scale(M::AbstractMatrix)
+    F = typeof(_l1v(zero(eltype(M))))
+    nrm = zero(F)
+    for j in axes(M, 2)
+        c = zero(F)
+        for i in axes(M, 1)
+            c += _l1v(M[i, j])
+        end
+        nrm = max(nrm, c)
+    end
+    (iszero(nrm) || !isfinite(nrm)) && return one(F)
+    return ldexp(one(F), clamp(-(exponent(nrm) + 1), exponent(floatmin(F)) + 1, -(exponent(floatmin(F)) + 1)))
+end
+
+# x := a solution of M·x = b for the k×k leading part, by elimination with complete pivoting; `M` and `b`
+# are overwritten and `b` has values zero. The matrices behind M have norm about 1 and are known to `tol`,
+# so a pivot at or below `tol` is not distinguishable from zero. The system then has a solution only if
+# what is left of `b` is zero to its own rounding error `btol`; the unknowns left over are set to zero.
+# Returns whether there is a solution.
+function _qzfo_solve!(M::AbstractMatrix{T}, b::AbstractVector{T}, x::AbstractVector{T}, jp::AbstractVector{Int}, k::Int, tol, btol) where {T}
+    for j in 1:k
+        jp[j] = j; x[j] = zero(T)
+    end
+    r = 0
+    while r < k
+        ip = r + 1; jq = r + 1; big = _l1v(M[ip, jq])
+        for j in (r + 1):k, i in (r + 1):k
+            a = _l1v(M[i, j])
+            a > big && (big = a; ip = i; jq = j)
+        end
+        big <= tol && break
+        r += 1
+        if ip != r
+            for j in 1:k
+                M[r, j], M[ip, j] = M[ip, j], M[r, j]
+            end
+            b[r], b[ip] = b[ip], b[r]
+        end
+        if jq != r
+            for i in 1:k
+                M[i, r], M[i, jq] = M[i, jq], M[i, r]
+            end
+            jp[r], jp[jq] = jp[jq], jp[r]
+        end
+        for i in (r + 1):k
+            f = M[i, r] / M[r, r]
+            for j in (r + 1):k
+                M[i, j] -= f * M[r, j]
+            end
+            b[i] -= f * b[r]
+        end
+    end
+    for i in (r + 1):k
+        _dsize(b[i]) <= btol || return false
+    end
+    for i in r:-1:1
+        t = b[i]
+        for j in (i + 1):r
+            t -= M[i, j] * x[jp[j]]
+        end
+        x[jp[i]] = t / M[i, i]
+    end
+    return true
+end
+
+# Step 3. On entry the block-lower parts of A and B hold E and F; on return they hold X and Y. Returns 0,
+# or the last row of a block that shares an eigenvalue with an earlier block and is coupled to it.
+function _qzfo_sylvester!(A::AbstractMatrix{T}, B::AbstractMatrix{T}, S::AbstractMatrix{T}, P::AbstractMatrix{T}) where {T}
+    n = size(A, 1)
+    F = typeof(_l1v(zero(T)))
+    tol = 16 * n * eps(F)                               # req8-ok: rounding-error bound, not hardware tuning
+    pn = zero(F); xmax = zero(F)                        # the 1-norm of E and F, the largest entry of X and Y
+    for j in 1:n
+        ca = zero(F); cb = zero(F)
+        for i in 1:n
+            ca += _dsize(A[i, j] - S[i, j]); cb += _dsize(B[i, j] - P[i, j])
+        end
+        pn = max(pn, ca, cb)
+    end
+    # Rounding error of a right-hand side: that of the partials and of the sums over solved blocks. When
+    # the latter outgrows `bcap`, coupled and uncoupled blocks cannot be told apart and count as coupled.
+    bcap = sqrt(sqrt(eps(F))) * pn                      # req8-ok: accuracy limit, not hardware tuning
+    @scope arn begin
+        M = borrow!(arn, T, 8, 8); b = borrow!(arn, T, 8); x = borrow!(arn, T, 8); jp = borrow!(arn, Int, 8)
+        jb = 1
+        while jb <= n
+            je = (jb < n && _qzfo_two(S, jb + 1)) ? jb + 1 : jb
+            nj = je - jb + 1
+            if jb > 1 && je < n                         # the sums over K < J
+                Y = view(B, (je + 1):n, 1:(jb - 1))
+                gemm!(view(A, (je + 1):n, jb:je), Y, view(S, 1:(jb - 1), jb:je); alpha = -one(T), beta = one(T))
+                gemm!(view(B, (je + 1):n, jb:je), Y, view(P, 1:(jb - 1), jb:je); alpha = -one(T), beta = one(T))
+            end
+            e = n
+            while e > je
+                s = _qzfo_two(S, e) ? e - 1 : e
+                ni = e - s + 1
+                h = ni * nj; k = 2h                     # unknowns: X[I,J], then Y[I,J], by columns
+                for c in 1:k, r in 1:k
+                    M[r, c] = zero(T)
+                end
+                for j in 1:nj, i in 1:ni
+                    r = (j - 1) * ni + i
+                    for l in 1:ni
+                        M[r, (j - 1) * ni + l] = S[s + i - 1, s + l - 1]
+                        M[h + r, (j - 1) * ni + l] = P[s + i - 1, s + l - 1]
+                    end
+                    for l in 1:nj
+                        M[r, h + (l - 1) * ni + i] = -S[jb + l - 1, jb + j - 1]
+                        M[h + r, h + (l - 1) * ni + i] = -P[jb + l - 1, jb + j - 1]
+                    end
+                    b[r] = -A[s + i - 1, jb + j - 1]; b[h + r] = -B[s + i - 1, jb + j - 1]
+                end
+                _qzfo_solve!(M, b, x, jp, k, tol, min(tol * (pn + xmax), bcap)) || return e
+                for j in 1:nj, i in 1:ni
+                    xr = x[(j - 1) * ni + i]; yr = x[h + (j - 1) * ni + i]
+                    A[s + i - 1, jb + j - 1] = xr; B[s + i - 1, jb + j - 1] = yr
+                    xmax = max(xmax, _dsize(xr), _dsize(yr))
+                end
+                for j in jb:je, l in s:e                # the sums over K > I, for the blocks above this one
+                    xl = A[l, j]
+                    for i in (je + 1):(s - 1)
+                        A[i, j] += S[i, l] * xl
+                        B[i, j] += P[i, l] * xl
+                    end
+                end
+                e = s - 1
+            end
+            jb = je + 1
+        end
+        return 0
+    end
+end
+
+# M := M·(I + D) for the columns s and e, D = [0 −x; x 0] with x of value zero.
+function _qzfo_rotcols!(M::AbstractMatrix, s::Int, e::Int, x)
+    for i in axes(M, 1)
+        a = M[i, s]; c = M[i, e]
+        M[i, s] = a + c * x; M[i, e] = c - a * x
+    end
+    return M
+end
+
+# M := Qᴴ·M·Z with the values of M0.
+function _qzfo_project!(M::AbstractMatrix{T}, M0::AbstractMatrix{T}, Q::AbstractMatrix{T}, Z::AbstractMatrix{T}, W::AbstractMatrix{T}) where {T}
+    gemm!(W, M, Z; alpha = one(T), beta = zero(T))
+    gemm!(M, Q, W; transA = T <: Complex ? 'C' : 'T', alpha = one(T), beta = zero(T))
+    for j in axes(M, 2), i in axes(M, 1)
+        M[i, j] = _setvalue(M[i, j], _dualvalue(M0[i, j]))
+    end
+    return M
+end
+
+# S, P := the generalized Schur form of (A, B), in place of A and B; alpha, beta := its eigenvalues;
+# Q, Z := the Schur vectors when `wantq`, `wantz`. `full`: A and B are general matrices; otherwise they
+# are upper Hessenberg and triangular with active block ilo:ihi. Returns `info`: 0, the status of the QZ
+# iteration on the values, or the last row of a block without a derivative. When it is not 0, A and B hold
+# no Schur form and alpha and beta are all zero.
+# In a 2×2 block P is diagonal in value and upper triangular in the partials: the two entries cannot both
+# be cleared when the diagonal of P0 holds the same value twice. The eigenvalues of such a block are
+# alpha/beta with a beta that has no partials.
+function _qz_firstorder!(
+        A::AbstractMatrix{T}, B::AbstractMatrix{T}, ilo::Int, ihi::Int, full::Bool,
+        alpha::AbstractVector{<:Complex}, beta::AbstractVector{T},
+        Q::AbstractMatrix{T}, Z::AbstractMatrix{T}, wantq::Bool, wantz::Bool
+    ) where {T <: Number}
+    n = size(A, 1)
+    R = real(T); V = _dualV(R); C = T <: Complex ? Complex{V} : V
+    O = one(T); N0 = zero(T)
+    if !full                                            # entries outside the two forms are not part of them
+        for j in 1:n
+            for i in (j + 1):n
+                B[i, j] = N0
+                i > j + 1 && (A[i, j] = N0)
+            end
+        end
+    end
+    info = 0
+    # Arena borrows; none outlives this call, and the callees write through them without keeping them.
+    @scope arn begin
+        A0 = borrow!(arn, C, n, n); B0 = borrow!(arn, C, n, n)
+        Q0 = borrow!(arn, C, n, n); Z0 = borrow!(arn, C, n, n)
+        a0 = borrow!(arn, Complex{V}, n); b0 = borrow!(arn, C, n)
+        for j in 1:n, i in 1:n
+            A0[i, j] = _dualvalue(A[i, j]); B0[i, j] = _dualvalue(B[i, j])
+        end
+        info = full ? _gges_core!(A0, B0, a0, b0, Q0, Z0) :
+            hgeqz!('S', 'I', 'I', A0, B0, a0, b0, Q0, Z0; ilo = ilo, ihi = ihi)
+        if iszero(info)
+            S = borrow!(arn, T, n, n); P = borrow!(arn, T, n, n)
+            W = borrow!(arn, T, n, n); U = borrow!(arn, T, n, n)
+            QT = borrow!(arn, T, n, n); ZT = borrow!(arn, T, n, n)
+            sa = _qzfo_scale(A0); sb = _qzfo_scale(B0)
+            fa = convert(R, sa); fb = convert(R, sb)
+            for j in 1:n, i in 1:n
+                # The float iteration leaves rounding-level entries below the two forms.
+                s0 = i > j + 1 ? zero(C) : A0[i, j]
+                p0 = i > j ? zero(C) : B0[i, j]
+                S[i, j] = convert(T, s0) * fa; P[i, j] = convert(T, p0) * fb
+                QT[i, j] = Q0[i, j]; ZT[i, j] = Z0[i, j]
+                A[i, j] *= fa; B[i, j] *= fb
+            end
+            _qzfo_project!(A, S, QT, ZT, W)
+            _qzfo_project!(B, P, QT, ZT, W)
+            info = _qzfo_sylvester!(A, B, S, P)
+            if iszero(info)
+                # W := X − Xᴴ, U := Y − Yᴴ, and the block-lower parts of A and B are cleared.
+                for j in 1:n, i in 1:n
+                    W[i, j] = N0; U[i, j] = N0
+                end
+                for j in 1:n, i in (j + 1):n
+                    (i == j + 1 && _qzfo_two(S, i)) && continue
+                    x = A[i, j]; y = B[i, j]
+                    W[i, j] = x; W[j, i] = -conj(x); U[i, j] = y; U[j, i] = -conj(y)
+                    A[i, j] = N0; B[i, j] = N0
+                end
+                gemm!(A, S, W; alpha = O, beta = O); gemm!(A, U, S; alpha = -O, beta = O)
+                gemm!(B, P, W; alpha = O, beta = O); gemm!(B, U, P; alpha = -O, beta = O)
+                if wantq
+                    copyto!(Q, QT); gemm!(Q, QT, U; alpha = O, beta = O)
+                end
+                if wantz
+                    copyto!(Z, ZT); gemm!(Z, ZT, W; alpha = O, beta = O)
+                end
+                info = _qzfo_finish!(A, B, S, a0, b0, sa, sb, alpha, beta, Q, Z, wantq, wantz)
+            end
+        end
+    end
+    iszero(info) || (fill!(alpha, zero(eltype(alpha))); fill!(beta, N0))
+    return info
+end
+
+# The blocks on the diagonal: what is below them is cleared, B[e,e−1] of a 2×2 block is brought to zero by
+# two rotations of partials only, the diagonal of a complex B is made real, and alpha and beta are read
+# off. A and B are then multiplied by 1/fa and 1/fb, and so are the eigenvalues. Returns 0, or the last
+# row of a 2×2 block whose eigenvalues are equal to rounding error: their square root has no derivative.
+function _qzfo_finish!(
+        A::AbstractMatrix{T}, B::AbstractMatrix{T}, S::AbstractMatrix{T}, a0, b0, fa, fb, alpha, beta,
+        Q::AbstractMatrix{T}, Z::AbstractMatrix{T}, wantq::Bool, wantz::Bool
+    ) where {T}
+    n = size(A, 1); R = real(T)
+    for j in 1:n, i in (j + 1):n
+        (i == j + 1 && _qzfo_two(S, i)) && continue
+        A[i, j] = zero(T); B[i, j] = zero(T)
+    end
+    # Inverted as floats: the partials of a dual inverse divide by fa², which underflows.
+    ga = convert(R, inv(fa)); gb = convert(R, inv(fb))
+    e = n
+    while e >= 1
+        if T <: Real && _qzfo_two(S, e)
+            s = e - 1
+            ps = convert(T, _dualvalue(B[s, s])); pe = convert(T, _dualvalue(B[e, e]))
+            t = B[e, s] / (ps * ps + pe * pe)
+            x = -t * pe; y = t * ps                     # pe·x − ps·y = −B[e,s]
+            _qzfo_rotcols!(A, s, e, x); _qzfo_rotcols!(B, s, e, x)
+            wantz && _qzfo_rotcols!(Z, s, e, x)
+            _qzfo_rotcols!(transpose(A), s, e, y); _qzfo_rotcols!(transpose(B), s, e, y)
+            wantq && _qzfo_rotcols!(Q, s, e, y)
+            B[e, s] = zero(T)
+            s1, _, wr, _, wi = _lag2(A[s, s], A[e, s], A[s, e], A[e, e], B[s, s], B[s, e], B[e, e], _qz_safmin(R) * R(100))
+            _valzero(wi) && return e
+            for (i, w) in ((s, wi), (e, -wi))
+                bi = convert(T, b0[i])
+                be = bi * convert(R, fb) / s1
+                alpha[i] = Complex(_setvalue(wr * be * ga, real(a0[i])), _setvalue(w * be * ga, imag(a0[i])))
+                beta[i] = bi
+            end
+            e = s
+        else
+            if T <: Complex && !_valzero(B[e, e])
+                θ = -imag(B[e, e]) / real(B[e, e])      # of value zero: 1 + iθ has modulus 1
+                u = Complex(one(R), θ)
+                for i in 1:e
+                    A[i, e] *= u; B[i, e] *= u
+                end
+                B[e, e] = Complex(real(B[e, e]), zero(R))
+                if wantz
+                    for i in 1:n
+                        Z[i, e] *= u
+                    end
+                end
+            end
+            alpha[e] = A[e, e] * ga; beta[e] = B[e, e] * gb
+        end
+        e -= 1
+    end
+    for j in 1:n, i in 1:n
+        A[i, j] *= ga; B[i, j] *= gb
+    end
+    return 0
+end
+
+# Schur vectors `Ms` into the caller's `M`: 'N' not wanted, 'V' M := M·Ms, 'I' M := Ms.
+function _qzfo_accum!(comp::AbstractChar, M::AbstractMatrix{T}, Ms::AbstractMatrix{T}, W::AbstractMatrix{T}) where {T}
+    comp == 'N' && return nothing
+    if comp == 'V'
+        gemm!(W, M, Ms; alpha = one(T), beta = zero(T))
+        copyto!(M, W)
+    else
+        copyto!(M, Ms)
+    end
+    return nothing
+end
+
+# hgeqz! for a dual pair.
+function _hgeqz_dual!(
+        compq::AbstractChar, compz::AbstractChar, H::AbstractMatrix{T}, Tm::AbstractMatrix{T}, ilo::Int, ihi::Int,
+        alpha::AbstractVector{<:Complex}, beta::AbstractVector{T}, Q::AbstractMatrix{T}, Z::AbstractMatrix{T}
+    ) where {T <: Number}
+    n = size(H, 1)
+    info = 0
+    @scope arn begin
+        Qs = borrow!(arn, T, n, n); Zs = borrow!(arn, T, n, n); W = borrow!(arn, T, n, n)
+        info = _qz_firstorder!(H, Tm, ilo, ihi, false, view(alpha, 1:n), view(beta, 1:n), Qs, Zs, compq != 'N', compz != 'N')
+        if iszero(info)
+            _qzfo_accum!(compq, Q, Qs, W)
+            _qzfo_accum!(compz, Z, Zs, W)
+        end
+    end
+    return info
 end

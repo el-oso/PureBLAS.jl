@@ -26,5 +26,8 @@ PureBLAS._dpart(d::Dual) = PureBLAS._dpart(value(d)) +
     sum(p -> PureBLAS._l1v(p) + PureBLAS._dpart(p), partials(d).values; init = zero(PureBLAS._l1v(value(d))))
 # See the notes above `_eig_firstorder` in src/lapack/geev.jl.
 PureBLAS._eig_firstorder(::Type{Dual{T, V, N}}) where {T, V <: BlasReal, N} = true
+# See the notes above `_dualV` in src/lapack/qz.jl.
+PureBLAS._dualV(::Type{Dual{T, V, N}}) where {T, V, N} = V
+PureBLAS._dualvalue(d::Dual) = value(d)
 
 end
