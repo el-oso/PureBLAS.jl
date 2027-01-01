@@ -64,6 +64,10 @@
             @test !isnothing(mt)
             @test parse(Float64, mt.captures[1]) < 1.0e-12
             @test parse(Float64, mt.captures[2]) < 1.0e-12
+            # trmv at a size the same static branch multiplies on the coprocessor
+            mv = match(r"dtrmv n=256: \|err\|=([0-9.eE+-]+)", out)
+            @test !isnothing(mv)
+            @test parse(Float64, mv.captures[1]) < 1.0e-12
 
             # The processor check (juliac/cpucheck.c). With a missing feature simulated, loading the
             # library prints the message and aborts before any kernel runs.

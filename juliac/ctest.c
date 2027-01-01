@@ -173,5 +173,30 @@ int main(void) {
         }
         printf("dtrsm n=64: left|err|=%.2e right|err|=%.2e\n", res[0], res[1]);   /* ~1e-15 */
     }
+
+    /* dtrmv at order 256, upper triangle, not transposed: a size that a library built for a
+     * matrix coprocessor multiplies there. Error against the triangular product. */
+    {
+        typedef void (*dtrmv_t)(char *, char *, char *, int64_t *, double *, int64_t *, double *,
+                                int64_t *, size_t, size_t, size_t);
+        dtrmv_t dtrmv = (dtrmv_t)dlsym(h, "dtrmv_64_");
+        if (!dtrmv) { printf("dlsym dtrmv fail\n"); return 1; }
+        enum { NV = 256 };
+        static double Av[NV*NV], xv[NV], x0v[NV];
+        int64_t nv = NV, incv = 1; char Uc = 'U';
+        double err = 0.0;
+        for (int j = 0; j < NV; j++) {
+            x0v[j] = xv[j] = (double)((j*5 + 1) % 17) / 8.0 - 1.0;
+            for (int i = 0; i < NV; i++)
+                Av[i + NV*j] = i <= j ? (double)((i*7 + j*3) % 11) / 44.0 : 0.0;
+        }
+        dtrmv(&Uc, &N, &N, &nv, Av, &nv, xv, &incv, 1, 1, 1);
+        for (int i = 0; i < NV; i++) {
+            double r = 0.0;
+            for (int j = i; j < NV; j++) r += Av[i + NV*j] * x0v[j];
+            double d = fabs(r - xv[i]); if (d > err) err = d;
+        }
+        printf("dtrmv n=256: |err|=%.2e\n", err);   /* ~1e-14 */
+    }
     return 0;
 }
