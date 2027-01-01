@@ -492,7 +492,9 @@ end
         @test toy.vec_regs_used == 32 && toy.vec_spills > 0     # control: saturated and spilling
         for (name, f, T) in KERNELS
             r = info(name)
-            @test 0 < r.zmm_used <= 32
+            @testset "$name" begin
+                @test 0 < r.zmm_used <= 32
+            end
         end
         # The packed real microkernel keeps its tile in registers with room to spare.
         mk = info("_microkernel! 8-arg B0=false")
