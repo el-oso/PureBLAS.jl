@@ -1631,3 +1631,33 @@ end
     @test isnothing(P._seg_check(m, 30, 4))
     @test_throws BoundsError P._seg_check(m, 31, 4)
 end
+
+@testitem "sbmv and spmv match the dense symmetric product at every band and order" begin
+    using LinearAlgebra
+    P = PureBLAS
+    steady(f::F, args::Vararg{Any, N}) where {F, N} = (f(args...); @allocated f(args...))
+    band!(y, AB, x, uplo) = PureBLAS.sbmv!(y, AB, x; uplo, alpha = 0.75, beta = -0.5)
+    for n in (1, 2, 3, 5, 8, 17, 18, 33, 40), k in (0, 1, 2, 3, 4, 7, 16, 17), uplo in ('U', 'L'), pad in (0, 3)
+        k < n || k == 0 || continue
+        M = [abs(i - j) <= k ? sin(i * j + 0.3 * (i + j)) : 0.0 for i in 1:n, j in 1:n]
+        buf = fill(NaN, k + 1 + pad, n); AB = pad == 0 ? buf : view(buf, 1:(k + 1), :)
+        for j in 1:n, i in max(1, j - k):min(n, j + k)
+            (uplo == 'U' ? i <= j : i >= j) || continue
+            AB[uplo == 'U' ? k + 1 + i - j : 1 + i - j, j] = M[i, j]
+        end
+        x = [cos(2i) for i in 1:n]; y0 = [sin(5i) for i in 1:n]; y = copy(y0)
+        P.sbmv!(y, AB, x; uplo, alpha = 0.75, beta = -0.5)
+        @test y ≈ 0.75 * (M * x) - 0.5 * y0
+        @test steady(band!, y, AB, x, uplo) == 0
+        AB32 = Float32.(replace(AB, NaN => 0)); y32 = Float32.(y0)
+        PureBLAS.sbmv!(y32, AB32, Float32.(x); uplo, alpha = 0.75f0, beta = -0.5f0)
+        @test y32 ≈ Float32.(0.75 * (M * x) - 0.5 * y0) rtol = 1.0f-4
+    end
+    for n in (1, 2, 3, 4, 5, 9, 16, 17, 31, 64, 100), uplo in ('U', 'L')
+        M = [sin(i * j + 0.3 * (i + j)) for i in 1:n, j in 1:n]
+        AP = uplo == 'U' ? [M[i, j] for j in 1:n for i in 1:j] : [M[i, j] for j in 1:n for i in j:n]
+        x = [cos(2i) for i in 1:n]; y0 = [sin(5i) for i in 1:n]; y = copy(y0)
+        P.spmv!(y, AP, x; uplo, alpha = 0.75, beta = -0.5)
+        @test y ≈ 0.75 * (M * x) - 0.5 * y0
+    end
+end

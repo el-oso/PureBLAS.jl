@@ -2896,10 +2896,29 @@ end
 # axpy AND a dot per column, reading the column ONCE (symv is memory-bound: 2× A traffic would fail
 # the gate). Fused single-read column kernel below; scalar remainder (< W per column, cheap).
 
+# Two-lane vectors: the dot of `_symv_col!` runs in two accumulators. With one, the column runs at
+# the latency of a single multiply-add chain. Apple, ns per column at length 16 | 32 | 64 | 128, one
+# accumulator 4.12 | 7.93 | 15.3 | 29.6, two 3.93 | 5.17 | 8.42 | 16.3, four 3.82 | 4.74 | 8.13 |
+# 15.4; spmv at order 64 | 100 | 128 (all columns through this kernel) 389 | 938 | 1521 ns with
+# one, 304 | 677 | 1089 with two.
+const _SYMV_COL_TWO = _vwidth(Float64) == 2   # req8-ok: measured at two lanes only, table above
+
 # Over a column segment of length L: y[k] += axj·a[k]  AND  return Σ a[k]·x[k].  (a = A-segment.)
 @inline function _symv_col!(L::Int, axj::T, aptr::Ptr{T}, xptr::Ptr{T}, yptr::Ptr{T}) where {T <: BlasReal}
     W = _vwidth(T); V = Vec{W, T}; sz = sizeof(T)
     acc = zero(V); axv = V(axj); i = 0; nf = L - rem(L, W)
+    if _SYMV_COL_TWO && W == 2
+        acc2 = zero(V); n2 = L - rem(L, 2W)
+        while i < n2
+            av = vload(V, aptr + i * sz); av2 = vload(V, aptr + (i + W) * sz)
+            vstore(muladd(axv, av, vload(V, yptr + i * sz)), yptr + i * sz)
+            vstore(muladd(axv, av2, vload(V, yptr + (i + W) * sz)), yptr + (i + W) * sz)
+            acc = muladd(av, vload(V, xptr + i * sz), acc)
+            acc2 = muladd(av2, vload(V, xptr + (i + W) * sz), acc2)
+            i += 2W
+        end
+        acc += acc2
+    end
     while i < nf
         av = vload(V, aptr + i * sz)
         vstore(muladd(axv, av, vload(V, yptr + i * sz)), yptr + i * sz)   # y += axj·a

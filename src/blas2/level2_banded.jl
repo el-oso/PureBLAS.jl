@@ -416,10 +416,53 @@ function _gbmv!(tr::Bool, cj::Bool, m::Integer, n::Integer, kl::Integer, ku::Int
 end
 
 # ── sbmv: y := α·A·x + β·y, A symmetric banded (k diagonals on `up` side) ───────────────────────
-@inline function _sbmv_simd!(up::Bool, n::Int, k::Int, α::T, AB, x, y) where {T <: BlasReal}
+# Two-lane vectors: sbmv takes its columns in pairs through the fused panels of the packed product
+# (`_spmv_upanel!`, `_spmv_lpanel!`), which load and store each y vector once for both columns. The
+# two columns of a pair share all their rows but one: the first column of an upper pair reaches one
+# row higher, the second column of a lower pair one row lower, and that element is applied here.
+# Apple, k = 16, upper, time of one column at a time with one dot accumulator over time of this
+# route at order 50 | 128 | 512 | 2048: 1.25 | 1.25 | 1.28 | 1.17.
+@inline function _sbmv_pairs!(up::Bool, n::Int, k::Int, α::T, AB, x, y) where {T <: BlasReal}
+    jb = 0
     GC.@preserve AB x y begin
         Ap = pointer(AB); xp = _ptr(x); yp = _ptr(y); ldb = stride(AB, 2); sz = sizeof(T)
-        @inbounds for j in 1:n
+        @inbounds while jb + 2 <= n
+            if up
+                r0 = max(1, jb + 2 - k); e = zero(T)          # rows r0:jb+2 are in both columns
+                if jb + 1 - k >= 1
+                    h = jb + 1 - k; a = unsafe_load(Ap + jb * ldb * sz)          # A[h, jb+1] = AB[1, jb+1]
+                    _stc!(y, yp, h, muladd(α * unsafe_load(xp, jb + 1), a, unsafe_load(yp, h)))
+                    e = a * unsafe_load(xp, h)
+                end
+                bc = (
+                    Ap + ((k + r0 - (jb + 1)) + jb * ldb) * sz,
+                    Ap + ((k + r0 - (jb + 2)) + (jb + 1) * ldb) * sz,
+                )
+                _spmv_upanel!(jb + 3 - r0, α, bc, xp + (r0 - 1) * sz, yp + (r0 - 1) * sz, _carrier(y), _cbase(r0 - 1), Val(_SYMV_MR), Val(min(_SYMV_NB, _vwidth(T))))
+                _stc!(y, yp, jb + 1, muladd(α, e, unsafe_load(yp, jb + 1)))
+            else
+                e1 = min(n, jb + 1 + k); e = zero(T)          # rows jb+1:e1 are in both columns
+                bc = (Ap + jb * ldb * sz, Ap + ((jb + 1) * ldb - 1) * sz)
+                _spmv_lpanel!(e1 - jb, α, bc, xp + jb * sz, yp + jb * sz, _carrier(y), _cbase(jb), Val(_SYMV_MR), Val(min(_SYMV_NB, _vwidth(T))))
+                if jb + 2 + k <= n
+                    t = jb + 2 + k; a = unsafe_load(Ap + (k + (jb + 1) * ldb) * sz)  # A[t, jb+2] = AB[k+1, jb+2]
+                    _stc!(y, yp, t, muladd(α * unsafe_load(xp, jb + 2), a, unsafe_load(yp, t)))
+                    e = a * unsafe_load(xp, t)
+                    _stc!(y, yp, jb + 2, muladd(α, e, unsafe_load(yp, jb + 2)))
+                end
+            end
+            jb += 2
+        end
+    end
+    return jb
+end
+const _SBMV_PAIRS = _vwidth(Float64) == 2   # req8-ok: measured at two lanes only, table above
+
+@inline function _sbmv_simd!(up::Bool, n::Int, k::Int, α::T, AB, x, y) where {T <: BlasReal}
+    j0 = _SBMV_PAIRS && _vwidth(T) == 2 && k >= 2 ? _sbmv_pairs!(up, n, k, α, AB, x, y) : 0
+    GC.@preserve AB x y begin
+        Ap = pointer(AB); xp = _ptr(x); yp = _ptr(y); ldb = stride(AB, 2); sz = sizeof(T)
+        @inbounds for j in (j0 + 1):n
             axj = α * unsafe_load(xp, j)
             if up                                       # band A[max(1,j-k):j, j]; diag AB[k+1,j]
                 ilo = max(1, j - k); len = j - ilo
