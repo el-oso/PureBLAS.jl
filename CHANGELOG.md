@@ -44,7 +44,11 @@ default. Part of the **Pure Julia Ecosystem** (sibling of PureFFT.jl).
 - **Multithreading.** `PureBLAS.set_num_threads(n)` enables a worker pool for BLAS-2, BLAS-3,
   LAPACK, and the `dot`, `asum`, `nrm2` and `iamax` reductions ([Threading](docs/src/threading.md)). Threading is off
   until it is called. After `activate()`, `LinearAlgebra.BLAS.set_num_threads(n)` sets PureBLAS's
-thread count too. Results are bit-identical for every thread count on one machine.
+  thread count too. Results are bit-identical for every thread count on one machine.
+- **Calls from many tasks.** Any number of tasks can call PureBLAS at the same time, also with an element
+  type whose arithmetic switches tasks; no call uses workspace that another unfinished call holds.
+- **Apple matrix unit (SME).** On Apple processors that have it, `Float64` level-2 and level-3 kernels
+  and the factorizations built on them run on the matrix unit where that was measured to be faster.
 - **Hardware-adaptive tuning.** Block sizes, base-case cutoffs, panel widths and unroll factors are
   derived when the package is precompiled, from the detected CPU (cache sizes, vector width, vendor and
   microarchitecture), so PureBLAS sizes itself to machines it was never benchmarked on. `Preferences`
@@ -95,6 +99,11 @@ Failures:
 - `gesvd!`, `gesvd_vals!`, `bdsqr!`, `bdsdc!`, `geev!`, `gees!`, `trexc!`, `trsen!`, `ggev!`, `gges!`,
   `tgsen!`, `ggsvd!`, `stein!`, `sygvd!` and `hegvd!` throw `LAPACKException(info)` when an iteration
   does not converge. The C entries store the same `info`.
+- A C entry reports a failed factorization or solve (not positive definite, zero pivot, singular) through
+  `info` without raising an exception inside, and allocates nothing when it does (not tested for `gels`).
+- A NaN in the matrix of `geev`/`geevx` is reported as the position of that matrix in `info` by the C
+  entries and as an `ArgumentError` by the Julia functions. `gebak!` throws an `ArgumentError` for a
+  `scale` entry that is not a valid index.
 - `gels!` with an all-zero `A` returns `X = 0`.
 
 Special values and empty input:
@@ -127,7 +136,7 @@ Routines:
 - Dual numbers, real or complex, in `ggev!`, `gges!` and `hgeqz!`: the partials are first-order
   corrections of the generalized Schur form of the values, nested dual numbers included. A repeated
   eigenvalue without a derivative is a `LAPACKException`.
-- Dual numbers: a pivot whose value is zero is singular whatever its partials; `nrm2` handles zero and
+- Dual numbers: pivots are chosen by the values alone. A pivot whose value is zero is singular whatever its partials; `nrm2` handles zero and
   NaN values; `scal!`/`axpy!` with a dual alpha keep Inf values.
 - `libpureblas.so` checks the processor when it is loaded. If the processor lacks an instruction set
   the library was built for, it prints one line naming the feature and aborts.
