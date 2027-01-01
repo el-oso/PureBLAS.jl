@@ -111,6 +111,11 @@
 
     # Kernels that spill a full vector register (32-byte ymm, 64-byte zmm) in a loop or anywhere, per vector
     # width. Measured on Zen3 (W=4, 16 ymm), Zen4 and Zen5 (W=8, 32 zmm; the two agree).
+    # The code under inspection is compiled for the host. A package built for x86-64-v3 has W = 4 and plans
+    # for 16 registers; on an AVX-512 host its 256-bit code may use 32, and then nothing spills.
+    const MORE_REGISTERS = Sys.ARCH === :x86_64 && NVREG == 16 && P.cpufeature(:AVX512F)
+    known_spill(W, name, set) = !MORE_REGISTERS && (W, name) in set
+
     const KNOWN_WIDE_LOOP_SPILL = Set(
         [
             (4, "_microkernel_unpacked_mrows!"), (4, "_microkernel_unpacked_split!"),
@@ -318,7 +323,7 @@ end
     using StrictMode, StrictModeTest, Test
     using .KernelChecks: P, W, NVREG, KERNELS, info, FMA_FREE, toy_spill!, toy_recurrence!, toy_strict_sum,
         toy_dot_tail, toy_chain!, forwarder_info, StrictViolation, box, analyze, KNOWN_WIDE_LOOP_SPILL,
-        KNOWN_WIDE_SPILL
+        KNOWN_WIDE_SPILL, known_spill
     N = 3 * NVREG
     Pd = Ptr{Float64}
     # Control: a toy with 3x the register file of live accumulators spills inside its loop, and the
@@ -343,12 +348,12 @@ end
     for (name, f, T) in KERNELS
         r = info(name)
         @testset "$name" begin
-            if (W, name) in KNOWN_WIDE_LOOP_SPILL
+            if known_spill(W, name, KNOWN_WIDE_LOOP_SPILL)
                 @test_broken r.wide_in_loop == 0
             else
                 @test r.wide_in_loop == 0
             end
-            if (W, name) in KNOWN_WIDE_SPILL
+            if known_spill(W, name, KNOWN_WIDE_SPILL)
                 @test_broken r.wide == 0
             else
                 @test r.wide == 0
@@ -459,7 +464,7 @@ end
     using StrictMode, Test
     using .KernelChecks: P, W, NVREG, KERNELS, info, FMA_FREE, toy_spill!, toy_recurrence!, toy_strict_sum,
         toy_dot_tail, toy_chain!, forwarder_info, StrictViolation, box, analyze, KNOWN_WIDE_LOOP_SPILL,
-        KNOWN_WIDE_SPILL
+        KNOWN_WIDE_SPILL, known_spill
     N = 3 * NVREG
     if W >= 8
         toy = StrictMode.register_report(toy_spill!, (Ptr{Float64}, Int, Val{N}))
