@@ -507,9 +507,10 @@ end
             P.syr2k!(C, A, B; uplo = u, trans = t, alpha = al, beta = be) :
             P.syrk!(C, A; uplo = u, trans = t, alpha = al, beta = be)
         alloc(f, a...) = (f(a...); @allocated f(a...))
-        # n on and off the tile and at the tile floor; k below one depth block, ragged, and deep.
+        # n on and off the tile, at the floor of one register tile and below it; k below one depth
+        # block, ragged, and deep.
         @testset "two=$two n=$n k=$k $u$t alpha=$al beta=$be" for two in (false, true),
-                n in (32, 50, 97, 128, 200, 257), k in (1, 7, 33, 300), u in ('U', 'L'),
+                n in (9, 16, 17, 32, 50, 97, 128, 200, 257), k in (1, 7, 33, 300), u in ('U', 'L'),
                 t in ('N', 'T'), (al, be) in ((1.0, 0.0), (-1.0, 1.0), (0.5, 0.3))
             A = t == 'N' ? randn(n, k) : randn(k, n); B = randn(size(A)...); C0 = randn(n, n)
             G = t == 'N' ? (two ? A * B' + B * A' : A * A') : (two ? A' * B + B' * A : A' * A)
@@ -520,6 +521,14 @@ end
             P._sme_syrk_owns(Float64, n, C, A, two ? B : A) && @test P._SME_CALLS[] > c0
             @test pick(C) ≈ pick(al * G + be * C0) rtol = 1.0e-12
             @test rest(C) == rest(C0)                      # the other triangle is not written
+            # C inside a parent whose leading dimension is not a whole number of vectors.
+            if k == 7
+                W0 = randn(n + 3, n + 2); W = copy(W0); V = view(W, 2:(n + 1), 2:(n + 1))
+                rk!(V, A, B, two, u, t, al, be)
+                @test pick(V) ≈ pick(al * G + be * W0[2:(n + 1), 2:(n + 1)]) rtol = 1.0e-12
+                @test rest(V) == rest(W0[2:(n + 1), 2:(n + 1)]) && W[1, :] == W0[1, :] &&
+                    W[end, :] == W0[end, :] && W[:, 1] == W0[:, 1] && W[:, end] == W0[:, end]
+            end
             if k == 33 && n in (97, 200)
                 @test alloc(rk!, C, A, B, two, u, t, al, be) == 0
                 bits = map((1, Threads.nthreads())) do nt

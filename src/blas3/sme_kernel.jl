@@ -143,6 +143,7 @@ declare void @llvm.aarch64.sme.zero(i32)
 declare void @llvm.aarch64.sme.za.enable()
 declare void @llvm.aarch64.sme.za.disable()
 declare void @llvm.aarch64.sme.mopa.$(T.nx)(i32, $(T.pred), $(T.pred), $(T.vec), $(T.vec))
+declare void @llvm.aarch64.sme.mops.$(T.nx)(i32, $(T.pred), $(T.pred), $(T.vec), $(T.vec))
 declare void @llvm.aarch64.sme.ld1$(T.sfx).vert($(T.pred), ptr, i32, i32)
 declare void @llvm.aarch64.sme.st1$(T.sfx).vert($(T.pred), ptr, i32, i32)
 declare void @llvm.aarch64.sme.ld1$(T.sfx).horiz($(T.pred), ptr, i32, i32)
@@ -171,12 +172,12 @@ const _SME_DECLS = _sme_decls(_SME_T64)
 # is one column of a tile over 8 rows, so a row remainder is a lane predicate on the slice and a
 # column remainder is an all-false predicate on the slices past it: a predicated `st1d` writes
 # only the live rows of a live column and nothing else, and a predicated `ld1d` zeroes the dead
-# lanes. The A loads of the last row tile carry the same row predicate, so an operand read IN
-# PLACE never touches a row past its block. The tile's dead rows and columns still accumulate
-# whatever the padded panel holds — zeros or stale values — and are never stored, so the panel
-# padding needs to be readable, not zero. B is read with whole-vector loads and must therefore
-# extend to a whole column tile; a packed panel does, and `_sme_inplace_b` requires it.
-function _sme_macro_ir(overwrite::Bool, T)
+# lanes. The A loads of the last row tile carry the same row predicate and the B loads of the last
+# column tile the column predicate, so an operand read IN PLACE never touches a row or column past
+# its block, and a panel's padding is never read.
+# `sub` subtracts the product instead of adding it (`fmops`), which is `alpha == -1` without a
+# scaled operand.
+function _sme_macro_ir(overwrite::Bool, T, sub::Bool = false)
     slots = _sme_c_slots(T.L)
     L = T.L
     io = IOBuffer()
@@ -188,7 +189,7 @@ function _sme_macro_ir(overwrite::Bool, T)
     # against the constant-stride form at n=64..1024 with bit-identical output.
     args = "ptr %c, i64 %ldc, ptr %ap, ptr %bp, i64 %nip, i64 %njp, i64 %kce, " *
         "i64 %aip, i64 %aks, i64 %bjp, i64 %bks, i64 %mrem, i64 %nrem"
-    mopa(t, a, b, s) = "  call void @llvm.aarch64.sme.mopa.$(T.nx)(i32 $t, $(T.pred) splat (i1 true), " *
+    mopa(t, a, b, s) = "  call void @llvm.aarch64.sme.$(sub ? "mops" : "mopa").$(T.nx)(i32 $t, $(T.pred) splat (i1 true), " *
         "$(T.pred) splat (i1 true), $(T.vec) %va$a$s, $(T.vec) %vb$b$s)"
     # Every C slice of a whole tile, unrolled under the constant all-true predicate.
     whole = function (op, s)
@@ -263,12 +264,14 @@ function _sme_macro_ir(overwrite::Bool, T)
         if pred
             println(io, "  %va0$s = call $(T.vec) @$(T.ld1)($(T.pred) %prlo, ptr %pa0$s)")
             println(io, "  %va1$s = call $(T.vec) @$(T.ld1)($(T.pred) %prhi, ptr %pa1$s)")
+            write(io, "  %vb0$s = call $(T.vec) @$(T.ld1)($(T.pred) %pclo, ptr %pb0$s)", '\n')
+            write(io, "  %vb1$s = call $(T.vec) @$(T.ld1)($(T.pred) %pchi, ptr %pb1$s)", '\n')
         else
             println(io, "  %va0$s = load $(T.vec), ptr %pa0$s, align $(T.bytes)")
             println(io, "  %va1$s = load $(T.vec), ptr %pa1$s, align $(T.bytes)")
+            println(io, "  %vb0$s = load $(T.vec), ptr %pb0$s, align $(T.bytes)")
+            println(io, "  %vb1$s = load $(T.vec), ptr %pb1$s, align $(T.bytes)")
         end
-        println(io, "  %vb0$s = load $(T.vec), ptr %pb0$s, align $(T.bytes)")
-        println(io, "  %vb1$s = load $(T.vec), ptr %pb1$s, align $(T.bytes)")
         println(io, mopa(0, 0, 0, s))
         println(io, mopa(1, 0, 1, s))
         println(io, mopa(2, 1, 0, s))
@@ -336,13 +339,16 @@ function _sme_macro_ir(overwrite::Bool, T)
     kloop("f", false, "tile_f")
     whole("st1$(T.sfx)", "f")
     println(io, "  br label %ipend\n")
-    # An EDGE tile. Only `%prlo`/`%prhi` are live across its k-loop; the live-column loops keep
-    # the predicate count at two, so nothing spills, and give the two bodies no common tail for
+    # An EDGE tile. Four predicates are live across its k-loop (rows and columns, each in two
+    # halves); the live-column loops add none, so nothing spills, and give the two bodies no
+    # common tail for
     # the optimizer to merge into one block of predicate phis — which is what a shared epilogue
     # with one predicate per slice does, and it costs 5x on EVERY tile.
     println(io, "tile_e:")
     println(io, "  %prlo = call $(T.pred) @$(T.wl)(i64 0, i64 %rows)")
     println(io, "  %prhi = call $(T.pred) @$(T.wl)(i64 $L, i64 %rows)")
+    write(io, "  %pclo = call $(T.pred) @$(T.wl)(i64 0, i64 %cols)", '\n')
+    write(io, "  %pchi = call $(T.pred) @$(T.wl)(i64 $L, i64 %cols)", '\n')
     println(io, "  call void @llvm.aarch64.sme.zero(i32 255)")
     if overwrite
         println(io, "  br label %kdis_e\n")
@@ -372,6 +378,8 @@ end
 
 const _SME_MACRO_ACC = _sme_macro_ir(false, _SME_T64)
 const _SME_MACRO_OVER = _sme_macro_ir(true, _SME_T64)
+const _SME_MACRO_ACC_SUB = _sme_macro_ir(false, _SME_T64, true)
+const _SME_MACRO_OVER_SUB = _sme_macro_ir(true, _SME_T64, true)
 const _SME_MACRO32_ACC = _sme_macro_ir(false, _SME_T32)
 const _SME_MACRO32_OVER = _sme_macro_ir(true, _SME_T32)
 
@@ -381,13 +389,27 @@ const _SME_MACRO32_OVER = _sme_macro_ir(true, _SME_T32)
 @inline function _sme_macro!(
         C::Ptr{Float64}, ldc::Int, Ap::Ptr{Float64}, Bp::Ptr{Float64},
         nip::Int, njp::Int, kce::Int, aip::Int, aks::Int, bjp::Int, bks::Int,
-        mrem::Int, nrem::Int, overwrite::Bool
+        mrem::Int, nrem::Int, overwrite::Bool, sub::Bool = false
     )
     T = Tuple{
         Ptr{Float64}, Int64, Ptr{Float64}, Ptr{Float64}, Int64, Int64, Int64,
         Int64, Int64, Int64, Int64, Int64, Int64,
     }
-    if overwrite
+    if sub
+        if overwrite
+            Base.llvmcall(
+                (_SME_MACRO_OVER_SUB, "entry"), Cvoid, T,
+                C, Int64(ldc), Ap, Bp, Int64(nip), Int64(njp), Int64(kce),
+                Int64(aip), Int64(aks), Int64(bjp), Int64(bks), Int64(mrem), Int64(nrem)
+            )
+        else
+            Base.llvmcall(
+                (_SME_MACRO_ACC_SUB, "entry"), Cvoid, T,
+                C, Int64(ldc), Ap, Bp, Int64(nip), Int64(njp), Int64(kce),
+                Int64(aip), Int64(aks), Int64(bjp), Int64(bks), Int64(mrem), Int64(nrem)
+            )
+        end
+    elseif overwrite
         Base.llvmcall(
             (_SME_MACRO_OVER, "entry"), Cvoid, T,
             C, Int64(ldc), Ap, Bp, Int64(nip), Int64(njp), Int64(kce),
@@ -3692,9 +3714,10 @@ end
 #     block's edge and the group;
 #   - each group's own square into the scratch `S`, whose triangle is then moved into C. The other
 #     triangle of C is never written.
-# `alpha != 1` cannot ride in the panel, which is both operands, so a scaled copy of the panel is
-# the left operand. With `alpha == 1` and op(A) = A a small panel is read in place, as in
-# `_sme_gemm!`. `over` overwrites the triangle; otherwise the product is added to it.
+# `alpha == -1` subtracts the products. Any other `alpha != 1` cannot ride in the panel, which is
+# both operands, so a scaled copy of the panel is the left operand. With `alpha == ±1` and
+# op(A) = A a small panel is read in place, as in `_sme_gemm!`. `over` overwrites the triangle;
+# otherwise the product is added to it.
 #
 # Group width in register tiles. Measured on an Apple part with SME, one thread, square A, time in
 # microseconds at G = 2 | G = 4: 128 11.1 | 12.9, 256 57.6 | 59.9, 512 350 | 389, 1024 2271 | 2313,
@@ -3710,26 +3733,209 @@ function _sme_scaled_copy!(D::Ptr{Float64}, P::Ptr{Float64}, len::Int, s::Float6
     return nothing
 end
 
+# ── The triangle of a group's square, from the scratch to C, in streaming mode ──────────────────
+# `c[i, j] (+)= s[i, j]` for the `upper` or lower triangle of the leading `gn` x `gn` part, and
+# with `two` `s[i, j] + s[j, i]`. The core reads a square that a streaming region has just
+# written slowly, so the move runs in streaming mode. Measured on an Apple part with SME, one
+# thread, syrk at n = 32, microseconds per call: 1.18 with the move as a loop of the core, 0.28
+# with this kernel.
+#
+# `two` first adds the transpose to `s` in place, in blocks of `L` x `L` of the triangle: the
+# mirror block is loaded into ZA tile 0 by columns and read back by rows.
+#
+# The move takes each column in vectors that start on a vector boundary of C's memory, under a lane
+# predicate for the rows of the triangle, so that no store into C crosses a cache line: a
+# predicated store that does costs about 5 ns (syrk at n = 48 into a C with a leading dimension
+# of 50: 1.45 microseconds with vectors that start at the column, 0.53 with these). `s` is
+# loaded in whole vectors from the same rows and must be readable one vector before its first
+# element and one past its last. Its leading dimension and extent are multiples of `L`.
+function _sme_trimove_ir(two::Bool, acc::Bool, T)
+    L = T.L
+    io = IOBuffer()
+    print(io, _sme_decls(T))
+    args = "ptr %c, i64 %ldc, ptr %s, i64 %lds, i64 %gn, i64 %isup"
+    print(
+        io, """
+        declare void @llvm.aarch64.sve.st1.$(T.nx)($(T.vec), $(T.pred), ptr)
+        declare $(T.vec) @llvm.aarch64.sme.read.horiz.$(T.nx)($(T.vec), $(T.pred), i32, i32)
+
+        define void @entry($args) {
+          call void @trimove($args)
+          ret void
+        }
+
+        define internal void @trimove($args) #0 {
+        entry:
+          call void @llvm.aarch64.sme.za.enable()
+          %up = icmp ne i64 %isup, 0
+          %go = icmp sgt i64 %gn, 0
+          br i1 %go, label %$(two ? "jb" : "col"), label %done
+
+        """
+    )
+    if two
+        print(
+            io, """
+            jb:
+              %J = phi i64 [ 0, %entry ], [ %Jn, %jbend ]
+              %Jn = add nuw nsw i64 %J, $L
+              br label %ib
+
+            ib:
+              %I = phi i64 [ 0, %jb ], [ %In, %ibend ]
+              %In = add nuw nsw i64 %I, $L
+              %su = icmp sge i64 %I, %Jn
+              %sl = icmp sle i64 %In, %J
+              %skip = select i1 %up, i1 %su, i1 %sl
+              br i1 %skip, label %ibend, label %blk
+
+            blk:
+            """
+        )
+        for cc in 0:(L - 1)
+            print(
+                io, """
+                  %mc$cc = add nuw nsw i64 %I, $cc
+                  %mo$cc = mul nsw i64 %mc$cc, %lds
+                  %mp$cc = getelementptr inbounds $(T.ty), ptr %s, i64 %mo$cc
+                  %mq$cc = getelementptr inbounds $(T.ty), ptr %mp$cc, i64 %J
+                  call void @llvm.aarch64.sme.ld1$(T.sfx).vert($(T.pred) splat (i1 true), ptr %mq$cc, i32 0, i32 $cc)
+                """
+            )
+        end
+        for cc in 0:(L - 1)
+            print(
+                io, """
+                  %tc$cc = add nuw nsw i64 %J, $cc
+                  %to$cc = mul nsw i64 %tc$cc, %lds
+                  %tp$cc = getelementptr inbounds $(T.ty), ptr %s, i64 %to$cc
+                  %tq$cc = getelementptr inbounds $(T.ty), ptr %tp$cc, i64 %I
+                  %tv$cc = load $(T.vec), ptr %tq$cc, align $(T.bytes)
+                  %th$cc = call $(T.vec) @llvm.aarch64.sme.read.horiz.$(T.nx)($(T.vec) zeroinitializer, $(T.pred) splat (i1 true), i32 0, i32 $cc)
+                  %tw$cc = fadd $(T.vec) %tv$cc, %th$cc
+                  store $(T.vec) %tw$cc, ptr %tq$cc, align $(T.bytes)
+                """
+            )
+        end
+        print(
+            io, """
+              br label %ibend
+
+            ibend:
+              %id = icmp slt i64 %In, %gn
+              br i1 %id, label %ib, label %jbend
+
+            jbend:
+              %jd = icmp slt i64 %Jn, %gn
+              br i1 %jd, label %jb, label %col
+
+            """
+        )
+    end
+    print(
+        io, """
+        col:
+          %j = phi i64 [ 0, %$(two ? "jbend" : "entry") ], [ %jn, %colend ]
+          %jn = add nuw nsw i64 %j, 1
+          %a = select i1 %up, i64 0, i64 %j
+          %b = select i1 %up, i64 %jn, i64 %gn
+          %so = mul nsw i64 %j, %lds
+          %sp = getelementptr inbounds $(T.ty), ptr %s, i64 %so
+          %co = mul nsw i64 %j, %ldc
+          %cp = getelementptr inbounds $(T.ty), ptr %c, i64 %co
+          %ca = getelementptr inbounds $(T.ty), ptr %cp, i64 %a
+          %ai = ptrtoint ptr %ca to i64
+          %aw = lshr i64 %ai, $(trailing_zeros(T.bytes))
+          %mis = and i64 %aw, $(L - 1)
+          %r0 = sub nsw i64 %a, %mis
+          br label %vec
+
+        vec:
+          %r = phi i64 [ %r0, %col ], [ %rn, %vec ]
+          %rn = add nsw i64 %r, $L
+          %pb = call $(T.pred) @$(T.wl)(i64 %r, i64 %b)
+          %pa = call $(T.pred) @$(T.wl)(i64 %r, i64 %a)
+          %na = xor $(T.pred) %pa, splat (i1 true)
+          %p = and $(T.pred) %pb, %na
+          %sq = getelementptr $(T.ty), ptr %sp, i64 %r
+          %cq = getelementptr $(T.ty), ptr %cp, i64 %r
+          %v0 = load $(T.vec), ptr %sq, align $(T.bytes)
+        """
+    )
+    v = "v0"
+    if acc
+        print(
+            io, """
+              %cv = call $(T.vec) @$(T.ld1)($(T.pred) %p, ptr %cq)
+              %v1 = fadd $(T.vec) %v0, %cv
+            """
+        )
+        v = "v1"
+    end
+    print(
+        io, """
+          call void @llvm.aarch64.sve.st1.$(T.nx)($(T.vec) %$v, $(T.pred) %p, ptr %cq)
+          %vd = icmp slt i64 %rn, %b
+          br i1 %vd, label %vec, label %colend
+
+        colend:
+          %cd = icmp slt i64 %jn, %gn
+          br i1 %cd, label %col, label %done
+
+        done:
+          call void @llvm.aarch64.sme.za.disable()
+          ret void
+        }
+        """
+    )
+    print(io, _sme_attrs(T))
+    return String(take!(io))
+end
+
+const _SME_TRIMOVE = _sme_trimove_ir(false, false, _SME_T64)
+const _SME_TRIMOVE_ACC = _sme_trimove_ir(false, true, _SME_T64)
+const _SME_TRIMOVE2 = _sme_trimove_ir(true, false, _SME_T64)
+const _SME_TRIMOVE2_ACC = _sme_trimove_ir(true, true, _SME_T64)
+
+@inline function _sme_trimove!(
+        C::Ptr{Float64}, ldc::Int, S::Ptr{Float64}, lds::Int, gn::Int, up::Bool, two::Bool,
+        acc::Bool
+    )
+    T = Tuple{Ptr{Float64}, Int64, Ptr{Float64}, Int64, Int64, Int64}
+    if two
+        if acc
+            Base.llvmcall((_SME_TRIMOVE2_ACC, "entry"), Cvoid, T, C, ldc, S, lds, gn, Int64(up))
+        else
+            Base.llvmcall((_SME_TRIMOVE2, "entry"), Cvoid, T, C, ldc, S, lds, gn, Int64(up))
+        end
+    elseif acc
+        Base.llvmcall((_SME_TRIMOVE_ACC, "entry"), Cvoid, T, C, ldc, S, lds, gn, Int64(up))
+    else
+        Base.llvmcall((_SME_TRIMOVE, "entry"), Cvoid, T, C, ldc, S, lds, gn, Int64(up))
+    end
+    return nothing
+end
+
 # One block of the triangle. Rank-k: `la·raᵀ`. Rank-2k (`two`): `la·rbᵀ + lb·raᵀ`. `i0`/`j0` are
 # the first row and column tile; `ipa`/`ksa` and `ipb`/`ksb` the strides of the A and B panels.
 @inline function _sme_rk_block!(
         C::Ptr{Float64}, ldc::Int, la::Ptr{Float64}, ra::Ptr{Float64}, lb::Ptr{Float64},
         rb::Ptr{Float64}, ipa::Int, ksa::Int, ipb::Int, ksb::Int, i0::Int, j0::Int,
-        nip::Int, njp::Int, kce::Int, mrem::Int, nrem::Int, ov::Bool, two::Bool
+        nip::Int, njp::Int, kce::Int, mrem::Int, nrem::Int, ov::Bool, two::Bool, sub::Bool
     )
     if two
         _sme_macro!(
             C, ldc, la + i0 * ipa * 8, rb + j0 * ipb * 8, nip, njp, kce,
-            ipa, ksa, ipb, ksb, mrem, nrem, ov
+            ipa, ksa, ipb, ksb, mrem, nrem, ov, sub
         )
         _sme_macro!(
             C, ldc, lb + i0 * ipb * 8, ra + j0 * ipa * 8, nip, njp, kce,
-            ipb, ksb, ipa, ksa, mrem, nrem, false
+            ipb, ksb, ipa, ksa, mrem, nrem, false, sub
         )
     else
         _sme_macro!(
             C, ldc, la + i0 * ipa * 8, ra + j0 * ipa * 8, nip, njp, kce,
-            ipa, ksa, ipa, ksa, mrem, nrem, ov
+            ipa, ksa, ipa, ksa, mrem, nrem, ov, sub
         )
     end
     return nothing
@@ -3742,10 +3948,14 @@ function _sme_syrk_k!(
     )
     MR = _SME_MR
     two = B != C_NULL
+    sub = alpha == -1.0
+    sub && (alpha = 1.0)
     np = cld(n, MR); npad = np * MR
     lrem = n - (np - 1) * MR                    # live rows (columns) of the last tile
     lds = _SME_SYRK_G * MR
-    S = P2; Ps = P2 + lds * lds * 8             # group square, then the scaled panel
+    # The group square, with one vector of margin on both sides (`_sme_trimove!`), then the
+    # scaled panel.
+    S = P2 + _SME_L * 8; Ps = S + (lds * lds + _SME_L) * 8
     mct = max(1, MC ÷ MR)
     pc = 0
     while pc < k
@@ -3754,7 +3964,7 @@ function _sme_syrk_k!(
         ov = over && iszero(pc)
         local la::Ptr{Float64}, ra::Ptr{Float64}, lb::Ptr{Float64}, rb::Ptr{Float64}
         local ipa::Int, ksa::Int, ipb::Int, ksb::Int
-        if n == npad && _sme_inplace_a(n, kce, np, lda, alpha, tr) &&
+        if _sme_inplace_a(n, kce, np, lda, alpha, tr) &&
                 (!two || _sme_inplace_a(n, kce, np, ldb, alpha, tr))
             la = A + pc * lda * 8; ra = la; ipa = MR; ksa = lda
             lb = B + pc * ldb * 8; rb = lb; ipb = MR; ksb = ldb
@@ -3785,12 +3995,12 @@ function _sme_syrk_k!(
             if up && t1 < np
                 _sme_rk_block!(
                     C + (t0 + t1 * ldc) * MR * 8, ldc, la, ra, lb, rb, ipa, ksa, ipb, ksb,
-                    t0, t1, t1 - t0, np - t1, kce, MR, lrem, ov, two
+                    t0, t1, t1 - t0, np - t1, kce, MR, lrem, ov, two, sub
                 )
             elseif !up && t0 > 0
                 _sme_rk_block!(
                     C + t0 * MR * 8, ldc, la, ra, lb, rb, ipa, ksa, ipb, ksb,
-                    t0, 0, t1 - t0, t0, kce, tlast, MR, ov, two
+                    t0, 0, t1 - t0, t0, kce, tlast, MR, ov, two, sub
                 )
             end
             g0 = t0
@@ -3800,32 +4010,23 @@ function _sme_syrk_k!(
                 if up && g0 > t0
                     _sme_rk_block!(
                         C + (t0 + g0 * ldc) * MR * 8, ldc, la, ra, lb, rb, ipa, ksa, ipb, ksb,
-                        t0, g0, g0 - t0, g1 - g0, kce, MR, glast, ov, two
+                        t0, g0, g0 - t0, g1 - g0, kce, MR, glast, ov, two, sub
                     )
                 elseif !up && g1 < t1
                     _sme_rk_block!(
                         C + (g1 + g0 * ldc) * MR * 8, ldc, la, ra, lb, rb, ipa, ksa, ipb, ksb,
-                        g1, g0, t1 - g1, g1 - g0, kce, tlast, MR, ov, two
+                        g1, g0, t1 - g1, g1 - g0, kce, tlast, MR, ov, two, sub
                     )
                 end
                 # The group's own square: one product into S. Rank-2k adds S and its transpose.
                 _sme_macro!(
                     S, lds, la + g0 * ipa * 8, (two ? rb + g0 * ipb * 8 : ra + g0 * ipa * 8),
                     g1 - g0, g1 - g0, kce, ipa, ksa, (two ? ipb : ipa), (two ? ksb : ksa),
-                    glast, glast, true
+                    glast, glast, true, sub
                 )
                 r0 = g0 * MR
                 gn = min(n, g1 * MR) - r0
-                for j in 0:(gn - 1)
-                    cp = C + (r0 + (r0 + j) * ldc) * 8
-                    sp = S + j * lds * 8
-                    for i in (up ? 0 : j):(up ? j : gn - 1)
-                        v = unsafe_load(sp + i * 8)
-                        two && (v += unsafe_load(S + (j + i * lds) * 8))
-                        ov || (v += unsafe_load(cp + i * 8))
-                        unsafe_store!(cp + i * 8, v)
-                    end
-                end
+                _sme_trimove!(C + (r0 + r0 * ldc) * 8, ldc, S, lds, gn, up, two, !ov)
                 g0 = g1
             end
             t0 = t1
@@ -3852,14 +4053,18 @@ function _sme_syrk_cabi(
 end
 
 # Whether syrk (`B === A`) or syr2k takes the one-pass route: Float64 strided operands on a machine
-# whose kernel is published, in a shape the tile accepts, from the order where the entries to the
-# coprocessor are paid back. Measured on an Apple part with SME, one thread, square operands, time
-# of the other route over time of this one:
-#   syrk   32 0.88, 48 1.86, 50 1.23, 64 2.49, 100 1.69, 128 1.78, 256 1.56, 512 1.50, 1024 1.43
-#   syr2k  48 0.74, 50 0.75, 64 0.96, 80 0.97, 100 0.82, 128 1.05, 256 1.06, 512 1.17, 1024 1.21
+# whose kernel is published, from an order of two register tiles. Measured on an Apple part with
+# SME, one thread, time of the other route over time of this one, at k = 8 | k = 32 | k = n:
+#   syrk   n = 8  - | 1.10 | 0.49,  12  0.75 | 1.76 | 0.94,  16  1.07 | 2.69 | 1.88,  24  1.33 | 2.87 | 2.49,
+#          32  1.95 | 3.19 | 3.19,  47  2.07 | 3.94 | 4.48
+#   syr2k  n = 8  - | 0.83 | 0.49,  12  0.78 | 1.46 | 0.92,  16  1.17 | 2.33 | 1.66,  24  1.47 | 2.54 | 2.26,
+#          32  4.72 | 3.21 | 3.21,  47  2.50 | 4.44 | 4.81
+# Called alone the route wins from one tile. Inside a factorization the blocks of that order have
+# just been written by the core, which the matrix unit reads slowly: with a floor of one tile
+# potrf took 1.79 times as long at n = 32 and 1.64 times at n = 50, potri 1.27 times at n = 32.
+# PDM: Derived — two register tiles (`2 * _SME_MR`): the smallest order at which the route wins inside its LAPACK callers as well as alone, tables above. | tune: n/a, follows the tile
 @inline _sme_syrk_owns(::Type{T}, n::Int, C, A, B) where {T} =
-    _SME_F64 && T === Float64 && _sme_tile_ok(n, n) &&
-    n >= (A === B ? 3 : 8) * _SME_MR &&   # req8-ok: measured crossover, table above
+    _SME_F64 && T === Float64 && n >= 2 * _SME_MR &&
     _all_eltype(Float64, C, A, B) &&
     _strided1(C) && _strided1(A) && _strided1(B) && _SME_SYRK_ENTRY[] !== C_NULL
 
@@ -3874,7 +4079,8 @@ end
     npad = cld(n, _SME_MR) * _SME_MR
     sd = _SME_SYRK_G * _SME_MR
     P1, P2 = _gemm_scratch(
-        Float64, (two ? 2 : 1) * npad * kpad, sd * sd + (two || isone(alpha) ? 0 : npad * kpad)
+        Float64, (two ? 2 : 1) * npad * kpad,
+        sd * sd + 2 * _SME_L + (two || isone(abs(alpha)) ? 0 : npad * kpad)
     )
     GC.@preserve C A B P1 P2 begin
         ccall(
