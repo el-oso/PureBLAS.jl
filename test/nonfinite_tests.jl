@@ -1,7 +1,8 @@
 # One Inf or NaN in an operand: a kernel that pads or masks a vector must not let a product the
 # reference does not form reach the result. Every level-2 routine, and the level-3 routines, run with
-# one special value at each position of a vector (a sample of positions for the matrices of level 3)
-# and are compared with a plain scalar loop over the same terms.
+# one special value at each position of a vector (a sample of positions for the matrices of level 3,
+# several of them in one run at the larger orders) and are compared with a plain scalar loop over
+# the same terms.
 #
 # What is compared. All other data is positive (positive real and imaginary parts for complex), so for
 # a real type no sum in the reference mixes +Inf and -Inf by accident of ordering: the pattern of NaN
@@ -170,7 +171,7 @@
     cols(f::F, B) where {F} = reduce(hcat, [f(B[:, j]) for j in axes(B, 2)])
     rows(f::F, B) where {F} = Matrix(transpose(reduce(hcat, [f(B[i, :]) for i in axes(B, 1)])))
 
-    function cases_l3(::Type{T}, n) where {T}
+    function cases_l3(::Type{T}, n; units = (false, true)) where {T}
         cs = Case[]; α, β = coef(T); m = n + 1; k = n + 2; all(i, j) = true
         trs = T <: Complex ? ('N', 'T', 'C') : ('N', 'T')
         C0 = mat(T, m, n, 5)
@@ -213,7 +214,7 @@
                 push!(cs, (; name = "$(h)r2k B", run = X -> r2k!(copy(S0), A, X; uplo, trans = tr, alpha = α, beta = br), ref = X -> two(A, X), base = B))
             end
         end
-        for left in (true, false), up in (true, false), tr in trs, unit in (false, true)
+        for left in (true, false), up in (true, false), tr in trs, unit in units
             q = left ? m : n; uplo = up ? 'U' : 'L'; diag = unit ? 'U' : 'N'; side = left ? 'L' : 'R'
             intri(i, j) = up ? i <= j : i >= j
             M = mat(T, q, q) ./ q; for i in 1:q
@@ -240,12 +241,20 @@
         return cs
     end
 
-    # positions of the special value: all of a vector, a sample of a larger matrix
-    function positions(base, sample)
-        (base isa AbstractVector && !sample) && return collect(eachindex(base))
+    # The positions that take the special value in one run, for every run: all positions of a vector
+    # one at a time, or a sample of a larger operand. With `together`, the sampled positions of a
+    # matrix are spread over runs so that each run has one of them in every sampled row and column
+    # and every sampled position is in one run. The reference is computed for the same operand, so
+    # the comparison is exact either way; a run with several special values costs one reference
+    # instead of one per position, which is what a large order can afford.
+    function positions(base, sample, together)
+        (base isa AbstractVector && !sample) && return [[i] for i in eachindex(base)]
         pick(n) = n <= 9 ? collect(1:n) : unique(clamp.([1, 2, P._vwidth(Float64), P._vwidth(Float64) + 1, n ÷ 2, n - 1, n], 1, n))
-        base isa AbstractVector && return pick(length(base))
-        return vec([CartesianIndex(i, j) for i in pick(size(base, 1)), j in pick(size(base, 2))])
+        base isa AbstractVector && return [[i] for i in pick(length(base))]
+        r = pick(size(base, 1)); c = pick(size(base, 2)); a = length(r); b = length(c)
+        together || return vec([[CartesianIndex(i, j)] for i in r, j in c])
+        b <= a && return [[CartesianIndex(r[mod1(t + s, a)], c[t]) for t in 1:b] for s in 0:(a - 1)]
+        return [[CartesianIndex(r[t], c[mod1(t + s, b)]) for t in 1:a] for s in 0:(b - 1)]
     end
 
     # KNOWN WRONG. Upper, not transposed trmv at the orders the matrix unit takes: its kernel
@@ -264,13 +273,16 @@
     end
 
     # Runs the cases; returns "routine: count" for every routine with a wrong pattern.
-    function sweep(cases, ::Type{T}; sample = false) where {T}
+    function sweep(cases, ::Type{T}; sample = false, together = false) where {T}
         bad = Dict{String, Int}(); first = Dict{String, String}()
-        for c in cases, p in positions(c.base, sample), s in (Inf, NaN)
-            x = copy(c.base); x[p] = special(T, s)
+        for c in cases, ps in positions(c.base, sample, together), s in (Inf, NaN)
+            x = copy(c.base)
+            for p in ps
+                x[p] = special(T, s)
+            end
             if !same(c.run(x), c.ref(x), s)
                 bad[c.name] = get(bad, c.name, 0) + 1
-                get!(first, c.name, "size $(size(c.base)) position $(Tuple(p)) value $s")
+                get!(first, c.name, "size $(size(c.base)) positions $(Tuple.(ps)) value $s")
             end
         end
         return sort!(["$T $k: $v wrong, first at $(first[k])" for (k, v) in bad])
@@ -309,12 +321,19 @@ end
     triangular(c) = startswith(c.name, "trmm") || startswith(c.name, "trsm")
     for T in (Float64, Float32, ComplexF64, ComplexF32)
         wrong = Dict("trmm" => 0, "trsm" => 0)
+        # The scalar reference of one run costs n^3 operations, and the runs at the two largest
+        # orders were nearly all of this item's time. From order 33 the sampled positions share
+        # runs; from order 140 the triangular routines run without a unit diagonal, which the base
+        # kernels handle and the smaller orders cover; order 300 runs for the double-precision
+        # types, whose routes the single-precision types share.
         for n in (1, 2, 3, W, W + 1, 2W + 1, 33, 70, 140, 300)
-            cs = N.cases_l3(T, n)
-            bad = N.sweep(filter(!triangular, cs), T; sample = true)
+            (n == 300 && T in (Float32, ComplexF32)) && continue
+            together = n >= 33
+            cs = N.cases_l3(T, n; units = n >= 140 ? (false,) : (false, true))
+            bad = N.sweep(filter(!triangular, cs), T; sample = true, together)
             @test isempty(bad)
             isempty(bad) || @info "level 3, order $n" bad
-            for b in N.sweep(filter(triangular, cs), T; sample = true)
+            for b in N.sweep(filter(triangular, cs), T; sample = true, together)
                 head, rest = split(b, ": "; limit = 2)
                 wrong[split(head, ' ')[2]] += parse(Int, first(split(rest, ' ')))
             end
