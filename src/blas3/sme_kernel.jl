@@ -163,6 +163,11 @@ const _SME_DECLS = _sme_decls(_SME_T64)
 # `blas1/sme_l1_cf.jl` for how the addresses are obtained). Every caller is then ordinary Julia
 # code with no streaming instruction in it, which can be compiled for any image CPU, and a call
 # through the address is a plain indirect branch.
+#
+# A kernel's IR calls nothing but LLVM intrinsics and functions it defines itself, so a call through
+# the table reaches no Julia runtime and cannot allocate (test "SME kernels call only LLVM
+# intrinsics"). Where several kernels share a signature, the caller selects the PLACE in the table
+# and makes one call: the callee of every call site is then one load from the table.
 const _SME_KIR = String[]       # the IR of kernel i
 const _SME_KF32 = Bool[]        # whether kernel i belongs to the Float32 route
 const _SME_K = Ptr{Cvoid}[]     # the address of kernel i, null until published
@@ -416,45 +421,15 @@ const _SME_MACRO32_OVER = _sme_kernel(_sme_macro_ir(true, _SME_T32), true)
         nip::Int, njp::Int, kce::Int, aip::Int, aks::Int, bjp::Int, bks::Int,
         mrem::Int, nrem::Int, overwrite::Bool, sub::Bool = false
     )
-    if sub
-        if overwrite
-            ccall(
-                _SME_K[_SME_MACRO_OVER_SUB], Cvoid, (
-                    Ptr{Float64}, Int64, Ptr{Float64}, Ptr{Float64}, Int64, Int64, Int64,
-                    Int64, Int64, Int64, Int64, Int64, Int64,
-                ),
-                C, Int64(ldc), Ap, Bp, Int64(nip), Int64(njp), Int64(kce),
-                Int64(aip), Int64(aks), Int64(bjp), Int64(bks), Int64(mrem), Int64(nrem)
-            )
-        else
-            ccall(
-                _SME_K[_SME_MACRO_ACC_SUB], Cvoid, (
-                    Ptr{Float64}, Int64, Ptr{Float64}, Ptr{Float64}, Int64, Int64, Int64,
-                    Int64, Int64, Int64, Int64, Int64, Int64,
-                ),
-                C, Int64(ldc), Ap, Bp, Int64(nip), Int64(njp), Int64(kce),
-                Int64(aip), Int64(aks), Int64(bjp), Int64(bks), Int64(mrem), Int64(nrem)
-            )
-        end
-    elseif overwrite
-        ccall(
-            _SME_K[_SME_MACRO_OVER], Cvoid, (
-                Ptr{Float64}, Int64, Ptr{Float64}, Ptr{Float64}, Int64, Int64, Int64,
-                Int64, Int64, Int64, Int64, Int64, Int64,
-            ),
-            C, Int64(ldc), Ap, Bp, Int64(nip), Int64(njp), Int64(kce),
-            Int64(aip), Int64(aks), Int64(bjp), Int64(bks), Int64(mrem), Int64(nrem)
-        )
-    else
-        ccall(
-            _SME_K[_SME_MACRO_ACC], Cvoid, (
-                Ptr{Float64}, Int64, Ptr{Float64}, Ptr{Float64}, Int64, Int64, Int64,
-                Int64, Int64, Int64, Int64, Int64, Int64,
-            ),
-            C, Int64(ldc), Ap, Bp, Int64(nip), Int64(njp), Int64(kce),
-            Int64(aip), Int64(aks), Int64(bjp), Int64(bks), Int64(mrem), Int64(nrem)
-        )
-    end
+    k = sub ? (overwrite ? _SME_MACRO_OVER_SUB : _SME_MACRO_ACC_SUB) :
+        (overwrite ? _SME_MACRO_OVER : _SME_MACRO_ACC)
+    ccall(
+        _SME_K[k], Cvoid, (
+            Ptr{Float64}, Int64, Ptr{Float64}, Ptr{Float64}, Int64, Int64, Int64,
+            Int64, Int64, Int64, Int64, Int64, Int64,
+        ),
+        C, ldc, Ap, Bp, nip, njp, kce, aip, aks, bjp, bks, mrem, nrem
+    )
     return nothing
 end
 
@@ -465,25 +440,13 @@ end
         nip::Int, njp::Int, kce::Int, aip::Int, aks::Int, bjp::Int, bks::Int,
         mrem::Int, nrem::Int, overwrite::Bool
     )
-    if overwrite
-        ccall(
-            _SME_K[_SME_MACRO32_OVER], Cvoid, (
-                Ptr{Float32}, Int64, Ptr{Float32}, Ptr{Float32}, Int64, Int64, Int64,
-                Int64, Int64, Int64, Int64, Int64, Int64,
-            ),
-            C, Int64(ldc), Ap, Bp, Int64(nip), Int64(njp), Int64(kce),
-            Int64(aip), Int64(aks), Int64(bjp), Int64(bks), Int64(mrem), Int64(nrem)
-        )
-    else
-        ccall(
-            _SME_K[_SME_MACRO32_ACC], Cvoid, (
-                Ptr{Float32}, Int64, Ptr{Float32}, Ptr{Float32}, Int64, Int64, Int64,
-                Int64, Int64, Int64, Int64, Int64, Int64,
-            ),
-            C, Int64(ldc), Ap, Bp, Int64(nip), Int64(njp), Int64(kce),
-            Int64(aip), Int64(aks), Int64(bjp), Int64(bks), Int64(mrem), Int64(nrem)
-        )
-    end
+    ccall(
+        _SME_K[overwrite ? _SME_MACRO32_OVER : _SME_MACRO32_ACC], Cvoid, (
+            Ptr{Float32}, Int64, Ptr{Float32}, Ptr{Float32}, Int64, Int64, Int64,
+            Int64, Int64, Int64, Int64, Int64, Int64,
+        ),
+        C, ldc, Ap, Bp, nip, njp, kce, aip, aks, bjp, bks, mrem, nrem
+    )
     return nothing
 end
 
@@ -2002,37 +1965,20 @@ const _SME_GEMV_BLK = 4 * _SME_L
 const _SME_GEMV_NGMAX = 2 * _SME_L
 const _SME_GEMV_NGS = Tuple(1 << i for i in 0:(ndigits(_SME_GEMV_NGMAX, base = 2) - 1))
 
+# The kernels lie side by side in the table, so a kernel is chosen by its PLACE: the kernel of `ng`
+# groups (a power of two in `_SME_GEMV_NGS`) that accumulates is at `_SME_GEMV_K + 2 * log2(ng) + 1`,
+# the one that stores right after it.
+const _SME_GEMV_K = length(_SME_K)
 for ng in _SME_GEMV_NGS, acc in (true, false)
-    nm = Symbol(acc ? "_sme_gemv_acc" : "_sme_gemv_sto", ng)
-    k = _sme_kernel(_gemv_ir(ng, acc))
-    @eval @inline $nm(y, a, l, x, n, al, nb) = ccall(
-        _SME_K[$k], Cvoid,
-        (Ptr{Float64}, Ptr{Float64}, Int64, Ptr{Float64}, Int64, Float64, Int64),
-        y, a, l, x, n, al, nb
-    )
+    _sme_kernel(_gemv_ir(ng, acc))
 end
 
-# Dispatch on the GROUP COUNT, which is what the kernel is parameterised by; the caller converts a
-# row block to groups. A chain of `==` over the detected set keeps this a compile-time ladder rather
-# than a dynamic lookup, and it cannot drift from `_SME_GEMV_NGS` because it is generated from it.
-@eval @inline function _sme_gemv_run_ng(ng::Int, y, a, l, x, n, al, nb, store::Bool)
-    $(
-        Expr(
-            :block, (
-                quote
-                    if ng == $g
-                        return store ? $(Symbol("_sme_gemv_sto", g))(y, a, l, x, n, al, nb) :
-                            $(Symbol("_sme_gemv_acc", g))(y, a, l, x, n, al, nb)
-                    end
-                end for g in _SME_GEMV_NGS
-            )...
-        )
-    )
-    return nothing
-end
-
-@inline _sme_gemv_run(rb::Int, y, a, l, x, n, al, nb, store::Bool) =
-    _sme_gemv_run_ng(rb ÷ _SME_GEMV_BLK, y, a, l, x, n, al, nb, store)
+# `rb` rows per block: a power of two times `_SME_GEMV_BLK`, at most `_SME_GEMV_NGMAX` groups.
+@inline _sme_gemv_run(rb::Int, y, a, l, x, n, al, nb, store::Bool) = ccall(
+    _SME_K[_SME_GEMV_K + 2 * trailing_zeros(rb ÷ _SME_GEMV_BLK) + (store ? 2 : 1)], Cvoid,
+    (Ptr{Float64}, Ptr{Float64}, Int64, Ptr{Float64}, Int64, Float64, Int64),
+    y, a, l, x, n, al, nb
+)
 
 # The work below which a ZA-resident y costs more than it saves. The cost is the ZA fill and the
 # readback, both O(m) and both paid whatever n is, against a stream of m*n elements — so the
@@ -2404,13 +2350,9 @@ end
 # Group counts of the trmv kernel: blocks of 2, 4, 8 and 16 vector groups, as far as ZA addresses
 # them (see `_SME_GEMV_NGMAX`).
 const _SME_TRMV_NGS = Tuple(ng for ng in (2, 4, 8, 16) if ng <= _SME_GEMV_NGMAX)
+const _SME_TRMV_K = length(_SME_K)    # the kernel of `_SME_TRMV_NGS[i]` groups is at `_SME_TRMV_K + i`
 for ng in _SME_TRMV_NGS
-    k = _sme_kernel(_trmvu_ir(ng))
-    @eval @inline $(Symbol("_sme_trmvu", ng))(xo, a, l, xi, n, u) = ccall(
-        _SME_K[$k], Cvoid,
-        (Ptr{Float64}, Ptr{Float64}, Int64, Ptr{Float64}, Int64, Int64),
-        xo, a, l, xi, n, u
-    )
+    _sme_kernel(_trmvu_ir(ng))
 end
 
 # The orders the trmv kernel takes. The lower bound is the order whose triangle holds
@@ -2430,13 +2372,16 @@ const _SME_TRMV_MAX = Sys.PAGESIZE ÷ sizeof(Float64)
 # slower than two of half the width (n = 128: 1.25 against 0.38 microseconds; n = 256: 1.53
 # against 0.62; n = 512: 2.48 against 1.52), and below that wider is faster (n = 1024: 8.8, 5.9,
 # 5.1, 4.9 microseconds at 64, 128, 256, 512 rows).
-@generated function _sme_trmvu_run(xo, a, lda::Int, xi, n::Int, unit::Bool)
-    ex = :(return nothing)
-    for ng in _SME_TRMV_NGS
-        call = :($(Symbol("_sme_trmvu", ng))(xo, a, lda, xi, n, unit))
-        ex = ng == first(_SME_TRMV_NGS) ? call : :(n >= $(2 * ng * _SME_GEMV_BLK) ? $call : $ex)
+@inline function _sme_trmvu_run(xo, a, lda::Int, xi, n::Int, unit::Bool)
+    k = _SME_TRMV_K + 1
+    for i in 2:length(_SME_TRMV_NGS)
+        n >= 2 * _SME_TRMV_NGS[i] * _SME_GEMV_BLK && (k = _SME_TRMV_K + i)
     end
-    return ex
+    ccall(
+        _SME_K[k], Cvoid, (Ptr{Float64}, Ptr{Float64}, Int64, Ptr{Float64}, Int64, Int64),
+        xo, a, lda, xi, n, unit
+    )
+    return nothing
 end
 
 function _sme_gemv_cabi(
@@ -2931,27 +2876,23 @@ const _SME_GEMVT_NCS = (4, 8)
 # needs. `_SME_GEMVT_NC` still chooses the DRAM arm's block.
 const _SME_GEMVT_ZA_NC = 8   # req8-ok: not tuning — a vg1x4 group occupies ZA vectors {g, g+16, g+32, g+48}, so only the pair {0, 8} spans a whole tile, which is what the vertical read needs
 const _SME_GEMVT_ZA = _sme_kernel(_gemvt_za_ir(_SME_GEMVT_ZA_NC))
-@inline _sme_gemvt_za(y, a, l, x, m, al, nb, atl, xt) = ccall(
-    _SME_K[_SME_GEMVT_ZA], Cvoid,
+
+# The multi x multi loop for the DRAM regime (`_gemvt_mm_ir`), fused epilogue only: the kernel of
+# `_SME_GEMVT_NCS[i]` columns is at `_SME_GEMVT_MM_K + i`.
+const _SME_GEMVT_MM_K = length(_SME_K)
+for nc in _SME_GEMVT_NCS
+    _sme_kernel(_gemvt_mm_ir(nc))
+end
+
+# The resident arm (`resident`, the drain inside ZA) or the DRAM arm of `nc` columns.
+@inline _sme_gemvt_run(resident::Bool, nc::Int, y, a, l, x, m, al, nb, atl, xt) = ccall(
+    _SME_K[resident ? _SME_GEMVT_ZA : _SME_GEMVT_MM_K + (nc == _SME_GEMVT_NCS[1] ? 1 : 2)], Cvoid,
     (
         Ptr{Float64}, Ptr{Float64}, Int64, Ptr{Float64}, Int64, Float64, Int64,
         Ptr{Float64}, Ptr{Float64},
     ),
     y, a, l, x, m, al, nb, atl, xt
 )
-
-# The multi x multi loop for the DRAM regime (`_gemvt_mm_ir`), fused epilogue only.
-for nc in _SME_GEMVT_NCS
-    k = _sme_kernel(_gemvt_mm_ir(nc))
-    @eval @inline $(Symbol("_sme_gemvtm", nc))(y, a, l, x, m, al, nb, atl, xt) = ccall(
-        _SME_K[$k], Cvoid,
-        (
-            Ptr{Float64}, Ptr{Float64}, Int64, Ptr{Float64}, Int64, Float64, Int64,
-            Ptr{Float64}, Ptr{Float64},
-        ),
-        y, a, l, x, m, al, nb, atl, xt
-    )
-end
 
 # ⚠ THE HORIZONTAL REDUCTION IS TWO THIRDS OF THE PER-COLUMN COST, AND NEITHER WAY OUT PAYS.
 #
@@ -2981,13 +2922,6 @@ end
 # ⚠ TAKE NO m=128 NUMBER FROM A SINGLE PROCESS. One run of the deferred prototype read 518 ns there
 # and three later runs read 1385 ns for the same code. At m=128 the leading dimension is 1024 B, so
 # four columns span exactly one page and the scratch can alias them.
-
-
-# DRAM-regime arm: the multi x multi loop, fused epilogue. Selected by `_SME_GEMVT_RESIDENT_MAX`.
-@inline function _sme_gemvt_mrun(nc::Int, y, a, l, x, m, al, nb, atl, xt)
-    nc == 4 && return _sme_gemvtm4(y, a, l, x, m, al, nb, atl, xt)
-    return _sme_gemvtm8(y, a, l, x, m, al, nb, atl, xt)
-end
 
 
 # One scratch strip per thread, grow-only through `_ws_grow!`, holding the zero-prefixed `x` window
@@ -3343,11 +3277,7 @@ function _sme_gemvt_cabi(
                 atl = a + r0 * 8
                 xt = pointer(xs)
             end
-            if resident
-                _sme_gemvt_za(y, a, lda, x, mb, alpha, nb ÷ nc, atl, xt)
-            else
-                _sme_gemvt_mrun(nc, y, a, lda, x, mb, alpha, nb ÷ nc, atl, xt)
-            end
+            _sme_gemvt_run(resident, nc, y, a, lda, x, mb, alpha, nb ÷ nc, atl, xt)
         end
     end
     # Row tail for the kernel's columns, used only when the kernel did not run at all (m below one
@@ -3697,33 +3627,16 @@ const _SME_GER_G = @load_preference("sme_ger_groups", 4)::Int   # req8-ok: swept
 # The groups span COLUMNS, so a matrix narrower than G needs a narrower kernel; the driver picks the
 # widest power of two the columns support from this ladder.
 const _SME_GER_GS = Tuple(1 << i for i in 0:Int(log2(_SME_GER_G)))
+const _SME_GER_K = length(_SME_K)    # the kernel of `g` groups (a power of two) is at `_SME_GER_K + log2(g) + 1`
 for g in _SME_GER_GS
-    k = _sme_kernel(_sme_ger_ir(g))
-    @eval @inline $(Symbol("_sme_ger_k", g))(
-        a::Ptr{Float64}, lda::Int, x::Ptr{Float64},
-        y::Ptr{Float64}, m::Int, n::Int, alpha::Float64
-    ) = ccall(
-        _SME_K[$k], Cvoid,
-        (Ptr{Float64}, Int64, Ptr{Float64}, Ptr{Float64}, Int64, Int64, Float64),
-        a, lda, x, y, m, n, alpha
-    )
+    _sme_kernel(_sme_ger_ir(g))
 end
 
-# A compile-time ladder over the detected set, generated from it so the two cannot drift.
-@eval @inline function _sme_ger_run(g::Int, a, lda, x, y, m, n, alpha)
-    $(
-        Expr(
-            :block, (
-                quote
-                    if g == $gg
-                        return $(Symbol("_sme_ger_k", gg))(a, lda, x, y, m, n, alpha)
-                    end
-                end for gg in _SME_GER_GS
-            )...
-        )
-    )
-    return nothing
-end
+@inline _sme_ger_run(g::Int, a, lda, x, y, m, n, alpha) = ccall(
+    _SME_K[_SME_GER_K + trailing_zeros(g) + 1], Cvoid,
+    (Ptr{Float64}, Int64, Ptr{Float64}, Ptr{Float64}, Int64, Int64, Float64),
+    a, lda, x, y, m, n, alpha
+)
 
 const _SME_GER_CALLS = _SmeCount(0)
 const _SME_GER_ENTRY = Ref{Ptr{Cvoid}}(C_NULL)
@@ -4044,17 +3957,11 @@ const _SME_TRIMOVE2_ACC = _sme_kernel(_sme_trimove_ir(true, true, _SME_T64))
         C::Ptr{Float64}, ldc::Int, S::Ptr{Float64}, lds::Int, gn::Int, up::Bool, two::Bool,
         acc::Bool
     )
-    if two
-        if acc
-            ccall(_SME_K[_SME_TRIMOVE2_ACC], Cvoid, (Ptr{Float64}, Int64, Ptr{Float64}, Int64, Int64, Int64), C, ldc, S, lds, gn, Int64(up))
-        else
-            ccall(_SME_K[_SME_TRIMOVE2], Cvoid, (Ptr{Float64}, Int64, Ptr{Float64}, Int64, Int64, Int64), C, ldc, S, lds, gn, Int64(up))
-        end
-    elseif acc
-        ccall(_SME_K[_SME_TRIMOVE_ACC], Cvoid, (Ptr{Float64}, Int64, Ptr{Float64}, Int64, Int64, Int64), C, ldc, S, lds, gn, Int64(up))
-    else
-        ccall(_SME_K[_SME_TRIMOVE], Cvoid, (Ptr{Float64}, Int64, Ptr{Float64}, Int64, Int64, Int64), C, ldc, S, lds, gn, Int64(up))
-    end
+    k = two ? (acc ? _SME_TRIMOVE2_ACC : _SME_TRIMOVE2) : (acc ? _SME_TRIMOVE_ACC : _SME_TRIMOVE)
+    ccall(
+        _SME_K[k], Cvoid, (Ptr{Float64}, Int64, Ptr{Float64}, Int64, Int64, Int64),
+        C, ldc, S, lds, gn, up
+    )
     return nothing
 end
 

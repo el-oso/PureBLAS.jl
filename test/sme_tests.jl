@@ -64,6 +64,69 @@ end
     @test iszero(c[])
 end
 
+@testitem "SME kernels call only LLVM intrinsics" begin
+    using PureBLAS
+    const P = PureBLAS
+    # What a kernel's IR holds that is not its own code: every callee that is not an `@llvm.`
+    # intrinsic or a function the IR defines (a runtime function, an external symbol, a call through
+    # a value), every declaration of a symbol that is no intrinsic, and every instruction of an
+    # inline assembly block that leaves the block (a call, a return, a trap, or a branch to anything
+    # but a local numeric label). An empty answer for every kernel means that a call through
+    # `_SME_K` runs no code that could allocate, take a lock or throw.
+    function foreign(ir)
+        own = Set(m[1] for m in eachmatch(r"^\s*define\b[^@\n]*@([\w.$]+)\("m, ir))
+        bad = String[]
+        for ln in eachline(IOBuffer(ir))
+            asm = match(r"\bcall\b[^\x22@%]*\basm\b[^\x22]*\x22([^\x22]*)\x22", ln)
+            if !isnothing(asm)
+                for ins in split(asm[1], "\\0A")
+                    occursin(r"^\s*(b|cb|tb|ret|er|svc|hvc|smc|udf)", ins) || continue
+                    occursin(r"^\s*(b|b\.\w+|cbn?z|tbn?z)\s(.*,\s*)?\d+[bf]\s*$", ins) ||
+                        push!(bad, String(strip(ins)))
+                end
+                continue
+            end
+            code = replace(first(split(ln, ';'; limit = 2)), r"target\(\x22[^\x22]*\x22\)" => "T")
+            d = match(r"^\s*declare\b[^@]*@([\w.$]+)", code)
+            isnothing(d) || startswith(d[1], "llvm.") || push!(bad, String(strip(ln)))
+            occursin(r"\b(invoke|callbr|asm)\b", code) && push!(bad, String(strip(ln)))
+            for c in eachmatch(r"\bcall\b([^@%(]*)([@%][\w.$]*)?", code)
+                callee = c[2]
+                ok = !isnothing(callee) && startswith(callee, "@") &&
+                    (startswith(callee, "@llvm.") || callee[2:end] in own)
+                ok || push!(bad, String(strip(ln)))
+            end
+        end
+        return bad
+    end
+    @test !isempty(P._SME_KIR)
+    @test all(ir -> occursin(r"^\s*define\b[^@\n]*@entry\("m, ir), P._SME_KIR)
+    for ir in P._SME_KIR
+        bad = foreign(ir)
+        isempty(bad) || foreach(println, bad)
+        @test isempty(bad)
+        # The kernel with its address function appended, as it is compiled.
+        @test isempty(foreign(ir * P._SME_GETADDR))
+    end
+    # Negative controls: each of these must be reported.
+    body(call) = "define void @entry(ptr %p) {\n  " * call * "\n  ret void\n}\n"
+    @test isempty(foreign("declare void @llvm.aarch64.sme.zero(i32)\n" * body("call void @llvm.aarch64.sme.zero(i32 255)")))
+    @test isempty(foreign("define void @helper() {\n  ret void\n}\n" * body("tail call void @helper()")))
+    @test length(foreign("declare ptr @ijl_gc_small_alloc(ptr, i32, i32, i64)\n" * body("%o = call ptr @ijl_gc_small_alloc(ptr %p, i32 0, i32 16, i64 0)"))) == 2
+    @test length(foreign(body("call void @malloc(i64 8)"))) == 1
+    @test length(foreign(body("call void %p()"))) == 1
+    @test length(foreign(body("call <vscale x 2 x double> %p(ptr %p)"))) == 1
+    @test isempty(foreign(body("%pn = call target(\"aarch64.svcount\") @llvm.aarch64.sve.ptrue.c64()")))
+    @test length(foreign(body("%pn = call target(\"aarch64.svcount\") @other()"))) == 1
+    asm(text) = body("call void asm sideeffect \"" * text * "\", \"r,~{x9}\"(ptr %p)")
+    @test isempty(foreign(asm("mov x9, #0\\0A1:\\0Aadd x9, x9, #8\\0Acmp x9, \$0\\0Ab.lt 1b\\0Acbnz x9, 2f\\0A2:")))
+    @test length(foreign(asm("mov x9, #0\\0Abl _malloc"))) == 1
+    @test length(foreign(asm("blr \$0"))) == 1
+    @test length(foreign(asm("b _jl_gc_collect"))) == 1
+    @test length(foreign(asm("cbz x9, _exit\\0Aret\\0Asvc #0x80"))) == 3
+    @test length(foreign(body("invoke void @llvm.donothing() to label %a unwind label %b"))) == 1
+end
+
 @testitem "SME gemm! matches the oracle on ragged shapes" begin
     using PureBLAS, LinearAlgebra
     const P = PureBLAS
