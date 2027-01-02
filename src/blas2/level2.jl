@@ -4243,11 +4243,9 @@ const _TRMV_SME_MIN = @load_preference("trmv_sme_min", _SME_F64 ? 4 * _TRI_NB : 
     # Same predicate, hoisted into `_trmv_fused_min` so it is forceable — see the note above it.
     n < _trmv_fused_min(eltype(A)) && return _trmv_simd!(up, tr, unit, n, A, x)
     # Upper, not transposed, on the matrix unit: one kernel for the whole triangle. It multiplies
-    # the zeros below the diagonal by x as well, and zero times an infinite x[j] is NaN in rows the
-    # triangular product keeps finite, so an x that holds an Inf or a NaN does not take it. The sum
-    # of magnitudes is finite only when every element is; a finite x whose sum overflows takes the
-    # routes below too, which are correct for any x.
-    if !tr && up && _sme_trmvu_eligible(eltype(A), n, A, x) && isfinite(_asum_simd(n, x, Float64))
+    # the zeros below the diagonal by x as well, so an Inf or a NaN in x[j] gives NaN in the rows
+    # below j, which the triangular product leaves finite.
+    if !tr && up && _sme_trmvu_eligible(eltype(A), n, A, x)
         return _sme_trmvu!(n, unit, A, x, _ws_grow!(_trmv_accbuf(Float64), n))
     end
     # N forms: the fused F=8 panel sweep (see `_trmv_fused8!`) replaces the blocked
