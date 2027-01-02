@@ -1,8 +1,12 @@
 # Low-level BLAS Level-1 kernels in BLAS-native `(n, …, inc)` form. These are the single shared
 # implementation behind both the C-ABI wrappers (cabi.jl) and the native/backend API
-# (backend.jl, native.jl). Real unit-stride dense inputs take the SIMD.jl fast path; every other
-# `T<:Number` (complex, ForwardDiff.Dual, …) and any strided/negative increment uses the generic
-# scalar loop, which is exactly what makes Mode 2 differentiable.
+# (backend.jl, native.jl). Unit-stride dense inputs of real, complex and pair (`Dual{Tag,V,1}`) element
+# types take SIMD.jl fast paths; every other `T<:Number`, mixed element types and any strided or
+# negative increment use the generic scalar loop, which is exactly what makes Mode 2 differentiable.
+#
+# Increments: the two-vector kernels and `_scal!`/`_nrm2` walk backwards for a negative increment
+# (`_start`); internal callers such as `_scale_y!` rely on that for `_scal!`. `_asum` and `_iamax`
+# return 0 for `incx < 1`, as the reference routines do.
 
 # y .= x
 @inline function _copy!(n::Integer, x, incx::Integer, y, incy::Integer)
@@ -100,6 +104,13 @@ end
         end
         return _scal_pair_simd!(Val(:dual), Int(n), av, ap, x)
     end
+    # A complex alpha with zero imaginary part scales as the real number it equals, here as in the
+    # unit-stride branches above, so the result does not depend on the stride or the element types
+    # (`(2 + 0im)·(1 + Inf·im)` as a complex product has a NaN real part; as a real scaling it is 2).
+    return (a isa Complex && _exactzero(imag(a))) ? _scal_loop!(n, real(a), x, incx) :
+        _scal_loop!(n, a, x, incx)
+end
+@inline function _scal_loop!(n::Integer, a::Number, x, incx::Integer)
     ix = _start(n, incx)
     @inbounds for _ in 1:n
         _st!(x, ix, a * _ld(x, ix)); ix += incx
@@ -121,6 +132,10 @@ end
 # concrete call site every one of those tests const-folds to the single surviving branch.
 @inline function _axpy!(n::Integer, a::Number, x, incx::Integer, y, incy::Integer)
     n <= 0 && return y
+    # Reference quick return: with alpha exactly zero `x` is not read, so an Inf or NaN in it cannot
+    # reach `y` and a `-0.0` in `y` keeps its sign. `_exactzero`, not `iszero`: a dual alpha with value 0
+    # and a nonzero partial still changes `y`'s partials.
+    _exactzero(a) && return y
     # SME first, and it must stay first — see `_scal!` above for why an SME-eligible call declines
     # the pool rather than being split across it.
     (incx == 1 && incy == 1 && _sme_axpy_ok(_et(x), Int(n), x, y)) &&
@@ -162,6 +177,11 @@ end
         end
         return _axpy_pair_simd!(Val(:dual), Int(n), av, ap, x, y)
     end
+    # Zero-imaginary complex alpha: the real number it equals, as in `_scal!`.
+    return (a isa Complex && _exactzero(imag(a))) ? _axpy_loop!(n, real(a), x, incx, y, incy) :
+        _axpy_loop!(n, a, x, incx, y, incy)
+end
+@inline function _axpy_loop!(n::Integer, a::Number, x, incx::Integer, y, incy::Integer)
     ix = _start(n, incx); iy = _start(n, incy)
     @inbounds for _ in 1:n
         _st!(y, iy, muladd(a, _ld(x, ix), _ld(y, iy))); ix += incx; iy += incy
@@ -250,24 +270,27 @@ end
             return _nrm2_dual_scaled(Int(n), xp, _et(x))
         end
     end
-    scale = zero(R); ssq = one(R)
+    scale = zero(R); ssq = one(R); z = zero(R)
     ix = _start(n, incx)
     @inbounds for _ in 1:n
-        scale, ssq = _nrm2_acc(scale, ssq, _ld(x, ix)); ix += incx
+        xi = _ld(x, ix); ix += incx
+        scale, ssq = _nrm2_acc(scale, ssq, xi)
+        z = _nrm2_zacc(z, xi)
     end
-    return scale * sqrt(ssq)
+    return _nrm2_fin(scale, ssq, z)
 end
 
 # Dual nrm2, overflow/underflow-safe slow path (see the note in `_nrm2`). `xp` is the real Ptr over the
 # interleaved [v p …] buffer; `D` the vector's Dual type. Two scalar passes: real lassq over the values,
 # then the partial Σ (x_v/scale)·x_p / √ssq — no Dual arithmetic, so no Dual quotient rule to overflow.
-# All-zero input returns (0, 0), as the generic loop did (`Dual(0,0)·√Dual(1,0)`).
+# All-zero values return (0, 0), as the generic loop does. A NaN value leaves `scale` at 0 and puts the
+# NaN in `ssq`; that case must not take the all-zero return, and falls through to a NaN result.
 @noinline function _nrm2_dual_scaled(n::Int, xp::Ptr{V}, ::Type{D}) where {V <: BlasReal, D}
     scale = zero(V); ssq = one(V)
     @inbounds for j in 1:n
         scale, ssq = _lassq(scale, ssq, unsafe_load(xp, 2j - 1))
     end
-    iszero(scale) && return _mkpair(D, zero(V), zero(V))
+    (iszero(scale) && !isnan(ssq)) && return _mkpair(D, zero(V), zero(V))
     sp = zero(V)
     @inbounds for j in 1:n
         sp = muladd(unsafe_load(xp, 2j - 1) / scale, unsafe_load(xp, 2j), sp)
@@ -279,7 +302,7 @@ end
 # Σ |xᵢ|  (complex: Σ |Re|+|Im|). Returns a real scalar.
 @inline function _asum(n::Integer, x, incx::Integer)
     R = real(_et(x))
-    n <= 0 && return zero(R)
+    (n <= 0 || incx <= 0) && return zero(R)                # reference ?asum: 0 for incx < 1
     # SME first, same reason as `_dotc` above.
     (incx == 1 && _sme_asum_ok(_et(x), Int(n), x)) && return _sme_asum(Int(n), x)
     (incx == 1 && _simd1(x)) && return _asum_blocked(Int(n), x, _et(x))
@@ -339,7 +362,7 @@ end
 @inline _iamax_simd_try(n::Integer, x::PtrVector) = _iamax_simd_try(n, pointer(x))
 
 @inline function _iamax(n::Integer, x, incx::Integer)
-    n <= 0 && return 0
+    (n <= 0 || incx <= 0) && return 0                      # reference i?amax: 0 for incx < 1
     if incx == 1
         v = _iamax_simd_try(n, x)
         v > 0 && return v

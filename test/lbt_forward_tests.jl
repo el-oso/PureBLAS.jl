@@ -25,9 +25,11 @@
         setf("cpotrf_", @cfunction(_c, Cvoid, (Ptr{UInt8}, Ptr{Int64}, Ptr{ComplexF32}, Ptr{Int64}, Ptr{Int64}, Clong)))
         mkspd(T, n) = (M = randn(T, n, n); M'M + n * I)
         for T in (Float64, Float32, ComplexF64, ComplexF32)
-            atol = real(T) == Float32 ? 1.0f-3 : 1e-9
-            for call in (A -> cholesky!(copy(A)), A -> cholesky(A),
-                         A -> cholesky!(Hermitian(copy(A), :L)), A -> cholesky!(Hermitian(copy(A), :U)))
+            atol = real(T) == Float32 ? 1.0f-3 : 1.0e-9
+            for call in (
+                    A -> cholesky!(copy(A)), A -> cholesky(A),
+                    A -> cholesky!(Hermitian(copy(A), :L)), A -> cholesky!(Hermitian(copy(A), :U)),
+                )
                 A = mkspd(T, 96); c0 = hits[]
                 F = call(A)
                 @test hits[] > c0                                      # the call reached PureBLAS potrf
@@ -36,6 +38,66 @@
         end
     finally
         PureBLAS.deactivate()   # restores the real forwards (and OpenBLAS after)
+    end
+end
+
+@testitem "LBT: BLAS.set_num_threads/get_num_threads reach PureBLAS while active" tags = [:lbt] begin
+    # See #143. Counts above one need a second Julia thread; this fails rather than skips below it.
+    using PureBLAS, LinearAlgebra
+    import LinearAlgebra.BLAS as B
+    @test Threads.nthreads() >= 2
+    pb0, ob0 = PureBLAS.get_num_threads(), B.get_num_threads()
+    try
+        PureBLAS.set_num_threads(1)
+        B.set_num_threads(2)
+        PureBLAS.activate()
+        @test PureBLAS.get_num_threads() == 1   # activate() alone leaves threading off
+        @test B.get_num_threads() == 2          # OpenBLAS's count is still reported
+        B.set_num_threads(2)
+        @test PureBLAS.get_num_threads() == 2   # the setter reached PureBLAS
+        B.set_num_threads(1)
+        @test PureBLAS.get_num_threads() == 1
+        @test B.get_num_threads() == 1
+        PureBLAS.set_num_threads(2)
+        @test B.get_num_threads() == 2          # the getter reports PureBLAS's count (OpenBLAS is at 1)
+        PureBLAS.deactivate()
+        @test B.get_num_threads() == 1          # back to OpenBLAS alone
+        B.set_num_threads(1)
+        @test PureBLAS.get_num_threads() == 2   # no longer reached
+
+        # The same cap as `PureBLAS.set_num_threads`, and the same lower bound.
+        PureBLAS.activate()
+        top = PureBLAS.set_num_threads(10_000)
+        PureBLAS.set_num_threads(1)
+        B.set_num_threads(10_000)
+        @test PureBLAS.get_num_threads() == top <= Threads.nthreads()
+        B.set_num_threads(0)
+        @test PureBLAS.get_num_threads() == 1
+
+        # Another library loaded over an active PureBLAS, then a second `activate()`: the package image
+        # is not taken for a library to restore, so `deactivate()` still disconnects PureBLAS.
+        image = PureBLAS._loaded_pkgimage()
+        @test !isnothing(image)
+        libs = B.get_config().loaded_libs
+        B.lbt_forward(first(libs).libname; clear = false, suffix_hint = first(libs).suffix)
+        @test !PureBLAS.is_active()
+        @test any(l -> l.libname == image, B.get_config().loaded_libs)
+        PureBLAS.activate()
+        @test PureBLAS.is_active()
+        B.set_num_threads(2)
+        @test PureBLAS.get_num_threads() == 2
+        PureBLAS.deactivate()
+        B.set_num_threads(1)
+        @test PureBLAS.get_num_threads() == 2
+        A = [1.0 2.0; 3.0 4.0]
+        @test all(l -> l.libname != image, B.get_config().loaded_libs)
+        @test A * A == [7.0 10.0; 15.0 22.0]
+        # Without a package image the setter cannot be connected, and `activate()` says so.
+        @test_logs (:warn, r"no package image") PureBLAS._forward_thread_interface(nothing)
+    finally
+        PureBLAS.is_active() && PureBLAS.deactivate()
+        PureBLAS.set_num_threads(pb0)
+        B.set_num_threads(ob0)
     end
 end
 
@@ -967,5 +1029,34 @@ end
         @test length(resid) <= _FALLTHROUGH_MAX
     finally
         PureBLAS.deactivate()
+    end
+end
+
+# The extensions PureBLASLapack1Ext and PureBLASLapack2Ext hold only machine code: the entries they
+# compile are functions of PureBLAS. So `activate()` registers every symbol, never a part of them, and the
+# routines work, also when an extension is not loaded, as after an error in it. In the children,
+# `Base.loadable_extensions` is the list Julia loads extensions from; `nothing` means all.
+@testitem "activate(): complete with every LAPACK extension, with one, and with none" tags = [:lbt] begin
+    using PureBLAS
+    parts = (:PureBLASLapack1Ext, :PureBLASLapack2Ext)
+    @test all(e -> !isnothing(Base.get_extension(PureBLAS, e)), parts)
+    @test 1 < PureBLAS._CABI_LAPACK_PART < length(PureBLAS._CABI_LAPACK)
+    @test allunique(first.(PureBLAS._CABI_LAPACK))
+    first_id = "Base.PkgId(Base.UUID(\"$(Base.uuid5(Base.PkgId(PureBLAS).uuid, String(parts[1])))\"), \"$(parts[1])\")"
+    child(loadable) = """
+    Base.loadable_extensions = $loadable
+    using PureBLAS, LinearAlgebra
+    PureBLAS.activate()
+    n = count(e -> !isnothing(Base.get_extension(PureBLAS, e)), $parts)
+    PureBLAS._live_count() == length(PureBLAS._LBT_REGISTRARS) || error("not every symbol is routed")
+    A = [sin(i * j + 0.3i) + (i == j) * 9.0 for i in 1:12, j in 1:12]
+    F = lu(A); U, s, V = svd(A); w, X = eigen(A)
+    ok = F.L * F.U ≈ A[F.p, :] && U * Diagonal(s) * V' ≈ A && A * X ≈ X * Diagonal(w)
+    PureBLAS.deactivate()
+    println("RESULT ", n, " ", ok, " ", PureBLAS.is_active(), " ", lu(A).factors ≈ F.factors)
+    """
+    for (loadable, n) in (("nothing", 2), ("[$first_id]", 1), ("Base.PkgId[]", 0))
+        out = read(`$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -e $(child(loadable))`, String)
+        @test occursin("RESULT $n true false true", out)
     end
 end

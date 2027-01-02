@@ -87,16 +87,20 @@ end
 isempty(rows) && (println("no matching cells in $CACHE"); exit(0))
 
 cyc(a) = a[1] * a[2] * 1000.0            # seconds * kHz * 1000 = cycles
-fmt(c) = isnan(c) ? "     —" : (c >= 1e6 ? string(round(c / 1e6; digits = 2), "M") :
-                                c >= 1e3 ? string(round(c / 1e3; digits = 1), "k") :
-                                string(round(Int, c)))
+fmt(c) = isnan(c) ? "     —" : (
+        c >= 1.0e6 ? string(round(c / 1.0e6; digits = 2), "M") :
+        c >= 1.0e3 ? string(round(c / 1.0e3; digits = 1), "k") :
+        string(round(Int, c))
+    )
 
 println("cycles per call, from each arm's OWN clock (midpoint of its in-window min/max). ref/pb > 1 ⇒ PB does LESS work.")
 println("Δclk  = spread BETWEEN arms — large ⇒ the seconds ratio compares two machine states, not two kernels.")
 println("wobble = worst spread WITHIN one arm's own timing windows — large ⇒ the clock moved DURING the measurement,")
 println("         so that cell's cycle figures carry that much uncertainty. `?` = pre-range record, cannot verify.")
-println(rpad("lvl", 5), rpad("op", 12), lpad("n", 7), lpad("PB", 10), lpad("OB", 10),
-        lpad("AOCL", 10), lpad("OB/PB", 8), lpad("AOCL/PB", 9), lpad("Δclk", 7), lpad("wobble", 8))
+println(
+    rpad("lvl", 5), rpad("op", 12), lpad("n", 7), lpad("PB", 10), lpad("OB", 10),
+    lpad("AOCL", 10), lpad("OB/PB", 8), lpad("AOCL/PB", 9), lpad("Δclk", 7), lpad("wobble", 8)
+)
 for (lvl, op, n, arms) in sort(rows, by = r -> (r[2], r[3]))
     pba, _ = arm_pair(arms)                    # serial or threaded, read from the cell — gatecrit.jl
     haskey(arms, pba) || continue
@@ -108,13 +112,15 @@ for (lvl, op, n, arms) in sort(rows, by = r -> (r[2], r[3]))
     dclk = isempty(ks) ? NaN : 100 * (maximum(ks) - minimum(ks)) / minimum(ks)
     sp = [a[3] for a in values(arms) if !isnan(a[3])]
     wob = isempty(sp) ? NaN : maximum(sp)
-    println(rpad(lvl, 5), rpad(op, 12), lpad(n, 7), lpad(fmt(pbc), 10), lpad(fmt(obc), 10),
-            lpad(fmt(aoc), 10),
-            # A RATIO NEEDS BOTH SIDES. Testing only the reference printed `NaN` the moment PB's own
-            # clock became unknown — the reference cycles are fine, the denominator is not, and
-            # `NaN` in a column of ratios reads as a defect in the kernel rather than a missing clock.
-            lpad(isnan(obc) || isnan(pbc) ? "—" : string(round(obc / pbc; digits = 2)), 8),
-            lpad(isnan(aoc) || isnan(pbc) ? "—" : string(round(aoc / pbc; digits = 2)), 9),
-            lpad(isnan(dclk) ? "—" : string(round(dclk; digits = 1), "%"), 7),
-            lpad(isnan(wob) ? "?" : string(round(wob; digits = 1), "%"), 8))
+    println(
+        rpad(lvl, 5), rpad(op, 12), lpad(n, 7), lpad(fmt(pbc), 10), lpad(fmt(obc), 10),
+        lpad(fmt(aoc), 10),
+        # A RATIO NEEDS BOTH SIDES. Testing only the reference printed `NaN` the moment PB's own
+        # clock became unknown — the reference cycles are fine, the denominator is not, and
+        # `NaN` in a column of ratios reads as a defect in the kernel rather than a missing clock.
+        lpad(isnan(obc) || isnan(pbc) ? "—" : string(round(obc / pbc; digits = 2)), 8),
+        lpad(isnan(aoc) || isnan(pbc) ? "—" : string(round(aoc / pbc; digits = 2)), 9),
+        lpad(isnan(dclk) ? "—" : string(round(dclk; digits = 1), "%"), 7),
+        lpad(isnan(wob) ? "?" : string(round(wob; digits = 1), "%"), 8)
+    )
 end

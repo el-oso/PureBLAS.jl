@@ -6,13 +6,10 @@
 # must be `Base.OncePerTask` instead (~13 ns more per lookup, which is nothing on a call large enough
 # to have considered threading).
 #
-#   arena.jl  — `_ARENA` is the arena itself: a bump STACK whose scopes nest. `_gemm_threaded!` pins the
-#               driver task to its thread (the driver's join and barriers are the only yields inside a
-#               scope), so its live borrows stay on the thread that holds them; any other task
-#               scheduled onto that thread opens a NESTED scope above the driver's offset and cannot
-#               itself be suspended (the claim is ONE process-wide claim over all four element-type
-#               pools, held by the driver). Full argument: src/arena.jl threading note (a)-(c).
-#               The earlier `iszero(_arena().depth)` admission guard is gone; it serialised 16 routines.
+#   arena.jl  — `_ARENA` is the arena itself. It records the task inside a scope on it; while that
+#               scope is open, `_arena_enter!` gives every other task an arena of its own
+#               (`_ARENA_TASK`), and the scope token carries the arena to whichever thread the owner
+#               resumes on. Argument: src/arena.jl, at `_ARENA`.
 #
 #   workspace.jl — the L3 pack pools are claimed INSIDE `_gemm_core!`, i.e. inside a chunk body, and a
 #               no chunk holds a per-thread owner across a `_pool_barrier`, its only yield
@@ -20,8 +17,10 @@
 #               migration can occur while one is held. This is the ONE case where the original
 #               "a worker runs as a nested interval" argument actually holds.
 #
-#   blas2/level2.jl — the trsv reciprocal caches. trsv is Level-2 and never calls `gemm!`, so nothing on
-#               that path can thread or yield.
+#   blas2/level2.jl — the trsv reciprocal caches. Their holders (`_trsv_simd!`, `_trsv_screened!`,
+#               `_trsv_cmplx!`, `_trsm_cmplx_dLN!`) call only unthreaded kernels while they hold one
+#               (`_axpy_simd!`, `_dot_simd`, `_dot_subst`, `_trsv_fused8!`, `_pair_dot_disp`), never a
+#               Level-1 or Level-2 entry that can hand work to the pool.
 #
 #   blas3/sme_kernel.jl `_SME_GEMVT_SCR` — the gemv-T deferred-epilogue scratch strip. Claimed and
 #               released inside ONE `_sme_gemvt_cabi` call, which makes no public Level-3 call and so
@@ -36,12 +35,7 @@
 #               taken only below `_TRMV_SME_MIN`, where `_trmv_split!` is not; nothing on either path
 #               touches this buffer.)
 #
-#   blas3/level3.jl `_TRMM_BPF*` — the packed-trmm B buffer. VERIFIED: `_trmm_packed!` and
-#               `_trmm_packedR!` contain ZERO public `gemm!` calls, so the buffer cannot be held across
-#               a threaded join. This is the hot one — a per-task lookup here would be measurable — and
-#               it is the one that needed no change.
-#
-#   blas3/level3.jl `_SYMM_SCR*` — the SERIAL symm path only. When `_symm!` threads it materializes into
+#   blas3/level3.jl `_SYMM_SCR_*` — the SERIAL symm path only. When `_symm!` threads it materializes into
 #               the per-TASK twin `_symm_scr_mt` instead (see its definition). Kept per-thread because
 #               the IdDict/Ref lookup was measured at ~130 ns dominating tiny symm, and the serial path
 #               never yields, so it pays nothing and risks nothing.
@@ -53,10 +47,6 @@ blas2/level2.jl:_TRSV_RCP32
 blas3/sme_kernel.jl:_SME_GEMVT_SCR
 blas2/level2.jl:_TRMV_ACC64
 blas2/level2.jl:_TRMV_ACC32
-blas3/level3.jl:_TRMM_BPF
-blas3/level3.jl:_TRMM_BPF_F64
-blas3/level3.jl:_TRMM_BPF_F32
-blas3/level3.jl:_SYMM_SCR
 blas3/level3.jl:_SYMM_SCR_F64
 blas3/level3.jl:_SYMM_SCR_F32
 blas3/level3.jl:_SYMM_SCR_C64

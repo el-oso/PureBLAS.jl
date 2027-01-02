@@ -29,6 +29,8 @@ for (op, name, list) in (
                 beta::Ptr{$T}, C::Ptr{$T}, ldc::Ptr{Int64}, len_s::Clong, len_u::Clong
             )::Cvoid
             s = _cabi_char(side); mm = unsafe_load(m); nn = unsafe_load(n)
+            # XERBLA cases return without computing.
+            (_cabi_side_ok(s) && _cabi_uplo_ok(_cabi_char(uplo)) && mm >= 0 && nn >= 0) || return
             ka = s == 'L' ? mm : nn
             Am = _l3wrap(A, unsafe_load(lda), ka, ka)
             Bm = _l3wrap(B, unsafe_load(ldb), mm, nn)
@@ -59,6 +61,14 @@ for (p, op, name, T, ST) in (
             beta::Ptr{$ST}, C::Ptr{$T}, ldc::Ptr{Int64}, len_u::Clong, len_t::Clong
         )::Cvoid
         t = _cabi_char(trans); nn = unsafe_load(n); kk = unsafe_load(k)
+        # XERBLA cases return without computing. Real types take 'N', 'T' or 'C'; complex symmetric
+        # rank-k takes 'N' or 'T'; Hermitian rank-k takes 'N' or 'C'.
+        _cabi_uplo_ok(_cabi_char(uplo)) || return
+        (
+            t == 'N' || t == $(T <: Real ? 'T' : (op === :herk! || op === :her2k!) ? 'C' : 'T') ||
+                t == $(T <: Real ? 'C' : (op === :herk! || op === :her2k!) ? 'C' : 'T')
+        ) || return
+        (nn < 0 || kk < 0) && return
         ar = t == 'N' ? nn : kk; ac = t == 'N' ? kk : nn
         Am = _l3wrap(A, unsafe_load(lda), ar, ac)
         Cm = _l3wrap(C, unsafe_load(ldc), nn, nn)
@@ -87,6 +97,14 @@ for (p, op, name, T, ST) in (
             beta::Ptr{$ST}, C::Ptr{$T}, ldc::Ptr{Int64}, len_u::Clong, len_t::Clong
         )::Cvoid
         t = _cabi_char(trans); nn = unsafe_load(n); kk = unsafe_load(k)
+        # XERBLA cases return without computing. Real types take 'N', 'T' or 'C'; complex symmetric
+        # rank-k takes 'N' or 'T'; Hermitian rank-k takes 'N' or 'C'.
+        _cabi_uplo_ok(_cabi_char(uplo)) || return
+        (
+            t == 'N' || t == $(T <: Real ? 'T' : (op === :herk! || op === :her2k!) ? 'C' : 'T') ||
+                t == $(T <: Real ? 'C' : (op === :herk! || op === :her2k!) ? 'C' : 'T')
+        ) || return
+        (nn < 0 || kk < 0) && return
         ar = t == 'N' ? nn : kk; ac = t == 'N' ? kk : nn
         Am = _l3wrap(A, unsafe_load(lda), ar, ac)
         Bm = _l3wrap(B, unsafe_load(ldb), ar, ac)
@@ -111,6 +129,11 @@ for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF
             len_s::Clong, len_u::Clong, len_t::Clong, len_d::Clong
         )::Cvoid
         s = _cabi_char(side); mm = unsafe_load(m); nn = unsafe_load(n)
+        # XERBLA cases return without computing.
+        (
+            _cabi_side_ok(s) && _cabi_uplo_ok(_cabi_char(uplo)) && _cabi_trans_ok(_cabi_char(transa)) &&
+                _cabi_diag_ok(_cabi_char(diag)) && mm >= 0 && nn >= 0
+        ) || return
         ka = s == 'L' ? mm : nn
         Am = _l3wrap(A, unsafe_load(lda), ka, ka)
         Bm = _l3wrap(B, unsafe_load(ldb), mm, nn)

@@ -23,7 +23,7 @@
     # `_datapath_bytes` counts only in a COMPARISON — used as a quantity it is a real formula
     # (`_at_cpotf2_mr = max(1, 64 ÷ _datapath_bytes(hw))` derives, it does not look up).
     ispred(ln) = occursin("_double_pumped(", ln) || occursin("_wide_simd(", ln) ||
-                 !isnothing(match(r"_datapath_bytes\([^)]*\)\s*[<>=]", ln))
+        !isnothing(match(r"_datapath_bytes\([^)]*\)\s*[<>=]", ln))
 
     # WRAPPED IN A FUNCTION DELIBERATELY: a bare `for` at testitem top level puts the loop body in
     # soft scope, so `cur = ...` inside it does not update the outer binding and the read throws

@@ -8,13 +8,20 @@ using LinearAlgebra: SingularException
 # The band structure gives O(n) work per RHS — bandwidth-trivial, so these are the plain scalar
 # generic loops (no SIMD gain over a 3-term recurrence); one implementation covers all four types.
 
-# Pivot magnitude. LAPACK compares pivots with CABS1 (|Re|+|Im|), NOT the modulus — `_l1` in core.jl is
-# exactly that, and for real T it is plain `abs`. Using `abs` here instead selects a DIFFERENT pivot on
-# near-ties for complex input: still a valid factorization (the residual is fine either way) but the
-# factors, and ipiv, then disagree with z/cgttrf. It is also cheaper — no hypot on the complex path.
+# Pivot magnitude. LAPACK compares pivots with CABS1 (|Re|+|Im|), NOT the modulus — `_cabs1v`
+# (bunchkaufman.jl) is exactly that, and for real T it is plain `abs`. Using `abs` here instead selects a
+# DIFFERENT pivot on near-ties for complex input: still a valid factorization (the residual is fine
+# either way) but the factors, and ipiv, then disagree with z/cgttrf. It is also cheaper — no hypot on
+# the complex path. `_cabs1v` and the zero-pivot test `_valzero` look at the VALUE of a ForwardDiff
+# Dual only, so the interchanges and the reported singular index do not depend on the partials.
 #
-# Reshape a RHS vector to an n×1 matrix VIEW (shares memory) so the column loops are uniform. No copy.
+# A RHS vector as an n×1 matrix that shares its memory, so the column loops are uniform. No copy. A dense
+# vector becomes a `PtrMatrix`, because `reshape` of an `Array` allocates a new array object: the caller
+# must keep `B` alive with `GC.@preserve` while it uses the result. The choice depends on types alone; one
+# made on the stride of a view would give two possible result types, and a heap box to hold them.
 @inline _gt_asmat(B::AbstractVector) = reshape(B, length(B), 1)
+@inline _gt_asmat(B::Union{DenseVector, PtrVector}) =
+    isbitstype(eltype(B)) ? PtrMatrix(pointer(B), length(B), 1, max(length(B), 1)) : reshape(B, length(B), 1)
 @inline _gt_asmat(B::AbstractMatrix) = B
 
 # RHS accessors that keep gtsv!'s elimination generic over a vector or a matrix of right-hand sides.
@@ -41,15 +48,23 @@ Base.@propagate_inbounds _gt_set!(X::AbstractMatrix, i, j, v) = (X[i, j] = v)
 function gtsv!(dl::AbstractVector, d::AbstractVector, du::AbstractVector, B::AbstractVecOrMat)
     Base.require_one_based_indexing(dl, d, du, B)
     n = length(d)
-    (length(dl) == n - 1 && length(du) == n - 1) ||
+    (length(dl) == max(n - 1, 0) && length(du) == max(n - 1, 0)) ||
         throw(DimensionMismatch("gtsv!: expected length(dl)=length(du)=n-1"))
     _gt_nrow(B) == n || throw(DimensionMismatch("gtsv!: size(B,1) must equal n"))
+    info = _gtsv_info!(dl, d, du, B)
+    iszero(info) || throw(SingularException(info))
+    return B
+end
+# Returns dgtsv's `info`: i > 0 if U[i,i] is exactly zero, and then B holds no solution.
+function _gtsv_info!(dl::AbstractVector, d::AbstractVector, du::AbstractVector, B::AbstractVecOrMat)
+    n = length(d)
+    iszero(n) && return 0                                 # dgtsv quick return; `d[n]` below needs n ≥ 1
     nrhs = _gt_nc(B)
     Z = zero(eltype(dl))
     # The zero-pivot test is DEFERRED out of the loop (see gttrf! below for the full rationale): a
     # branchless `bad` flag is OR-ed per iteration and only a factorization that actually saw a zero
     # pays the rescan. Rescanning the final `d` reports the same index the in-loop test would have:
-    # the test only fires on the `_l1(d[i]) >= _l1(dl[i])` branch, which leaves d[i] untouched, while
+    # the test only fires on the `_cabs1v(d[i]) >= _cabs1v(dl[i])` branch, which leaves d[i] untouched, while
     # the interchange branch sets d[i] = dl[i] with |dl[i]| > |d[i]| ≥ 0 and so can never leave a zero.
     bad = false
     # This body is a divide→multiply→subtract recurrence whose latency bound is ~19.1 cyc/elem, and a
@@ -77,8 +92,8 @@ function gtsv!(dl::AbstractVector, d::AbstractVector, du::AbstractVector, B::Abs
     @inbounds while i <= n - 1
         s = i                                             # start of this no-interchange run
         di = d[i]                                         # d recurrence carried in a register, see below
-        while i <= n - 1 && _l1(di) >= _l1(dl[i])
-            bad |= iszero(di)                             # `di` IS d[i], the pivot for this step
+        while i <= n - 1 && _cabs1v(di) >= _cabs1v(dl[i])
+            bad |= _valzero(di)                           # `di` IS d[i], the pivot for this step
             fact = dl[i] / di
             di = d[i + 1] - fact * du[i]
             d[i + 1] = di
@@ -107,14 +122,14 @@ function gtsv!(dl::AbstractVector, d::AbstractVector, du::AbstractVector, B::Abs
                 _gt_set!(B, i, j, bi1)
                 _gt_set!(B, i + 1, j, t - fact * bi1)
             end
-            bad |= iszero(d[i])
+            bad |= _valzero(d[i])
             i += 1
         end
     end
-    @inbounds bad |= iszero(d[n])
+    @inbounds bad |= _valzero(d[n])
     if bad
         @inbounds for i in 1:n
-            iszero(d[i]) && throw(SingularException(i))
+            _valzero(d[i]) && return i
         end
     end
     # Back-solve U·x = b. With no interchange anywhere, every dl[i] is EXACTLY Z, so the b[i+2] term is a
@@ -136,7 +151,7 @@ function gtsv!(dl::AbstractVector, d::AbstractVector, du::AbstractVector, B::Abs
             end
         end
     end
-    return B
+    return 0
 end
 
 # ── gttrf!: LU factorization with partial pivoting (dgttrf.f) ─────────────────────────────────────
@@ -149,8 +164,21 @@ function gttrf!(
     )
     Base.require_one_based_indexing(dl, d, du, du2, ipiv)
     n = length(d)
-    (length(dl) == n - 1 && length(du) == n - 1 && length(du2) == max(n - 2, 0) && length(ipiv) == n) ||
+    (
+        length(dl) == max(n - 1, 0) && length(du) == max(n - 1, 0) && length(du2) == max(n - 2, 0) &&
+            length(ipiv) == n
+    ) ||
         throw(DimensionMismatch("gttrf!: dl,du length n-1; du2 length n-2; ipiv length n"))
+    info = _gttrf_info!(dl, d, du, du2, ipiv)
+    iszero(info) || throw(SingularException(info))
+    return dl, d, du, du2, ipiv
+end
+# Returns dgttrf's `info`: i > 0 if U[i,i] is exactly zero. The factorization is complete either way.
+function _gttrf_info!(
+        dl::AbstractVector, d::AbstractVector, du::AbstractVector,
+        du2::AbstractVector, ipiv::AbstractVector{<:Integer}
+    )
+    n = length(d)
     Z = zero(eltype(du2))
     # Three departures from dgttrf.f, none of them arithmetic. As shipped by the reference this loop runs
     # at ~32 cyc/elem against a ~19.5-cycle divide→multiply→subtract latency bound; the three together
@@ -171,10 +199,10 @@ function gttrf!(
     # divisor) while storing d[i+1], and the neighbouring dl/du2/ipiv stores block LLVM from forwarding it.
     dcur = n >= 1 ? (@inbounds d[1]) : zero(eltype(d))
     @inbounds for i in 1:(n - 2)
-        if _l1(dcur) >= _l1(dl[i])                        # no interchange, eliminate dl[i]
+        if _cabs1v(dcur) >= _cabs1v(dl[i])                # no interchange, eliminate dl[i]
             ipiv[i] = i; du2[i] = Z                       # defaults, written here not in a prologue pass
-            bad |= iszero(dcur)                           # d[i] keeps this value on this branch
-            if !iszero(dcur)
+            bad |= _valzero(dcur)                         # d[i] keeps this value on this branch
+            if !_valzero(dcur)
                 fact = dl[i] / dcur; dl[i] = fact
                 dcur = d[i + 1] - fact * du[i]
                 d[i + 1] = dcur
@@ -183,7 +211,7 @@ function gttrf!(
             end
         else                                              # interchange rows i, i+1
             fact = dcur / dl[i]
-            d[i] = dl[i]; bad |= iszero(dl[i])            # d[i] becomes dl[i] on this branch
+            d[i] = dl[i]; bad |= _valzero(dl[i])          # d[i] becomes dl[i] on this branch
             dl[i] = fact
             temp = du[i]; dnx = d[i + 1]
             du[i] = dnx
@@ -196,51 +224,68 @@ function gttrf!(
     end
     if n > 1
         i = n - 1
-        @inbounds if _l1(dcur) >= _l1(dl[i])
+        @inbounds if _cabs1v(dcur) >= _cabs1v(dl[i])
             ipiv[i] = i
-            bad |= iszero(dcur)
-            if !iszero(dcur)
+            bad |= _valzero(dcur)
+            if !_valzero(dcur)
                 fact = dl[i] / dcur; dl[i] = fact
                 d[i + 1] -= fact * du[i]
             end
         else
             fact = dcur / dl[i]
-            d[i] = dl[i]; bad |= iszero(dl[i])
+            d[i] = dl[i]; bad |= _valzero(dl[i])
             dl[i] = fact
             temp = du[i]; dnx = d[i + 1]
             du[i] = dnx
             d[i + 1] = temp - fact * dnx
             ipiv[i] = i + 1
         end
-        @inbounds bad |= iszero(d[n])
+        @inbounds bad |= _valzero(d[n])
     end
     @inbounds if n >= 1
         ipiv[n] = n                                       # the last row is never interchanged
-        n == 1 && (bad |= iszero(d[1]))
+        n == 1 && (bad |= _valzero(d[1]))
     end
     if bad
         @inbounds for i in 1:n
-            iszero(d[i]) && throw(SingularException(i))
+            _valzero(d[i]) && return i
         end
     end
-    return dl, d, du, du2, ipiv
+    return 0
 end
 
 # ── gttrs!: solve using the gttrf! factorization (dgtts2.f), trans ∈ {'N','T','C'} ─────────────────
 # Overwrites B with the solution. 'N': A·X=B, 'T': Aᵀ·X=B, 'C': Aᴴ·X=B (conjugates the factor).
+# Row i is exchanged with row i + 1 or not at all, so ipiv[i] is only compared with i, as in dgtts2: no
+# value in ipiv can address memory outside B, and no pass over ipiv is needed to check it.
 function gttrs!(
         trans::AbstractChar, dl::AbstractVector, d::AbstractVector, du::AbstractVector,
         du2::AbstractVector, ipiv::AbstractVector{<:Integer}, B::AbstractVecOrMat
     )
     Base.require_one_based_indexing(dl, d, du, du2, ipiv, B)
     n = length(d)
-    Bm = _gt_asmat(B); size(Bm, 1) == n || throw(DimensionMismatch("gttrs!: size(B,1) must equal n"))
+    size(B, 1) == n || throw(DimensionMismatch("gttrs!: size(B,1) must equal n"))
+    (length(dl) >= n - 1 && length(du) >= n - 1 && length(du2) >= n - 2 && length(ipiv) >= n) ||
+        throw(DimensionMismatch("gttrs!: dl,du need length n-1; du2 length n-2; ipiv length n"))
+    notran = trans == 'N' || trans == 'n'
+    conjtr = trans == 'C' || trans == 'c'
+    (notran || conjtr || trans == 'T' || trans == 't') ||
+        throw(ArgumentError(lazy"gttrs!: trans must be 'N', 'T' or 'C', got '$trans'"))
+    return _gttrs!(notran, conjtr, dl, d, du, du2, ipiv, B)
+end
+# The solve on checked arguments: `notran` for A·X = B, else `conjtr` chooses Aᴴ over Aᵀ.
+function _gttrs!(
+        notran::Bool, conjtr::Bool, dl::AbstractVector, d::AbstractVector, du::AbstractVector,
+        du2::AbstractVector, ipiv::AbstractVector{<:Integer}, B::AbstractVecOrMat
+    )
+    n = length(d)
+    Bm = B                                                # a vector is indexed as Bm[i, 1], not reshaped
     nrhs = size(Bm, 2)
-    n == 0 && return B
-    if trans == 'N'
+    iszero(n) && return B
+    if notran
         @inbounds for j in 1:nrhs
             for i in 1:(n - 1)                                 # L·x = b (forward, applying pivots)
-                ip = ipiv[i]
+                ip = i + (ipiv[i] != i)
                 temp = Bm[i + 1 - ip + i, j] - dl[i] * Bm[ip, j]
                 Bm[i, j] = Bm[ip, j]
                 Bm[i + 1, j] = temp
@@ -252,7 +297,7 @@ function gttrs!(
             end
         end
     else
-        cj = trans == 'C' ? conj : identity               # Aᵀ (T) or Aᴴ (C)
+        cj = conjtr ? conj : identity                     # Aᵀ (T) or Aᴴ (C)
         @inbounds for j in 1:nrhs
             Bm[1, j] /= cj(d[1])                           # Uᵀ·x = b (forward)
             n > 1 && (Bm[2, j] = (Bm[2, j] - cj(du[1]) * Bm[1, j]) / cj(d[2]))
@@ -260,7 +305,7 @@ function gttrs!(
                 Bm[i, j] = (Bm[i, j] - cj(du[i - 1]) * Bm[i - 1, j] - cj(du2[i - 2]) * Bm[i - 2, j]) / cj(d[i])
             end
             for i in (n - 1):-1:1                              # Lᵀ·x = b (backward, applying pivots)
-                ip = ipiv[i]
+                ip = i + (ipiv[i] != i)
                 temp = Bm[i, j] - cj(dl[i]) * Bm[i + 1, j]
                 Bm[i, j] = Bm[ip, j]
                 Bm[ip, j] = temp

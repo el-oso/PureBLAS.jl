@@ -78,10 +78,26 @@ end
     return herk!(C, B; uplo = LOWER ? 'L' : 'U', trans = LOWER ? 'N' : 'C', alpha = -one(real(T)), beta = one(real(T)))
 end
 
-# Panel width. PDM: Derive — same physical criterion as getrf's pivoted panel (this IS getrf's shape:
-# a BLAS-2 pivoted panel amortized against a rank-nb BLAS-3 trailing update), so it reuses that
-# already-fleet-validated derived width rather than introducing a second, unvalidated formula.
-_pstrf_nb(n::Int) = _lu_nb(n)
+# Panel width. The panel is an unblocked BLAS-2 sweep (diagonal pivoting needs every trailing
+# diagonal entry current, so it cannot recurse the way getrf's panel does): over the factorization
+# it does nb*n^2/2 element updates at the gemv rate, which grows with nb, while the trailing
+# syrk/herk pays a per-panel cost n/nb times. The sum of a term in nb and a term in 1/nb has its
+# minimum at nb proportional to sqrt(n).
+# PDM: Derive for the sqrt(n) shape; the factor under the root (1 real, 4 complex), the grid of 16
+# and the floors (32 for real L, `_LU_NB` otherwise) are measured. `_lu_nb(n)` stays as the upper bound.
+# Best nb of {32, 48, 64, 96, 128, 192}, one thread, time of the best against nb = `_lu_nb(n)`:
+#     Float64      n=512 L   n=1000 U/L    n=2100 U/L    n=3000 U/L    n=4096 U/L   formula
+#     Zen4        32 0.91   32-48 0.95/0.91  32-48 0.89/0.92     -       64 0.95/0.98  32,48/32,48,64,64
+#     Zen3        32 0.94   32-48 0.88/0.94  32-64 0.91/0.97  32-64 0.96/0.98     -
+#     ComplexF64   n=512 L   n=1000 U/L    n=2100 U/L
+#     Zen4        48 0.96   64 0.99/0.99   96-128 0.99/1.00                          48,64,96
+#     Zen3        48 0.99   64 0.99/0.99   96-128 1.00/0.99
+# Below the floors, time at nb = 16 / 32 / 48 in us (Float64):
+#     Zen3    U n=50 8.5/7.9/7.7   U n=100 32.5/31.1/30.7   L n=50 7.8/7.3/7.1   L n=256 322/331/349
+#     Zen4    U n=50 8.1/7.8/7.9   U n=100 30.7/30.3/30.6   L n=50 7.4/7.3/7.4   L n=256 324/349/375
+# Complex U at nb = 16 costs 10 % at n = 32 and 7 % at n = 64 on Zen4.
+_pstrf_nb(::Type{T}, n::Int, lower::Bool) where {T} =
+    min(_lu_nb(n), max(T <: Real && lower ? 32 : _LU_NB, cld(isqrt((T <: Complex ? 4 : 1) * n), 16) * 16))
 
 # UPPER panel row-update variant selector. The output row A[j,j+1:n] is STRIDED (lda), so its L entries
 # touch L distinct cache lines — footprint L·_CACHELINE. Two equivalent formulations, and which wins is a
@@ -317,19 +333,26 @@ end
 Cholesky with complete (diagonal) pivoting of a Hermitian positive-semidefinite `A` (LAPACK
 {d,z}pstf2). Overwrites the `uplo` triangle of A with the (rank-truncated) Cholesky factor; `piv`
 (preallocated length ≥ n) receives the pivot permutation, `rank` the numerical rank, `info` = 0 if
-full-rank else 1. `tol < 0` ⇒ default LAPACK stop = n·eps·max_diagonal.
+full-rank else 1. `tol < 0` ⇒ default LAPACK stop = n·ε·max_diagonal, with ε = `eps/2` (LAPACK's
+`dlamch('Epsilon')`). When the largest diagonal entry is not positive (or is NaN) the rank is 0 and
+`A` is returned unmodified.
 
 `Pᵀ·A·P` reconstructs from the factor: LOWER ⇒ L(:,1:rank)·L(:,1:rank)ᴴ, UPPER ⇒ U(1:rank,:)ᴴ·U(1:rank,:),
 with P defined by `piv`.
 """
-function pstrf!(A::AbstractMatrix{T}, piv::AbstractVector{<:Integer}, tol::Real; uplo::Char = 'L') where {T}
+@gated function pstrf!(A::AbstractMatrix{T}, piv::AbstractVector{<:Integer}, tol::Real; uplo::Char = 'L') where {T}
     Base.require_one_based_indexing(A, piv)
-    R = real(T); n = size(A, 1)
+    n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("pstrf!: A must be square"))
     length(piv) >= n || throw(DimensionMismatch("pstrf!: length(piv) < n"))
     lower = uplo == 'L'
     lower || uplo == 'U' || throw(ArgumentError("pstrf!: uplo must be 'L' or 'U'"))
-    n == 0 && return A, piv, 0, 0
+    return _pstrf!(A, piv, tol, lower)
+end
+# The factorization on checked arguments: A square, `piv` of at least n entries.
+function _pstrf!(A::AbstractMatrix{T}, piv::AbstractVector{<:Integer}, tol::Real, lower::Bool) where {T}
+    R = real(T); n = size(A, 1)
+    iszero(n) && return A, piv, 0, 0
     @inbounds for i in 1:n
         piv[i] = i
     end
@@ -364,18 +387,15 @@ function pstrf!(A::AbstractMatrix{T}, piv::AbstractVector{<:Integer}, tol::Real;
         @inbounds for i in 2:n
             d = real(A[i, i]); (d > ajj) && (ajj = d; pvt = i)
         end
-        if ajj <= zero(R) || isnan(ajj)
-            @inbounds A[1, 1] = T(ajj)
-            return A, piv, 0, 1
-        end
-        dstop = tol < 0 ? n * eps(R) * ajj : R(tol)
+        (ajj <= zero(R) || isnan(ajj)) && return A, piv, 0, 1
+        dstop = tol < 0 ? n * (eps(R) / 2) * ajj : R(tol)
         # Blocked BLAS-3 path (dpstrf) once there is a trailing block worth a syrk; the unblocked kernel
         # below stays for small n and for non-BLAS element types (generic/AD, where syrk!/gemv! have no
         # SIMD path anyway). Identical results — the blocked form only defers the same updates.
         # nb is CAPPED at n so small matrices take the same driver with a single panel and no trailing syrk:
         # that still replaces the unblocked kernel's scalar rank-(j-1) column update with the SIMD `_gemv!`
         # (identical algorithm — with k=1 the panel spans the full history and the swap deferral is a no-op).
-        nb = min(_pstrf_nb(n), n)
+        nb = min(_pstrf_nb(T, n, lower), n)
         if T <: Union{BlasReal, BlasComplex}
             scr = borrow!(arn, T, nb + 2n)  # +n: UPPER contiguous row cache (see rowb in _pstrf_blocked!)
             rank = if lower
@@ -463,7 +483,7 @@ function pstrf!(A::AbstractMatrix{T}, piv::AbstractVector{<:Integer}, tol::Real;
 end
 
 # Convenience: allocate piv (LinearAlgebra.LAPACK.pstrf!-style return).
-function pstrf!(A::AbstractMatrix, tol::Real; uplo::Char = 'L')
+@gated function pstrf!(A::AbstractMatrix, tol::Real; uplo::Char = 'L')
     Base.require_one_based_indexing(A)
     piv = Vector{Int}(undef, size(A, 1))
     return pstrf!(A, piv, tol; uplo = uplo)

@@ -167,15 +167,17 @@ end
 # shape by more than 6%, where (m − 2nb)·(n − nbmin) misroutes 16×128 by 13%.
 # The fixed cost is not a detected constant, and Float32 and Float64 cross along the same curve, so
 # neither matrix bytes against a cache size nor the SIMD lane count sets the area: it is measured on
-# the host by `tune!()` (`calibrate_geqp3_blk_area` in bench/calibrate.jl). Untuned, it is 0, and the
-# panels run wherever the layout has one.
+# the host by `tune!()` (`calibrate_geqp3_blk_area` in bench/quick_tune.jl) and resolves like the
+# pbtrf switches (`_tune_value`, cpuinfo.jl): force, Preference pin, the value measured on this host,
+# then 0, where the panels run wherever the layout has one.
 # Separate from `_QR_UNBLK_MAX`, which is geqrf's.
 # PDM: Measured — crossover where the trailing reads a panel saves cover its extra per-call cost, which no detected const sets | tune: < 8 s
-const _GEQP3_BLK_AREA = @load_preference("geqp3_blk_area", 0)::Int
+const _GEQP3_BLK_AREA = @load_preference("geqp3_blk_area", nothing)::Union{Nothing, Int}
 # `PUREBLAS_FORCE_geqp3_blk_area` replaces the area for one process, so the two paths can be timed
 # against each other through `geqp3!` itself: 0 takes the panels wherever the layout runs one, and an
 # area no shape reaches keeps the unblocked loop.
-@inline _geqp3_blk_area() = (f = _FKR_geqp3_blk_area[]; f >= 0 ? f : _GEQP3_BLK_AREA)
+@inline _geqp3_blk_area() =
+    _tune_value(_FKR_geqp3_blk_area[], _GEQP3_BLK_AREA, _TUNE_STORE.geqp3_blk_area[1][], 0)
 # The narrowest panel `_qr_nb` hands out: its ramp is nondecreasing in m·n.
 @inline _geqp3_nbmin() = _qr_nb(1, 1)
 @inline function _geqp3_blocked(m::Int, n::Int)
@@ -183,18 +185,63 @@ const _GEQP3_BLK_AREA = @load_preference("geqp3_blk_area", 0)::Int
     return min(m, n) >= 2nbmin && (iszero(area) || m * (n - 2nbmin) >= area)
 end
 
-function geqp3!(
+# `jpvt` is OUTPUT ONLY here: its contents on entry are ignored and every column is free to move.
+# LAPACK's input meaning of `jpvt` (a nonzero entry fixes that column at the front) is `_geqp3!` with
+# `usemask = true`.
+@gated function geqp3!(
         A::AbstractMatrix{T}, jpvt::AbstractVector{<:Integer},
         tau::AbstractVector{T}
+    ) where {T <: BlasFloat}
+    Base.require_one_based_indexing(A, jpvt, tau)
+    return _geqp3!(A, jpvt, tau, false)
+end
+
+# Move the columns with `jpvt[j] ≠ 0` to the front, keeping their order, and record the permutation in
+# `jpvt` (the first loop of dgeqp3). Returns the number of such columns.
+function _geqp3_fix_cols!(A::AbstractMatrix, jpvt::AbstractVector{<:Integer}, m::Int, n::Int)
+    nfxd = 0
+    @inbounds for j in 1:n
+        if iszero(jpvt[j])
+            jpvt[j] = j
+        else
+            nfxd += 1
+            if j != nfxd
+                for r in 1:m
+                    t = A[r, j]; A[r, j] = A[r, nfxd]; A[r, nfxd] = t
+                end
+                jpvt[j] = jpvt[nfxd]
+            end
+            jpvt[nfxd] = j
+        end
+    end
+    return nfxd
+end
+
+# `usemask = true` is dgeqp3's contract for `jpvt` on entry: columns with a nonzero entry are moved to
+# the front and factored without pivoting; only the other columns take part in the pivoting.
+function _geqp3!(
+        A::AbstractMatrix{T}, jpvt::AbstractVector{<:Integer},
+        tau::AbstractVector{T}, usemask::Bool
     ) where {T <: BlasFloat}
     Base.require_one_based_indexing(A, jpvt, tau)
     m, n = size(A); k = min(m, n); R = real(T)
     length(jpvt) >= n || _throw_len_jpvt(:geqp3!, n)
     length(tau) >= k || _throw_len_tau_mn(:geqp3!, k)
-    @inbounds for j in 1:n
-        jpvt[j] = j
+    na = 0                                                 # fixed columns, factored without pivoting
+    if usemask
+        na = min(m, _geqp3_fix_cols!(A, jpvt, m, n))
+        @inbounds for i in 1:na
+            β, τ = _larfg!(view(A, i:m, i)); tau[i] = τ
+            A[i, i] = β
+            i < n && _house_left!(view(A, i:m, (i + 1):n), view(A, i:m, i), _geqp3_tau_Qh(τ))
+        end
+        na >= k && return A, jpvt, tau
+    else
+        @inbounds for j in 1:n
+            jpvt[j] = j
+        end
     end
-    n == 0 && return A, jpvt, tau
+    iszero(k) && return A, jpvt, tau
     tol3z = sqrt(eps(R))                                   # dlaqps recompute threshold (√ machine-eps)
     # ONE scope for the whole routine. vn1/vn2/hbuf are REAL and are borrowed together because all three
     # are needed on EVERY path; the blocked-panel trio is borrowed from the SAME token further down,
@@ -207,7 +254,12 @@ function geqp3!(
         vn1 = borrow!(arn, R, n)
         vn2 = borrow!(arn, R, n)
         hbuf = borrow!(arn, R, n)
-        if T <: BlasReal && R === T && _strided1(A)
+        if na > 0
+            # Partial norms of the free columns below the `na` rows the fixed columns have factored.
+            @inbounds for j in (na + 1):n
+                nrm = _nrm2(m - na, view(A, (na + 1):m, j), 1); vn1[j] = nrm; vn2[j] = nrm
+            end
+        elseif T <: BlasReal && R === T && _strided1(A)
             _geqp3_norms!(A, m, n, vn1, vn2)                   # fused fast pass, _nrm2 fallback guard
         else
             @inbounds for j in 1:n
@@ -216,7 +268,7 @@ function geqp3!(
         end
         # blocked dlaqps panels (laqps.jl) — real strided where `_geqp3_blocked` says they pay; unblocked
         # loop below factors the tail and remains the fallback (also the complex / non-strided path).
-        j0 = 1
+        j0 = na + 1
         if T <: BlasReal && R === T && _strided1(A)
             nb = clamp(_qr_nb(m, n), 1, k)
             if _geqp3_blocked(m, n)
@@ -310,7 +362,7 @@ function geqp3!(
 end
 
 # Convenience: allocate jpvt + tau, return (A overwritten, jpvt, tau).
-function geqp3!(A::AbstractMatrix{T}) where {T <: BlasFloat}
+@gated function geqp3!(A::AbstractMatrix{T}) where {T <: BlasFloat}
     Base.require_one_based_indexing(A)
     m, n = size(A)
     jpvt = Vector{Int}(undef, n); tau = Vector{T}(undef, min(m, n))

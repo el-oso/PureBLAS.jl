@@ -34,8 +34,10 @@
 #
 # Run standalone:  julia test/prefsync_lint.jl
 
-const _PS_FILES = (joinpath(@__DIR__, "..", "LocalPreferences.toml"),
-    joinpath(@__DIR__, "..", "bench", "LocalPreferences.toml"))
+const _PS_FILES = (
+    joinpath(@__DIR__, "..", "LocalPreferences.toml"),
+    joinpath(@__DIR__, "..", "bench", "LocalPreferences.toml")
+)
 const _PS_OK = r"#\s*prefsync-ok:"i
 const _PS_EXEMPT = ("tuned_for",)
 

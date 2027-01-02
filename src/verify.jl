@@ -7,8 +7,8 @@
 #   :typestable — the inferred return type must be concrete. This GATES: a failure stops PureBLAS from
 #                 precompiling.
 #   :noalloc    — StrictMode's value-free IR scan. This REPORTS: a finding is a `StrictViolation`
-#                 warning, recorded in `_LOADTIME_WARNINGS` below and compared against
-#                 test/loadtime_warnings_baseline.txt by test/loadtime_warnings_tests.jl.
+#                 warning, recorded in `_LOADTIME_WARNINGS` below; test/loadtime_warnings_tests.jl
+#                 expects none.
 # A listed line is either a signature (`f(::T1, ::T2; k::K)`), which names argument types, or an
 # example call, whose arguments are evaluated only for their types; no listed call is performed. A
 # keyword line whose method takes `kw...` must be an example call: a signature line can name only
@@ -37,7 +37,6 @@
 @strict_exempt _lu_pad_grow! guarantees = (:noalloc,) reason = "replaces the LU pad scratch at a new size high-water mark; a warmed second call allocates 0 bytes (test/strictmode_tests.jl)"
 @strict_exempt _clu_pad_grow! guarantees = (:noalloc,) reason = "replaces the complex LU pad scratch at a new size high-water mark; a warmed second call allocates 0 bytes (test/strictmode_tests.jl)"
 @strict_exempt _gvd_grow! guarantees = (:noalloc,) reason = "grows the generalized-eigenproblem workspace to a new size high-water mark; a warmed second call allocates 0 bytes (test/strictmode_tests.jl)"
-@strict_exempt _dcwork_grow! guarantees = (:noalloc,) reason = "replaces the divide-and-conquer workspace at a new size high-water mark; a warmed second call allocates 0 bytes (test/strictmode_tests.jl)"
 @strict_exempt _gm guarantees = (:noalloc,) reason = "replaces a workspace matrix that is too small; a warmed second call allocates 0 bytes (test/strictmode_tests.jl)"
 @strict_exempt _gv guarantees = (:noalloc,) reason = "replaces a workspace vector that is too small; a warmed second call allocates 0 bytes (test/strictmode_tests.jl)"
 @strict_exempt _svd_grow! guarantees = (:noalloc,) reason = "grows the SVD workspace to a new size high-water mark; a warmed second call allocates 0 bytes (test/strictmode_tests.jl)"
@@ -53,17 +52,25 @@
 # and every later call is a lookup). Each must be `@noinline` and be the `:invoke` callee itself to be
 # recognized. Functions that grow a pool to a new high-water mark are not here — they allocate again at
 # each new mark, so they are `@strict_exempt :noalloc` (above) and asserted by measurement.
-const _BARRIER_FUNCTIONS = (_m3ws, _gpackws, _strws, _opt)
-# The registry is process-global and not part of the saved image, so this registration covers only the
-# checks in this file, which run while PureBLAS precompiles. test/strictmode_tests.jl registers (and
-# removes) its own barriers around each proof it runs in the test process.
-foreach(StrictMode.register_alloc_barrier!, _BARRIER_FUNCTIONS)
+#
+# `yield` and `notify` are Base's task scheduler, which the thread pool calls to wake its workers and
+# while it waits for them. Every entry point that can run a threaded job reaches them, and a static scan
+# has to assume that the scheduler grows a queue. The pool's own code around the two calls is still
+# checked. What the calls allocate is measured instead: a threaded call allocates 0 bytes once warm
+# ("Pool growth is bounded" in test/strictmode_tests.jl).
+#
+# The constructors of `PtrMatrix` and `PtrVector` return an isbits value, which is never on the heap. The
+# scan cannot name the type such a constructor makes, and reports an allocation where one is called out of
+# line (`_trsv_reg_val!`, reached from every entry point through the thread pool).
+const _BARRIER_FUNCTIONS = (_m3ws, _gpackws, _strws, _opt, Base.yield, Base.notify, Type{<:PtrMatrix}, Type{<:PtrVector})
+# StrictMode keeps the registration in this module, so it also holds in the test process.
+foreach(f -> StrictMode.register_alloc_barrier!(f; mod = @__MODULE__), _BARRIER_FUNCTIONS)
 
 # A heuristic check below reports by logging a warning instead of throwing: a per-call check logs a
 # message starting `StrictViolation`, a module policy one starting `StrictMode:`. From here to the end
 # of this file the global logger is wrapped so each such message is also pushed onto
-# `_LOADTIME_WARNINGS`, which is saved in the package image; test/loadtime_warnings_tests.jl compares it
-# against a baseline. Messages still reach the original logger unchanged.
+# `_LOADTIME_WARNINGS`, which is saved in the package image; test/loadtime_warnings_tests.jl expects it
+# empty. Messages still reach the original logger unchanged.
 const _LOADTIME_WARNINGS = String[]
 struct _WarnRecorder{L <: Base.CoreLogging.AbstractLogger} <: Base.CoreLogging.AbstractLogger
     inner::L
@@ -338,6 +345,36 @@ const _VecView{T} = SubArray{T, 1, Vector{T}, Tuple{UnitRange{Int}}, true}
     # read-per-column inputs arrive in.
     stebz!(::SIMDBackend, ::Char, ::Char, ::Float64, ::Float64, ::Int, ::Int, ::Float64, ::Vector{Float64}, ::Vector{Float64}, ::Vector{Float64}, ::Vector{Int}, ::Vector{Int})
     stein!(::SIMDBackend, ::Vector{Float64}, ::Vector{Float64}, ::_VecView{Float64}, ::_VecView{Int}, ::_VecView{Int}, ::Matrix{Float64})
+    # ── Solvers with a VECTOR right-hand side. Each takes `B::AbstractVecOrMat`, and a vector compiles code of
+    # its own. (`sytrs!` is listed with a vector above.)
+    potrs!(::SIMDBackend, ::Matrix{Float64}, ::Vector{Float64}; uplo::Char)
+    pptrs!(::SIMDBackend, ::Vector{Float64}, ::Vector{Float64}; uplo::Char)
+    pbtrs!(::SIMDBackend, ::Matrix{Float64}, ::Vector{Float64}; uplo::Char)
+    getrs!(::SIMDBackend, ::Matrix{Float64}, ::Vector{Int}, ::Vector{Float64}; trans::Char)
+    gbtrs!(::SIMDBackend, ::Char, ::Int, ::Int, ::Int, ::Matrix{Float64}, ::Vector{Int}, ::Vector{Float64})
+    trtrs!(::SIMDBackend, ::Matrix{Float64}, ::Vector{Float64}; uplo::Char, trans::Char, diag::Char)
+    trrfs!(::SIMDBackend, ::Char, ::Char, ::Char, ::Matrix{Float64}, ::Vector{Float64}, ::Vector{Float64}, ::Vector{Float64}, ::Vector{Float64})
+    gtsv!(::SIMDBackend, ::Vector{Float64}, ::Vector{Float64}, ::Vector{Float64}, ::Vector{Float64})
+    gttrs!(::SIMDBackend, ::Char, ::Vector{Float64}, ::Vector{Float64}, ::Vector{Float64}, ::Vector{Float64}, ::Vector{Int}, ::Vector{Float64})
+    pttrs!(::SIMDBackend, ::Vector{Float64}, ::Vector{Float64}, ::Vector{Float64}; uplo::Char)
+    ptsv!(::SIMDBackend, ::Vector{Float64}, ::Vector{Float64}, ::Vector{Float64}; uplo::Char)
+    hetrs!(::SIMDBackend, ::Matrix{Float64}, ::Vector{Int}, ::Vector{Float64}; uplo::Char)
+    sysv!(::SIMDBackend, ::Char, ::Matrix{Float64}, ::Vector{Float64}, ::Vector{Int})
+    hesv!(::SIMDBackend, ::Char, ::Matrix{Float64}, ::Vector{Float64}, ::Vector{Int})
+    potrs!(::SIMDBackend, ::Matrix{ComplexF64}, ::Vector{ComplexF64}; uplo::Char)
+    pptrs!(::SIMDBackend, ::Vector{ComplexF64}, ::Vector{ComplexF64}; uplo::Char)
+    pbtrs!(::SIMDBackend, ::Matrix{ComplexF64}, ::Vector{ComplexF64}; uplo::Char)
+    getrs!(::SIMDBackend, ::Matrix{ComplexF64}, ::Vector{Int}, ::Vector{ComplexF64}; trans::Char)
+    gbtrs!(::SIMDBackend, ::Char, ::Int, ::Int, ::Int, ::Matrix{ComplexF64}, ::Vector{Int}, ::Vector{ComplexF64})
+    trtrs!(::SIMDBackend, ::Matrix{ComplexF64}, ::Vector{ComplexF64}; uplo::Char, trans::Char, diag::Char)
+    trrfs!(::SIMDBackend, ::Char, ::Char, ::Char, ::Matrix{ComplexF64}, ::Vector{ComplexF64}, ::Vector{ComplexF64}, ::Vector{Float64}, ::Vector{Float64})
+    gtsv!(::SIMDBackend, ::Vector{ComplexF64}, ::Vector{ComplexF64}, ::Vector{ComplexF64}, ::Vector{ComplexF64})
+    gttrs!(::SIMDBackend, ::Char, ::Vector{ComplexF64}, ::Vector{ComplexF64}, ::Vector{ComplexF64}, ::Vector{ComplexF64}, ::Vector{Int}, ::Vector{ComplexF64})
+    pttrs!(::SIMDBackend, ::Vector{Float64}, ::Vector{ComplexF64}, ::Vector{ComplexF64}; uplo::Char)
+    ptsv!(::SIMDBackend, ::Vector{Float64}, ::Vector{ComplexF64}, ::Vector{ComplexF64}; uplo::Char)
+    hetrs!(::SIMDBackend, ::Matrix{ComplexF64}, ::Vector{Int}, ::Vector{ComplexF64}; uplo::Char)
+    sysv!(::SIMDBackend, ::Char, ::Matrix{ComplexF64}, ::Vector{ComplexF64}, ::Vector{Int})
+    hesv!(::SIMDBackend, ::Char, ::Matrix{ComplexF64}, ::Vector{ComplexF64}, ::Vector{Int})
     # ── SubArray arguments for the families above, same rationale as the L3 SubArray lines.
     gebal!(::SIMDBackend, ::_MatView{Float64}, ::_VecView{Float64}; job::Char)
     gehrd!(::SIMDBackend, ::_MatView{Float64}, ::Int, ::Int, ::_VecView{Float64})
@@ -382,19 +419,34 @@ end
 # return type (gates), and no trim-hostile construct StrictMode's static scan can see (reports).
 # test/trim_tests.jl runs juliac's verifier over the same roots.
 @strict_policy (:typestable, :trim_compatible) only = r"_64_$"
-# The trsm side-R tile: the same register-pressure check as the microkernels above (`:no_spill` gates).
+# The trsm side-R tile: the same register-pressure check as the microkernels above (`:no_spill` gates),
+# on each of the eight bodies `_trsm_tile_R_f64!` forwards to (`Val{unit}`, `Val{up}`, `Val{tr}`).
 @strict_function guarantees = (:no_spill,) signatures = [
-    (Bool, Bool, Bool, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Int),
-] _trsm_tile_R_f64!
+    (Val{false}, Val{false}, Val{false}, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Int),
+    (Val{false}, Val{false}, Val{true}, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Int),
+    (Val{false}, Val{true}, Val{false}, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Int),
+    (Val{false}, Val{true}, Val{true}, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Int),
+    (Val{true}, Val{false}, Val{false}, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Int),
+    (Val{true}, Val{false}, Val{true}, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Int),
+    (Val{true}, Val{true}, Val{false}, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Int),
+    (Val{true}, Val{true}, Val{true}, Ptr{Float64}, Int, Ptr{Float64}, Int, Int, Int),
+] _trsm_tile_R_body!
 # Guarantees not checked at load, and why:
-#   `:noalloc` on the C-ABI entries: the value-free scan reports about a third of them as allocating
-#                       (151 of 492 on Zen4), each a warning at every precompile. The backend calls
-#                       under the C ABI carry `:noalloc` in the `@verify_strict` block above.
-#   `:inlined`, `:noboxing`, `:no_scalar_loops`, `:no_threadid_state`: each waits for a measurement of
-#                       the precompile time and memory it adds.
-#   `:owned`            inner functions take their per-task buffer as an argument.
-#   `:concurrency_safe` job operands reach chunk bodies as arguments, not through the shared pool.
-#   `:noescape`         StrictMode treats a borrowed handle passed to an out-of-line callee as escaping.
+#   `:noalloc` on the C-ABI entries: "proof: no allocation" (test/strict_kernel_tests.jl) proves
+#                       it on the bodies `_body_<name>` that the handler of `@_cabi_lapack` wraps. Under
+#                       the handler the proof counts every throw as an allocation, one that no valid call
+#                       reaches included.
+#   `:noboxing`         a box is an allocation, so `:noalloc` covers it.
+#   `:inlined`          a call from an entry point to its driver is out of line on purpose.
+#   `:no_scalar_loops`  the scan cannot tell the remainder after a vector loop from a hot loop, and much of
+#                       LAPACK is scalar recurrences. The kernels are checked in test/strict_kernel_tests.jl.
+#   `:concurrency_safe` it reports that `getrf!`, `geqrf!` and `geqp3!` write their argument, which is their job.
+#   `:no_threadid_state` no finding on the signatures above, but on functions they reach, all for one
+#                       mechanism: a borrow from the thread's arena is held across a call that can yield.
+#                       The scan does not see what makes that safe: an arena has one owner task at a time
+#                       (`_ARENA`, src/arena.jl; test/arena_yield_tests.jl), and `_MT_CLAIM` admits one job at
+#                       a time to the buffers of the thread pool (test/claim_tests.jl).
+#   `:noescape`         no finding on the signatures above or on the functions they reach.
 #   `:trusted`          StrictMode does not track raw `Ptr` reads.
 
 # The checks are over: put back the logger `_WarnRecorder` wrapped.

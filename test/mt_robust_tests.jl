@@ -21,7 +21,7 @@
     # Four CPUs where `taskset` can restrict to them, so the child has exactly one more Julia thread
     # than CPUs whatever the host's size; otherwise every CPU, which still leaves one too many.
     cpus = Sys.islinux() && !isnothing(Sys.which("taskset")) && Sys.EFFECTIVE_CPU_THREADS >= 4
-    jl = `$(Base.julia_cmd()) -t auto --project=$(Base.active_project()) -e $script`
+    jl = `$(Base.julia_cmd()) --code-coverage=none -t auto --project=$(Base.active_project()) -e $script`
     # The child runs PureBLAS's defaults: the suite-wide override that lifts the core cap is removed.
     env = filter(kv -> kv.first != "PUREBLAS_MT_ALL_THREADS", ENV)
     out = ""
@@ -40,7 +40,7 @@
     end
     line = only(l for l in split(out, '\n') if startswith(l, "RESULT "))
     nd, ni, nw, ts, tp = parse.(Float64, split(line)[2:end])
-    @info "threaded getrf under -t auto" default_threads = nd interactive = ni workers = nw serial_ms = ts / 1e-3 threaded_ms = tp / 1e-3
+    @info "threaded getrf under -t auto" default_threads = nd interactive = ni workers = nw serial_ms = ts / 1.0e-3 threaded_ms = tp / 1.0e-3
     @test nw >= 1
     if cpus
         # At least 40% parallel efficiency on the 4 CPUs. On Zen4, CPUs 0-3 (2 cores x 2 SMT): the
@@ -106,7 +106,7 @@ end
         """
         env = filter(kv -> kv.first != "PUREBLAS_MT_ALL_THREADS", ENV)
         function child(cpus)
-            jl = `$(Base.julia_cmd()) -t $(length(cpus)),0 --project=$(Base.active_project()) -e $script`
+            jl = `$(Base.julia_cmd()) --code-coverage=none -t $(length(cpus)),0 --project=$(Base.active_project()) -e $script`
             cmd = setenv(`taskset -c $(join(cpus, ',')) $jl`, merge(env, Dict("PB_PIN" => join(cpus, ','))))
             line = only(l for l in split(read(cmd, String), '\n') if startswith(l, "RESULT "))
             return parse.(Int, split(line)[2:end])
@@ -124,7 +124,11 @@ end
         end
         nw1, measured1 = results[one_per_core]
         nw2, measured2 = results[siblings]
-        if !iszero(measured1) && !iszero(measured2) && measured2 < length(siblings)
+        # The host may run two of a guest's cores on one real core, so on a virtual machine one CPU per
+        # listed core must also measure as that many cores before the lists count as confirmed.
+        virtual = occursin(r"^flags.*\bhypervisor\b"m, read("/proc/cpuinfo", String))
+        if !iszero(measured1) && !iszero(measured2) && measured2 < length(siblings) &&
+                (!virtual || measured1 == nc)
             # The measurement saw cores shared, which confirms the sibling lists: both siblings of
             # each core collapse to that core, and one CPU per core keeps every core, where the
             # formula gives half of them.
@@ -185,7 +189,7 @@ end
         env = copy(ENV)
         env["JULIA_DEPOT_PATH"] = join([depot; DEPOT_PATH], Sys.iswindows() ? ';' : ':')
         env["PUREBLAS_MT_ALL_THREADS"] = "1"
-        out = read(setenv(`$(Base.julia_cmd()) -t 2 --project=$(Base.active_project()) -e $script`, env), String)
+        out = read(setenv(`$(Base.julia_cmd()) --code-coverage=none -t 2 --project=$(Base.active_project()) -e $script`, env), String)
         line = only(l for l in split(out, '\n') if startswith(l, "WINDOW "))
         @test parse(Int, split(line)[2]) == _MT_KEEPAWAKE_GAP_NS - onset
     end
@@ -215,7 +219,7 @@ end
     """
     env = copy(ENV)
     env["PUREBLAS_MT_ALL_THREADS"] = "1"     # four workers even on a host with fewer cores
-    proc = open(pipeline(setenv(`$(Base.julia_cmd()) -t 4 --project=$(Base.active_project()) -e $script`, env); stderr = devnull))
+    proc = open(pipeline(setenv(`$(Base.julia_cmd()) --code-coverage=none -t 4 --project=$(Base.active_project()) -e $script`, env); stderr = devnull))
     lines = String[]
     lastline = Ref(time())
     reader = @async for l in eachline(proc)
@@ -248,6 +252,7 @@ end
 # A more specific `_gemm_run_chunk` method makes only the driver's chunk (`i == nw`) throw; workers always
 # get `i < nw`. A hang is the failure mode, so the case runs in a child process with a SIGKILL deadline.
 @testitem "threaded gemm: a throw in the driver's chunk reaches the caller" begin
+    using PureBLAS
     script = """
     using PureBLAS, Random
     rng = MersenneTwister(3)
@@ -275,7 +280,7 @@ end
     """
     env = copy(ENV)
     env["PUREBLAS_MT_ALL_THREADS"] = "1"
-    proc = open(pipeline(setenv(`$(Base.julia_cmd()) -t 4 --project=$(Base.active_project()) -e $script`, env); stderr = devnull))
+    proc = open(pipeline(setenv(`$(Base.julia_cmd()) --code-coverage=none -t 4 --project=$(Base.active_project()) -e $script`, env); stderr = devnull))
     lines = String[]
     reader = @async for l in eachline(proc)
         push!(lines, l)
@@ -294,8 +299,14 @@ end
     wait(reader)
     @test finished
     @test success(proc)
-    @test "THROWN injected" in lines
-    @test "COOP 1" in lines        # the barrier branch ran, so the old code would have hung here
+    if PureBLAS._SME_F64
+        # The matrix unit computes this product without the pool, so no chunk exists that could throw.
+        @test "THROWN returned" in lines
+        @test_skip "a throw in the driver's chunk: the matrix unit owns this product"
+    else
+        @test "THROWN injected" in lines
+        @test "COOP 1" in lines    # the barrier branch ran
+    end
     @test "REUSE true" in lines
     @test "DONE" in lines
 end

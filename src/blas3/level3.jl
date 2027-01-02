@@ -65,19 +65,15 @@ const _TRMM_RPANEL = @load_preference("trmm_rpanel", 512)::Int
 # PDM: Literal — own k-block, borrows gemm's _KC; a triangular operand packs differently. | tune: candidate
 const _TRMM_RKC = @load_preference("trmm_rkc", _KC)::Int
 @inline _fh_trmm_rkc() = (f = _FKR_trmm_rkc[]; f >= 0 ? f : _TRMM_RKC)
-# side-R packed cut: n > this → packed single-pass side-R, else direct/unpacked. NOT
-# register-capacity-governed: the plausible "= gemm's _GEMM_UNPACK_MAX (=2·_acc_cap)" derivation was
-# FLEET-FALSIFIED. Measured direct-vs-packed (boost-locked, both boxes): the crossover is µarch-dependent
-# and SOFT — packed decisively wins only at large n (Zen3 n≥512 up to 17%; Zen4 n≥1536 ~3-6%), with a
-# wide tied band below and DIRECT winning the small/mid band on both (Zen4 n=256/384 direct gates 0.93/0.96
-# while packed MISSES at 1.00/1.01). So the AVX2 value 96 regresses BOTH boxes (it packs the direct-favoring
-# small/mid band) and gains nothing large-n (both pack there). 448 keeps small/mid on the winning direct
-# path and packs the large-n region → fleet-best of the tested values. (The crossover appears to scale UP
-# with cache — Zen3 L2=512K→~500, Zen4 L2=1M→~1200 — a candidate future SCALES derivation, but too soft/noisy
-# to pin without a dedicated 2-box crossover campaign; a guessed formula would be worse than this literal.)
-# Preferences "trmm_rpack" pins it if a future box measures otherwise.
-# PDM: Literal — measured pack threshold; a box that disagrees pins it rather than editing. | tune: candidate
-const _TRMM_RPACK = @load_preference("trmm_rpack", _at_trmm_rpack(_HW))::Int
+# Side-R packed cut: k above this takes the one-pass packed driver, below it the flat panel loop over
+# `gemm!`. The cut is gemm's own unpacked/blocked crossover: up to it the loop's products run unpacked
+# on the operands in place, which a driver that packs cannot beat; above it gemm packs as well, and
+# packing once for the whole product is cheaper than packing per panel. Zen4, one thread, packed time
+# against the loop: k = 128 1.05, 256 1.03, 448 1.00, 512 0.94, 1024 0.95, 2048 0.94.
+# With a matrix coprocessor the loop's products reach it and the packed driver does not (see
+# `_trmmr_sme_owns`), so the cut stays high there. Preferences "trmm_rpack" pins it.
+# PDM: Derived — gemm's unpacked/blocked crossover `_GEMM_UNPACK_MAX`. | tune: n/a, follows gemm
+const _TRMM_RPACK = @load_preference("trmm_rpack", _SME_F64 ? _at_trmm_rpack(_HW) : _GEMM_UNPACK_MAX)::Int
 @inline _fh_trmm_rpack() = (f = _FKR_trmm_rpack[]; f >= 0 ? f : _TRMM_RPACK)
 
 # Side-R above `_TRMM_RPACK` has two routes, and only one of them can reach the matrix coprocessor:
@@ -118,53 +114,15 @@ const _TRMM_RPACK = @load_preference("trmm_rpack", _at_trmm_rpack(_HW))::Int
 @inline _trmmr_sme_owns(::Type{T}, k::Int, m::Int, A, B) where {T} =
     _sme_eligible(T, m, min(_trmm_rpanel(), k), k, false, false, false, false, B, B, A)
 
-# trmm side-L real: k above this uses the single-pass K-trimmed PACKED routine; at or below it, the
-# recursion over `gemm!`. Its own constant as of task #134 — it used to read `_GEMM_UNPACK_MAX`, which is
-# gemm's UNPACKED-vs-BLOCKED crossover (2·(nvreg−4)·W = 448 on the AVX-512 boxes, 96 on AVX2). That is a
-# different kernel PAIR on a different shape family, and it had never been measured at THIS boundary: a
-# borrowed threshold, i.e. a routing predicate carrying no PDM discipline at all.
-#
-# PDM tier: MEASURE-CALIBRATED, not DERIVE — an earlier revision claimed DERIVE and that was overstated.
-# The falsification test below (one multiplier must land inside both boxes' located intervals) has no
-# real power: it only rejects bases whose Zen4:Zen3 constant ratio falls outside (4, 16), which is all
-# three rejections have in common. A second basis survives that the test does not reject —
-# `m·_NVREG·W²` gives m ∈ [0.5, 1) on BOTH boxes, a WIDER common window than the one chosen — so the
-# data cannot identify the basis and this is a two-point fit with a free parameter. Worse, Zen5's
-# detected consts equal Zen4's, so the third fleet box cannot discriminate them either; only a machine
-# with a different register file or width can (on M5 the two predict ~280 vs ~64-128). Compare
-# `_TRMM_RPACK` above, which records a FLEET-FALSIFIED derivation for the directly analogous side-R
-# crossover and concludes "a guessed formula would be worse than this literal" — no argument has been
-# given for why side-L's crossover is sharp where side-R's was not. Treat the formula as a calibrated
-# value with the regret condition stated at the end, and re-open as Measure tier if a third µarch misses.
-# The value: `5·_GEMM_UNPACK_MAX ÷ 2`, i.e. gemm's own crossover scaled by a single fleet-wide
-# coefficient. Zen3 → 240, Zen4/Zen5 → 1120. Scaling off `_GEMM_UNPACK_MAX` is not arbitrary: the route
-# this predicate chooses BETWEEN is recursion-over-`gemm!` versus packed trmm, so the competing path is
-# literally gemm and its unpacked/blocked crossover (itself derived from `_NVREG` and `W`) is the right
-# scale. A box we have never benchmarked therefore gets a crossover that tracks its register file and
-# vector width, which is the whole point of req#8.
-#
-# HOW THE COEFFICIENT WAS OBTAINED, including what would falsify it. Gate-shape A/B on both boxes (full
-# `plots.jl` trmm sweep, shipped cut vs cut pinned past every size, PB-vs-PB medians, same commit) LOCATES
-# the crossover on each — packed and recursion swap winner between two adjacent gate sizes:
-#     Zen4  512 0.961 · 1024 0.952 (recursion faster)  |  2048 1.007 · 4096 1.005 (null)  ⇒ C ∈ [1024, 2048)
-#     Zen3  128 0.997 (null)  |  256 1.043 · 512 1.037 · 1024 1.016 (packed faster)       ⇒ C ∈ [128, 256)
-# Requiring one multiplier `m` to land inside BOTH intervals is a falsifiable test, and it falsifies
-# three of the four candidate bases outright — `m·W²` needs [8,16) vs [16,32), `m·_NVREG·W` needs [2,4)
-# vs [4,8), `m·L2_KiB` needs [0.25,0.5) vs [1,2): all disjoint. Only `m·_GEMM_UNPACK_MAX` admits a common
-# window, m ∈ [2.286, 2.667); 5/2 sits near its middle, so both boxes keep margin to the edges.
-#
-# HONEST LIMITS, so this is not read as stronger than it is: `m` is FITTED to two boxes, not predicted,
-# and the third (Zen5) was offline and could not be checked — its ISA consts equal Zen4's, so it inherits
-# 1120 untested. The intervals are one gate size wide, so `m`'s window is coarse. If a future box's
-# located crossover falls outside `m·_GEMM_UNPACK_MAX`, this is the wrong basis and the knob is Measure
-# tier after all — pin `trmm_pack_min` on that box and re-open #134 rather than nudging the coefficient
-# to fit three points, which is how a derivation becomes a lookup table with extra steps.
-#
-# DO NOT re-derive this from the in-process probe: it put the crossover near 3072 and called n=2048 a
-# 2.5% win for recursion, where the gate says null. `_measure_gemvt_nc`'s lesson — a probe disagreeing
-# with the gate is evidence about the PROBE — and the reason its own duel is disabled.
-# PDM: Derived — 5/2 x _GEMM_UNPACK_MAX, i.e. it follows gemm's own unpack bound. | tune: n/a, follows gemm
-const _TRMM_PACK_MIN = @load_preference("trmm_pack_min", (5 * _GEMM_UNPACK_MAX) ÷ 2)::Int
+# trmm side-L real: k above this uses the one-pass packed driver; at or below it, a base kernel. The cut is
+# the largest triangle a base kernel takes without a recursion, so on a machine without a matrix
+# coprocessor the halving recursion serves no strided Float64 call: the packed driver is at least as fast
+# at every size above the base. Zen4, one thread, packed time against the recursion: k = 128 0.95,
+# 256 0.97, 448 1.00, 512 0.95, 1024 0.97, 2048 0.97, 4096 0.94.
+# With a matrix coprocessor the recursion's products reach it, and the cut stays at 5/2 of gemm's
+# unpacked/blocked crossover (Float32 uses it there).
+# PDM: Derived — the base bound `_TRMM_BASE_R` (L2 residency of the triangle). | tune: n/a, follows the base
+const _TRMM_PACK_MIN = @load_preference("trmm_pack_min", _SME_F64 ? (5 * _GEMM_UNPACK_MAX) ÷ 2 : _TRMM_BASE_R)::Int
 @inline _trsplit(k::Int) = (k ÷ 2)                 # 2×2 split point
 
 # The rank-k split, for `_syrk_rec!` and `_syr2k_acc!` ONLY. It rounds the halving DOWN to a whole
@@ -211,6 +169,50 @@ const _TRMM_PACK_MIN = @load_preference("trmm_pack_min", (5 * _GEMM_UNPACK_MAX) 
     hr = k - g
     return (hr >= 2 * _SME_MR && _sme_tile_ok(hr, g)) ? hr : hg
 end
+
+# Largest diagonal block of a real triangular solve that runs as one product on the matrix
+# coprocessor (`_tri_sme_leaf`): the block is inverted in scratch and multiplied by `_gemm_core!`.
+const _TRI_SME_LEAF = min(4 * _SME_MR, _L3_NB)
+# The inverse and the entry to the coprocessor are a fixed cost per block, so a block takes this
+# route from a least amount of work k²·other. The right side starts later: its other route is the
+# fused leaf (`_trsm_rl_fused_drv!`), which is faster than the left side's.
+# Measured on an Apple part with SME, one thread, square solves, time of the other route over time
+# of this one. Without the rule: left 50 0.82, right 50 0.58, 256 0.93. With it:
+#   left   64 1.03, 100 1.17, 128 1.45, 256 1.70, 512 1.67, 1000 1.48, 1024 1.51, 2048 1.27
+#   right  256 1.00, 512 1.05, 1000 1.64, 1024 1.13, 2048 1.13
+# The right side's factor keeps square solves below order 2048 on the fused leaf: with four
+# workers this route is 0.92 (order 512) and 0.97 (order 1024) of it at every worker count,
+# against 1.05 and 1.13 on one thread.
+@inline _tri_sme_work(k::Int, other::Int, left::Bool) =
+    k * k * other >= (left ? 1 : 64) * (_TRI_SME_LEAF^3 ÷ 2)   # req8-ok: measured crossover, table above
+# Whether the k×k diagonal block of a real triangular solve takes that route. `other` is the
+# undivided extent of B across the triangle (columns for side L, rows for side R), so a band of a
+# threaded call decides as the whole call does. Always false without the coprocessor.
+@inline _tri_sme_leaf(k::Int, other::Int, A, B, left::Bool) =
+    _SME_F64 && k <= _TRI_SME_LEAF && eltype(A) === Float64 && _tri_sme_work(k, other, left) && (
+    left ? _sme_eligible(Float64, k, other, k, false, false, false, false, B, A, B) :
+        _sme_eligible(Float64, other, k, k, false, false, false, false, B, B, A)
+)
+# The matrix-unit route of a real triangular solve with a k×k triangle, from the undivided extent
+# `other`: 2 is one pass (`_sme_trsm!`), 1 is one inverse and one product (`_tri_sme_leaf`), 0 is
+# neither. Every place that solves such a block, whole or in bands, asks here, so a band and the
+# whole call cannot choose differently.
+@inline _tri_sme_route(left::Bool, k::Int, other::Int, A, B) =
+    _sme_trsm_owns(left, k, other, A, B) ? 2 : _tri_sme_leaf(k, other, A, B, left) ? 1 : 0
+# Worker count of a threaded solve whose blocks take that route. Measured on an Apple part with
+# SME, time in microseconds at 1 | 2 | 3 | 4 workers: left 1024 3070 | 2959 | 2904 | 3016,
+# left 2048 24173 | 23609 | 25998 | 28275, right 2048 25044 | 22535 | 23084 | 24373.
+@inline _tri_sme_nw(nw::Int, k::Int, other::Int, A, B, left::Bool) =
+    (nw > 2 && k >= 32 * _TRI_SME_LEAF && _tri_sme_split(k, other, A, B, left)) ? 2 : nw   # req8-ok: measured, table above
+# Whether halving a k×k block ends in blocks `_tri_sme_leaf` accepts.
+@inline function _tri_sme_split(k::Int, other::Int, A, B, left::Bool)
+    (_SME_F64 && k > _TRI_SME_LEAF) || return false
+    kl = k
+    while kl > _TRI_SME_LEAF
+        kl = _trsplit(kl)
+    end
+    return _tri_sme_leaf(kl, other, A, B, left)
+end
 @inline _opchar(tr::Bool, cj::Bool) = tr ? (cj ? 'C' : 'T') : 'N'
 
 # off-diagonal update C += op(A)·B — straight to the dispatch core (skip gemm!'s kwarg/check layer;
@@ -221,9 +223,9 @@ end
 # for bit (req #11). The token's `n` slot is what carries the parent's width past that decision.
 @inline _gemm_acc!(C, A, B, tr::Bool, cj::Bool, nroute::Int = -1) =
     _gemm_core!(
-        C, A, B, one(eltype(C)), one(eltype(C)), tr, false, cj, false,
-        nroute < 0 ? _RT_NONE : (-1, nroute, -1)
-    )
+    C, A, B, one(eltype(C)), one(eltype(C)), tr, false, cj, false,
+    nroute < 0 ? _RT_NONE : (-1, nroute, -1)
+)
 
 # ── trmm side='L':  B := op(A)·B,  A k×k triangular (k=size(B,1)), unscaled ──────────────────────
 # NOTE: trmm! routes large real side-L to the single-pass `_trmm_packed!` (the proven-fastest path); a
@@ -267,7 +269,32 @@ end
 # diag → 1) and run ONE gemm — 2× the triangle's flops but at gemm throughput, with no per-column calls.
 # OB's trmm base is throughput-bound (a multiply, unlike trsm's sequential solve), so this is the base
 # that keeps up; the recursion's true gemm off-diagonals bound the waste to ~base/k. Real non-conj.
+#
+# At small orders the not-transposed copy is one loop per column over all k rows, which selects
+# between the element of A and zero: the three loops of the general form each pay a vector
+# prologue for a few elements. It reads the other triangle of A, inside the k×k block, and never
+# uses what it reads. Measured on an Apple part, two processes, ns per copy, three loops | select:
+#   Float64  k=4 9.4|6.6  8 29.0|9.2  16 52.2|25.6  24 78.3|54.5  32 108.7|95.5  48 181|208  64 281|382
+#   Float32  k=4 9.5|6.0  8 21.0|12.0  16 55.3|22.4  24 80.1|50.7  32 112|85  48 169|190  64 234|338
+# (the lower triangle reads the same within 10 %). Vectors wider than two Float64 lanes are not
+# measured and keep the general form.
+const _MAT_TRI_SELECT = _vwidth(Float64) == 2   # req8-ok: measured at two lanes only, table above
+const _MAT_TRI_SELECT_MAX = 32   # req8-ok: measured crossover, table above
+# A function of its own, not inlined: the general form below is inlined into its callers and
+# must stay the size it is for them.
+@noinline function _mat_tri_select!(M, A, k::Int, up::Bool, unit::Bool)
+    T = eltype(M)
+    @inbounds for j in 1:k
+        lo = up ? 1 : j; hi = up ? j : k
+        @simd ivdep for i in 1:k
+            M[i, j] = ifelse((i >= lo) & (i <= hi), A[i, j], zero(T))
+        end
+        unit && (M[j, j] = one(T))
+    end
+    return M
+end
 function _mat_tri!(M, A, k::Int, up::Bool, tr::Bool, unit::Bool)
+    (!tr && _MAT_TRI_SELECT && k <= _MAT_TRI_SELECT_MAX) && return _mat_tri_select!(M, A, k, up, unit)
     T = eltype(M)
     @inbounds if !tr
         for j in 1:k                             # N: per column, copy the stored segment + zero the rest
@@ -275,7 +302,9 @@ function _mat_tri!(M, A, k::Int, up::Bool, tr::Bool, unit::Bool)
             @simd for i in 1:(lo - 1)
                 M[i, j] = zero(T)
             end
-            @simd for i in lo:hi
+            # `ivdep`: every caller passes arena memory as `M`, so it cannot overlap `A`. A pointer-backed
+            # `A` carries no such information, and the copy would sit behind a run-time overlap check.
+            @simd ivdep for i in lo:hi
                 M[i, j] = A[i, j]
             end
             @simd for i in (hi + 1):k
@@ -316,21 +345,21 @@ const _TRMM_DDIRECT = @load_preference("trmm_ddirect", 4)
 # Requires k ≤ _L3_NB (the M scratch); real non-conj.
 function _trmm_small!(side_left::Bool, up::Bool, tr::Bool, unit::Bool, A, B)
     T = eltype(B); k = size(A, 1)
+    if _trmm_tiny_ok(T, k) && eltype(A) === T && _strided1(A) && _strided1(B)
+        return _trmm_tiny!(side_left, up, tr, unit, A, B)
+    end
     upM = (up != tr)                                     # op(A)'s triangle after the on-store transpose
-    W = _vwidth(T); mr = _MR * W; nr = _NR; sz = sizeof(T)
-    ldM = _L3_NB; ldb = stride(B, 2)
+    mr = _MR * _vwidth(T); nr = _NR
     # ESCAPE AUDIT (@scope arn): neither handle leaves this block. `M` is filled by `_mat_tri!` (which
-    # only indexes it) and thereafter read as `Mp = pointer(M)`; `Ec` is read/written through
-    # `Ep = pointer(Ec)`. The only callees either one reaches are `_mat_tri!` and the
-    # `_microkernel_unpacked!` / `_mrows!` / `_edge!` family — the microkernels take raw `Ptr`s plus
-    # dims, compute, store, and return; none of them assigns a pointer to a field, a global or a
-    # closure, and none outlives its own call. `B` is the caller's array and is what is returned;
-    # nothing borrowed is stored into it except elementwise values.
+    # only indexes it); after that `M` and `Ec` are read and written through the raw pointers handed to
+    # `_trmm_small_tiles!`. The only callees those reach are the `_microkernel_unpacked!` / `_mrows!` /
+    # `_edge!` family — the microkernels take raw `Ptr`s plus dims, compute, store, and return; none of
+    # them assigns a pointer to a field, a global or a closure, and none outlives its own call. `B` is
+    # the caller's array and is what is returned; nothing borrowed is stored into it except elementwise
+    # values.
     # `Ec` was `_trsm_tmp`, which handed back the whole GROWN field, so its `lde` depended on what an
     # EARLIER call had asked for (the hazard arena.jl records behind the 1.16→0.57 `_gemm_3m_scratch`
     # regression). The exact borrows below make `lde` a property of THIS call: _L3_NB side-L, mr side-R.
-    # The block keeps its original indentation — re-indenting 140 lines of a gated kernel to add three
-    # would bury the change (same convention as `_trsm_fused_L!`'s stripe loop below).
     # `@scope`, NOT `@leafscope`. This leaf's only scope is its own — none of its five callers
     # (`trmm!` 1310/1312, `_trmm_left!` 753, `_trmm_right!` 938, `_trmm_right_recur!` 986) opens one —
     # and arena.jl's rule for that case is explicit: a `@leafscope` with no `@scope` above it leaks
@@ -338,154 +367,156 @@ function _trmm_small!(side_left::Bool, up::Bool, tr::Bool, unit::Bool, A, B)
     # `_arena_exit!`'s coalesce (gated on `depth == 0`) never runs again on that thread, so a slab chain
     # left by a growing call would persist for the life of the process — a leak, not a wrong answer,
     # since the threading admission no longer reads `depth` (the driver pins itself instead, gemm.jl).
-    # The handler is affordable HERE, unlike `_trsm_rl_fused_drv!` where it cost 59 spills: every caller
-    # reaches this only at `k <= _TRMM_BASE`. ⚠ AVX2 (Zen3) small-k trmm unconfirmed — measure before merge.
+    # The handler surrounds only the borrows, `_mat_tri!` and one call: the tile loops are a function of
+    # their own, so the microkernels inlined there are compiled without an exception frame around them.
     @scope arn begin          # inlines the trmm microkernel — see `_trsm_fused_L!`
         M = borrow!(arn, T, _L3_NB, _L3_NB)                  # `diag`'s FIXED shape: ldM = _L3_NB, no view
         _mat_tri!(M, A, k, up, tr, unit)
-        if side_left                                         # B(k×n) := M·B, IN PLACE, dependency-ordered:
-            n = size(B, 2)                                   # upM → top-down row-tiles (each reads rows ≥ its
-            # Hoisted above the tile loops — `@scope` forbids a borrow inside one and this shape is
-            # loop-invariant. Used only by the lower-M edge arm below.
-            Ec = borrow!(arn, T, _L3_NB, nr); lde = _L3_NB
-            GC.@preserve M B begin                           # start, still untouched; registers hold the tile
-                Mp = pointer(M); Bp = pointer(B)             # between read and store). lower → bottom-up.
-                nt = cld(k, mr)
-                for t in (upM ? (0:(nt - 1)) : ((nt - 1):-1:0))
-                    ir = t * mr; mre = min(mr, k - ir)
-                    plo = upM ? ir : 0
-                    phi = upM ? k : min(k, ir + mre)
-                    Ap = Mp + plo * ldM * sz; kc = phi - plo
-                    jr = 0
-                    while jr < n
-                        nre = min(nr, n - jr)
-                        # The B-operand aliases the store target. Full-strip kernels hold the whole tile in
-                        # registers (safe). The EDGE kernel is W-row-block serial: for upper M the zero triangle
-                        # exactly masks the stale rows; for lower M it does NOT — copy the strip's source
-                        # columns to scratch first.
-                        if mre == mr && nre == nr
-                            _microkernel_unpacked!(
-                                Bp, ldb, Ap, ldM, ir, Bp + plo * sz, ldb, jr, kc,
-                                one(T), zero(T), Val(_MR), Val(_NR), Val(false), Val(true)
-                            )
-                        elseif nre == nr && rem(mre, W) == 0 && div(mre, W) <= 2
-                            # W-aligned partial rows → UNMASKED clipped kernel, the ladder gemm already
-                            # ships (gemm.jl:1167-1196: "a smaller Val(vr) reads exactly the mre live rows
-                            # — no mask, no wasted vector"). The old binary `cld(mre,W)==1 ? Val(1) :
-                            # Val(_MR)` only had an exact answer for one row-vector: on AVX2 (_MR=3, W=4) a
-                            # k=8 trmm has mre=8 ⇒ masked Val(3), i.e. 12 rows computed for 8 live ones —
-                            # 50% wasted FMAs, and at n=8 that is 100% of the operation (Zen3 trmm n=8 was
-                            # 0.88 vs OB while Zen4, where _MR=2/W=8 lands on the exact Val(1), got 1.32).
-                            # mre ≤ mr = _MR·W and mre == mr is handled above, so vr < _MR here ⇒ vr ∈ {1,2}
-                            # for every current µarch; a wider _MR falls through to the masked path unharmed.
-                            # Aliasing-safe by this function's own rule (:140-143): full-strip kernels hold
-                            # the tile in registers between read and store; only `_edge!` is row-serial.
-                            if div(mre, W) == 1
-                                _microkernel_unpacked!(
-                                    Bp, ldb, Ap, ldM, ir, Bp + plo * sz, ldb, jr, kc,
-                                    one(T), zero(T), Val(1), Val(_NR), Val(false), Val(true)
-                                )
-                            else
-                                _microkernel_unpacked!(
-                                    Bp, ldb, Ap, ldM, ir, Bp + plo * sz, ldb, jr, kc,
-                                    one(T), zero(T), Val(2), Val(_NR), Val(false), Val(true)
-                                )
-                            end
-                        elseif nre == nr
-                            _microkernel_unpacked_mrows!(
-                                Bp, ldb, Ap, ldM, ir, Bp + plo * sz, ldb, jr, kc,
-                                one(T), zero(T), mre, cld(mre, W) == 1 ? Val(1) : Val(_MR),
-                                Val(_NR), Val(false), Val(true), Val(_vwidth(T))
-                            )
-                        elseif upM
-                            _microkernel_unpacked_edge!(
-                                Bp, ldb, Ap, ldM, ir, Bp + plo * sz, ldb, jr, kc,
-                                one(T), zero(T), mre, nre, false, true
-                            )
-                        else
-                            GC.@preserve Ec begin            # kc×nre source copy (dodges the serial aliasing)
-                                Ep = pointer(Ec)
-                                @inbounds for j in 0:(nre - 1), p in 0:(kc - 1)
-                                    unsafe_store!(Ep, unsafe_load(Bp, plo + p + (jr + j) * ldb + 1), p + j * lde + 1)
-                                end
-                                _microkernel_unpacked_edge!(
-                                    Bp, ldb, Ap, ldM, ir, Ep - jr * lde * sz, lde, jr, kc,
-                                    one(T), zero(T), mre, nre, false, true
-                                )
-                            end
-                        end
-                        jr += nr
-                    end
-                end
-            end
-        else                                                 # B(m×k) := B·M, IN PLACE: upM → column-tiles
-            m = size(B, 1)                                   # right-to-left (each reads cols ≤ its end, i.e.
-            Ec = borrow!(arn, T, mr, nr); lde = mr           # hoisted, loop-invariant (see the side-L note)
-            GC.@preserve M B begin                           # untouched to its left); lower → left-to-right.
-                Mp = pointer(M); Bp = pointer(B)
-                nt = cld(k, nr)
-                # Row-blocks OUTER: the in-place hazard is row-local (each tile reads/writes only its own
-                # rows), so row-blocks are independent — hoisting them keeps the 16×k A-slab L1-resident
-                # across its column tiles instead of re-streaming all m×k per tile (the wide-m killer).
-                ir = 0
-                while ir < m
-                    mre = min(mr, m - ir)
-                    for t in (upM ? ((nt - 1):-1:0) : (0:(nt - 1)))
-                        jr = t * nr; nre = min(nr, k - jr)
-                        plo = upM ? 0 : jr
-                        phi = upM ? min(k, jr + nre) : k
-                        Bsp = Mp + plo * sz; kc = phi - plo
-                        if mre == mr && nre == nr
-                            _microkernel_unpacked!(
-                                Bp, ldb, Bp + plo * ldb * sz, ldb, ir, Bsp, ldM, jr, kc,
-                                one(T), zero(T), Val(_MR), Val(_NR), Val(false), Val(true)
-                            )
-                        elseif nre == nr && rem(mre, W) == 0 && div(mre, W) <= 2
-                            # W-aligned partial rows → unmasked clipped kernel (same ladder and same reasoning
-                            # as the side-L site above; vr ∈ {1,2} since mre < mr here).
-                            if div(mre, W) == 1
-                                _microkernel_unpacked!(
-                                    Bp, ldb, Bp + plo * ldb * sz, ldb, ir, Bsp, ldM, jr, kc,
-                                    one(T), zero(T), Val(1), Val(_NR), Val(false), Val(true)
-                                )
-                            else
-                                _microkernel_unpacked!(
-                                    Bp, ldb, Bp + plo * ldb * sz, ldb, ir, Bsp, ldM, jr, kc,
-                                    one(T), zero(T), Val(2), Val(_NR), Val(false), Val(true)
-                                )
-                            end
-                        elseif nre == nr
-                            _microkernel_unpacked_mrows!(
-                                Bp, ldb, Bp + plo * ldb * sz, ldb, ir, Bsp, ldM, jr, kc,
-                                one(T), zero(T), mre, cld(mre, W) == 1 ? Val(1) : Val(_MR),
-                                Val(_NR), Val(false), Val(true), Val(_vwidth(T))
-                            )
-                        else
-                            # Edge kernel is COLUMN-serial and the A-operand is B itself: column j+1's
-                            # contraction re-reads columns already stored (they're inside [plo,phi) on both
-                            # uplos). Compute the strip into a dest scratch, copy back after.
-                            GC.@preserve Ec begin
-                                Ep = pointer(Ec)
-                                _microkernel_unpacked_edge!(
-                                    Ep - (ir + jr * lde) * sz, lde,
-                                    Bp + plo * ldb * sz, ldb, ir, Bsp, ldM, jr, kc,
-                                    one(T), zero(T), mre, nre, false, true
-                                )
-                                @inbounds for j in 0:(nre - 1), r in 0:(mre - 1)
-                                    unsafe_store!(
-                                        Bp, unsafe_load(Ep, r + j * lde + 1),
-                                        ir + r + (jr + j) * ldb + 1
-                                    )
-                                end
-                            end
-                        end
-                    end
-                    ir += mr
-                end
-            end
-        end
+        # Scratch of the edge tiles: _L3_NB×nr on the left side, mr×nr on the right.
+        Ec = side_left ? borrow!(arn, T, _L3_NB, nr) : borrow!(arn, T, mr, nr)
+        GC.@preserve M B Ec _trmm_small_tiles!(
+            side_left, upM, k, side_left ? size(B, 2) : size(B, 1), pointer(M), pointer(B), stride(B, 2), pointer(Ec)
+        )
     end                                                  # @scope arn
     return B
+end
+# The tile loops of `_trmm_small!`: B := M·B (left, B is k×nm) or B := B·M (right, B is nm×k), in place,
+# with M the materialized triangle at `Mp` (leading dimension _L3_NB) and `Ep` the edge-tile scratch.
+# Everything arrives as a raw pointer or an integer, so one compiled instance per element type
+# serves every array type of the caller, and no exception frame surrounds the microkernels.
+# Left: upM → top-down row-tiles (each reads rows ≥ its start, still untouched; registers hold the
+# tile between read and store); lower → bottom-up. Right: upM → column-tiles right-to-left (each reads
+# cols ≤ its end, i.e. untouched to its left); lower → left-to-right.
+@noinline function _trmm_small_tiles!(
+        side_left::Bool, upM::Bool, k::Int, nm::Int, Mp::Ptr{T}, Bp::Ptr{T}, ldb::Int, Ep::Ptr{T}
+    ) where {T}
+    W = _vwidth(T); mr = _MR * W; nr = _NR; sz = sizeof(T); ldM = _L3_NB
+    if side_left
+        n = nm; lde = _L3_NB
+        nt = cld(k, mr)
+        for t in (upM ? (0:(nt - 1)) : ((nt - 1):-1:0))
+            ir = t * mr; mre = min(mr, k - ir)
+            plo = upM ? ir : 0
+            phi = upM ? k : min(k, ir + mre)
+            Ap = Mp + plo * ldM * sz; kc = phi - plo
+            jr = 0
+            while jr < n
+                nre = min(nr, n - jr)
+                # The B-operand aliases the store target. Full-strip kernels hold the whole tile in
+                # registers (safe). The EDGE kernel is W-row-block serial: for upper M the zero triangle
+                # exactly masks the stale rows; for lower M it does NOT — copy the strip's source
+                # columns to scratch first.
+                if mre == mr && nre == nr
+                    _microkernel_unpacked!(
+                        Bp, ldb, Ap, ldM, ir, Bp + plo * sz, ldb, jr, kc,
+                        one(T), zero(T), Val(_MR), Val(_NR), Val(false), Val(true)
+                    )
+                elseif nre == nr && rem(mre, W) == 0 && div(mre, W) <= 2
+                    # W-aligned partial rows → UNMASKED clipped kernel, the ladder gemm already
+                    # ships (gemm.jl:1167-1196: "a smaller Val(vr) reads exactly the mre live rows
+                    # — no mask, no wasted vector"). The old binary `cld(mre,W)==1 ? Val(1) :
+                    # Val(_MR)` only had an exact answer for one row-vector: on AVX2 (_MR=3, W=4) a
+                    # k=8 trmm has mre=8 ⇒ masked Val(3), i.e. 12 rows computed for 8 live ones —
+                    # 50% wasted FMAs, and at n=8 that is 100% of the operation (Zen3 trmm n=8 was
+                    # 0.88 vs OB while Zen4, where _MR=2/W=8 lands on the exact Val(1), got 1.32).
+                    # mre ≤ mr = _MR·W and mre == mr is handled above, so vr < _MR here ⇒ vr ∈ {1,2}
+                    # for every current µarch; a wider _MR falls through to the masked path unharmed.
+                    # Aliasing-safe by this function's own rule (:140-143): full-strip kernels hold
+                    # the tile in registers between read and store; only `_edge!` is row-serial.
+                    if div(mre, W) == 1
+                        _microkernel_unpacked!(
+                            Bp, ldb, Ap, ldM, ir, Bp + plo * sz, ldb, jr, kc,
+                            one(T), zero(T), Val(1), Val(_NR), Val(false), Val(true)
+                        )
+                    else
+                        _microkernel_unpacked!(
+                            Bp, ldb, Ap, ldM, ir, Bp + plo * sz, ldb, jr, kc,
+                            one(T), zero(T), Val(2), Val(_NR), Val(false), Val(true)
+                        )
+                    end
+                elseif nre == nr
+                    _microkernel_unpacked_mrows!(
+                        Bp, ldb, Ap, ldM, ir, Bp + plo * sz, ldb, jr, kc,
+                        one(T), zero(T), mre, cld(mre, W) == 1 ? Val(1) : Val(_MR),
+                        Val(_NR), Val(false), Val(true), Val(_vwidth(T))
+                    )
+                elseif upM
+                    _microkernel_unpacked_edge!(
+                        Bp, ldb, Ap, ldM, ir, Bp + plo * sz, ldb, jr, kc,
+                        one(T), zero(T), mre, nre, false, true
+                    )
+                else
+                    @inbounds for j in 0:(nre - 1), p in 0:(kc - 1)
+                        unsafe_store!(Ep, unsafe_load(Bp, plo + p + (jr + j) * ldb + 1), p + j * lde + 1)
+                    end
+                    _microkernel_unpacked_edge!(
+                        Bp, ldb, Ap, ldM, ir, Ep - jr * lde * sz, lde, jr, kc,
+                        one(T), zero(T), mre, nre, false, true
+                    )
+                end
+                jr += nr
+            end
+        end
+    else
+        m = nm; lde = mr
+        nt = cld(k, nr)
+        # Row-blocks OUTER: the in-place hazard is row-local (each tile reads/writes only its own
+        # rows), so row-blocks are independent — hoisting them keeps the 16×k A-slab L1-resident
+        # across its column tiles instead of re-streaming all m×k per tile (the wide-m killer).
+        ir = 0
+        while ir < m
+            mre = min(mr, m - ir)
+            for t in (upM ? ((nt - 1):-1:0) : (0:(nt - 1)))
+                jr = t * nr; nre = min(nr, k - jr)
+                plo = upM ? 0 : jr
+                phi = upM ? min(k, jr + nre) : k
+                Bsp = Mp + plo * sz; kc = phi - plo
+                if mre == mr && nre == nr
+                    _microkernel_unpacked!(
+                        Bp, ldb, Bp + plo * ldb * sz, ldb, ir, Bsp, ldM, jr, kc,
+                        one(T), zero(T), Val(_MR), Val(_NR), Val(false), Val(true)
+                    )
+                elseif nre == nr && rem(mre, W) == 0 && div(mre, W) <= 2
+                    # W-aligned partial rows → unmasked clipped kernel (same ladder and same reasoning
+                    # as the side-L site above; vr ∈ {1,2} since mre < mr here).
+                    if div(mre, W) == 1
+                        _microkernel_unpacked!(
+                            Bp, ldb, Bp + plo * ldb * sz, ldb, ir, Bsp, ldM, jr, kc,
+                            one(T), zero(T), Val(1), Val(_NR), Val(false), Val(true)
+                        )
+                    else
+                        _microkernel_unpacked!(
+                            Bp, ldb, Bp + plo * ldb * sz, ldb, ir, Bsp, ldM, jr, kc,
+                            one(T), zero(T), Val(2), Val(_NR), Val(false), Val(true)
+                        )
+                    end
+                elseif nre == nr
+                    _microkernel_unpacked_mrows!(
+                        Bp, ldb, Bp + plo * ldb * sz, ldb, ir, Bsp, ldM, jr, kc,
+                        one(T), zero(T), mre, cld(mre, W) == 1 ? Val(1) : Val(_MR),
+                        Val(_NR), Val(false), Val(true), Val(_vwidth(T))
+                    )
+                else
+                    # Edge kernel is COLUMN-serial and the A-operand is B itself: column j+1's
+                    # contraction re-reads columns already stored (they're inside [plo,phi) on both
+                    # uplos). Compute the strip into a dest scratch, copy back after.
+                    _microkernel_unpacked_edge!(
+                        Ep - (ir + jr * lde) * sz, lde,
+                        Bp + plo * ldb * sz, ldb, ir, Bsp, ldM, jr, kc,
+                        one(T), zero(T), mre, nre, false, true
+                    )
+                    @inbounds for j in 0:(nre - 1), r in 0:(mre - 1)
+                        unsafe_store!(
+                            Bp, unsafe_load(Ep, r + j * lde + 1),
+                            ir + r + (jr + j) * ldb + 1
+                        )
+                    end
+                end
+            end
+            ir += mr
+        end
+    end
+    return nothing
 end
 # ESCAPE AUDIT (@scope arn), shared by the two bases below: no handle leaves either block. `Mv` and
 # `Btv` are passed only to `_mat_tri!` (indexes it), the broadcast conj, and `gemm!` — whose fast path
@@ -510,8 +541,10 @@ function _trmm_cmplx_base_L!(up::Bool, tr::Bool, cj::Bool, unit::Bool, k::Int, A
         cj && @inbounds(Mv .= conj.(Mv))            # 'C' variant: conjugate the materialized op
         Btv = borrow!(arn, T, k, n)                 # EXACT k×n — ld no longer depends on call history
         gemm!(Btv, Mv, B)                           # Btv = M·B  (complex SIMD gemm)
-        @inbounds for j in 1:n, i in 1:k            # B := M·B
-            B[i, j] = Btv[i, j]
+        @inbounds for j in 1:n                      # B := M·B
+            @simd ivdep for i in 1:k                # `Btv` is arena memory: it cannot overlap `B`
+                B[i, j] = Btv[i, j]
+            end
         end
     end
     return B
@@ -527,8 +560,10 @@ function _trmm_cmplx_base_R!(up::Bool, tr::Bool, cj::Bool, unit::Bool, k::Int, A
         cj && @inbounds(Mv .= conj.(Mv))
         Btv = borrow!(arn, T, m, k)                 # EXACT m×k
         gemm!(Btv, B, Mv)                           # Btv = B·M
-        @inbounds for j in 1:k, i in 1:m
-            B[i, j] = Btv[i, j]
+        @inbounds for j in 1:k
+            @simd ivdep for i in 1:m                # `Btv` is arena memory: it cannot overlap `B`
+                B[i, j] = Btv[i, j]
+            end
         end
     end
     return B
@@ -572,7 +607,7 @@ function _trmm_cmplx_small_L!(up::Bool, tr::Bool, cj::Bool, unit::Bool, k::Int, 
                 jr = 0
                 while jr < n
                     nre = min(nr, n - jr)
-                    # `Val{FULL}` (9th Val) gates MASKED vs unmasked A-loads inside the k-loop and masked vs
+                    # The FULL switch gates MASKED vs unmasked A-loads inside the k-loop and masked vs
                     # unmasked stores in the epilogue. `_uker_sweep!` (gemm.jl) dispatches Val(true) whenever
                     # `mre == mr`; this driver used to hardwire Val(false) on BOTH branches, so every tile ran
                     # masked even when full — and at the failing gate sizes mr divides k, so EVERY tile is
@@ -588,17 +623,17 @@ function _trmm_cmplx_small_L!(up::Bool, tr::Bool, cj::Bool, unit::Bool, k::Int, 
                     if mre == mr                                     # full-height tile → unmasked
                         _uker_cmplx!(
                             Bp, ldb, Ap, ldM, ir, Bs, ldb, jr, kc, onr, zr, mre, nre,
-                            Val((_CMR, _CNR_SMALL, false, 1, 1, true, true, false, true, false)), 0, true
+                            Val((_CMR, _CNR_SMALL, false, 1, 1, true)), 0, true, true, true, false, false
                         )
                     elseif full
                         _uker_cmplx!(
                             Bp, ldb, Ap, ldM, ir, Bs, ldb, jr, kc, onr, zr, mre, nre,
-                            Val((_CMR, _CNR_SMALL, false, 1, 1, true, true, false, false, false)), 0, true
+                            Val((_CMR, _CNR_SMALL, false, 1, 1, false)), 0, true, true, true, false, false
                         )
                     else
                         _uker_cmplx!(
                             Bp, ldb, Ap, ldM, ir, Bs, ldb, jr, kc, onr, zr, mre, nre,
-                            Val((1, _CNR_SMALL, false, 1, 1, true, true, false, false, false)), 0, true
+                            Val((1, _CNR_SMALL, false, 1, 1, false)), 0, true, true, true, false, false
                         )
                     end
                     jr += nr
@@ -637,23 +672,23 @@ function _trmm_cmplx_small_R!(up::Bool, tr::Bool, cj::Bool, unit::Bool, k::Int, 
                     plo = upM ? 0 : jr; phi = upM ? min(k, jr + nre) : k; kc = phi - plo
                     Aop = Bp + 2 * plo * ldb * sz          # B-operand (A-slot): B cols [plo,phi)
                     Bop = Mp + 2 * plo * sz                # M (B-slot): rows [plo,phi)
-                    # See the matching note in `_trmm_cmplx_small_L!`: the 9th Val is FULL (unmasked
+                    # See the matching note in `_trmm_cmplx_small_L!`: the FULL switch (unmasked
                     # A-loads + unmasked stores), `_uker_sweep!` sets it whenever `mre == mr`, and this
                     # driver used to hardwire it false so every tile ran masked even when full.
                     if mre == mr                                     # full-height tile → unmasked
                         _uker_cmplx!(
                             Bp, ldb, Aop, ldb, ir, Bop, ldM, jr, kc, onr, zr, mre, nre,
-                            Val((_CMR, _CNR_SMALL, false, 1, 1, true, true, false, true, false)), 0, true
+                            Val((_CMR, _CNR_SMALL, false, 1, 1, true)), 0, true, true, true, false, false
                         )
                     elseif full
                         _uker_cmplx!(
                             Bp, ldb, Aop, ldb, ir, Bop, ldM, jr, kc, onr, zr, mre, nre,
-                            Val((_CMR, _CNR_SMALL, false, 1, 1, true, true, false, false, false)), 0, true
+                            Val((_CMR, _CNR_SMALL, false, 1, 1, false)), 0, true, true, true, false, false
                         )
                     else
                         _uker_cmplx!(
                             Bp, ldb, Aop, ldb, ir, Bop, ldM, jr, kc, onr, zr, mre, nre,
-                            Val((1, _CNR_SMALL, false, 1, 1, true, true, false, false, false)), 0, true
+                            Val((1, _CNR_SMALL, false, 1, 1, false)), 0, true, true, true, false, false
                         )
                     end
                 end
@@ -911,7 +946,43 @@ end
 # them, and whether a join is worth paying is `_trsm_workers`'s question at the call site.
 @inline _trmm_left_owns(A, B, transA::Char, sl::Bool, k::Int) =
     sl && eltype(B) === Float64 && transA != 'C' &&
-        _strided1(A) && _strided1(B) && size(B, 1) == k
+    _strided1(A) && _strided1(B) && size(B, 1) == k
+
+# Which of the two side-L routes a call `_trmm_left_owns` accepts takes: the one-pass packed driver
+# above `_TRMM_PACK_MIN`, the halving recursion at or below it. Keyed on `k` alone, which a column
+# split leaves whole, so a band and the unsplit call take the same route.
+# Never with a matrix coprocessor: the packed driver runs the SIMD micro-kernel, while the
+# recursion's off-diagonal products can reach the SME kernel (see the side-R table at
+# `_trmmr_sme_owns`: 63 GFLOP/s packed against 234-284 through gemm on an M6).
+@inline _trmm_lpacked(k::Int) = !_SME_F64 && k > _TRMM_PACK_MIN + (@inbounds _EXPINT[2])
+@inline _trmml_mrv(::Type{T}) where {T} = _unified_ok(T) ? Val(1) : Val(_MR)
+
+# B := α·op(A)·B for a side-L call `_trmm_left_owns` accepts, on the whole of B or on one column
+# band of it. The serial entry, a pool worker and a caller that lost the pool claim all come through
+# here, which is what makes the result the same bits at every thread count: the packed driver's
+# blocking is a function of `k` and its tiles start on the same columns in a band as in the whole,
+# and the recursion routes its products from `nroute`. `nroute` is B's undivided column count (-1
+# when B is the whole problem) and `wi` the worker index (0 when serial).
+function _trmm_left_band!(up::Bool, tr::Bool, unit::Bool, α::T, A, B, nroute::Int, wi::Int) where {T}
+    k = size(A, 1)
+    if _trmm_lpacked(k)
+        _trmm_packed!(up, tr, unit, α, A, B, _trmml_mrv(T), wi)
+    else
+        _trmm_left!(up, tr, false, unit, A, B, nroute)
+        isone(α) || _scal_all!(B, α)
+    end
+    return B
+end
+# Grow every worker's pack slot before a side-L job is published; a chunk body must not allocate.
+@inline function _trmml_prefit!(::Type{T}, m::Int, n::Int, nw::Int) where {T <: BlasReal}
+    _trmm_lpacked(m) || return nothing
+    len = _trmml_len(T, m, n, (_unified_ok(T) ? 1 : _MR) * _vwidth(T))
+    for wi in 1:nw
+        _trmmr_pack(T, wi, len)
+    end
+    return nothing
+end
+_trmml_prefit!(::Type{T}, ::Int, ::Int, ::Int) where {T} = nothing
 
 # `nroute` is the UNDIVIDED column count of B, or -1 for an unsplit call. Every predicate in this
 # function and in its bases keys on `k`, the triangular dimension, which a COLUMN split leaves whole
@@ -922,7 +993,9 @@ end
 function _trmm_left!(up::Bool, tr::Bool, cj::Bool, unit::Bool, A, B, nroute::Int = -1)
     nrt = nroute < 0 ? size(B, 2) : nroute
     k = size(A, 1)
-    if eltype(B) <: BlasReal && !cj && k <= _TRMM_BASE_R
+    if !cj && _sme_trmm_owns(k, nrt, A, B)
+        return _sme_trmm!(true, up, tr, unit, A, B)
+    elseif eltype(B) <: BlasReal && !cj && k <= _TRMM_BASE_R
         return k <= _fh_trmm_ddirect() ? _trmm_dense_L!(up, tr, unit, A, B) :
             _trmm_small!(true, up, tr, unit, A, B)
     elseif eltype(B) <: BlasComplex && k <= _TRMM_BASE     # complex: K-TRIM small kernel (half flops);
@@ -1011,119 +1084,120 @@ end
     return _scal!(n, s, p, 1)   # _scal! accepts a pointer (level1)
 end
 
-# Packed single-pass trmm side-R: B := B·op(A) as ONE K-trimmed blocked-gemm sweep (mirror of
-# _trmm_packed!). B is copied once to a contiguous scratch (kills the in-place aliasing outright,
-# O(mk) ≪ O(mk²/2)); op(A) packs per pc-block into nr-panels with zeros outside the triangle and only
-# the rows each column-tile actually contracts (per-tile K-trim at nr granularity — the trim that kept
-# the flat/recursion versions from gemm efficiency lived at panel granularity). Real non-conj.
-function _pack_B_triR!(
-        Bp::Vector{T}, A, pc::Int, kce::Int, k::Int, upM::Bool, tr::Bool,
-        unit::Bool, nr::Int
-    ) where {T}
-    np = cld(k, nr)
-    @inbounds for jp in 0:(np - 1)
-        j0 = jp * nr
-        plo = upM ? 0 : max(0, j0 - pc)                              # rows this panel's tiles contract
-        phi = upM ? clamp(j0 + nr - pc, 0, kce) : kce
-        plo >= phi && continue
-        base = jp * nr * kce
-        for p in plo:(phi - 1)
-            gp = pc + p
-            for c in 0:(nr - 1)
-                gj = j0 + c
-                v = if gj < k && (upM ? (gp <= gj) : (gp >= gj))
-                    (unit && gp == gj) ? one(T) : (tr ? A[gj + 1, gp + 1] : A[gp + 1, gj + 1])
-                else
-                    zero(T)
-                end
-                Bp[base + p * nr + c + 1] = v
-            end
-        end
-    end
-    return
+# One-pass packed trmm, side 'R': B := B·op(A) as one blocked product with the gemm micro-kernel. op(A) is
+# packed per k-block into `nr`-column panels with zeros outside the triangle, and each column tile
+# contracts only the rows it needs. Real element types.
+# Elements of pack scratch this driver needs: one k-block of op(A) in `_NR`-column panels, then one
+# row block of B. A function of `k` alone — `kc` is capped by `k`, the panel count divides `k`, and
+# the row block is bounded by its cache share whatever the row count — so a row band needs exactly
+# what the whole problem does, which is what lets the pool size every worker's slot from the unsplit
+# dimensions.
+@inline _trmmr_kc(k::Int) = (kc = min(_fh_trmm_rkc(), k); kc < k ? max(_NR, (kc ÷ _NR) * _NR) : kc)
+@inline _trmmr_tri(k::Int) = cld(k, _NR) * _NR * _trmmr_kc(k)
+@inline function _trmmr_blk(::Type{T}, k::Int) where {T}
+    kc = _trmmr_kc(k); mr = _MR * _vwidth(T)
+    return _trmmr_tri(k) + _at_mc_kc(_HW, T, kc, mr, typemax(Int)) * kc
 end
-# Elements of op(A) pack scratch this driver needs. A function of `k` alone — `kc` is capped by `k`
-# and the panel count divides `k` — so a row band needs exactly what the whole problem does, which is
-# what lets the pool size every worker's slot from the unsplit dimensions.
-@inline _trmmr_blk(::Type{T}, k::Int) where {T} = cld(k, _NR) * _NR * min(_fh_trmm_rkc(), k)
 
 # `wi` is this call's worker index, or 0 for a serial call. A worker takes its own pre-sized slot; a
-# serial call keeps the per-task buffer, so the serial path is unchanged. See `_trmmr_pack`.
+# serial call keeps the per-task buffer. See `_trmmr_pack`.
+#
+# B is both the left operand and the result, and no copy of it is kept: each k-block of B's columns
+# is packed one row block at a time, immediately before the tiles that overwrite it. That is safe
+# because the k-blocks are taken in the order in which a column's own block is its first contribution
+# — descending for an upper op(A), where column j reads columns p <= j, ascending for a lower one —
+# so a block of columns is still the input when it is packed and is only accumulated into afterwards.
+# `kc` is a whole number of `_NR`-column tiles whenever there is more than one block, so no tile
+# spans two blocks and none overwrites a column a later block still has to read.
 function _trmm_packedR!(
         up::Bool, tr::Bool, unit::Bool, A, B, ::Type{T}, wi::Int = 0
     ) where {T <: BlasReal}
     m, k = size(B); W = _vwidth(T); mr = _MR * W; nr = _NR
     upM = (up != tr)
-    kc = min(_fh_trmm_rkc(), k); mc = _at_mc_kc(_HW, T, kc, mr, cld(m, mr) * mr)
+    kc = _trmmr_kc(k); mc = _at_mc_kc(_HW, T, kc, mr, cld(m, mr) * mr)
+    tri = _trmmr_tri(k); blk = _trmmr_blk(T, k)
     Bp = if wi > 0
-        _trmmr_pack(T, wi, _trmmr_blk(T, k))
+        _trmmr_pack(T, wi, blk)
     else
-        _, b = _gemm_scratch(T, 0, _trmmr_blk(T, k)); b
+        _, b = _gemm_scratch(T, 0, blk); b
     end
-    # Pre-pack ALL of B (the gemm A-operand) up front, before any C write — B IS C here, so packing it
-    # once both captures the input (no separate copy pass; ~2% of runtime at 1024) and feeds the whole
-    # sweep. Slot layout: (pc-block, ic-block) → a fixed-size mr-panel group.
-    nic = cld(m, mc); npc = cld(k, kc); slot = cld(mc, mr) * mr * kc
-    Apf = _trmm_bpf(T, npc * nic * slot)
+    Apv = view(Bp, (tri + 1):blk)
+    npc = cld(k, kc)
     ldb = stride(B, 2); sz = sizeof(T)
-    GC.@preserve B Apf Bp begin
+    GC.@preserve B Bp begin
         pB = pointer(B)
-        pc = 0; pb = 0
-        while pc < k                                                 # pre-pack phase (reads only)
-            kce = min(kc, k - pc)
-            ic = 0; icx = 0
-            while ic < m
-                mce = min(mc, m - ic)
-                off = (pb * nic + icx) * slot
-                _pack_A!(
-                    view(Apf, (off + 1):(off + cld(mce, mr) * mr * kce)), B, ic, pc, mce, kce,
-                    false, one(T), mr
-                )
-                ic += mc; icx += 1
-            end
-            pc += kc; pb += 1
-        end
-        Apfp = pointer(Apf); Bpp = pointer(Bp)
-        pc = 0; pb = 0
-        while pc < k
+        Bpp = pointer(Bp); App = Bpp + tri * sz
+        for t in 0:(npc - 1)
+            pb = upM ? npc - 1 - t : t
+            pc = pb * kc
             kce = min(kc, k - pc)
             _pack_B_triR!(Bp, A, pc, kce, k, upM, tr, unit, nr)
-            ic = 0; icx = 0
+            # Column tiles this block reaches: an upper op(A) feeds columns from the block onward, a
+            # lower one columns up to the block's end.
+            jlo = upM ? pc : 0
+            jhi = upM ? k : pc + kce
+            ic = 0
             while ic < m
                 mce = min(mc, m - ic)
-                App = Apfp + (pb * nic + icx) * slot * sz
-                jr = 0
-                while jr < k
+                _pack_A!(Apv, B, ic, pc, mce, kce, false, one(T), mr)
+                jr = jlo
+                while jr < jhi
                     nre = min(nr, k - jr)
                     plo = upM ? 0 : max(0, jr - pc)                  # per-tile K-trim
                     phi = upM ? min(kce, jr + nre - pc) : kce
                     cnt = phi - plo
-                    if cnt > 0
-                        ow = upM ? (pb == 0) : (pb == div(jr, kc))   # first contributing block → β=0
-                        ir = 0
-                        while ir < mce
-                            mre = min(mr, mce - ir)
-                            Apanel = App + (div(ir, mr) * mr * kce + plo * mr) * sz
-                            Bpanel = Bpp + (div(jr, nr) * nr * kce + plo * nr) * sz
-                            Cblk = pB + ((ic + ir) + jr * ldb) * sz
-                            if mre == mr && nre == nr
-                                ow ? _microkernel!(Ptr{T}(Cblk), ldb, Ptr{T}(Apanel), Ptr{T}(Bpanel), cnt, Val(_MR), Val(_NR), Val(true)) :
-                                    _microkernel!(Ptr{T}(Cblk), ldb, Ptr{T}(Apanel), Ptr{T}(Bpanel), cnt, Val(_MR), Val(_NR), Val(false))
-                            else
-                                ow ? _microkernel_masked!(Ptr{T}(Cblk), ldb, Ptr{T}(Apanel), Ptr{T}(Bpanel), cnt, mre, nre, Val(_MR), Val(_NR), Val(true)) :
-                                    _microkernel_masked!(Ptr{T}(Cblk), ldb, Ptr{T}(Apanel), Ptr{T}(Bpanel), cnt, mre, nre, Val(_MR), Val(_NR), Val(false))
-                            end
-                            ir += mr
+                    ow = pb == div(jr, kc)                           # the tile's own block comes first → β=0
+                    ir = 0
+                    while ir < mce
+                        mre = min(mr, mce - ir)
+                        Apanel = App + (div(ir, mr) * mr * kce + plo * mr) * sz
+                        Bpanel = Bpp + (div(jr, nr) * nr * kce + plo * nr) * sz
+                        Cblk = pB + ((ic + ir) + jr * ldb) * sz
+                        if mre == mr && nre == nr
+                            ow ? _microkernel!(Ptr{T}(Cblk), ldb, Ptr{T}(Apanel), Ptr{T}(Bpanel), cnt, Val(_MR), Val(_NR), Val(true)) :
+                                _microkernel!(Ptr{T}(Cblk), ldb, Ptr{T}(Apanel), Ptr{T}(Bpanel), cnt, Val(_MR), Val(_NR), Val(false))
+                        else
+                            ow ? _microkernel_masked!(Ptr{T}(Cblk), ldb, Ptr{T}(Apanel), Ptr{T}(Bpanel), cnt, mre, nre, Val(_MR), Val(_NR), Val(true)) :
+                                _microkernel_masked!(Ptr{T}(Cblk), ldb, Ptr{T}(Apanel), Ptr{T}(Bpanel), cnt, mre, nre, Val(_MR), Val(_NR), Val(false))
                         end
+                        ir += mr
                     end
                     jr += nr
                 end
-                ic += mc; icx += 1
+                ic += mc
             end
-            pc += kc; pb += 1
         end
     end
     return B
+end
+# Pack rows [pc, pc+kce) of the triangular op(A) into `nr`-column panels for `_trmm_packedR!`: the
+# columns that block reaches, as a dense pack, then the panels that cross the diagonal get zeros
+# where the dense pack copied the other triangle and ones on a unit diagonal. Only the `nr` rows of
+# such a panel that lie inside its own tile need that: the driver's per-tile k-range stops at the
+# tile, so the rows of the other triangle beyond it are never read. `pc` is a multiple of `nr`.
+function _pack_B_triR!(
+        Bp::Vector{T}, A, pc::Int, kce::Int, k::Int, upM::Bool, tr::Bool,
+        unit::Bool, nr::Int
+    ) where {T}
+    jlo = upM ? pc : 0
+    jhi = upM ? k : pc + kce
+    _pack_B!(Bp, A, pc, jlo, kce, jhi - jlo, tr, nr, (jlo ÷ nr) * nr * kce)
+    @inbounds for j0 in pc:nr:(pc + kce - 1)
+        base = (j0 ÷ nr) * nr * kce
+        for r in 0:(min(nr, pc + kce - j0) - 1)
+            gp = j0 + r; row = base + (gp - pc) * nr
+            for c in 0:(nr - 1)
+                gj = j0 + c
+                gj < k || break
+                if upM ? (gp > gj) : (gp < gj)
+                    Bp[row + c + 1] = zero(T)
+                elseif unit && gp == gj
+                    Bp[row + c + 1] = one(T)
+                end
+            end
+        end
+    end
+    return
 end
 # `wi` is the caller's worker index, or 0 when serial. It reaches only `_trmm_packedR!`, which is the
 # one route below here that a threaded side-R call may take — see the entry in `trmm!`, which arms the
@@ -1133,11 +1207,14 @@ end
 # ROW extent is the band's under a split, and `_gemm_core!` picks its kernel from that extent.
 function _trmm_right!(up::Bool, tr::Bool, cj::Bool, unit::Bool, A, B, wi::Int = 0, mroute::Int = -1)
     k = size(A, 1)
-    if eltype(B) <: BlasReal && !cj && k <= _TRMM_BASE_R
+    mrt = mroute < 0 ? size(B, 1) : mroute
+    if !cj && _sme_trmm_owns(k, mrt, A, B)
+        return _sme_trmm!(false, up, tr, unit, A, B)
+    elseif eltype(B) <: BlasReal && !cj && k <= _TRMM_BASE_R
         return k <= _fh_trmm_ddirect() ? _trmm_right_base!(up, tr, cj, unit, k, A, B) :
             _trmm_small!(false, up, tr, unit, A, B)
     elseif _strided1(B) && eltype(B) === Float64 && !cj && k > _fh_trmm_rpack() &&
-            !_trmmr_sme_owns(Float64, k, size(B, 1), A, B)
+            !_trmmr_sme_owns(Float64, k, mrt, A, B)
         return _trmm_packedR!(up, tr, unit, A, B, Float64, wi)
     elseif eltype(B) <: BlasReal && !cj
         # FLAT panel loop: each _TRMM_RPANEL-column panel of B gets ONE fat off-diagonal gemm on a
@@ -1235,7 +1312,7 @@ function _trmm!(side_left::Bool, up::Bool, tr::Bool, cj::Bool, unit::Bool, α::N
     # α==0 ⇒ B := 0 with A not referenced (reference ?trmm). α is applied AFTER the product below, so
     # without this an Inf/NaN anywhere in A or in the unset B becomes NaN·0 = NaN rather than 0.
     # Not applied to AD types — see the matching note in `_gemm_core!` on `iszero(::Dual)`.
-    if eltype(B) <: Union{BlasReal, BlasComplex} && iszero(α)
+    if eltype(B) <: Union{BlasReal, BlasComplex} && _exactzero(α)
         fill!(B, zero(eltype(B)))
         return B
     end
@@ -1244,7 +1321,7 @@ function _trmm!(side_left::Bool, up::Bool, tr::Bool, cj::Bool, unit::Bool, α::N
     else
         _trmm_right!(up, tr, cj, unit, A, B)
     end
-    isone(α) || _scal_all!(B, α)
+    _exactone(α) || _scal_all!(B, α)
     return B
 end
 @inline function _scal_all!(B, α)
@@ -1359,58 +1436,61 @@ end
     return
 end
 
+# The k-block of the side-L packed driver: gemm's, cut to a whole number of row tiles when the
+# triangle spans more than one block (see `_trmm_packed!`). `_EXPINT[5]` (0 = off) overrides it for
+# measurements.
+@inline function _trmml_kc(::Type{T}, m::Int, mr::Int) where {T}
+    kc = min(_KC, m)
+    ov = @inbounds _EXPINT[5]
+    ov > 0 && (kc = min(max(ov, _vwidth(T)), m))
+    return kc < m ? max(mr, (kc ÷ mr) * mr) : kc
+end
+# Elements of pack scratch `_trmm_packed!` needs for an m×m triangle and any column band of an
+# n-column B: one row block of op(A), then one k-block of the widest column block a band can form.
+@inline function _trmml_len(::Type{T}, m::Int, n::Int, mr::Int) where {T}
+    kc = _trmml_kc(T, m, mr)
+    ncmax = min(max(_NR, (_NC ÷ _NR) * _NR), cld(n, _NR) * _NR)
+    return (_at_mc_kc(_HW, T, kc, mr, cld(m, mr) * mr) + ncmax) * kc
+end
 # Single-pass packed trmm, side 'L': B := α·op(A)·B, A triangular m×m. = gemm(op(A_triangle), B) with
 # A's non-stored half packed as zero (correct flops with the gemm microkernel). Per A-panel: skip
 # fully-zero, plain _pack_A! fully-stored, _pack_A_tri! diagonal-straddling. Real only; α into the pack.
-# IN-PLACE (no full B-copy): trmm-L columns are independent, so per jc column-panel we pack ALL of its
-# pc-blocks into Bpf (capturing the input) BEFORE zeroing that panel of B — the pack itself is the copy,
-# so the separate Bc scratch is gone. (Bpf holds the whole panel: nblk pc-blocks × one packed block.)
-# GKH ownership: const-dispatch the gated real types (_trmm_packed! is BlasReal-only, so Float64/Float32
-# are the only hot callers) → bare field load, no runtime `get!` (~130 ns) and no box signal. IdDict stays
-# as the open-ended fallback only.
-# One buffer per thread (it is written during the call) — see `_l3ws`.
-const _TRMM_BPF = Base.OncePerThread{IdDict{DataType, Vector}}(IdDict{DataType, Vector})
-const _TRMM_BPF_F64 = Base.OncePerThread{Vector{Float64}}(() -> Float64[])
-const _TRMM_BPF_F32 = Base.OncePerThread{Vector{Float32}}(() -> Float32[])
-@inline _trmm_bpf(::Type{Float64}, len::Int) = _ws_grow!(_TRMM_BPF_F64(), len)   # one growth point (workspace.jl)
-@inline _trmm_bpf(::Type{Float32}, len::Int) = _ws_grow!(_TRMM_BPF_F32(), len)
-function _trmm_bpf(::Type{T}, len::Int) where {T}
-    v = get!(() -> T[], _TRMM_BPF(), T)::Vector{T}
-    return _ws_grow!(v, len)
-end
-function _trmm_packed!(up::Bool, tr::Bool, unit::Bool, α::T, A, B, ::Val{MRV} = Val(_MR)) where {T <: BlasReal, MRV}
+#
+# B is both the right operand and the result, and no copy of it is kept: each k-block of B's rows is
+# packed immediately before the tiles that overwrite it. That is safe because the k-blocks are taken
+# in the order in which a row's own block is its first contribution — ascending for an upper op(A),
+# where row i reads rows p >= i, descending for a lower one — so a block of rows is still the input
+# when it is packed and is only accumulated into afterwards. `kc` is a whole number of row tiles
+# whenever there is more than one block, so no tile spans two blocks and none overwrites a row a
+# later block still has to read.
+# `wi` is this call's worker index, or 0 for a serial call. A worker takes its own slot, which the driver
+# sized with `_trmml_len` before publishing the job; a serial call takes the per-task buffer.
+function _trmm_packed!(
+        up::Bool, tr::Bool, unit::Bool, α::T, A, B, ::Val{MRV} = Val(_MR), wi::Int = 0
+    ) where {T <: BlasReal, MRV}
     m = size(B, 1); n = size(B, 2); W = _vwidth(T); mr = MRV * W; nr = _NR
     packed_upper = (up != tr)
-    kc = min(_KC, m)
-    # EXPERIMENT (_EXPINT[5], 0 = off): a trmm-SPECIFIC kc — the AOCL/BLIS `bli_trmm_determine_kc` arm.
-    # At gate sizes the derived kc covers the WHOLE triangle in a single pc-block, so every tile packs
-    # through _pack_A_tri! and half the packed-A buffer is zero-fill. A smaller kc turns most of the
-    # triangle into fully-dense `stored` blocks (cheap _pack_A!, no zero-fill) plus wholly-skipped
-    # zpanels. This is a PACK-TRAFFIC / footprint lever, NOT the flop lever falsified on 2026-08-17 —
-    # the zero FMAs themselves measured free, so only the packing and residency can still be paying.
-    ov = @inbounds _EXPINT[5]
-    ov > 0 && (kc = min(max(ov, W), m))
-    @inbounds _EXPINT[6] = kc                    # witness: the kc this call actually ran with
+    kc = _trmml_kc(T, m, mr)
     mc = _at_mc_kc(_HW, T, kc, mr, cld(m, mr) * mr)
     nc = _gemm_nc(n, nr)
-    nblk = cld(m, kc); bpf_blk = cld(nc, nr) * nr * kc          # one packed pc-block slot (padded to kc)
-    Ap, _ = _gemm_scratch(T, cld(mc, mr) * mr * kc, 1)
-    Bpf = _trmm_bpf(T, nblk * bpf_blk)
+    nblk = cld(m, kc)
+    lenA = mc * kc; len = lenA + cld(nc, nr) * nr * kc
+    Ap = if wi > 0
+        _trmmr_pack(T, wi, len)
+    else
+        a, _ = _gemm_scratch(T, len, 0); a
+    end
     ldc = stride(B, 2); sz = sizeof(T)
-    GC.@preserve B Ap Bpf begin
-        Cp0 = pointer(B); App = pointer(Ap); Bfp = pointer(Bpf)
+    GC.@preserve B Ap begin
+        Cp0 = pointer(B); App = pointer(Ap); Bfp = App + lenA * sz
         jc = 0
         while jc < n
             nce = min(nc, n - jc)
-            pc = 0; pb = 0                                       # Phase 1: pack whole jc-panel of B
-            while pc < m
+            for t in 0:(nblk - 1)
+                pb = packed_upper ? t : nblk - 1 - t
+                pc = pb * kc
                 kce = min(kc, m - pc)
-                _pack_B!(Bpf, B, pc, jc, kce, nce, false, nr, pb * bpf_blk)
-                pc += kc; pb += 1
-            end
-            pc = 0; pb = 0                                       # Phase 2: compute from Bpf (no zero pass:
-            while pc < m                                          # each tile's FIRST contribution overwrites)
-                kce = min(kc, m - pc)
+                _pack_B!(Ap, B, pc, jc, kce, nce, false, nr, lenA)
                 ic = 0
                 while ic < m
                     mce = min(mc, m - ic); a_hi = ic + mce - 1; p_hi = pc + kce - 1
@@ -1427,11 +1507,9 @@ function _trmm_packed!(up::Bool, tr::Bool, unit::Bool, α::T, A, B, ::Val{MRV} =
                                 plo = stored ? 0 : (packed_upper ? max(0, r0 - pc) : 0)
                                 cnt = stored ? kce : (packed_upper ? kce - plo : min(kce, r0 + mre - pc))
                                 if cnt > 0
-                                    # this pc-block is the tile's FIRST contribution → overwrite (β=0),
-                                    # no zero pass + no C read. upper: first block = div(r0,kc); lower: pb 0.
-                                    ow = packed_upper ? (pb == div(r0, kc)) : (pb == 0)
+                                    ow = pb == div(r0, kc)           # the tile's own block comes first → β=0
                                     Apanel = App + (div(ir, mr) * mr * kce + plo * mr) * sz
-                                    Bpanel = Bfp + (pb * bpf_blk + div(jr, nr) * nr * kce + plo * nr) * sz
+                                    Bpanel = Bfp + (div(jr, nr) * nr * kce + plo * nr) * sz
                                     Cblk = Ptr{T}(Cp0 + ((ic + ir) + (jc + jr) * ldc) * sz)
                                     if mre == mr && nre == nr
                                         ow ? _microkernel!(Cblk, ldc, Ptr{T}(Apanel), Ptr{T}(Bpanel), cnt, Val(MRV), Val(_NR), Val(true)) :
@@ -1448,7 +1526,6 @@ function _trmm_packed!(up::Bool, tr::Bool, unit::Bool, α::T, A, B, ::Val{MRV} =
                     end
                     ic += mc
                 end
-                pc += kc; pb += 1
             end
             jc += nc
         end
@@ -1508,19 +1585,184 @@ function _trmm_split_L!(up::Bool, tr::Bool, unit::Bool, A, B, mrv::Val)
     return B
 end
 
+# ── Option characters of the level-3 entries ────────────────────────────────────────────────────
+# Each returns the upper-case BLAS letter, accepting either case as reference BLAS does (`LSAME`),
+# and throws `ArgumentError` for any other character.
+@noinline _throw_l3_uplo(op::Symbol, c::Char) =
+    throw(ArgumentError(lazy"$op: uplo must be 'U' or 'L', got $(repr(c))"))
+@noinline _throw_l3_diag(op::Symbol, c::Char) =
+    throw(ArgumentError(lazy"$op: diag must be 'N' or 'U', got $(repr(c))"))
+@noinline _throw_l3_trans_nc(op::Symbol, c::Char) =
+    throw(ArgumentError(lazy"$op: trans must be 'N' or 'C' for a complex matrix, got $(repr(c))"))
+@noinline _throw_l3_eltype(op::Symbol, TA, TB) = throw(
+    ArgumentError(
+        lazy"$op: an operand of eltype $TA cannot be represented in the output eltype $TB; convert the operands explicitly"
+    )
+)
+# One fold and one branch per letter. `_l3_fold` sets the ASCII case bit, which maps exactly the two
+# cases of a letter to its lower-case code; `_l3_letter` clears it again.
+@inline _l3_fold(c::Char) = reinterpret(UInt32, c) | 0x20000000
+@inline _l3_letter(u::UInt32) = reinterpret(Char, u & ~0x20000000)
+@inline function _l3_side(op::Symbol, c::Char)
+    u = _l3_fold(c)
+    (u == _l3_fold('L')) | (u == _l3_fold('R')) || _throw_side_lr(op, c)
+    return _l3_letter(u)
+end
+@inline function _l3_uplo(op::Symbol, c::Char)
+    u = _l3_fold(c)
+    (u == _l3_fold('U')) | (u == _l3_fold('L')) || _throw_l3_uplo(op, c)
+    return _l3_letter(u)
+end
+@inline function _l3_diag(op::Symbol, c::Char)
+    u = _l3_fold(c)
+    (u == _l3_fold('N')) | (u == _l3_fold('U')) || _throw_l3_diag(op, c)
+    return _l3_letter(u)
+end
+@inline function _l3_trans(op::Symbol, c::Char)
+    u = _l3_fold(c)
+    (u == _l3_fold('N')) | (u == _l3_fold('T')) | (u == _l3_fold('C')) || _throw_trans_ntc(op, c)
+    return _l3_letter(u)
+end
+
+# ── Staging through arena scratch ───────────────────────────────────────────────────────────────
+# The BLAS-float kernels take raw pointers typed by the output's element type and step rows by one
+# element. An operand that is not unit-row-stride, or has another element type, is copied into a
+# borrowed `PtrMatrix` of the output's element type; a staged output is copied back afterwards,
+# writing only the elements the routine may write.
+function _stage_full!(dst, src)
+    for j in axes(src, 2), i in axes(src, 1)
+        dst[i, j] = src[i, j]
+    end
+    return dst
+end
+# The `up` triangle of the n×n `src`, diagonal included.
+function _stage_tri!(dst, src, up::Bool, n::Int)
+    for j in 1:n, i in (up ? (1:j) : (j:n))
+        dst[i, j] = src[i, j]
+    end
+    return dst
+end
+
+# `f` is `trmm!` or `trsm!`; `B` has a BLAS-float element type. The staged operands are
+# `PtrMatrix{eltype(B)}`, so the inner call takes the ordinary routing.
+@noinline function _tr_staged!(f::F, B, A, side::Char, uplo::Char, transA::Char, diag::Char, alpha, k::Int) where {F}
+    T = eltype(B)
+    sA = !(_strided1(A) && eltype(A) === T)
+    sB = !_strided1(B)
+    m, n = size(B)
+    rA = _root(A); rB = _root(B)
+    @scope arn begin
+        As = borrow!(arn, T, sA ? k : 0, sA ? k : 0)
+        Bs = borrow!(arn, T, sB ? m : 0, sB ? n : 0)
+        GC.@preserve rA rB begin
+            Au = sA ? As : _pm(A)
+            Bu = sB ? Bs : _pm(B)
+            if sA                                   # only the `uplo` triangle of A is referenced
+                fill!(As, zero(T))
+                _stage_tri!(As, A, uplo == 'U', k)
+            end
+            sB && _stage_full!(Bs, B)
+            f(Bu, Au; side, uplo, transA, diag, alpha)
+            sB && _stage_full!(B, Bs)
+        end
+    end
+    return B
+end
+
+# `f` is `syrk!` or `herk!`; `C` has a BLAS-float element type. Only the `uplo` triangle of `C` is
+# copied in and out, so nothing outside it is written.
+@noinline function _rk_staged!(f::F, C, A, uplo::Char, trans::Char, alpha, beta) where {F}
+    T = eltype(C); n = size(C, 1); up = uplo == 'U'
+    sC = !_strided1(C)
+    sA = !(_strided1(A) && eltype(A) === T)
+    ma, na = size(A)
+    rC = _root(C); rA = _root(A)
+    @scope arn begin
+        Cs = borrow!(arn, T, sC ? n : 0, sC ? n : 0)
+        As = borrow!(arn, T, sA ? ma : 0, sA ? na : 0)
+        GC.@preserve rC rA begin
+            Cu = sC ? Cs : _pm(C)
+            Au = sA ? As : _pm(A)
+            if sC
+                fill!(Cs, zero(T))
+                _stage_tri!(Cs, C, up, n)
+            end
+            sA && _stage_full!(As, A)
+            f(Cu, Au; uplo, trans, alpha, beta)
+            sC && _stage_tri!(C, Cs, up, n)
+        end
+    end
+    return C
+end
+
+# The two-operand form, for `syr2k!` and `her2k!`.
+@noinline function _r2k_staged!(f::F, C, A, B, uplo::Char, trans::Char, alpha, beta) where {F}
+    T = eltype(C); n = size(C, 1); up = uplo == 'U'
+    sC = !_strided1(C)
+    sA = !(_strided1(A) && eltype(A) === T)
+    sB = !(_strided1(B) && eltype(B) === T)
+    ma, na = size(A)
+    rC = _root(C); rA = _root(A); rB = _root(B)
+    @scope arn begin
+        Cs = borrow!(arn, T, sC ? n : 0, sC ? n : 0)
+        As = borrow!(arn, T, sA ? ma : 0, sA ? na : 0)
+        Bs = borrow!(arn, T, sB ? ma : 0, sB ? na : 0)
+        GC.@preserve rC rA rB begin
+            Cu = sC ? Cs : _pm(C)
+            Au = sA ? As : _pm(A)
+            Bu = sB ? Bs : _pm(B)
+            if sC
+                fill!(Cs, zero(T))
+                _stage_tri!(Cs, C, up, n)
+            end
+            sA && _stage_full!(As, A)
+            sB && _stage_full!(Bs, B)
+            f(Cu, Au, Bu; uplo, trans, alpha, beta)
+            sC && _stage_tri!(C, Cs, up, n)
+        end
+    end
+    return C
+end
+
+# The Hermitian rank-k entries with nothing to add: C := β·C on the stored triangle with a real
+# diagonal, and C untouched when β is exactly 1 (reference ?herk, ?her2k).
+@noinline function _herk_scale_only!(C, up::Bool, β)
+    _exactone(β) && return C
+    _syrk_scaleC!(C, up, β)
+    if eltype(C) <: Complex
+        for i in axes(C, 1)
+            C[i, i] = real(C[i, i])
+        end
+    end
+    return C
+end
+
+# C := β·C over the whole matrix; β exactly 0 overwrites, so C is not read.
+function _l3_scale_full!(C, β)
+    _exactone(β) && return C
+    T = eltype(C); z = _exactzero(β)
+    for j in axes(C, 2), i in axes(C, 1)
+        C[i, j] = z ? zero(T) : β * C[i, j]
+    end
+    return C
+end
+
 # Public: B := α·op(A)·B (side 'L') or α·B·op(A) (side 'R'); A k×k triangular (uplo/transA/diag).
-function trmm!(
+@gated ptr function trmm!(
         B::AbstractMatrix, A::AbstractMatrix; side::Char = 'L', uplo::Char = 'U',
         transA::Char = 'N', diag::Char = 'N', alpha::Number = true
     )
     Base.require_one_based_indexing(B, A)
+    side = _l3_side(:trmm!, side); uplo = _l3_uplo(:trmm!, uplo)
+    transA = _l3_trans(:trmm!, transA); diag = _l3_diag(:trmm!, diag)
     sl = side == 'L'
     k = sl ? size(B, 1) : size(B, 2)
     (size(A, 1) == size(A, 2) == k) || _throw_square(:trmm!, k)
+    isempty(B) && return B
     # α==0 ⇒ B := 0, A not referenced (reference ?trmm). Placed HERE, above the dispatch, because all
     # four branches below apply α only after forming the product — the tiny real/complex bypasses and
     # the split-L path each route around `_trmm!` and would need the same guard individually.
-    if eltype(B) <: Union{BlasReal, BlasComplex} && iszero(alpha)
+    if _exactzero(alpha)
         fill!(B, zero(eltype(B)))
         return B
     end
@@ -1529,23 +1771,13 @@ function trmm!(
         GC.@preserve rA rB _trmm_dual!(sl, uplo == 'U', transA != 'N', diag == 'U', convert(eltype(B), alpha), _pm(A), _pm(B))
         return B
     end
-    # NON-UNIT-STRIDE OUTPUT: stage through a contiguous copy.
-    #
-    # Every real path below -- the tiny bases, `_trmm_split_L!` and the `_trmm!` recursion -- reads and
-    # writes B at its ld, i.e. assumes `stride(B,1) == 1`. Handed a B where that is false (a lazy `B'`,
-    # or a strided view such as `view(X, 1:2:2n, 1:n)`) they returned silently WRONG NUMBERS: no error,
-    # no NaN, just a different matrix. Verified against OpenBLAS's `trmm!` on the same problem, and
-    # present since before the adjoint work -- complex was correct only because its branch has a genuine
-    # index-based base (`_trmm_cmplx_base_*!`) it routes to under the same predicate.
-    #
-    # The algorithm itself is fine: the identical values in a plain `Matrix` give the right answer. So
-    # copy in, run the normal routing, copy back. That is O(k·n) against the product's O(k²·n), and it
-    # is only paid by inputs that were previously wrong -- a `_strided1` B never enters here.
-    if eltype(B) <: BlasReal && !_strided1(B)
-        Bc = Matrix(B)
-        trmm!(Bc, A; side, uplo, transA, diag, alpha)
-        copyto!(B, Bc)
-        return B
+    # The BLAS-float paths below read A and B through raw pointers at eltype(B), so both operands must
+    # be unit-row-stride with that element type. Anything else (a lazy `B'`, a row-stepped view such
+    # as `view(X, 1:2:2n, 1:n)`, an A of another element type) is copied into arena scratch first:
+    # O(k² + k·n) against the product's O(k²·n).
+    if eltype(B) <: BlasFloat && !(_strided1(B) && _strided1(A) && eltype(A) === eltype(B))
+        promote_type(eltype(A), eltype(B)) === eltype(B) || _throw_l3_eltype(:trmm!, eltype(A), eltype(B))
+        return _tr_staged!(trmm!, B, A, side, uplo, transA, diag, alpha, k)
     end
     # THREADED SIDE-R: split B's rows. Placed below the staging branches above, because each of those
     # either returns or rewrites the operands, and a split above them would hand workers a B the serial
@@ -1571,16 +1803,13 @@ function trmm!(
     # every `k` above `_TRMM_BASE_R`, where the base kernels run without a recursion and there is
     # nothing to amortise a join with.
     #
-    # THE RECURSION, NOT THE PACKED DRIVER, IS THE THREADED SIDE-L ROUTE, and the reason is scaling
-    # rather than serial speed. `_trmm_split_L!` cannot be column-split at all: it asks for Strassen,
-    # whose quadrant boundary moves with `n`, so a band would compute `C[i,j]` by a different formula
-    # than the unsplit call. It therefore has to thread from the inside, through its off-diagonal
-    # updates, and that caps it — the updates' own products reach 5.5x of six workers but the
-    # Winograd combine passes between them are at the streaming roof (measured 65 GB/s against an
-    # `axpy` roof of 57), so the driver tops out near 2.8x. `_trmm_left!` column-splits to 5.2-5.5x
-    # across every uplo/trans at k = 1200..4096. Serially the two are within a few percent of each
-    # other and the recursion is AHEAD below 2048, so the threaded margin is not bought with a
-    # serial loss except at the top of the range (+4.7% at 4096).
+    # TWO ROUTES SERVE AN OWNED CALL, AND BOTH COLUMN-SPLIT: the one-pass packed driver above
+    # `_TRMM_PACK_MIN` and the `_trmm_left!` recursion at or below it (`_trmm_left_band!`). The
+    # Strassen driver `_trmm_split_L!` serves neither. Its quadrant boundary moves with `n`, so a
+    # band would compute `C[i,j]` by a different formula than the unsplit call; it can only thread
+    # from the inside, through its off-diagonal updates, and the Winograd combine passes between
+    # them are at the streaming roof (measured 65 GB/s against an `axpy` roof of 57), which holds
+    # it near 2.8x of six workers where a column split reaches 5.2-5.5x.
     #
     # THE FLOOR DOES NOT TRANSFER FROM trsm, THOUGH THE FLOP COUNT DOES. Both are `k²·n` on the same
     # operand shape, which is why this site used `_trsm_workers`, but a solve and a product amortise the
@@ -1596,7 +1825,10 @@ function trmm!(
     # The whole floor (about 220000 flops on Zen4) refused a size at which trmm returns 1.6-1.9x on every box. Halving it
     # admits 125000 and still refuses 64000, whose 1.11x on the weakest box is not worth six workers.
     # That is the same standard the shared floor is set to: the worst admitted cell returns about 1.8x.
-    if !iszero(alpha) && _trmm_left_owns(A, B, transA, sl, k)
+    # A call the one-pass route on the matrix coprocessor takes (`_sme_trmm_owns`) is not split:
+    # the bands would share the one coprocessor. Measured on an Apple part with SME, time with four
+    # workers over time on the calling thread: 256 0.91, 512 0.98, 1000 1.12, 1024 1.06, 2048 1.13.
+    if !iszero(alpha) && _trmm_left_owns(A, B, transA, sl, k) && !_sme_trmm_owns(k, size(B, 2), A, B)
         nwl = _trmm_workers_l(k, size(B, 2))
         if nwl > 1
             rA = _root(A); rB = _root(B)
@@ -1622,10 +1854,14 @@ function trmm!(
             return B
         end
     end
+    if _trmm_left_owns(A, B, transA, sl, k) && _trmm_lpacked(k)
+        return _trmm_left_band!(uplo == 'U', transA != 'N', diag == 'U', convert(eltype(B), alpha), A, B, -1, 0)
+    end
     # TINY real trmm: go straight to the base kernel, skipping the `_trmm!`→`_trmm_left!/_trmm_right!`
     # wrapper chain (ROADMAP: adds ~16% on a ~50 ns 8×8 op — trmm@8 0.84 via chain vs 0.999 direct). The
     # dispatch below MIRRORS the k≤_TRMM_BASE branches of `_trmm_left!`/`_trmm_right!` exactly.
-    if eltype(B) <: BlasReal && transA != 'C' && k <= _TRMM_BASE_R
+    if eltype(B) <: BlasReal && transA != 'C' && k <= _TRMM_BASE_R &&
+            !_sme_trmm_owns(k, sl ? size(B, 2) : size(B, 1), A, B)
         up_ = uplo == 'U'; tr_ = transA != 'N'; unit_ = diag == 'U'
         if sl
             k <= _fh_trmm_ddirect() ? _trmm_dense_L!(up_, tr_, unit_, A, B) : _trmm_small!(true, up_, tr_, unit_, A, B)
@@ -1650,17 +1886,8 @@ function trmm!(
         # straddling tile contracts only its nonzero p-band, not the full kc zero-band; that band was
         # the ~kc/k waste capping a naive packed trmm). Side R, complex and AD go to
         # recursion-over-gemm! below.
-        #
-        # `_TRMM_PACK_MIN` decides recursion-over-gemm vs single-pass packed, and it is
-        # `(5·_GEMM_UNPACK_MAX)/2` — a constant derived for gemm's UNPACKED-vs-BLOCKED crossover
-        # (2·(nvreg−4)·W: 448 on AVX-512, 96 on AVX2), i.e. a different kernel pair on a different
-        # shape family, never measured at its own boundary. The gate loses 9-13% in
-        # 448 < n <= 480 on exactly the two boxes where that const is 448 and nowhere on the box where
-        # it is 96; the side-R analog `_TRMM_RPACK` WAS measured directly and puts the packed win only
-        # from n >= 1536. A trmm-owned Measure-tier crossover is the fix if that is confirmed
-        # (candidates bounded to [_GEMM_UNPACK_MAX, 4·_GEMM_UNPACK_MAX]), NOT a change to gemm's
-        # constant. Float64 no longer reaches this cut at all, so what remains exposed is F32 and the
-        # non-strided shapes.
+        # An owned Float64 call takes the same cut in `_trmm_left_band!` above, so this branch serves
+        # Float32.
     elseif sl && eltype(B) <: BlasReal && transA != 'C' && k > _TRMM_PACK_MIN + _EXPINT[2] &&
             !_trmm_left_owns(A, B, transA, sl, k) && !_EXPFLAG[_EXP9]
         # 8×8 tile (Val(1), unified W==_NR): finer K-trim staircase + smaller within-tile zero triangle;
@@ -1822,10 +2049,10 @@ function _trsm_base_invL!(up::Bool, tr::Bool, unit::Bool, A, B, nroute::Int = -1
         # tmp := op(iv)·B. The leaf shape is skewed (nb ≤ _TRSM_BASE tiny, n wide) — the UNPACKED path (no
         # B-pack, no scaleC zero-pass, Val{B0}=overwrite) beats the packed gemm here (measured 0.72× its time
         # at nb=32,n=256; the k=nb pack traffic ≈ the compute). tr='T' needs iv transposed → keep packed gemm.
-        if tr
+        if tr || _tri_sme_leaf(nb, nrt, A, B, true)
             # `_gemm_core!`, not `gemm!`: the public entry routes from its own operands and has no
             # place to take the route token, which a column band must carry.
-            _gemm_core!(tmp, iv, B, one(T), zero(T), true, false, false, false, (-1, nrt, -1))
+            _gemm_core!(tmp, iv, B, one(T), zero(T), tr, false, false, false, (-1, nrt, -1))
         else
             _gemm_unpacked!(
                 Val(false), Val(true), nb, n, nb, one(T), iv, B, zero(T), tmp,
@@ -1850,7 +2077,9 @@ function _trsm_base_invR!(up::Bool, tr::Bool, unit::Bool, A, B, nroute::Int = -1
         tmp = borrow!(arn, T, m, nb)            # EXACT m×nb
         # branch on tr so Val{TB} is a literal (Val(tr) with runtime tr is a runtime dispatch — StrictMode
         # @typestable catches it; the dynamic call also boxes the Val, so this branch is faster too).
-        if tr
+        if _tri_sme_leaf(nb, nroute < 0 ? m : nroute, A, B, false)
+            _gemm_core!(tmp, B, iv, one(T), zero(T), false, tr, false, false, (nroute, -1, -1))
+        elseif tr
             # `nroute` IS A ROW COUNT HERE, so it belongs in the m slot and nowhere else. The kernel
             # switch applies two tests to the row extent — `max(m, n, k) <= _gemm_split_max()` and
             # `m >= _SMR·W` — and only the m slot feeds the undivided count to BOTH.
@@ -1995,7 +2224,13 @@ end
         row = Any[:(s = rows[$(ii + 1)])]
         for jj in (UP ? ((ii + 1):(W - 1)) : (0:(ii - 1)))
             upd = :(s = muladd($V(-unsafe_load(pL, _clidx(rb + $ii, rb + $jj, ld0))), $(xs[jj + 1]), s))
-            push!(row, (FULL || !UP) ? upd : :(if $jj < nr; $upd; end))
+            push!(
+                row, (FULL || !UP) ? upd : :(
+                        if $jj < nr
+                            $upd
+                    end
+                    )
+            )
         end
         UNIT || push!(row, :(s = s * $V(rv[$(ii + 1)])))
         push!(row, :($(xs[ii + 1]) = s))
@@ -2179,8 +2414,10 @@ function _trsm_cmplx_base_L!(up::Bool, tr::Bool, cj::Bool, unit::Bool, k::Int, A
         _trtri!(Vv, A, k, up, unit)                                  # Vv = A⁻¹ (as-stored, non-conj)
         Btv = borrow!(arn, T, k, n)                                  # EXACT k×n
         _gemm_core!(Btv, Vv, B, one(T), zero(T), tr, false, cj, false)   # Btv = op(A⁻¹)·B
-        @inbounds for j in 1:n, i in 1:k
-            B[i, j] = Btv[i, j]
+        @inbounds for j in 1:n
+            @simd ivdep for i in 1:k                # `Btv` is arena memory: it cannot overlap `B`
+                B[i, j] = Btv[i, j]
+            end
         end
     end
     return B
@@ -2195,8 +2432,10 @@ function _trsm_cmplx_base_R!(up::Bool, tr::Bool, cj::Bool, unit::Bool, k::Int, A
         _trtri!(Vv, A, k, up, unit)
         Btv = borrow!(arn, T, m, k)                                  # EXACT m×k
         _gemm_core!(Btv, B, Vv, one(T), zero(T), false, tr, false, cj)   # Btv = B·op(A⁻¹)
-        @inbounds for j in 1:k, i in 1:m
-            B[i, j] = Btv[i, j]
+        @inbounds for j in 1:k
+            @simd ivdep for i in 1:m                # `Btv` is arena memory: it cannot overlap `B`
+                B[i, j] = Btv[i, j]
+            end
         end
     end
     return B
@@ -2314,7 +2553,13 @@ function _trsm_cmplx_dLN!(up::Bool, unit::Bool, k::Int, A, B)
         # `rcp[j]` unconditionally, so skipping the fill would hand it stale reciprocals rather than
         # fall back, and the BLAS-2 kernels only get away with a `userc` flag because they thread it
         # into every consumer (`userc ? t * rcp[j] : t / …`, level2.jl:2779-2803).
-        unit || _crecip_fill!(rcp, k, j -> unsafe_load(Ap, (j - 1) * lda + j))
+        if !unit && !_crecip_fill!(rcp, k, j -> unsafe_load(Ap, (j - 1) * lda + j))
+            # A reciprocal over- or underflowed: solve per column with `trsv!`, which divides instead.
+            for c in 1:nrhs
+                trsv!(A, view(B, :, c); uplo = up ? 'U' : 'L', trans = 'N', diag = 'N')
+            end
+            return B
+        end
         pc = 0
         while pc < nrhs
             pw = min(nc, nrhs - pc)
@@ -2590,6 +2835,18 @@ end
 # matching guards on _trsm_cmplx_dLN!/_dRN!/_dRC!.
 @inline _cgt_ok(A, B) = _ZGT_ON && eltype(B) === ComplexF64 && eltype(A) === ComplexF64 &&
     _strided1(A) && _strided1(B) && stride(A, 2) >= size(A, 1)
+
+# B := A⁻ᵀ·B or A⁻ᴴ·B (`cj`), ComplexF64, side 'L'. op(A)'s triangle is copied into an arena block, where
+# it is a triangle of the other kind, and the register-tiled leaf of the plain solve runs on the copy.
+function _trsm_cgt_T!(up::Bool, cj::Bool, unit::Bool, k::Int, A, B)
+    @scope arn begin
+        M = borrow!(arn, eltype(B), k, k)
+        _mat_tri!(M, A, k, up, true, unit)
+        cj && conj!(M)
+        up ? _trsm_cgt_L!(Val(true), unit, k, M, B) : _trsm_cgt_L!(Val(false), unit, k, M, B)
+    end
+    return B
+end
 
 # n above which trsm-L inverts (trtri) + K-TRIM trmm-on-inverse. At/below it (N case), the direct j-outer
 # solve above; the trtri overhead + extra flops sank small/mid-n. Per-box knob.
@@ -3730,7 +3987,7 @@ end
 # slot table is for. Removing the ztrsmR/ztrsm/trmm witnesses is why the gate was re-measured at the
 # merge commit rather than at the commit that carried them.
 #   _EXPINT[5]  trmm kc override (0 = derived default) — the AOCL/BLIS `bli_trmm_determine_kc` arm
-#   _EXPINT[6]  witness: the kc `_trmm_packed!` actually ran with (proves the knob was live)
+#   _EXPINT[6]  unused
 #   _EXPINT[7]  zgemm 3M MIN override (0 = _CGEMM_3M_MIN) — tests 3M below the shipped window
 #   _EXPINT[8]  1 = restore the old `m >= _CHOLW` gate in `_trsm_dense_R!` (A/B arm; 0 ships: tile for any m)
 #   _EXPINT[9]  1 = restore the PADDED W-lane slab for the fused side-L leaf's ragged column tail (A/B arm; 0 ships
@@ -3744,7 +4001,7 @@ end
 #               more traffic, no barrier. Tests whether the barrier or the traffic dominates when the
 #               operands come from DRAM rather than L3.
 #   _EXPINT[13] witness: 1 = the cooperative branch ran, 2 = the private branch ran
-#   _EXPINT[14] 1 = restore the PANEL-OUTER traversal in `_pack_A_simd!`'s `mr == W` case (A/B arm;
+#   _EXPINT[14] 1 = restore the PANEL-OUTER traversal in `_pack_A_simd!` (A/B arm;
 #               0 ships: column-group-outer, see `_PACK_CG`). With 1, a pass reads one line from each
 #               of `kce` columns at stride `lda`, which folds into one L1 set whenever the byte stride
 #               is a multiple of `_L1_WAY_BYTES`. Tests the traversal against the fold directly.
@@ -3754,13 +4011,19 @@ end
 #               which is nearly free on one thread and 7-19% of runtime on six.
 #   _EXPINT[16] pool KEEP-AWAKE window override, in microseconds (0 = the host's window, negative =
 #               none): how long an idle worker keeps its core busy before it sleeps. See `_mt_keepawake_ns`.
+#   _EXPINT[17] A/B, 0 ships: 1 = `geev!` reduces A in place at an aliasing column stride (no
+#               alias-free copy for the whole pipeline).
+#   _EXPINT[18] 1 = LAPACK's `iparmq` shift/window set and nibble in `_dlaqr0!` (A/B arm; 0 ships
+#               `_laqr_ns`, `_laqr_nw`, `_LAQR_NIBBLE_REC`).
+#   _EXPINT[19] 1 = run the real QR iteration in place when the column stride would call for the
+#               alias-free copy (A/B arm; 0 ships the copy). See `_hseqr_real!`.
 #
 # ⚠ EVERY CONSUMER READS THIS `@inbounds`. Adding a reader at index k WITHOUT growing this array is an
 # OUT-OF-BOUNDS READ that no test will catch — `@inbounds` deletes the check, and a stale heap value
 # that happens to be 0 looks exactly like "knob off". That is not hypothetical: on 2026-08-18 a revert
 # removed a previous growth to 8 while a later commit re-added an `_EXPINT[7]` reader, shipping an OOB
 # read in the complex-gemm dispatch. GROW THIS ARRAY IN THE SAME COMMIT AS ANY NEW INDEX.
-const _EXPINT = fill(0, 16)
+const _EXPINT = fill(0, 19)
 const _EXPFLAG = fill(false, 19)
 # SLOT NAMES ARE DECLARED ONCE, HERE. A new experiment CLAIMS A FREE SLOT and writes method-body code
 # only — no new binding, so Revise applies it in-session with zero recompile.
@@ -4066,17 +4329,16 @@ function _trsm_fused_L!(unit::Bool, A, B, rev::Bool = false)
             # U and the reciprocals start past the WIDEST P layout (2*NR), not past NR — the paired stripes
             # write P columns up to 2*NR and would otherwise land on top of the U pack.
             pU = Pp + (KC * 2 * NR + _EXPINT[1]) * sz; rp = pU + KC * ldu * sz
-            # DIRECT-A (Fable lever #2): for an L1-resident triangle, skip the compact-U pack and read A's upper
-            # triangle STRAIGHT — the slab reads U[row,col]=A[row,col] at stride `lduse`, so pass pA/lda. Saves the
-            # O(k²/2) pack when A already fits L1 (the large-lda scatter + po2 odd-ldu the pack avoids are
-            # negligible in L1). Fixes the small-k setup floor (s=24/32, the only genuinely setup-bound points).
-            # _EXP5: force the compact-U pack even when A is L1-sized. directA skips the pack and lets the
-            # slabs read U as SCALAR DEMAND LOADS from inside the gemm loop AND from inside the serial
-            # back-substitution chain — where a cold line is a full memory latency with nothing to overlap it.
-            # The pack below is a unit-stride streaming read: same lines, fetched as one frontloaded burst.
-            # Counters say this is the only live degree of freedom: at the gate working set we already pull
-            # 222 lines/call from L3+DRAM against a ~256-line compulsory floor, so it is not a bytes problem.
-            directA = (KC * KC * sz <= _L1_BYTES) && !_EXPFLAG[_EXP5] && !rev
+            # DIRECT-A: skip the compact-U pack and read A's upper triangle in place — the slab reads
+            # U[row,col] = A[row,col] at stride `lduse`, so pass pA/lda. Taken when the triangle fits L1, or
+            # when the columns of A that hold it span at most half of L2 (`KC·lda` elements; PDM: Derived from
+            # `_L2_BYTES`). A contiguous span of that size fills no L2 set past its associativity, so the
+            # column-strided reads of the slabs cannot conflict there, and the pack (`KC²/2` stores) costs
+            # more than it saves: Zen4, 20 operands in turn, direct over packed 1.045 at k = n = lda = 100,
+            # 1.036 at 128, 1.032 at 170, 1.00 at n = 1000. A block of a wide parent keeps the pack: at
+            # lda = 4096 direct reads 0.96 at k = 100 and 170.
+            # _EXP5 forces the pack.
+            directA = (KC * KC * sz <= _L1_BYTES || KC * lda * sz <= _L2_BYTES ÷ 2) && !_EXPFLAG[_EXP5] && !rev
             pUsrc = pA; lduse = lda
             if !directA
                 if rev
@@ -4245,9 +4507,11 @@ function _trsm_fused_L!(unit::Bool, A, B, rev::Bool = false)
                         _fusedT_stripe_k!(Val(1), Pp, pB, ldb, jc, pUsrc, lduse, rp, KC, nfull, rem, MR, sz)
                         jc += W; continue
                     end
-                    if useT
+                    # The half-width tail has 4 lanes per row of P: the 4×4 transpose pack moves a 4-column tail
+                    # by vectors, where the 8×8 one has no full group and copies element by element.
+                    if useT && !narrowT
                         _fused_packP_tr!(Pp, pB, ldb, jc, wid, KC, NRp, sz, rev)
-                    elseif useT4                                  # AVX2 vectorized 4×4 transpose pack (lever 2)
+                    elseif useT4 || narrowT                       # vectorized 4×4 transpose pack
                         _fused_packP_tr4!(Pp, pB, ldb, jc, wid, KC, NRp, sz, rev)
                     elseif rowouter                               # contiguous P writes; B read strided (non-aliasing)
                         @inbounds for i in 0:(KC - 1)
@@ -4295,9 +4559,9 @@ function _trsm_fused_L!(unit::Bool, A, B, rev::Bool = false)
                             _gemmtrsm_u_slab!(Pp, NRp, pUsrc, lduse, rp, si * MR, KC, Val(MR), Val(NRV))
                         end
                     end
-                    if useT
+                    if useT && !narrowT
                         _fused_unpackP_tr!(Pp, pB, ldb, jc, wid, KC, NRp, sz, rev)
-                    elseif useT4
+                    elseif useT4 || narrowT
                         _fused_unpackP_tr4!(Pp, pB, ldb, jc, wid, KC, NRp, sz, rev)
                     elseif rowouter
                         @inbounds for i in 0:(KC - 1)                 # unpack P → B row-outer (contiguous P reads)
@@ -4624,6 +4888,38 @@ const _TRSM_FULLPACK_MIN = @load_preference(
     cld(2 * _L1_BYTES, _GT_NR * sizeof(Float64))
 )::Int
 
+# B := op(A)⁻¹·B for a lower triangular A, real, side 'L'. The transposed triangle is copied into an
+# arena block as an upper triangle U = Aᵀ, and the fused kernel solves with U (`tr`) or with Uᵀ (not
+# `tr`). The direct transposed form reads A along its rows; the direct plain form has no fused kernel.
+# The copy and the kernel's packing are a fixed cost per call, so the plain form takes this route for
+# wide right sides only (`_trsm_left!`).
+function _trsm_fused_lower!(unit::Bool, A, B, tr::Bool)
+    k = size(A, 1)
+    @scope arn begin
+        M = borrow!(arn, eltype(B), k, k)
+        _mat_tri!(M, A, k, false, true, unit)
+        _trsm_fused_L!(unit, M, B, !tr)
+    end
+    return B
+end
+
+# Whether the plain lower solve of order k with `n` right-side columns (the whole problem's count, at
+# most `_trsm_ncut()`) takes `_trsm_fused_lower!`. `_trsm_dense_L!` has a tiled form from k > `_CHOLW`²
+# and its callers cap k at `_trsm_dbase()`, so with `_trsm_dbase() <= _CHOLW`² (a constant: true for
+# 8 lanes, false for 4) every dense leaf is the untiled rank-1 form, and the fused kernel is faster
+# once the right side repays the copy of the triangle. The column bounds are measured, not derived
+# (req8-ok): Zen4, time of the dense route / time of this route, k × n:
+#     k        n=8    12    16    24    32    48    64
+#     24      1.02  1.09  1.56  1.87  2.12  2.50  2.70
+#     32      1.12  1.05  1.50  1.89  1.97  2.46  2.44
+#     64      0.75  0.83  1.09  1.32  1.43  1.70  1.93
+#     100     0.68  0.79  0.91  1.05  1.22  1.31  1.43
+#     128     0.40  0.45  0.64  0.77  0.94  1.59  1.86
+# Every cell inside the bounds is at 1.12 or above, with a unit diagonal too. Zen5 has the same
+# predicate and is not measured.
+@inline _trsm_lower_untiled(k::Int, n::Int) =
+    _trsm_dbase() <= _CHOLW * _CHOLW && n >= 4 * _CHOLW && 3 * n >= k
+
 # side 'L': B := op(A)⁻¹·B, A k×k (k=size(B,1)), unscaled.
 #
 # `nroute` IS THE WHOLE PROBLEM'S COLUMN COUNT, not this call's. A threaded caller hands each worker a
@@ -4634,7 +4930,14 @@ const _TRSM_FULLPACK_MIN = @load_preference(
 function _trsm_left!(up::Bool, tr::Bool, cj::Bool, unit::Bool, A, B, nroute::Int = -1)
     k = size(A, 1)
     nrt = nroute < 0 ? size(B, 2) : nroute
-    if eltype(B) <: BlasReal && !cj
+    route = cj ? 0 : _tri_sme_route(true, k, nrt, A, B)
+    if route == 2
+        return _sme_trsm!(true, up, tr, unit, A, B)
+    elseif route == 1
+        return _trsm_base_invL!(up, tr, unit, A, B, nrt)
+    elseif !cj && _tri_sme_split(k, nrt, A, B, true)
+        # halve: the leaves and the product between them reach the coprocessor
+    elseif eltype(B) <: BlasReal && !cj
         # narrow B → dense base (few axpy calls); wide B → invL base (gemm-efficient). n is invariant under
         # the side-L row split, so the choice is consistent through the recursion.
         if nrt <= _trsm_ncut()
@@ -4650,6 +4953,10 @@ function _trsm_left!(up::Bool, tr::Bool, cj::Bool, unit::Bool, A, B, nroute::Int
                     _TRSM_FUSED_MIN <= k <= _TRSM_FUSED_BASE && _trsm_fusable(A, B)
                 return _trsm_fused_L!(unit, A, B, tr)
             end
+            if !up && (tr || _trsm_lower_untiled(k, nrt)) && _TRSM_FUSED_ON[] &&
+                    _TRSM_FUSED_MIN < k <= _TRSM_FUSED_BASE && _trsm_fusable(A, B)
+                return _trsm_fused_lower!(unit, A, B, tr)
+            end
             k <= _trsm_dbase() && return _trsm_dense_L!(up, tr, unit, A, B)
         elseif up && !tr && _GT_TRANSPOSE && _TRSM_FULLPACK_ON[] &&
                 _TRSM_FULLPACK_MIN <= k <= _TRSM_FULLPACK_MAX && _trsm_fusable(A, B)
@@ -4663,6 +4970,8 @@ function _trsm_left!(up::Bool, tr::Bool, cj::Bool, unit::Bool, A, B, nroute::Int
             # n≥256 to those k=32 invL leaves instead — the whole AVX2 n≥256 gap (Fable-diagnosed 2026-07-15;
             # AVX-512 was already unrestricted via _GT_TRANSPOSE, so this only changes AVX2).
             return _trsm_fused_L!(unit, A, B, tr)
+        elseif !up && _TRSM_FUSED_ON[] && _TRSM_FUSED_MIN < k <= _TRSM_FUSED_BASE && _trsm_fusable(A, B)
+            return _trsm_fused_lower!(unit, A, B, tr)
         elseif k <= _trsm_base()
             return _trsm_base_invL!(up, tr, unit, A, B, nrt)
         end
@@ -4680,6 +4989,10 @@ function _trsm_left!(up::Bool, tr::Bool, cj::Bool, unit::Bool, A, B, nroute::Int
         # potrs / trtrs lower), which fell to `_trsm_cmplx_dLN!` at ~3× AOCL's time before this branch.
         if !up && !tr && k <= _ZGT_BASE && _cgt_ok(A, B)
             return _trsm_cgt_L!(Val(true), unit, k, A, B)
+        end
+        # Transposed and conjugate-transposed: the same leaf on a copy of op(A)'s triangle.
+        if tr && k <= _ZGT_BASE && _cgt_ok(A, B)
+            return _trsm_cgt_T!(up, cj, unit, k, A, B)
         end
         recbase = nrt <= _fh_ctrsm_ncut() ? _fh_ctrsm_rec_l() : _TRMM_BASE
         if k <= recbase
@@ -4738,12 +5051,21 @@ end
 # the 4 block-cols), then a scalar in-block NC×NC coupling solve. coef(j,l)=A[j,l] (tr) or A[l,j]. Each B
 # element written ~once vs the dense base's ~k passes. Measured Zen3 (trsmR gate, lower-T): +64–113%. Bit-id.
 @inline function _trsm_tile_R_f64!(up::Bool, tr::Bool, unit::Bool, pA::Ptr{Float64}, lda::Int, pB::Ptr{Float64}, ldb::Int, m::Int, k::Int)
-    # One body per diagonal kind, so each is compiled with `unit` constant.
-    return unit ? _trsm_tile_R_body!(Val(true), up, tr, pA, lda, pB, ldb, m, k) :
-        _trsm_tile_R_body!(Val(false), up, tr, pA, lda, pB, ldb, m, k)
+    # One body per combination of the three options, each compiled with them constant and out of line:
+    # the body works on pointers only, so every caller and operand form shares the same eight bodies. A
+    # body inlined with `up` and `tr` as run-time values keeps their branches in its loops, and its
+    # speed then depends on the function it is inlined into (n = 32, side R, lower, transposed: 885 ns
+    # in the entry's body on `Matrix`, 927 ns on `PtrMatrix`, 802 ns for the constant form).
+    if unit
+        return up ? (tr ? _trsm_tile_R_body!(Val(true), Val(true), Val(true), pA, lda, pB, ldb, m, k) : _trsm_tile_R_body!(Val(true), Val(true), Val(false), pA, lda, pB, ldb, m, k)) :
+            (tr ? _trsm_tile_R_body!(Val(true), Val(false), Val(true), pA, lda, pB, ldb, m, k) : _trsm_tile_R_body!(Val(true), Val(false), Val(false), pA, lda, pB, ldb, m, k))
+    else
+        return up ? (tr ? _trsm_tile_R_body!(Val(false), Val(true), Val(true), pA, lda, pB, ldb, m, k) : _trsm_tile_R_body!(Val(false), Val(true), Val(false), pA, lda, pB, ldb, m, k)) :
+            (tr ? _trsm_tile_R_body!(Val(false), Val(false), Val(true), pA, lda, pB, ldb, m, k) : _trsm_tile_R_body!(Val(false), Val(false), Val(false), pA, lda, pB, ldb, m, k))
+    end
 end
-@inline function _trsm_tile_R_body!(::Val{UNIT}, up::Bool, tr::Bool, pA::Ptr{Float64}, lda::Int, pB::Ptr{Float64}, ldb::Int, m::Int, k::Int) where {UNIT}
-    unit = UNIT
+@noinline function _trsm_tile_R_body!(::Val{UNIT}, ::Val{UP}, ::Val{TR}, pA::Ptr{Float64}, lda::Int, pB::Ptr{Float64}, ldb::Int, m::Int, k::Int) where {UNIT, UP, TR}
+    unit = UNIT; up = UP; tr = TR
     W = _CHOLW; NC = 4; nb = k ÷ NC; asc = (up != tr)
     @inline cf(j, l) = tr ? unsafe_load(pA, _clidx(j, l, lda)) : unsafe_load(pA, _clidx(l, j, lda))
     @inline function doblock(j0)                             # block solve-cols j0..j0+3
@@ -4962,6 +5284,160 @@ function _trsm_rl_fused_drv!(Ar, B, k::Int, revB::Bool, scratch::Bool)
     return B
 end
 
+# ── Side-R tile solve: X·U = B with U = op(A) upper triangular, B solved in place ───────────────────
+# Left-looking over columns. A tile is MR = 3 vectors of rows by NR columns. It is first updated with
+# every solved column to its left, then solved against its own NR×NR triangle, and stored twice: in B,
+# and in `X`, which keeps the solved columns of each group of MR rows next to each other. The tiles to
+# its right read them there, so each element of B is loaded once and copied once; the recursion in
+# `_trsm_right!` packs the solved half again at every level. Reading the solved columns in B instead
+# costs Zen3 up to 19 % (B 256×512: 0.81 to 0.94 of the recursion, against 1.00 to 1.01 with the copy)
+# and gains Zen4 at most 1.5 %.
+#
+# Rows go in blocks of `mc` with `mc·k` elements in half of L2, so the solved columns a tile reads are
+# L2-resident. The coefficients of the whole triangle are packed once, NR columns side by side, and are
+# read as broadcasts from memory. The k % NR ragged columns come first: the update of a tile at column K
+# has length K, so there they cost at most NR steps instead of k.
+#
+# Every row goes through the same operations in the same order in every tile height and in the masked
+# last tile, so the result does not depend on how the rows are split.
+#
+# PDM: Derived — 3 vectors of rows leave (registers − 3 row vectors − 1 broadcast) ÷ 3 columns of
+# accumulators: 8 with 32 registers, 4 with 16. A power of two, so that packing uses square transposes.
+const _TRSMR_NR = prevpow(2, (_NVREG - 4) ÷ 3)
+# PDM: Derived — the largest triangle whose L2 row block still holds 4 tiles of rows.
+const _TRSMR_KMAX = (_L2_BYTES ÷ 2) ÷ (sizeof(Float64) * 4 * 3 * _vwidth(Float64))
+
+# One tile: VR vectors of rows (the last one masked to `mre` rows in total if MASK) by NR columns.
+# `pB` is the tile in B, `pX` row 1 of the tile in the solved columns (column stride `ldx`), `co` the
+# packed coefficients: K rows of NR, then the NR×NR triangle with negated off-diagonal elements and
+# inverted diagonal. The solution is also written behind the K solved columns of `pX`.
+# PF: how many columns ahead the solved columns are prefetched (0 = not at all).
+@generated function _trsmr_tile!(
+        ::Val{W}, ::Val{VR}, ::Val{NR}, ::Val{MASK}, ::Val{PF},
+        pB::Ptr{T}, ldb::Int, pX::Ptr{T}, ldx::Int, co::Ptr{T}, K::Int, mre::Int
+    ) where {W, VR, NR, MASK, PF, T}
+    V = Vec{W, T}; sz = sizeof(T)
+    a(v, c) = Symbol(:a, v, :_, c); x(v) = Symbol(:x, v)
+    ld(p, v) = MASK && v == VR ? :(vload($V, $p + $((v - 1) * W * sz), msk)) : :(vload($V, $p + $((v - 1) * W * sz)))
+    st(s, p, v) = MASK && v == VR ? :(vstore($s, $p + $((v - 1) * W * sz), msk)) : :(vstore($s, $p + $((v - 1) * W * sz)))
+    body = quote end
+    MASK && push!(body.args, :(msk = Vec{$W, Int}($(Expr(:tuple, (0:(W - 1))...))) < (mre - $((VR - 1) * W))))
+    for c in 1:NR
+        push!(body.args, :($(Symbol(:b, c)) = pB + $((c - 1) * sz) * ldb))
+        for o in 0:_CACHELINE:(VR * W * sz - 1)                  # B's lines arrive while the update runs
+            push!(body.args, :(_prefetch($(Symbol(:b, c)) + $o)))
+        end
+        for v in 1:VR
+            push!(body.args, :($(a(v, c)) = zero($V)))
+        end
+    end
+    step = quote end
+    for v in 1:VR
+        push!(step.args, :($(x(v)) = $(ld(:p, v))))
+    end
+    if PF > 0
+        for o in 0:_CACHELINE:(VR * W * sz - 1)
+            push!(step.args, :(_prefetch(p + $(PF * sz) * ldx + $o)))
+        end
+    end
+    for c in 1:NR
+        push!(step.args, :(u = $V(unsafe_load(q, $c))))
+        for v in 1:VR
+            push!(step.args, :($(a(v, c)) = muladd($(x(v)), u, $(a(v, c)))))
+        end
+    end
+    push!(
+        body.args, quote
+            p = pX; q = co
+            for _ in 1:K
+                $step
+                p += ldx * $sz; q += $(NR * sz)
+            end
+        end
+    )
+    for c in 1:NR
+        for v in 1:VR
+            push!(body.args, :($(a(v, c)) = $(ld(Symbol(:b, c), v)) - $(a(v, c))))
+        end
+        for l in 1:(c - 1)
+            push!(body.args, :(u = $V(unsafe_load(q, $((l - 1) * NR + c)))))
+            for v in 1:VR
+                push!(body.args, :($(a(v, c)) = muladd($(a(v, l)), u, $(a(v, c)))))
+            end
+        end
+        push!(body.args, :(u = $V(unsafe_load(q, $((c - 1) * NR + c)))))
+        for v in 1:VR
+            push!(body.args, :($(a(v, c)) = $(a(v, c)) * u))
+            push!(body.args, st(a(v, c), Symbol(:b, c), v))
+        end
+        for v in 1:VR
+            push!(body.args, st(a(v, c), :(p + $((c - 1) * sz) * ldx), v))
+        end
+    end
+    push!(body.args, :(return nothing))
+    return body
+end
+
+# Coefficients of one tile of `w` columns after `K` solved ones, in the layout `_trsmr_tile!` reads.
+@inline function _trsmr_pack!(co, off::Int, A, tr::Bool, unit::Bool, K::Int, w::Int)
+    T = eltype(co)
+    K > 0 && _pack_B!(co, A, 0, K, K, w, tr, w, off)
+    o = off + K * w
+    @inbounds for l in 1:w, c in 1:w
+        co[o + (l - 1) * w + c] = l > c ? zero(T) : l < c ? -(tr ? A[K + c, K + l] : A[K + l, K + c]) :
+            unit ? one(T) : inv(A[K + c, K + c])
+    end
+    return nothing
+end
+
+function _trsmr_tiles!(
+        tr::Bool, unit::Bool, A, B, ::Val{W} = Val(_vwidth(eltype(B))), ::Val{NR} = Val(_TRSMR_NR),
+        ::Val{PF} = Val(4)  # req8-ok: columns of prefetch distance, compared in bench/probes/trsm_right_tiles.jl
+    ) where {W, NR, PF}
+    T = eltype(B); sz = sizeof(T); m, k = size(B); MR = 3W
+    nb1 = k % NR; q = k ÷ NR
+    mc0 = _round_dn((_L2_BYTES ÷ 2) ÷ (k * sz), MR)
+    vw = Val(W); vp = Val(PF)
+    @scope arn begin
+        co = borrow!(arn, T, nb1 * (nb1 + 1) ÷ 2 + NR * (q * (nb1 + NR) + NR * (q * (q - 1) ÷ 2)))
+        X = borrow!(arn, T, min(mc0, cld(m, MR) * MR) * k)
+        K = 0; off = 0
+        while K < k
+            w = K < nb1 ? 1 : NR
+            _trsmr_pack!(co, off, A, tr, unit, K, w)
+            off += (K + w) * w; K += w
+        end
+        GC.@preserve A B co X begin
+            pB = pointer(B); ldb = stride(B, 2); pX = pointer(X); pc = pointer(co)
+            for i0 in 0:mc0:(m - 1)
+                mc = min(mc0, m - i0); K = 0; c = pc
+                while K < k
+                    w = K < nb1 ? 1 : NR
+                    for r in 0:MR:(mc - 1)
+                        bt = pB + (i0 + r + K * ldb) * sz
+                        xt = pX + r * k * sz
+                        mre = min(MR, mc - r)
+                        if w == 1
+                            _trsmr_tile_rows!(vw, Val(1), vp, bt, ldb, xt, MR, c, K, mre)
+                        else
+                            _trsmr_tile_rows!(vw, Val(NR), vp, bt, ldb, xt, MR, c, K, mre)
+                        end
+                    end
+                    c += (K + w) * w * sz; K += w
+                end
+            end
+        end
+        nothing
+    end
+    return B
+end
+@inline function _trsmr_tile_rows!(vw::Val{W}, vn, vp, bt, ldb, xt, lx, c, K, mre) where {W}
+    mre == 3W && return _trsmr_tile!(vw, Val(3), vn, Val(false), vp, bt, ldb, xt, lx, c, K, mre)  # req8-ok: 1 to 3 vectors of the 3-vector tile
+    mre > 2W && return _trsmr_tile!(vw, Val(3), vn, Val(true), vp, bt, ldb, xt, lx, c, K, mre)  # req8-ok: 1 to 3 vectors of the 3-vector tile
+    mre > W && return _trsmr_tile!(vw, Val(2), vn, Val(true), vp, bt, ldb, xt, lx, c, K, mre)  # req8-ok: 1 to 3 vectors of the 3-vector tile
+    return _trsmr_tile!(vw, Val(1), vn, Val(true), vp, bt, ldb, xt, lx, c, K, mre)
+end
+
 # side 'R': B := B·op(A)⁻¹, A k×k (k=size(B,2)), unscaled.
 # `nroute` IS THE WHOLE PROBLEM'S ROW COUNT — the side-R mirror of `_trsm_left!`'s column count.
 # A threaded caller hands each worker a ROW band of B, and the predicates below select an algorithm,
@@ -5025,6 +5501,20 @@ function _trsm_right!(up::Bool, tr::Bool, cj::Bool, unit::Bool, A, B, nroute::In
     sme_recur = _SME_F64 && _SME_ENTRY[] !== C_NULL && _strided1(A) &&
         k % (2 * _SME_MR) == 0 && mrt % _SME_MR == 0 &&
         _sme_tile_ok(mrt, _trsplit(k))
+    # Between the leaf below and `_TRSMR_KMAX` the forward solves (op(A) upper) go to the tile solver. Its
+    # packed triangle costs O(k²) against O(m·k²), hence the same tall-B test as for the leaf. A
+    # coprocessor machine keeps the recursion, whose products run on the coprocessor.
+    if !_SME_F64 && up != tr && eltype(B) === Float64 && _strided1(A) && _strided1(B) &&
+            mrt > _trsm_ncut_r() && _trsm_r_fuse() < k <= _TRSMR_KMAX
+        return _trsmr_tiles!(tr, unit, A, B, Val(_vwidth(Float64)), Val(_TRSMR_NR))
+    end
+    route = cj ? 0 : _tri_sme_route(false, k, mrt, A, B)
+    if route == 2
+        return _sme_trsm!(false, up, tr, unit, A, B)
+    elseif route == 1
+        return _trsm_base_invR!(up, tr, unit, A, B, mrt)
+    end
+    sme_recur |= !cj && _tri_sme_split(k, mrt, A, B, false)
     if !unit && !cj && !sme_recur && k <= _trsm_r_fuse() && eltype(B) === Float64 && _strided1(B) &&
             (!needcopy || k * k * sizeof(Float64) <= _L1_BYTES || mrt > _trsm_ncut_r()) &&
             (mrt > _trsm_ncut_r() || (k > _trsm_dbase() && mrt >= _trsm_r_mfloor(k)))
@@ -5181,11 +5671,11 @@ function _trsm!(side_left::Bool, up::Bool, tr::Bool, cj::Bool, unit::Bool, α::N
     # 0·Inf = NaN instead of 0; and a caller is entitled to pass a singular A (say A[1,1]=0), whose
     # reciprocal in the solve below would then contaminate the zeros. Explicit zero-fill, no solve.
     # Not applied to AD types — see the matching note in `_gemm_core!` on `iszero(::Dual)`.
-    if eltype(B) <: Union{BlasReal, BlasComplex} && iszero(α)
+    if eltype(B) <: Union{BlasReal, BlasComplex} && _exactzero(α)
         fill!(B, zero(eltype(B)))
         return B
     end
-    isone(α) || _scal_all!(B, α)
+    _exactone(α) || _scal_all!(B, α)
     side_left ? _trsm_left!(up, tr, cj, unit, A, B) : _trsm_right!(up, tr, cj, unit, A, B)
     return B
 end
@@ -5388,23 +5878,20 @@ end
 # ── THREADED trmm, side 'L' ────────────────────────────────────────────────────────────────────────
 # A column band of B, the whole of A. For side L the columns of B are independent — column j of
 # `op(A)·B` reads column j of B and all of A, and nothing is reduced across columns — so the bands
-# share nothing and need no barrier. `_trmm_left!`'s bases borrow from the arena, the same shape
-# `_trsm_run_chunk` below already relies on, so there is no pre-sized pool to fit.
+# share nothing and need no barrier. `_trmm_left_band!` picks the route from `k` and is the same
+# function the serial entry calls, so a band and the unsplit call agree on the route and on where α
+# is applied.
 #
-# `p.n` is the UNDIVIDED column count and it is what makes this reproducible: `_trmm_left!` routes on
-# `k` alone, but its off-diagonal `_gemm_acc!` keys on `n`, and a band passing its own width could
-# take a different gemm arm than the unsplit call. The token carries the parent's width past that one
-# decision (req #11).
-#
-# UNSCALED, then α once per band. The serial entry runs `_trmm_left!` through `_trmm!` and applies α
-# afterwards, so a band must do the same or the two differ by where the scale lands.
+# `p.n` is the UNDIVIDED column count: the recursion's off-diagonal `_gemm_acc!` keys on `n`, and a
+# band passing its own width could take a different gemm arm than the unsplit call (req #11). `i`
+# selects this worker's pack slot for the packed route, which `_trmml_prefit!` sized in the driver;
+# the recursion's bases borrow from the arena.
 @noinline function _trmm_run_chunk(p::GemmPool{T}, nw::Int, i::Int)::Nothing where {T}
     j0, len = _gemm_chunk(p.n, nw, i)
     len > 0 || return nothing
     Ac = PtrMatrix{T}(p.Ap, p.m, p.m, p.lda)                       # A is m×m for side L
     Bc = PtrMatrix{T}(p.Bp + j0 * p.ldb * sizeof(T), p.m, len, p.ldb)
-    _trmm_left!(p.up, p.tA, p.cA, p.unit, Ac, Bc, p.n)
-    isone(p.alpha) || _scal_all!(Bc, p.alpha)
+    _trmm_left_band!(p.up, p.tA, p.unit, p.alpha, Ac, Bc, p.n, i)
     return nothing
 end
 
@@ -5511,6 +5998,321 @@ const _L1_WAY_D = _way_doubles(_L1_BYTES, _L1D_ASSOC)
 # benchmark is not trim-safe); `@static if` then compiles the measure branch out entirely.
 # _l3_apad (po2-ld A-pad, ld=k+8) lives in the per-type L3Workspace (see src/workspace.jl).
 
+# Side-L triangular solve op(A)·X = B for k ≤ H·W rows (W = lanes of one vector), any number of columns.
+# B is taken W columns at a time and transposed in registers, W rows per transpose, so that row i of
+# the block is one vector across the right-hand sides. The substitution is then one multiply by
+# 1/A[i,i] and one multiply-add per row pair on whole rows, with A's entries as broadcast scalars, and
+# B is read and written once.
+# Solving B in place row by row instead stores every partial row and reloads it for the next one.
+# `FWD` is the substitution direction (rows 1 → k). `tr` reads A transposed. Rows ≥ k + 1 and columns
+# past n are loaded as zeros and never stored; nothing of A outside its k×k block is read.
+# Each column's arithmetic is independent of n and of the column's position.
+# Returns false, with B untouched, when the reciprocal of a diagonal entry is not a normal number
+# (`_rcp_ok`); the caller then divides.
+# PDM: Derived — W rows per register transpose (W row vectors of W lanes); H = 2 holds 2W row vectors,
+# which with the accumulator and one broadcast fit 16 registers at W = 4 and 32 at W = 8.
+# | tune: n/a
+@generated function _trsm_tiny_L!(
+        ::Val{FWD}, tr::Bool, unit::Bool, pA::Ptr{T}, lda::Int, pB::Ptr{T}, ldb::Int, k::Int, n::Int, ::Val{W}, ::Val{H}
+    ) where {FWD, T, W, H}
+    V = Vec{W, T}; sz = sizeof(T); R = H * W
+    v = [Symbol(:v, i) for i in 1:R]; b = [Symbol(:b, i) for i in 1:R]; r = [Symbol(:r, i) for i in 1:R]
+    mk = [Symbol(:mk, h) for h in 1:H]
+    # op(A)[i, l] as a broadcast: A[i, l], or A[l, i] under `tr` (s1, s2 are the two strides in elements)
+    co(i, l) = :($V(unsafe_load(pA, 1 + $(i - 1) * s1 + $(l - 1) * s2)))
+    body = quote
+        s1 = ifelse(tr, lda, 1); s2 = ifelse(tr, 1, lda)
+        iota = Vec{$W, Int}($(ntuple(identity, W))); ok = true
+    end
+    for h in 1:H
+        push!(body.args, :($(mk[h]) = iota + $((h - 1) * W) <= k))
+    end
+    for i in 1:R
+        push!(body.args, :($(r[i]) = (!unit && k >= $i) ? inv(unsafe_load(pA, 1 + $(i - 1) * (lda + 1))) : one($T)))
+        push!(body.args, :(ok &= _rcp_ok($(r[i]))))
+    end
+    push!(body.args, :(ok || return false))
+    solve = Expr(:block)
+    if FWD
+        for i in 1:R
+            st = Expr(:block, :(acc = $(b[i])))
+            for l in 1:(i - 1)
+                push!(st.args, :(acc = muladd(-$(co(i, l)), $(b[l]), acc)))
+            end
+            push!(st.args, :(unit || (acc *= $V($(r[i])))), :($(b[i]) = acc))
+            push!(
+                solve.args, :(
+                    if k >= $i
+                        $st
+                    end
+                )
+            )
+        end
+    else
+        for i in R:-1:1
+            st = Expr(:block, :(unit || ($(b[i]) *= $V($(r[i])))))
+            for l in 1:(i - 1)
+                push!(st.args, :($(b[l]) = muladd(-$(co(l, i)), $(b[i]), $(b[l]))))
+            end
+            push!(
+                solve.args, :(
+                    if k >= $i
+                        $st
+                    end
+                )
+            )
+        end
+    end
+    loads = Expr(:block); stores = Expr(:block); tin = Expr(:block); tout = Expr(:block)
+    for h in 1:H
+        o = (h - 1) * W
+        for j in 1:W
+            at = :(pc + $((j - 1) * sz) * ldb + $(o * sz)); m = :($(mk[h]) & Vec{$W, Bool}(nc >= $j))
+            push!(loads.args, :($(v[o + j]) = vload($V, $at, $m)))
+            push!(stores.args, :(vstore($(v[o + j]), $at, $m)))
+        end
+        vt = Expr(:tuple, v[(o + 1):(o + W)]...); bt = Expr(:tuple, b[(o + 1):(o + W)]...)
+        push!(tin.args, :($bt = _transpose_regs($vt)))
+        push!(tout.args, :($vt = _transpose_regs($bt)))
+    end
+    push!(
+        body.args, quote
+            c0 = 0
+            while c0 < n
+                nc = n - c0; pc = pB + c0 * ldb * $sz
+                $loads
+                $tin
+                $solve
+                $tout
+                $stores
+                c0 += $W
+            end
+            return true
+        end
+    )
+    return body
+end
+# Row-vector groups `H` of `_trsm_tiny_L!`: the largest power of two whose H·W row vectors fit the
+# registers beside the accumulator and one broadcast, and never below the 2 that vectors of four and
+# eight Float64 lanes run with.
+# PDM: Derived — formula over `_NVREG` and `_vwidth`: 2 on 16 registers, 2 | 4 | 8 for 8 | 4 | 2 lanes
+# on 32. | tune: n/a
+@inline _trsm_tiny_hmax(::Type{T}) where {T} = max(2, prevpow(2, (_NVREG - 2) ÷ _vwidth(T)))
+# Largest k that `trsm!` gives to `_trsm_tiny_L!`. With two Float64 lanes and A not transposed the
+# dense base is as fast from k = 5, so the kernel keeps k <= 2W there.
+# Measured on an Apple part, two lanes, 512 operand sets per sample, ns per k×k solve, upper | lower:
+#   transposed, fused leaf | this kernel:   k=6 55|74 → 24|24   8 80|109 → 37|34   12 172|215 → 125|121
+#                                           16 337|396 → 237|228
+#   not transposed, dense base | this kernel:   k=6 20|20 → 24|24   8 35|33 → 34|37   12 93|75 → 121|126
+#   Float32 (four lanes), all four forms, dense base or fused leaf | this kernel:   k=12 218…302 → 93…96   16 392…655 → 157…166
+# PDM: Literal — the small-order routing of this block, on where a Float64 vector has two lanes; measured on one Apple part, tables above and below. Off, `trsm!` gives the kernel k <= 2W and the fused leaf every upper solve from `_TRSM_FUSED_MIN`. | tune: candidate
+const _TRSM_SMALL2 = @load_preference("trsm_small_two_lane", _vwidth(Float64) == 2)::Bool
+# PDM: Literal — largest k of the kernel for two lanes and A not transposed: the measured crossover with the dense base, table above. | tune: candidate
+const _TRSM_TINY_N_KMAX = @load_preference("trsm_tiny_n_kmax", 2 * _vwidth(Float64))::Int
+@inline function _trsm_tiny_kmax(::Type{T}, tr::Bool) where {T}
+    W = _vwidth(T)
+    _TRSM_SMALL2 || return 2W
+    return (tr || W != 2) ? W * _trsm_tiny_hmax(T) : min(_TRSM_TINY_N_KMAX, W * _trsm_tiny_hmax(T))
+end
+# Whether the small-k branch of `trsm!` gives an upper side-L solve to the fused leaf. With two
+# Float64 lanes the leaf's setup is not repaid there: a transposed solve goes to `_trsm_tiny_L!`
+# through its largest k, and one that is not transposed goes to the dense base up to k = 8W, and
+# above that when B has at least k/2 columns.
+# Measured as above, not transposed, fused leaf | dense base, k×k: k=8 70|35, 16 311|197, 24 764|563,
+# 32 1533|1262; k×2: 8 38|22, 16 77|69, 32 190|305; k×4k (at most 64 columns): 8 261|117,
+# 16 1214|789, 32 3047|2725.
+# PDM: Literal — two lanes, A not transposed: the fused leaf is taken above this k (and only for B narrower than k/2), the measured crossover with the dense base, table above. | tune: candidate
+const _TRSM_FUSED_N_KMIN = @load_preference("trsm_fused_n_kmin", 8 * _vwidth(Float64))::Int
+@inline _trsm_fused_small(k::Int, n::Int, tr::Bool) =
+    !(_TRSM_SMALL2 && _GT_W == 2) || (tr ? k > _trsm_tiny_kmax(Float64, true) : (k > _TRSM_FUSED_N_KMIN && 2n < k))   # req8-ok: the shape bound 2n < k is measured, table above
+
+# Side-L triangular product B := op(A)·B for k ≤ H·W rows, any number of columns, with the layout of
+# `_trsm_tiny_L!`: W columns of B at a time, transposed in registers so that row i of the block is
+# one vector across the columns, A's entries as broadcast scalars, B read and written once. Nothing
+# of A outside its triangle is read, so no copy of the triangle is made.
+# `UPT` says that op(A) is upper triangular. Then row i takes the rows below it: each row l in
+# ascending order is added to the rows above it and then scaled by its diagonal entry. For a lower
+# op(A) the rows are formed last to first, each from the rows above it, which still hold B.
+# Each column's arithmetic is independent of n and of the column's position.
+@generated function _trmm_tiny_L!(
+        ::Val{UPT}, tr::Bool, unit::Bool, pA::Ptr{T}, lda::Int, pB::Ptr{T}, ldb::Int, k::Int, n::Int, ::Val{W}, ::Val{H}
+    ) where {UPT, T, W, H}
+    V = Vec{W, T}; sz = sizeof(T); R = H * W
+    v = [Symbol(:v, i) for i in 1:R]; b = [Symbol(:b, i) for i in 1:R]
+    mk = [Symbol(:mk, h) for h in 1:H]
+    co(i, l) = :($V(unsafe_load(pA, 1 + $(i - 1) * s1 + $(l - 1) * s2)))   # op(A)[i, l]
+    body = quote
+        s1 = ifelse(tr, lda, 1); s2 = ifelse(tr, 1, lda)
+        iota = Vec{$W, Int}($(ntuple(identity, W)))
+    end
+    for h in 1:H
+        push!(body.args, :($(mk[h]) = iota + $((h - 1) * W) <= k))
+    end
+    mul = Expr(:block)
+    for l in (UPT ? (1:R) : (R:-1:1))
+        st = Expr(:block)
+        if UPT
+            push!(st.args, :(t = $(b[l])))
+            for i in 1:(l - 1)
+                push!(st.args, :($(b[i]) = muladd($(co(i, l)), t, $(b[i]))))
+            end
+            push!(st.args, :(unit || ($(b[l]) = $(co(l, l)) * t)))
+        else
+            push!(st.args, :(acc = unit ? $(b[l]) : $(co(l, l)) * $(b[l])))
+            for i in 1:(l - 1)
+                push!(st.args, :(acc = muladd($(co(l, i)), $(b[i]), acc)))
+            end
+            push!(st.args, :($(b[l]) = acc))
+        end
+        push!(
+            mul.args, :(
+                if k >= $l
+                    $st
+                end
+            )
+        )
+    end
+    # A block of W whole columns loads and stores its whole row groups without a mask.
+    loads = Expr(:block); stores = Expr(:block); floads = Expr(:block); fstores = Expr(:block)
+    tin = Expr(:block); tout = Expr(:block)
+    for h in 1:H
+        o = (h - 1) * W
+        for j in 1:W
+            at = :(pc + $((j - 1) * sz) * ldb + $(o * sz)); m = :($(mk[h]) & Vec{$W, Bool}(nc >= $j))
+            push!(loads.args, :($(v[o + j]) = vload($V, $at, $m)))
+            push!(stores.args, :(vstore($(v[o + j]), $at, $m)))
+            push!(floads.args, :($(v[o + j]) = k >= $(h * W) ? vload($V, $at) : vload($V, $at, $(mk[h]))))
+            push!(fstores.args, :(k >= $(h * W) ? vstore($(v[o + j]), $at) : vstore($(v[o + j]), $at, $(mk[h]))))
+        end
+        vt = Expr(:tuple, v[(o + 1):(o + W)]...); bt = Expr(:tuple, b[(o + 1):(o + W)]...)
+        push!(tin.args, :($bt = _transpose_regs($vt)))
+        push!(tout.args, :($vt = _transpose_regs($bt)))
+    end
+    push!(
+        body.args, quote
+            c0 = 0
+            while c0 < n
+                nc = n - c0; pc = pB + c0 * ldb * $sz
+                if nc >= $W
+                    $floads
+                else
+                    $loads
+                end
+                $tin
+                $mul
+                $tout
+                if nc >= $W
+                    $fstores
+                else
+                    $stores
+                end
+                c0 += $W
+            end
+            return nothing
+        end
+    )
+    return body
+end
+
+# Side-R triangular product B := B·op(A) for k ≤ H·W columns, any number of rows. The columns of B
+# are the vectors: W rows of all k columns are held in registers, multiplied with A's entries as
+# broadcast scalars, and stored. For an upper op(A) the columns are formed last to first, each from
+# the columns before it; for a lower one each column in ascending order is added to the columns
+# before it and then scaled. Each row's arithmetic is independent of m and of the row's position.
+@generated function _trmm_tiny_R!(
+        ::Val{UPT}, tr::Bool, unit::Bool, pA::Ptr{T}, lda::Int, pB::Ptr{T}, ldb::Int, m::Int, k::Int, ::Val{W}, ::Val{H}
+    ) where {UPT, T, W, H}
+    V = Vec{W, T}; sz = sizeof(T); R = H * W
+    b = [Symbol(:b, i) for i in 1:R]
+    co(i, l) = :($V(unsafe_load(pA, 1 + $(i - 1) * s1 + $(l - 1) * s2)))   # op(A)[i, l]
+    mul = Expr(:block)
+    for l in (UPT ? (R:-1:1) : (1:R))
+        st = Expr(:block)
+        if UPT
+            push!(st.args, :(acc = unit ? $(b[l]) : $(co(l, l)) * $(b[l])))
+            for i in 1:(l - 1)
+                push!(st.args, :(acc = muladd($(co(i, l)), $(b[i]), acc)))
+            end
+            push!(st.args, :($(b[l]) = acc))
+        else
+            push!(st.args, :(t = $(b[l])))
+            for i in 1:(l - 1)
+                push!(st.args, :($(b[i]) = muladd($(co(l, i)), t, $(b[i]))))
+            end
+            push!(st.args, :(unit || ($(b[l]) = $(co(l, l)) * t)))
+        end
+        push!(
+            mul.args, :(
+                if k >= $l
+                    $st
+                end
+            )
+        )
+    end
+    # A strip of W whole rows loads and stores its columns without a mask.
+    loads = Expr(:block); stores = Expr(:block); floads = Expr(:block); fstores = Expr(:block)
+    for j in 1:R
+        at = :(pr + $((j - 1) * sz) * ldb); mj = :(rm & Vec{$W, Bool}(k >= $j))
+        push!(loads.args, :($(b[j]) = vload($V, $at, $mj)))
+        push!(stores.args, :(vstore($(b[j]), $at, $mj)))
+        push!(floads.args, :($(b[j]) = k >= $j ? vload($V, $at) : zero($V)))
+        push!(fstores.args, :(k >= $j && vstore($(b[j]), $at)))
+    end
+    return quote
+        s1 = ifelse(tr, lda, 1); s2 = ifelse(tr, 1, lda)
+        iota = Vec{$W, Int}($(ntuple(identity, W)))
+        r0 = 0
+        while r0 < m
+            rm = iota <= m - r0; pr = pB + r0 * $sz
+            if m - r0 >= $W
+                $floads
+            else
+                $loads
+            end
+            $mul
+            if m - r0 >= $W
+                $fstores
+            else
+                $stores
+            end
+            r0 += $W
+        end
+        return nothing
+    end
+end
+
+# `_trmm_small!` gives a Float64 product on two-lane vectors to the two kernels above when A has at
+# most 4W rows. The rule does not read the other extent of B, so a band of B takes the route of the
+# whole. Apple, time of the
+# tile route of `_trmm_small!` over time of these kernels, 512 operand sets restored before each
+# sample, upper A, no transpose; the other extent of B is k | 4k:
+#
+#     k        5           6           7           8          10          12          16
+#     L    2.7 | 1.8   3.1 | 1.3   - | 2.3     1.7 | 1.2   1.3 | 0.85  1.7 | 0.85  0.95 | 0.85
+#     R    3.7 | 5.8   4.4 | 5.7   - | 5.6     1.8 | 1.4   1.8 | 1.7   2.1 | 2.2   1.0 | 0.95
+#
+# Four lanes of Float32 lose at k = 8 with 32 columns (0.80), so the route is two-lane Float64 only.
+# PDM: Literal — on where a Float64 vector has two lanes; measured on one Apple part, table above. | tune: candidate
+const _TRMM_TINY = @load_preference("trmm_tiny", _vwidth(Float64) == 2)::Bool
+# PDM: Literal — largest k of the two kernels, the measured crossover with the tile route, table above; they hold at most 4W rows. | tune: candidate
+const _TRMM_TINY_KMAX = @load_preference("trmm_tiny_kmax", 4 * _vwidth(Float64))::Int
+@inline _trmm_tiny_ok(::Type{T}, k::Int) where {T} =
+    _TRMM_TINY && T === Float64 && k <= min(_TRMM_TINY_KMAX, 4 * _vwidth(T))
+@inline function _trmm_tiny!(side_left::Bool, up::Bool, tr::Bool, unit::Bool, A, B)
+    T = eltype(B); W = _vwidth(T); k = size(A, 1); lda = stride(A, 2); ldb = stride(B, 2)
+    GC.@preserve A B begin
+        pA = pointer(A); pB = pointer(B)
+        if side_left
+            up != tr ? _trmm_tiny_L!(Val(true), tr, unit, pA, lda, pB, ldb, k, size(B, 2), Val(W), Val(4)) :
+                _trmm_tiny_L!(Val(false), tr, unit, pA, lda, pB, ldb, k, size(B, 2), Val(W), Val(4))
+        else
+            up != tr ? _trmm_tiny_R!(Val(true), tr, unit, pA, lda, pB, ldb, size(B, 1), k, Val(W), Val(4)) :
+                _trmm_tiny_R!(Val(false), tr, unit, pA, lda, pB, ldb, size(B, 1), k, Val(W), Val(4))
+        end
+    end
+    return B
+end
+
 # Public: B := α·op(A)⁻¹·B (side 'L') or α·B·op(A)⁻¹ (side 'R'); A k×k triangular (uplo/transA/diag).
 # A and B MUST agree in eltype before any BlasFloat fast path runs. Every such path — real and complex,
 # both sides — reinterprets A through `pointer(A)` at B's element width, so a mismatched A is read at the
@@ -5519,56 +6321,40 @@ const _L1_WAY_D = _way_doubles(_L1_BYTES, _L1D_ASSOC)
 # Found by adversarial review 2026-08-02; the reference BLAS never has to consider it (one type per
 # symbol), and Mode 1/LBT callers always match, which is why nothing caught it.
 #
-# Promote rather than throw where the result is representable — `promote_type(TA,TB) === TB` means B can
-# hold the answer, so a one-off O(k²) copy of A gives the mathematically correct result on a path that
-# is never hot (internal and LBT callers always match, so this is a no-op for them). Where B cannot hold
-# the answer (ComplexF64 A into a Float64 B, or a Dual A under a Float64 B) it is a genuine user error
-# and must be loud, never a silent narrowing.
+# MIXED ELEMENT TYPES with a BLAS-float B. Where `promote_type(TA, TB) === TB`, B can hold the answer
+# and A is converted into arena scratch (`_tr_staged!`). Where it cannot (ComplexF64 A into a Float64
+# B, or a Dual A under a Float64 B) the call throws `ArgumentError` (`_throw_l3_eltype`) rather than
+# narrowing silently.
 #
 # NOT applied when B's eltype is outside BlasFloat: that is the generic/AD path (e.g. Float64 A with
-# ForwardDiff.Dual B), which is type-generic scalar code, handles the mixture correctly today, and would
-# be broken by forcing a convert.
-# `lazy"…"` behind `@noinline`, for TRIM (req#4), not style: an eager interpolation builds the String
-# at the throw site via `Base.print_to_string`, whose heterogeneous loop lowers to
-# `_str_sizehint(φ ()::Any)` / `print(::IOBuffer, φ ()::Any)` — dynamic calls `juliac --trim=safe`
-# rejects. This one sat in `trsm!`'s entry, so every caller inherited it: it is what failed `trsyl!`
-# in the LAPACK trim dogfood (reported against trsyl.jl:723, a `trsm!` call). Same class as
-# `_throw_tri_square`/`_throw_tri_len` in backend.jl.
-@noinline _throw_trsm_eltype(TA, TB) = throw(
-    ArgumentError(
-        lazy"trsm!: eltype(A)=$TA cannot be represented in eltype(B)=$TB; convert the operands explicitly"
-    )
-)
-
-@inline function _trsm_matchel(A::AbstractMatrix, B::AbstractMatrix)
-    TA, TB = eltype(A), eltype(B)
-    (TA === TB || !(TB <: BlasFloat)) && return A
-    promote_type(TA, TB) === TB || _throw_trsm_eltype(TA, TB)
-    return convert(AbstractMatrix{TB}, A)
-end
-
-function trsm!(
+# ForwardDiff.Dual B), which is type-generic scalar code and handles the mixture itself.
+@gated ptr function trsm!(
         B::AbstractMatrix, A::AbstractMatrix; side::Char = 'L', uplo::Char = 'U',
         transA::Char = 'N', diag::Char = 'N', alpha::Number = true
     )
     Base.require_one_based_indexing(B, A)
+    side = _l3_side(:trsm!, side); uplo = _l3_uplo(:trsm!, uplo)
+    transA = _l3_trans(:trsm!, transA); diag = _l3_diag(:trsm!, diag)
     sl = side == 'L'
     k = sl ? size(B, 1) : size(B, 2)
     (size(A, 1) == size(A, 2) == k) || _throw_square(:trsm!, k)
-    A = _trsm_matchel(A, B)
+    isempty(B) && return B
+    # α==0 ⇒ B := 0, A not referenced and B not read (reference ?trsm). Above the dispatch, because the
+    # narrow-B branch below scales and solves without passing through `_trsm!`.
+    if _exactzero(alpha)
+        fill!(B, zero(eltype(B)))
+        return B
+    end
     if _l3p_ok(B, A)                                                   # dual planes (docs/src/dual_l3.md §2.4); 'C' == 'T'
         rA = _root(A); rB = _root(B)
         GC.@preserve rA rB _trsm_dual!(sl, uplo == 'U', transA != 'N', diag == 'U', convert(eltype(B), alpha), _pm(A), _pm(B))
         return B
     end
-    # NON-UNIT-STRIDE OUTPUT: stage through a contiguous copy. Same defect and same reasoning as
-    # `trmm!` -- the real paths read and write B at its ld and returned silently wrong numbers when
-    # `stride(B,1) != 1`. O(k·n) against the solve's O(k²·n), paid only by inputs that were wrong before.
-    if eltype(B) <: BlasReal && !_strided1(B)
-        Bc = Matrix(B)
-        trsm!(Bc, A; side, uplo, transA, diag, alpha)
-        copyto!(B, Bc)
-        return B
+    # The BLAS-float paths below read A and B through raw pointers at eltype(B); see the same branch
+    # in `trmm!`. O(k² + k·n) of copying against the solve's O(k²·n).
+    if eltype(B) <: BlasFloat && !(_strided1(B) && _strided1(A) && eltype(A) === eltype(B))
+        promote_type(eltype(A), eltype(B)) === eltype(B) || _throw_l3_eltype(:trsm!, eltype(A), eltype(B))
+        return _tr_staged!(trsm!, B, A, side, uplo, transA, diag, alpha, k)
     end
     # tiny-k fast path: skip the _trsm!/_trsm_left!/_trsm_right! dispatch chain (~3 non-inlined calls ≈ 60ns,
     # which dominates when the solve itself is only ~100ns) and go straight to the base kernel.
@@ -5585,8 +6371,9 @@ function trsm!(
     # its panel trsm is exactly k=nb, n=ku, with ldb = 2kl+ku. Wide side-L now falls through to the
     # normal routing, which still reaches the fused leaf via _trsm_left! when it applies. Gated on the
     # same _TRSM_NCUT the narrow/wide split already uses, so no new tuning constant is introduced.
-    if k <= _trsm_dbase() && eltype(B) <: BlasReal && transA != 'C' && isone(alpha) &&
-            !(side == 'L' && size(B, 2) > _trsm_ncut())
+    if k <= _trsm_dbase() && eltype(B) <: BlasReal && transA != 'C' && _exactone(alpha) &&
+            !(side == 'L' && size(B, 2) > _trsm_ncut()) &&
+            !_sme_trsm_owns(side == 'L', k, side == 'L' ? size(B, 2) : size(B, 1), A, B)
         up = uplo == 'U'; tr = transA != 'N'; unit = diag == 'U'
         # SINGLE column, side-L: one trsv beats the dense base even down here. This path returns
         # before the narrow-B branch below, so without this the sweep never fires for k ≤ _TRSM_DBASE
@@ -5613,7 +6400,8 @@ function trsm!(
         # with no such guard — so this deletes an unmeasured restriction, it does not enable new code.
         # Float32 is still excluded by `_trsm_fusable` (eltype(B) === Float64, measured -18% if fused), and
         # AVX-512 is unaffected because the conjunct was `true` there.
-        if sl && up && _TRSM_FUSED_ON[] && k >= _TRSM_FUSED_MIN && _trsm_fusable(A, B)
+        if sl && up && _TRSM_FUSED_ON[] && k >= _TRSM_FUSED_MIN && _trsm_fused_small(k, size(B, 2), tr) &&
+                _trsm_fusable(A, B)
             return _trsm_fused_L!(unit, A, B, tr)
         end
         # Side-L: the dispatch-skip criterion is n-DEPENDENT, exactly as the side-R note below says of
@@ -5628,6 +6416,33 @@ function trsm!(
         # This was the whole nb=32→40 discontinuity in blocked gbtrf (0.91→1.20 vs OpenBLAS at kl≥256):
         # its panel trsm is exactly k=nb, n=ku, with ldb = 2kl+ku. Gate on the same _TRSM_NCUT the
         # narrow/wide split already uses below, so no new tuning constant appears.
+        if sl && k <= _trsm_tiny_kmax(eltype(B), tr)
+            W = _vwidth(eltype(B)); lda = stride(A, 2); ldb = stride(B, 2); n = size(B, 2)
+            hmax = _trsm_tiny_hmax(eltype(B))
+            done = GC.@preserve A B if k <= W
+                up == tr ? _trsm_tiny_L!(Val(true), tr, unit, pointer(A), lda, pointer(B), ldb, k, n, Val(W), Val(1)) :
+                    _trsm_tiny_L!(Val(false), tr, unit, pointer(A), lda, pointer(B), ldb, k, n, Val(W), Val(1))
+            elseif hmax == 2 || k <= 2W
+                up == tr ? _trsm_tiny_L!(Val(true), tr, unit, pointer(A), lda, pointer(B), ldb, k, n, Val(W), Val(2)) :
+                    _trsm_tiny_L!(Val(false), tr, unit, pointer(A), lda, pointer(B), ldb, k, n, Val(W), Val(2))
+            elseif hmax == 4 || k <= 4W
+                up == tr ? _trsm_tiny_L!(Val(true), tr, unit, pointer(A), lda, pointer(B), ldb, k, n, Val(W), Val(4)) :
+                    _trsm_tiny_L!(Val(false), tr, unit, pointer(A), lda, pointer(B), ldb, k, n, Val(W), Val(4))
+            else   # req8-ok: the row-group count of the kernel, bounded by `_trsm_tiny_hmax`, not a tuning value
+                up == tr ? _trsm_tiny_L!(Val(true), tr, unit, pointer(A), lda, pointer(B), ldb, k, n, Val(W), Val(8)) :
+                    _trsm_tiny_L!(Val(false), tr, unit, pointer(A), lda, pointer(B), ldb, k, n, Val(W), Val(8))   # req8-ok: as above
+            end
+            if !done                                 # `trsv!` divides where a reciprocal is not normal
+                for j in axes(B, 2)
+                    trsv!(A, view(B, :, j); uplo, trans = transA, diag)
+                end
+            end
+            return B
+        end
+        if sl && !up && (tr || _trsm_lower_untiled(k, size(B, 2))) && _TRSM_FUSED_ON[] &&
+                k > _TRSM_FUSED_MIN && _trsm_fusable(A, B)
+            return _trsm_fused_lower!(unit, A, B, tr)
+        end
         sl && return _trsm_dense_L!(up, tr, unit, A, B)
         # Side-R: the dispatch-skip criterion above is m-DEPENDENT — skipping ~60ns of dispatch only pays
         # while the whole solve is itself O(100ns). For m > _TRSM_NCUT_R the fused f64 leaf (reachable ONLY
@@ -5665,7 +6480,7 @@ function trsm!(
             _strided1(B) && size(B, 1) == k
         # trsv has no α; A⁻¹(αB) = α·A⁻¹B, so prescaling is exact. A loop, not `B .*= alpha`: the
         # broadcast's alias check carries a `copy(B)` path.
-        if !isone(alpha)
+        if !_exactone(alpha)
             for I in eachindex(B)
                 B[I] *= alpha
             end
@@ -5758,9 +6573,16 @@ function trsm!(
     # Measured on Zen4, ComplexF64, uplo 'U', transA 'N': B 41x1024 at alpha=3.7-1.25i and B 48x512 at
     # alpha=1 both diverge bitwise at every worker count 2..6. Square power-of-two B does NOT — every
     # band is then a multiple of the 8-row granule — which is why a square-only check passes it.
-    if !sl && !iszero(alpha) && eltype(B) <: BlasReal && _strided1(A) && _strided1(B) && size(B, 2) == k
-        nwr = _trsmr_sme_nw(eltype(B), _trsm_workers_r(k, size(B, 1), eltype(B)), k,
-                            size(B, 1), A, B, transA == 'C')
+    # A solve the one-pass route on the matrix coprocessor takes (`_sme_trsm_owns`) is not split:
+    # measured with four workers against one at order 64 | 128 | 256 | 512, time in microseconds:
+    # 2.56 | 12.8 | 49.5 | 378 against 2.41 | 9.18 | 54.6 | 353.
+    if !sl && !iszero(alpha) && eltype(B) <: BlasReal && _strided1(A) && _strided1(B) && size(B, 2) == k &&
+            !_sme_trsm_owns(false, k, size(B, 1), A, B)
+        nwr = _trsmr_sme_nw(
+            eltype(B), _trsm_workers_r(k, size(B, 1), eltype(B)), k,
+            size(B, 1), A, B, transA == 'C'
+        )
+        nwr = _tri_sme_nw(nwr, k, size(B, 1), A, B, false)
         if nwr > 1
             rA = _root(A); rB = _root(B)
             GC.@preserve rA rB _gemm_threaded!(
@@ -5781,7 +6603,7 @@ function trsm!(
     # Measured on Zen4: `ComplexF32`, m=n=k=1001, α=3.7-1.25i diverges bitwise at worker counts 2, 4, 5
     # and 6, while the same shape at α=1 and every `ComplexF64` shape tried are bit-identical.
     if sl && !iszero(alpha) && eltype(B) <: BlasReal && _strided1(A) && _strided1(B) && size(B, 1) == k
-        nw = _trsm_workers(k, size(B, 2))
+        nw = _tri_sme_nw(_trsm_workers(k, size(B, 2)), k, size(B, 2), A, B, true)
         if nw > 1
             rA = _root(A); rB = _root(B)
             GC.@preserve rA rB _gemm_threaded!(
@@ -5810,8 +6632,8 @@ const _SYRK_BASE = @load_preference("syrk_base", 48)::Int
 # _symstored branch — measured 22%/13%/8% of syrk! at n=32/128/256, the whole gate gap since the kernel
 # already gates). β=1 is a no-op (skip); β=0 zeroes only the stored half.
 function _syrk_scaleC!(C, up::Bool, β)
-    isone(β) && return C
-    T = eltype(C); n = size(C, 2); z = iszero(β)
+    _exactone(β) && return C
+    T = eltype(C); n = size(C, 2); z = _exactzero(β)
     @inbounds for j in 1:n
         for i in (up ? (1:j) : (j:n))
             C[i, j] = z ? zero(T) : β * C[i, j]
@@ -7274,7 +8096,7 @@ const _CSYRK_UNPACK_MAX = @load_preference("csyrk_unpack_max", _vwidth(Float64) 
 # only the `up` triangle: off-diagonal tiles store full, the diagonal-straddling tile stores masked (TRI
 # mode), below-triangle tiles are skipped (recovering the flops the recursion base wastes). trans='N' only
 # (each product is X·Yᴴ: SA=1, TB=true, SB=herm?-1:1); β pre-applied by caller ⇒ accumulate (B0=false).
-# Vals resolved to concrete via the sb/a1/ar/nr chain (type-stable + trim-safe).
+# Vals resolved to concrete via the sb/nr chain (type-stable + trim-safe).
 @inline function _ctri_unpacked!(up::Bool, herm::Bool, α, A, C, k::Int)
     Tc = eltype(C); a = convert(Tc, α); n = size(C, 1)
     k == 0 && return C
@@ -7296,22 +8118,18 @@ end
     return C
 end
 @inline _ctri_sb!(up, herm, alr::T, ali::T, X, Y, C, k, n) where {T} = herm ?
-    _ctri_a1!(up, Val(-1), alr, ali, X, Y, C, k, n) : _ctri_a1!(up, Val(1), alr, ali, X, Y, C, k, n)
-@inline _ctri_a1!(up, sb::Val, alr::T, ali::T, X, Y, C, k, n) where {T} = (isone(alr) && iszero(ali)) ?
-    _ctri_ar!(up, sb, Val(true), alr, ali, X, Y, C, k, n) : _ctri_ar!(up, sb, Val(false), alr, ali, X, Y, C, k, n)
-@inline _ctri_ar!(up, sb::Val, a1::Val, alr::T, ali::T, X, Y, C, k, n) where {T} = iszero(ali) ?
-    _ctri_nr!(up, sb, a1, Val(true), alr, ali, X, Y, C, k, n) : _ctri_nr!(up, sb, a1, Val(false), alr, ali, X, Y, C, k, n)
-@inline _ctri_nr!(up, sb::Val, a1::Val, ar::Val, alr::T, ali::T, X, Y, C, k, n) where {T} =
+    _ctri_nr!(up, Val(-1), alr, ali, X, Y, C, k, n) : _ctri_nr!(up, Val(1), alr, ali, X, Y, C, k, n)
+@inline _ctri_nr!(up, sb::Val, alr::T, ali::T, X, Y, C, k, n) where {T} =
     (_CNR_SMALL != _CNR && max(n, k) <= _CGEMM_NRSMALL_MAX) ?
-    _ctri_core!(Val(_CNR_SMALL), up, sb, a1, ar, alr, ali, X, Y, C, k, n) :
-    _ctri_core!(Val(_CNR), up, sb, a1, ar, alr, ali, X, Y, C, k, n)
+    _ctri_core!(Val(_CNR_SMALL), up, sb, alr, ali, X, Y, C, k, n) :
+    _ctri_core!(Val(_CNR), up, sb, alr, ali, X, Y, C, k, n)
 # One product's triangular tile sweep: C[tri] += α·X·Yᴴ. NR-col panels × mr-row tiles; classify each tile
 # vs the stored (`up`) diagonal — skip (outside) / full (interior) / tri (straddling). Mirrors `_uker_sweep!`'s
 # MR + edge choice + advance. X===Y for rank-k; distinct for each rank-2k product.
 function _ctri_core!(
-        ::Val{NR}, up::Bool, ::Val{SB}, ::Val{A1}, ::Val{AR},
-        alr::T, ali::T, X, Y, C, k::Int, n::Int
-    ) where {NR, SB, A1, AR, T}
+        ::Val{NR}, up::Bool, ::Val{SB}, alr::T, ali::T, X, Y, C, k::Int, n::Int
+    ) where {NR, SB, T}
+    ar = iszero(ali); a1 = ar && isone(alr)
     W = _vwidth(T); mr = _CMR * W
     ldx = stride(X, 2); ldy = stride(Y, 2); ldc = stride(C, 2)
     parX = parent(X); parY = parent(Y); parC = parent(C)
@@ -7330,27 +8148,27 @@ function _ctri_core!(
                 elseif full && mre == mr
                     _uker_cmplx!(
                         Cp, ldc, Xp, ldx, ir, Yp, ldy, jr, k, alr, ali, mre, nre,
-                        Val((_CMR, NR, true, 1, SB, false, A1, AR, true, false)), 0, true
+                        Val((_CMR, NR, true, 1, SB, true)), 0, true, false, a1, ar, false
                     )
                 elseif full && nrv >= _CMR
                     _uker_cmplx!(
                         Cp, ldc, Xp, ldx, ir, Yp, ldy, jr, k, alr, ali, mre, nre,
-                        Val((_CMR, NR, true, 1, SB, false, A1, AR, false, false)), 0, true
+                        Val((_CMR, NR, true, 1, SB, false)), 0, true, false, a1, ar, false
                     )
                 elseif full
                     _uker_cmplx!(
                         Cp, ldc, Xp, ldx, ir, Yp, ldy, jr, k, alr, ali, mre, nre,
-                        Val((1, NR, true, 1, SB, false, A1, AR, false, false)), 0, true
+                        Val((1, NR, true, 1, SB, false)), 0, true, false, a1, ar, false
                     )
                 elseif nrv >= _CMR                                       # diagonal-straddling ⇒ TRI masked store
                     _uker_cmplx!(
                         Cp, ldc, Xp, ldx, ir, Yp, ldy, jr, k, alr, ali, mre, nre,
-                        Val((_CMR, NR, true, 1, SB, false, A1, AR, false, true)), jr - ir, up
+                        Val((_CMR, NR, true, 1, SB, false)), jr - ir, up, false, a1, ar, true
                     )
                 else
                     _uker_cmplx!(
                         Cp, ldc, Xp, ldx, ir, Yp, ldy, jr, k, alr, ali, mre, nre,
-                        Val((1, NR, true, 1, SB, false, A1, AR, false, true)), jr - ir, up
+                        Val((1, NR, true, 1, SB, false)), jr - ir, up, false, a1, ar, true
                     )
                 end
                 ir += nrv >= _CMR ? mr : W
@@ -7412,7 +8230,9 @@ const _SYRK_SME_MIN = @load_preference("syrk_sme_min", 2 * _SME_MIN_EXACT)::Int
 
 function _syrk_blocked!(up::Bool, tr::Bool, herm::Bool, α, A, C, k::Int)
     T = eltype(C)
-    if !herm && T <: BlasReal && _syrk_prefer_packed(T, size(C, 1)) && k > 0
+    if k > 0 && _sme_syrk_owns(T, size(C, 1), C, A, A)
+        return _sme_syrk!(up, tr, Float64(α), A, A, C, size(C, 1), k, false, false)
+    elseif !herm && T <: BlasReal && _syrk_prefer_packed(T, size(C, 1)) && k > 0
         return _syrk_packed!(up, tr, convert(T, α), A, C, k)
     elseif T <: Union{ComplexF64, ComplexF32} && k > 0
         n = size(C, 1)
@@ -7499,11 +8319,14 @@ _syrk_dims(C, A, trans) = (
     (trans == 'N' ? size(A, 1) : size(A, 2)) == n || throw(DimensionMismatch("syrk!: op(A) rows ≠ n")); (n, k)
 )
 
-function syrk!(
+@gated ptr function syrk!(
         C::AbstractMatrix, A::AbstractMatrix; uplo::Char = 'U', trans::Char = 'N',
         alpha::Number = true, beta::Number = false
     )
     Base.require_one_based_indexing(C, A)
+    uplo = _l3_uplo(:syrk!, uplo); trans = _l3_trans(:syrk!, trans)
+    # 'C' means 'T' for a real matrix; for a complex one it is not a symmetric update (reference ?syrk).
+    trans == 'C' && (eltype(C) <: Complex || eltype(A) <: Complex) && _throw_trans_nt(:syrk!, trans)
     # syrk is SYMMETRIC: its vocabulary is 'N'/'T', a plain transpose. So `transpose(A)` folds, and so
     # does a REAL `A'` (adjoint == transpose there) -- but a COMPLEX `A'` means the conjugate transpose,
     # which 'T' does not express, so it must stay wrapped and take the generic path. `_lazyop` returns
@@ -7512,19 +8335,34 @@ function syrk!(
         return syrk!(C, parent(A); uplo, trans = 'T', alpha, beta)
     end
     n, k = _syrk_dims(C, A, trans); up = uplo == 'U'
-    if _l3p_ok(C, A)                                                   # dual planes (docs/src/dual_l3.md §2.2)
-        rA = _root(A); rC = _root(C); T = eltype(C)
-        GC.@preserve rA rC _syrk_dual!(up, trans != 'N', convert(T, alpha), _pm(A), convert(T, beta), _pm(C), n)
+    iszero(n) && return C
+    # α==0 or k==0 ⇒ C := β·C on the stored triangle, A not referenced (reference ?syrk).
+    if iszero(k) || _exactzero(alpha)
+        _syrk_scaleC!(C, up, beta)
         return C
     end
     T = eltype(C)
+    # The BLAS-float kernels write C and read A through raw pointers at eltype(C); see `_rk_staged!`.
+    if T <: BlasFloat && !(_strided1(C) && eltype(A) === T)
+        promote_type(eltype(A), T) === T || _throw_l3_eltype(:syrk!, eltype(A), T)
+        return _rk_staged!(syrk!, C, A, uplo, trans, alpha, beta)
+    end
+    if _l3p_ok(C, A)                                                   # dual planes (docs/src/dual_l3.md §2.2)
+        rA = _root(A); rC = _root(C)
+        GC.@preserve rA rC _syrk_dual!(up, trans != 'N', convert(T, alpha), _pm(A), convert(T, beta), _pm(C), n)
+        return C
+    end
     # β=0 OVERWRITES on the first k-block instead of zeroing C and reading the zeros straight back. The
     # zero pass is serial and scalar, on the driver, inside the call: at n=2048 it is 16 MiB of
     # single-core stores, which the first k-block then re-reads as an accumulate. Restricted to the
     # exact route that honours it — the real packed kernels, which `_syrk_blocked!` below would pick
     # under these same conditions and which both take the decision — and to α≠0, where reference BLAS
     # returns zeros rather than 0·A·Aᵀ (0·NaN is NaN, 0·(−x) is −0).
-    ov = T <: BlasReal && iszero(beta) && !iszero(alpha) && k > 0 && _syrk_prefer_packed(T, size(C, 1))
+    if _sme_syrk_owns(T, n, C, A, A)
+        _exactzero(beta) || _syrk_scaleC!(C, up, beta)
+        return _sme_syrk!(up, trans != 'N', Float64(alpha), A, A, C, n, k, _exactzero(beta), false)
+    end
+    ov = T <: BlasReal && _exactzero(beta) && !_exactzero(alpha) && k > 0 && _syrk_prefer_packed(T, size(C, 1))
     ov || _syrk_scaleC!(C, up, beta)
     # ── M4 PHASE 4: SPLIT THE TRIANGLE ACROSS THE POOL ─────────────────────────────────────────────
     # β is either already applied by `_syrk_scaleC!` above, or is zero and every chunk overwrites on
@@ -7559,11 +8397,14 @@ end
 # NOTE `herk!` (the Hermitian, complex sibling) is NOT threaded and still calls `_syrk_blocked!`
 # directly. That is a gap, not an oversight: complex cannot reach a threaded kernel at all today
 # (`gemm!`'s guard is `Float64 || Float32`), so there is nothing for it to route to.
-function herk!(
+@gated ptr function herk!(
         C::AbstractMatrix, A::AbstractMatrix; uplo::Char = 'U', trans::Char = 'N',
         alpha::Real = true, beta::Real = false
     )
     Base.require_one_based_indexing(C, A)
+    uplo = _l3_uplo(:herk!, uplo); trans = _l3_trans(:herk!, trans)
+    # 'T' means 'C' for a real matrix; for a complex one it is not a Hermitian update (reference ?herk).
+    trans == 'T' && (eltype(C) <: Complex || eltype(A) <: Complex) && _throw_l3_trans_nc(:herk!, trans)
     # herk is HERMITIAN: its vocabulary is 'N'/'C', the conjugate transpose. The mirror of syrk above --
     # `A'` folds at either eltype, while a COMPLEX `transpose(A)` does not (it means 'T', which herk
     # does not express) and stays wrapped.
@@ -7573,6 +8414,16 @@ function herk!(
     # a Dual is Real: conj is the identity, so herk IS syrk (the dotc == dotu decision, docs/src/dual_l2.md §4.2)
     _pairT(eltype(C)) && return syrk!(C, A; uplo, trans = trans == 'C' ? 'T' : trans, alpha, beta)
     n, k = _syrk_dims(C, A, trans); up = uplo == 'U'
+    iszero(n) && return C
+    T = eltype(C)
+    # α==0 or k==0 ⇒ C := β·C on the stored triangle with a real diagonal, A not referenced; with
+    # β==1 as well C is left untouched (reference ?herk).
+    (iszero(k) || _exactzero(alpha)) && return _herk_scale_only!(C, up, beta)
+    # The BLAS-float kernels write C and read A through raw pointers at eltype(C); see `_rk_staged!`.
+    if T <: BlasFloat && !(_strided1(C) && eltype(A) === T)
+        promote_type(eltype(A), T) === T || _throw_l3_eltype(:herk!, eltype(A), T)
+        return _rk_staged!(herk!, C, A, uplo, trans, alpha, beta)
+    end
     _syrk_scaleC!(C, up, beta)
     _syrk_blocked!(up, trans != 'N', true, alpha, A, C, k)
     return C
@@ -7589,18 +8440,8 @@ end
 # symm's output C is a FULL matrix (no triangle), so symm = gemm with a materialized full symmetric
 # A — correct flops (NO 2× waste, unlike syrk). Materialize the symmetric/Hermitian A into a dense
 # scratch (O(n²), amortized over the O(n²·m) gemm), then one gemm! carries α and β directly.
-const _SYMM_SCR = Base.OncePerThread{IdDict{DataType, Matrix}}(IdDict{DataType, Matrix})
-function _symm_scr(::Type{T}, n::Int) where {T}
-    d = _SYMM_SCR()
-    m = get(d, T, nothing)
-    if isnothing(m) || size(m, 1) < n
-        m = Matrix{T}(undef, n, n); d[T] = m
-    end
-    return m::Matrix{T}   # the IdDict values are abstract `Matrix` — assert or the view boxes (hemm 160 B)
-end
-# Const-dispatch the gated types (the IdDict get costs ~130 ns — dominates tiny symm/hemm). Complex too:
-# ComplexF64/F32 are the exact types hitting the tiny-n symm/hemm reds, and they were falling through to
-# the generic IdDict method above (~130 ns/call). Owned Refs kill that (GKH ownership, no runtime lookup).
+# One owner for each BLAS type: a field load and a compare. Every other element type borrows from the arena
+# (`_symm_arena!`).
 const _SYMM_SCR_F64 = Base.OncePerThread{Base.RefValue{Matrix{Float64}}}(() -> Ref(Matrix{Float64}(undef, 0, 0)))
 const _SYMM_SCR_F32 = Base.OncePerThread{Base.RefValue{Matrix{Float32}}}(() -> Ref(Matrix{Float32}(undef, 0, 0)))
 const _SYMM_SCR_C64 = Base.OncePerThread{Base.RefValue{Matrix{ComplexF64}}}(() -> Ref(Matrix{ComplexF64}(undef, 0, 0)))
@@ -7609,8 +8450,7 @@ const _SYMM_SCR_C32 = Base.OncePerThread{Base.RefValue{Matrix{ComplexF32}}}(() -
 # to the threaded gemm, whose join YIELDS, and a yielded task usually resumes on a DIFFERENT thread
 # (measured: 39863 of 48000 yields migrated). A per-THREAD buffer can then be claimed by another task
 # while the workers are still reading it — measured 5/96 concurrent `symm!` results wrong, 0/96 serial.
-# Why a twin rather than converting the owners above: the comment above records the IdDict lookup at
-# ~130 ns DOMINATING tiny symm/hemm, and a per-task lookup costs ~13 ns more than a per-thread one. The
+# Why a twin rather than converting the owners above: a per-task lookup costs ~13 ns more than a per-thread one. The
 # threaded branch is by construction a call large enough for 13 ns to be invisible; the serial branch
 # never yields, so it keeps the cheap per-thread owner and pays nothing.
 const _SYMM_SCR_MT_F64 = Base.OncePerTask{Base.RefValue{Matrix{Float64}}}(() -> Ref(Matrix{Float64}(undef, 0, 0)))
@@ -7667,6 +8507,69 @@ end
 # the loop overhead dominates a tile, above 64 the tile stops fitting on any box in the fleet.
 @inline _symm_tile(::Type{T}) where {T} = clamp(isqrt(_L1_BYTES ÷ (4 * sizeof(T))), 4, 64)
 
+# Ad[ib:ihi, jb:jhi] := transpose of A[jb:jhi, ib:ihi], real elements, W×W blocks transposed in
+# registers: W vector loads down W columns of A and W vector stores down W columns of Ad per W² elements,
+# where the element loop loads each element from its own cache line. Rows and columns past the last
+# full block go one element at a time.
+@generated function _symm_mirror_tile!(
+        dp::Ptr{T}, ldd::Int, ap::Ptr{T}, lda::Int, ib::Int, ihi::Int, jb::Int, jhi::Int, ::Val{W}
+    ) where {T, W}
+    V = Vec{W, T}; sz = sizeof(T)
+    s = [Symbol(:s, q) for q in 1:W]; d = [Symbol(:d, q) for q in 1:W]
+    loads = [:($(s[q]) = vload($V, ap + ((i + $(q - 2)) * lda + (j - 1)) * $sz)) for q in 1:W]
+    stores = [:(vstore($(d[p]), dp + ((j + $(p - 2)) * ldd + (i - 1)) * $sz)) for p in 1:W]
+    return quote
+        j = jb
+        while j + $(W - 1) <= jhi
+            i = ib
+            while i + $(W - 1) <= ihi
+                $(loads...)
+                $(Expr(:tuple, d...)) = _transpose_regs($(Expr(:tuple, s...)))
+                $(stores...)
+                i += $W
+            end
+            while i <= ihi
+                for p in 0:$(W - 1)
+                    unsafe_store!(dp + (j + p - 1) * ldd * $sz, unsafe_load(ap + (i - 1) * lda * $sz, j + p), i)
+                end
+                i += 1
+            end
+            j += $W
+        end
+        while j <= jhi
+            for i in ib:ihi
+                unsafe_store!(dp + (j - 1) * ldd * $sz, unsafe_load(ap + (i - 1) * lda * $sz, j), i)
+            end
+            j += 1
+        end
+        return nothing
+    end
+end
+
+# The symmetric fill for real elements and unit-stride storage on both sides. Per NB columns: the
+# stored run of each column is one contiguous copy, the mirrored rows inside the diagonal tile go one
+# element at a time, and every tile in the other triangle is transposed by `_symm_mirror_tile!`.
+function _symm_materialize_real!(Ad, up::Bool, A, n::Int, NB::Int)
+    T = eltype(Ad); sz = sizeof(T); W = _vwidth(T)
+    GC.@preserve Ad A begin
+        dp = pointer(Ad); ap = pointer(A); ldd = stride(Ad, 2); lda = stride(A, 2)
+        for jb in 1:NB:n
+            jhi = min(jb + NB - 1, n)
+            for j in jb:jhi
+                s0, s1 = up ? (1, j) : (j, n)
+                unsafe_copyto!(dp + ((j - 1) * ldd + s0 - 1) * sz, ap + ((j - 1) * lda + s0 - 1) * sz, s1 - s0 + 1)
+                for i in (up ? ((j + 1):jhi) : (jb:(j - 1)))
+                    unsafe_store!(dp + (j - 1) * ldd * sz, unsafe_load(ap + (i - 1) * lda * sz, j), i)
+                end
+            end
+            for ib in (up ? ((jhi + 1):NB:n) : (1:NB:(jb - 1)))
+                _symm_mirror_tile!(dp, ldd, ap, lda, ib, min(ib + NB - 1, n), jb, jhi, Val(W))
+            end
+        end
+    end
+    return Ad
+end
+
 # Symmetric/Hermitian → dense fill, TILED.
 # The mirror half reads A[j,i] while writing Ad[i,j], i.e. a transpose, and a transpose done one column
 # at a time touches a new cache line per element: at n=256 complex the row walk has stride n·16 = 4096 B,
@@ -7695,7 +8598,9 @@ function _symm_materialize!(Ad, up::Bool, herm::Bool, A, n::Int)
         # per-element stores here, not to SubArrays in general. Raw pointers with the destination's own
         # leading dimension sidestep it and work for any `ld` (the scratch is grown, so ld >= n).
         Td = eltype(Ad)
-        if _strided1(Ad) && _strided1(A) && isbitstype(Td)
+        # `eltype(A) === Td`: both pointers below are stepped by `sizeof(Td)`; an A of another
+        # element type takes the indexing loops after this branch, which convert.
+        if _strided1(Ad) && _strided1(A) && eltype(A) === Td && isbitstype(Td)
             GC.@preserve Ad A begin
                 dp = pointer(Ad); ap = pointer(A)
                 # `Ptr + Int` is a BYTE offset in Julia, so column strides carry `sz`; the 2-arg
@@ -7756,6 +8661,9 @@ function _symm_materialize!(Ad, up::Bool, herm::Bool, A, n::Int)
             Ad[i, i] = real(Ad[i, i])
         end
         return Ad
+    end
+    if !herm && eltype(Ad) <: BlasReal && eltype(A) === eltype(Ad) && _strided1(Ad) && _strided1(A)
+        return _symm_materialize_real!(Ad, up, A, n, NB)
     end
     @inbounds for jb in 1:NB:n
         jhi = min(jb + NB - 1, n)
@@ -8025,7 +8933,11 @@ function _symm!(side_left::Bool, up::Bool, herm::Bool, α, β, A, B, C)
     # (generic T<:Number / AD path falls through to materialize+_gemm_core!).
     # (n≤40 tried a direct triangle sweep — measured SLOWER than materialize: its many small _uker calls +
     # branchy panel fill cost more than one gemm at tiny n. Reverted; tiny-n stays on materialize.)
-    if side_left && eltype(C) <: BlasComplex && _strided1(A) && _strided1(B) && _strided1(C)
+    # `mixed`: an operand whose element type differs from C's. The pointer routes below (3M, packed,
+    # per-worker expansion) read A and B at eltype(C), so a mixed call declines them and takes
+    # materialize + `_gemm_core!`, which convert.
+    mixed = !_all_eltype(eltype(C), A, B)
+    if side_left && !mixed && eltype(C) <: BlasComplex && _strided1(A) && _strided1(B) && _strided1(C)
         m2 = size(B, 2)
         if _fh_cgemm_3m_min() <= max(n, m2) <= _fh_cgemm_3m_max() && min(n, m2) >= _fh_cgemm_3m_kmin()
             return _hemm_3m_L!(up, herm, α, β, A, B, C)
@@ -8044,19 +8956,19 @@ function _symm!(side_left::Bool, up::Bool, herm::Bool, α, β, A, B, C)
     # product — ~33.5 MB at n=2048, ~0.7 ms at ~50 GB/s, against a 415 ms call, i.e. 0.16%.
     #
     # Complex still has packed paths of its own below; the real ones are gone.
-    if herm && eltype(C) <: BlasComplex && side_left && n > _CHEMM_PACK_CUT &&
+    if herm && !mixed && eltype(C) <: BlasComplex && side_left && n > _CHEMM_PACK_CUT &&
             _strided1(B) && _strided1(C)                     # packed Hermitian (no materialize, triangle once)
         return _hemm_packed_L!(up, α, β, A, B, C, Val(true))
-    elseif !herm && eltype(C) <: BlasComplex && side_left && n > _CSYMM_PACK_CUT &&
+    elseif !herm && !mixed && eltype(C) <: BlasComplex && side_left && n > _CSYMM_PACK_CUT &&
             _strided1(B) && _strided1(C)                 # packed complex-symmetric: no materialize
         return _hemm_packed_L!(up, α, β, A, B, C, Val(false))
     end
     # Decide threading BEFORE choosing the buffer: a threaded call must materialize into the PER-TASK
     # twin, because the buffer is handed to workers and the driver's join yields (see `_symm_scr_mt`).
-    # No `iszero(_arena().depth)` admission here, for the same reason `gemm!` dropped it: the join is
-    # `_gemm_threaded!`'s, and that function pins the driver to its thread for its duration, so a
-    # caller's live arena borrows stay on the thread that holds them (arena.jl, threading note).
+    # A caller's live arena borrows stay its own across that join: an arena inside a scope has one
+    # owner task (arena.jl).
     T = eltype(C)
+    T <: BlasFloat || return _symm_arena!(side_left, up, herm, convert(T, α), convert(T, β), A, B, C)
     # `eltype(B) === T` because `_gemm_threaded!` takes three `PtrMatrix{T}`; `Ad` is built at `T`, but a
     # mixed-type B would be a MethodError where `_gemm_core!` promotes. (`gemm!` guards the same way.)
     nw = (T === Float64 || T === Float32) && eltype(B) === T &&
@@ -8072,7 +8984,7 @@ function _symm!(side_left::Bool, up::Bool, herm::Bool, α, β, A, B, C)
     #
     # Real only, because the chunk expands with `herm = false`; complex side L already has its own
     # no-materialize 3M route above, and complex side R keeps this path.
-    if side_left && T <: BlasReal && nw > 1 && _strided1(A) &&
+    if side_left && T <: BlasReal && nw > 1 && !mixed && _strided1(A) &&
             n <= _symm_perworker_max(T, nw) &&
             !_strassen_owns(T, size(C, 1), size(C, 2), n, false, false, A, B, _STR_FLOOR)
         rA = _root(A); rB = _root(B); rC = _root(C)
@@ -8082,8 +8994,17 @@ function _symm!(side_left::Bool, up::Bool, herm::Bool, α, β, A, B, C)
         )
         return C
     end
-    Ad = view(nw > 1 ? _symm_scr_mt(T, n) : _symm_scr(T, n), 1:n, 1:n)
-    _symm_materialize!(Ad, up, herm, A, n)
+    # When the matrix unit takes the product it also expands the operand, into a scratch of whole
+    # vectors of rows: it reads a matrix the core has just written slowly. The expansion kernel
+    # is Float64 only.
+    if T === Float64 && !mixed && _strided1(A) && _symm_sme_owns(T, size(C, 1), size(C, 2), n, C, B) &&
+            _SME_SYRK_ENTRY[] !== C_NULL
+        Ad = view(_symm_scr(T, cld(n, _SME_L) * _SME_L), 1:n, 1:n)
+        _sme_symexp!(Ad, up, A, n)
+    else
+        Ad = view(nw > 1 ? _symm_scr_mt(T, n) : _symm_scr(T, n), 1:n, 1:n)
+        _symm_materialize!(Ad, up, herm, A, n)
+    end
     aT = convert(T, α); bT = convert(T, β)  # straight to the dispatch core, both real &
     # ── M4: SPLIT THIS, BECAUSE IT IS A GEMM ────────────────────────────────────────────────────────
     # Once the symmetric operand is materialized, this call is an ordinary NN product — the block above
@@ -8126,25 +9047,50 @@ function _symm!(side_left::Bool, up::Bool, herm::Bool, α, β, A, B, C)
     end
     return C
 end
+# `_symm!` for an element type outside the four BLAS types. The expanded operand is an arena borrow; the
+# product may thread inside `gemm!`; the arena stays this task's until the scope exits, so the borrow
+# stays valid across the join.
+# ESCAPE AUDIT: `Ad` goes to `_symm_materialize!`, which writes it, and to `gemm!` as an operand;
+# neither keeps it.
+function _symm_arena!(side_left::Bool, up::Bool, herm::Bool, α::T, β::T, A, B, C::AbstractMatrix{T}) where {T}
+    n = size(A, 1)
+    @scope arn begin
+        Ad = borrow!(arn, T, n, n)
+        _symm_materialize!(Ad, up, herm, A, n)
+        # `gemm!`, not `_gemm_core!`: only the former sends dual numbers to the real kernels, plane by plane.
+        side_left ? gemm!(C, Ad, B; alpha = α, beta = β) : gemm!(C, B, Ad; alpha = α, beta = β)
+    end
+    return C
+end
 function _symm_check(side_left, A, B, C)
     (size(C) == size(B)) || throw(DimensionMismatch("symm!: C and B must match"))
     k = side_left ? size(B, 1) : size(B, 2)
     return (size(A, 1) == size(A, 2) == k) || _throw_square(:symm!, k)
 end
-function symm!(
+@gated function symm!(
         C::AbstractMatrix, A::AbstractMatrix, B::AbstractMatrix; side::Char = 'L',
         uplo::Char = 'U', alpha::Number = true, beta::Number = false
     )
     Base.require_one_based_indexing(C, A, B)
-    _symm_check(side == 'L', A, B, C); _symm!(side == 'L', uplo == 'U', false, alpha, beta, A, B, C)
+    side = _l3_side(:symm!, side); uplo = _l3_uplo(:symm!, uplo)
+    _symm_check(side == 'L', A, B, C)
+    isempty(C) && return C
+    # α==0 ⇒ C := β·C, A and B not referenced (reference ?symm).
+    _exactzero(alpha) && return _l3_scale_full!(C, beta)
+    _symm!(side == 'L', uplo == 'U', false, alpha, beta, A, B, C)
     return C
 end
-function hemm!(
+@gated function hemm!(
         C::AbstractMatrix, A::AbstractMatrix, B::AbstractMatrix; side::Char = 'L',
         uplo::Char = 'U', alpha::Number = true, beta::Number = false
     )
     Base.require_one_based_indexing(C, A, B)
-    _symm_check(side == 'L', A, B, C); _symm!(side == 'L', uplo == 'U', true, alpha, beta, A, B, C)
+    side = _l3_side(:hemm!, side); uplo = _l3_uplo(:hemm!, uplo)
+    _symm_check(side == 'L', A, B, C)
+    isempty(C) && return C
+    # α==0 ⇒ C := β·C, A and B not referenced (reference ?hemm).
+    _exactzero(alpha) && return _l3_scale_full!(C, beta)
+    _symm!(side == 'L', uplo == 'U', true, alpha, beta, A, B, C)
     return C
 end
 
@@ -8276,16 +9222,32 @@ const _SYR2K_SME_MIN = @load_preference("syr2k_sme_min", 2 * _SME_MIN_EXACT)::In
 @inline _syr2k_prefer_packed(::Type{T}, n::Int) where {T} =
     n > _fh_syr2k_pack_cut() && !(_SME_F64 && T === Float64 && n >= _SYR2K_SME_MIN)
 
-function syr2k!(
+@gated ptr function syr2k!(
         C::AbstractMatrix, A::AbstractMatrix, Bm::AbstractMatrix; uplo::Char = 'U',
         trans::Char = 'N', alpha::Number = true, beta::Number = false
     )
     Base.require_one_based_indexing(C, A, Bm)
+    uplo = _l3_uplo(:syr2k!, uplo); trans = _l3_trans(:syr2k!, trans)
+    # 'C' means 'T' for real matrices; for complex ones it is not a symmetric update (reference ?syr2k).
+    trans == 'C' && (eltype(C) <: Complex || eltype(A) <: Complex || eltype(Bm) <: Complex) &&
+        _throw_trans_nt(:syr2k!, trans)
     # Both operands share ONE trans char, so they fold together or not at all. Vocabulary as syrk.
     if trans == 'N' && _lazyop(A) == 'T' && _lazyop(Bm) == 'T'
         return syr2k!(C, parent(A), parent(Bm); uplo, trans = 'T', alpha, beta)
     end
     n, k = _syr2k_dims(C, A, Bm, trans); up = uplo == 'U'
+    iszero(n) && return C
+    # α==0 or k==0 ⇒ C := β·C on the stored triangle, A and B not referenced (reference ?syr2k).
+    if iszero(k) || _exactzero(alpha)
+        _syrk_scaleC!(C, up, beta)
+        return C
+    end
+    # The BLAS-float kernels write C and read A, B through raw pointers at eltype(C); see `_r2k_staged!`.
+    if eltype(C) <: BlasFloat && !(_strided1(C) && _all_eltype(eltype(C), A, Bm))
+        promote_type(eltype(A), eltype(Bm), eltype(C)) === eltype(C) ||
+            _throw_l3_eltype(:syr2k!, promote_type(eltype(A), eltype(Bm)), eltype(C))
+        return _r2k_staged!(syr2k!, C, A, Bm, uplo, trans, alpha, beta)
+    end
     # ── M4 PHASE 4: SPLIT THE TRIANGLE ─────────────────────────────────────────────────────────────
     # `_syrk_run_chunk` asks `_syr2k_route` — the same predicate this entry asks — so threaded and
     # serial run the same route by construction rather than by two copies of a rule agreeing.
@@ -8302,6 +9264,10 @@ function syr2k!(
     #
     # β is applied here, so each chunk is a pure accumulate and no worker has to sequence against β.
     Tr = eltype(C)
+    if _sme_syrk_owns(Tr, n, C, A, Bm)
+        _exactzero(beta) || _syrk_scaleC!(C, up, beta)
+        return _sme_syrk!(up, trans != 'N', Float64(alpha), A, Bm, C, n, k, _exactzero(beta), true)
+    end
     nw2 = (Tr === Float64 || Tr === Float32) && eltype(A) === Tr && eltype(Bm) === Tr &&
         _strided1(A) && _strided1(Bm) && _strided1(C) &&
         _syr2k_prefer_packed(Tr, n) && k > 0 ?
@@ -8343,16 +9309,30 @@ function syr2k!(
     end
     return C
 end
-function her2k!(
+@gated ptr function her2k!(
         C::AbstractMatrix, A::AbstractMatrix, Bm::AbstractMatrix; uplo::Char = 'U',
         trans::Char = 'N', alpha::Number = true, beta::Real = false
     )
     Base.require_one_based_indexing(C, A, Bm)
+    uplo = _l3_uplo(:her2k!, uplo); trans = _l3_trans(:her2k!, trans)
+    # 'T' means 'C' for real matrices; for complex ones it is not a Hermitian update (reference ?her2k).
+    trans == 'T' && (eltype(C) <: Complex || eltype(A) <: Complex || eltype(Bm) <: Complex) &&
+        _throw_l3_trans_nc(:her2k!, trans)
     # Both operands share ONE trans char, so they fold together or not at all. Vocabulary as herk.
     if trans == 'N' && _lazyop(A) == 'C' && _lazyop(Bm) == 'C'
         return her2k!(C, parent(A), parent(Bm); uplo, trans = 'C', alpha, beta)
     end
     n, k = _syr2k_dims(C, A, Bm, trans); up = uplo == 'U'
+    iszero(n) && return C
+    # α==0 or k==0 ⇒ C := β·C on the stored triangle with a real diagonal, A and B not referenced;
+    # with β==1 as well C is left untouched (reference ?her2k).
+    (iszero(k) || _exactzero(alpha)) && return _herk_scale_only!(C, up, beta)
+    # The BLAS-float kernels write C and read A, B through raw pointers at eltype(C); see `_r2k_staged!`.
+    if eltype(C) <: BlasFloat && !(_strided1(C) && _all_eltype(eltype(C), A, Bm))
+        promote_type(eltype(A), eltype(Bm), eltype(C)) === eltype(C) ||
+            _throw_l3_eltype(:her2k!, promote_type(eltype(A), eltype(Bm)), eltype(C))
+        return _r2k_staged!(her2k!, C, A, Bm, uplo, trans, alpha, beta)
+    end
     _syrk_scaleC!(C, up, beta)
     if eltype(C) <: BlasComplex && trans == 'N' && _strided1(A) && _strided1(Bm) &&
             0 < n <= _CSYRK_UNPACK_MAX && k > 0 && !_ctrk_3m_ok(n, k)

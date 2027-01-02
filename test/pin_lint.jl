@@ -114,8 +114,13 @@ end
 
 _build_pins() = Set{String}(
     m.captures[1] for ln in (isfile(_BUILD) ? readlines(_BUILD) : String[])
-    for m in eachmatch(r"set_preferences!\(\s*PUREBLAS_UUID\s*,\s*\"([A-Za-z0-9_]+)\"\s*=>", split(ln, '#')[1])
+        for m in eachmatch(r"set_preferences!\(\s*PUREBLAS_UUID\s*,\s*\"([A-Za-z0-9_]+)\"\s*=>", split(ln, '#')[1])
+        if !(m.captures[1] in _BUILD_SWITCHES)
 )
+
+# Preferences that select what a build contains instead of a tuning value. `strict_checks` runs the checks
+# of src/verify.jl at precompile: on in the test environment, off in the shipped library.
+const _BUILD_SWITCHES = ("strict_checks",)
 
 # Hand-parsed rather than via TOML so this file keeps its zero-dependency, run-standalone property:
 # read the `[preferences.PureBLAS]` table's bare `key = value` lines until the next section header.
@@ -131,7 +136,7 @@ function _test_pins()
         end
         inblk || continue
         m = match(r"^([A-Za-z0-9_]+)\s*=", s)
-        isnothing(m) || push!(out, m.captures[1])
+        isnothing(m) || m.captures[1] in _BUILD_SWITCHES || push!(out, m.captures[1])
     end
     return out
 end
@@ -151,8 +156,10 @@ function pin_drift_scan()
     for n in sort!(collect(setdiff(b, t)))
         push!(hits, "DRIFT    $n  pinned in juliac/build.jl, not in test/Project.toml")
     end
-    for (n, where) in vcat([(n, "test/Project.toml") for n in sort!(collect(t))],
-        [(n, "juliac/build.jl") for n in sort!(collect(b))])
+    for (n, where) in vcat(
+            [(n, "test/Project.toml") for n in sort!(collect(t))],
+            [(n, "juliac/build.jl") for n in sort!(collect(b))]
+        )
         get(defs, n, true) && continue          # `nothing` default, or a key src does not read
         push!(hits, "OVERRIDE $n  pinned in $where though its src default is a formula, not `nothing`")
     end

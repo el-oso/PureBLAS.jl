@@ -6,7 +6,7 @@
     const ALPHA = 3.7
     (isfinite(ALPHA) && !iszero(ALPHA) && abs(significand(ALPHA)) != 1) || error(
         "L3Alpha.ALPHA = $ALPHA is zero, non-finite, or ±2^j: scaling by it is exact, so a " *
-        "misplaced alpha returns the same bits and the trmm threading items cannot see it"
+            "misplaced alpha returns the same bits and the trmm threading items cannot see it"
     )
 end
 
@@ -166,9 +166,9 @@ end
     using LinearAlgebra, PureBLAS
     T = ComplexF64
     for (ul, sd, ta) in (
-            ('U', 'L', 'N'), ('L', 'L', 'N'), ('U', 'R', 'N'),
-            ('L', 'R', 'N'), ('U', 'R', 'C'), ('L', 'R', 'C'),
-        ), At in (Float64, ComplexF32)
+                ('U', 'L', 'N'), ('L', 'L', 'N'), ('U', 'R', 'N'),
+                ('L', 'R', 'N'), ('U', 'R', 'C'), ('L', 'R', 'C'),
+            ), At in (Float64, ComplexF32)
         k, n = 64, 8                                    # k > _ZGT_W and > any direct-base cutoff
         A = At <: Real ? triu(rand(At, k, k) .+ At(4)) : (rand(At, k, k) + At(4) * I)
         B = sd == 'L' ? rand(T, k, n) : rand(T, n, k)
@@ -239,13 +239,30 @@ end
             B0 = randn(T, k, nrhs)
             opA = tA == 'N' ? A : (tA == 'T' ? transpose(A) : adjoint(A))
             oracle = opA \ B0
-            tol = (T <: Union{Float32, ComplexF32}) ? 1.0f-3 : 1e-9
+            tol = (T <: Union{Float32, ComplexF32}) ? 1.0f-3 : 1.0e-9
             for rep in 1:2                      # the 2nd call is the one that used to corrupt
                 B = copy(B0)
                 PureBLAS.trsm!(B, A; side = 'L', uplo = 'L', transA = tA, diag = 'N', alpha = one(T))
                 @test isapprox(B, oracle; rtol = tol)
             end
         end
+    end
+end
+
+# The fused side-L leaf reads U in place when the columns of A that hold it span at most half of L2 and
+# from a compact copy otherwise. Both feed the slabs the same values in the same order, so the result
+# must not depend on the column stride of A.
+@testitem "trsm! side-L fused leaf: in-place and packed U agree bitwise" begin
+    using PureBLAS, LinearAlgebra
+    for k in (33, 50, 100, 128), nrhs in (1, 4, 24, 100), unit in ('N', 'U')
+        A = triu(randn(k, k)) + k * I
+        ldw = cld(PureBLAS._L2_BYTES, 8 * k) + 1               # k·ldw elements exceed L2: the leaf packs
+        P = fill(NaN, ldw, k); P[1:k, 1:k] .= A
+        B0 = randn(k, nrhs)
+        X = PureBLAS.trsm!(copy(B0), A; side = 'L', uplo = 'U', diag = unit)
+        Xw = PureBLAS.trsm!(copy(B0), view(P, 1:k, 1:k); side = 'L', uplo = 'U', diag = unit)
+        @test X == Xw
+        @test isapprox(X, (unit == 'U' ? UnitUpperTriangular(A) : UpperTriangular(A)) \ B0; rtol = 1.0e-9)
     end
 end
 
@@ -319,7 +336,7 @@ end
         _SENTINEL = 1.0e6
         nt = min(4, Threads.nthreads())
         P.set_num_threads(nt)
-        k = clamp(4 * P._TRMM_BASE_R, P._TRMM_BASE_R + 1, P._TRMM_PACK_MIN)
+        k = 4 * P._TRMM_BASE_R
         n = max(2 * P._NR, 2 * cld(P._gemm_mt_work(), k * k))
         Aref = tril(randn(k, k)) + k * I          # referenced half only; the other half is zero
         A = copy(Aref)
@@ -364,70 +381,64 @@ end
         bitsame(X, Y) = all(i -> reinterpret(UInt64, X[i]) === reinterpret(UInt64, Y[i]), eachindex(X))
         # Side L splits the COLUMNS of B, and the one thing that could make a band disagree with the
         # unsplit call is the off-diagonal `_gemm_acc!`, whose kernel choice reads `n`. The band
-        # carries the parent's width as a route token, so these must agree bit for bit. k is chosen
-        # inside the band the column route is armed for — above `_TRMM_BASE_R`, at or below
-        # `_TRMM_PACK_MIN` — because outside it a different driver owns the call.
+        # carries the parent's width as a route token, so these must agree bit for bit.
         #
         # liveness-ok: this route's admission is decided by `_trsm_workers` against `_gemm_mt_work()`,
         # not by `_L1_MT_MIN` (a BLAS-1 byte floor) and not by an SME predicate (side L has none).
         # The item asks the entry's OWN predicates below — `_trmm_left_owns` and `_trsm_workers` —
         # and skips when they decline, so the gate is consulted rather than guessed.
         #
-        # TWO k's, AND THE SECOND ONE IS THE POINT. `_trmm_left_owns` has no upper bound, so the
-        # column route serves every k above `_TRMM_BASE_R`. `_TRMM_PACK_MIN` still bounds the packed
-        # driver that F32 and non-strided operands take, and it varies by µarch
-        # (`(5 * _GEMM_UNPACK_MAX) ÷ 2`: 1120 where `_GEMM_UNPACK_MAX` is 448, 240 where it is 96),
-        # so a k derived from it is the only way to land ABOVE it on every host. A single small k
-        # would leave the whole large-k half of the route — the half where the recursion replaces the
-        # packed Strassen driver — covered by nothing.
+        # `_trmm_left_band!` picks the packed driver above `_TRMM_PACK_MIN` and the recursion at or
+        # below it, and the cut depends on the machine, so one k is derived from it to land above it on
+        # every host.
         lo = P._TRMM_BASE_R + 1
         # One k per region the route serves. Below `_TRMM_BASE_R` a band is a column slice of a BASE
         # kernel while the serial call takes `trmm!`'s tiny path — a different pair to hold equal.
         ks = (P._TRMM_BASE_R ÷ 2, max(lo, 4 * P._TRMM_BASE_R), 2 * P._TRMM_PACK_MIN)
         for k in ks
-        # the narrowest B that clears the flop floor, doubled so the floor is not the thing under test
-        n = max(2 * P._NR, 2 * cld(P._gemm_mt_work(), k * k))
-        # LIVENESS, read from the pool's own publish counter rather than from a buffer. `gen` is
-        # bumped to publish a job and its low bits carry the worker count, so a bumped `gen` with
-        # nw > 1 means a split actually ran. This cannot be satisfied by a build that threads
-        # nothing, which is how this class of item goes quiet — and unlike a pack-slot count it does
-        # not assume WHICH route serves the call, so it needs no per-host guard.
-        #
-        # It is still guarded on whether the entry ARMS, using the entry's own worker function: a
-        # host whose floor declines this shape would otherwise fail for threading correctly.
-        # ARMED MEANS THE ENTRY'S WHOLE CONDITION, not just the worker count. Asking only
-        # `_trsm_workers` is how this item once failed on a host that declined the k it had chosen:
-        # the workers said yes, the entry said no, and the witness then asserted that a job the entry
-        # had declined to publish had been published. `_trmm_left_owns` IS that condition, so the
-        # item and the entry cannot drift apart.
-        A = triu(randn(k, k)) + k * I
-        B0 = randn(k, n)
-        P.set_num_threads(max(2, nthreads()))
-        armed = P._trmm_left_owns(A, B0, 'N', true, k) && P._trsm_workers(k, n) > 1
-        P.set_num_threads(1)
-        r = copy(B0); P.trmm!(r, A; side = 'L', uplo = 'U', transA = 'N', diag = 'N', alpha = L3Alpha.ALPHA)
-        if armed
-            pool = P._gemm_pool(Float64)
+            # the narrowest B that clears the flop floor, doubled so the floor is not the thing under test
+            n = max(2 * P._NR, 2 * cld(P._gemm_mt_work(), k * k))
+            # LIVENESS, read from the pool's own publish counter rather than from a buffer. `gen` is
+            # bumped to publish a job and its low bits carry the worker count, so a bumped `gen` with
+            # nw > 1 means a split actually ran. This cannot be satisfied by a build that threads
+            # nothing, which is how this class of item goes quiet — and unlike a pack-slot count it does
+            # not assume WHICH route serves the call, so it needs no per-host guard.
+            #
+            # It is still guarded on whether the entry ARMS, using the entry's own worker function: a
+            # host whose floor declines this shape would otherwise fail for threading correctly.
+            # ARMED MEANS THE ENTRY'S WHOLE CONDITION, not just the worker count. Asking only
+            # `_trsm_workers` is how this item once failed on a host that declined the k it had chosen:
+            # the workers said yes, the entry said no, and the witness then asserted that a job the entry
+            # had declined to publish had been published. `_trmm_left_owns` IS that condition, so the
+            # item and the entry cannot drift apart.
+            A = triu(randn(k, k)) + k * I
+            B0 = randn(k, n)
             P.set_num_threads(max(2, nthreads()))
-            g0 = @atomic pool.gen
-            Bw = copy(B0); P.trmm!(Bw, A; side = 'L', uplo = 'U', transA = 'N', diag = 'N', alpha = L3Alpha.ALPHA)
-            g1 = @atomic pool.gen
-            @test g1 != g0                               # a job was published
-            @test P._mt_gen_nw(g1) > 1                   # and with more than one worker
-        else
-            @test_skip "the amortisation floor declines this shape on this host"
-        end
-        for up in ('L', 'U'), tr in ('N', 'T'), dg in ('N', 'U')
-            G = up == 'U' ? triu(randn(k, k)) + k * I : tril(randn(k, k)) + k * I
-            X0 = randn(k, n)
+            armed = P._trmm_left_owns(A, B0, 'N', true, k) && P._trsm_workers(k, n) > 1
             P.set_num_threads(1)
-            ref = copy(X0); P.trmm!(ref, G; side = 'L', uplo = up, transA = tr, diag = dg, alpha = L3Alpha.ALPHA)
-            for nt in 2:nthreads()
-                P.set_num_threads(nt)
-                g = copy(X0); P.trmm!(g, G; side = 'L', uplo = up, transA = tr, diag = dg, alpha = L3Alpha.ALPHA)
-                @test bitsame(g, ref)
+            r = copy(B0); P.trmm!(r, A; side = 'L', uplo = 'U', transA = 'N', diag = 'N', alpha = L3Alpha.ALPHA)
+            if armed
+                pool = P._gemm_pool(Float64)
+                P.set_num_threads(max(2, nthreads()))
+                g0 = @atomic pool.gen
+                Bw = copy(B0); P.trmm!(Bw, A; side = 'L', uplo = 'U', transA = 'N', diag = 'N', alpha = L3Alpha.ALPHA)
+                g1 = @atomic pool.gen
+                @test g1 != g0                               # a job was published
+                @test P._mt_gen_nw(g1) > 1                   # and with more than one worker
+            else
+                @test_skip "the amortisation floor declines this shape on this host"
             end
-        end
+            for up in ('L', 'U'), tr in ('N', 'T'), dg in ('N', 'U')
+                G = up == 'U' ? triu(randn(k, k)) + k * I : tril(randn(k, k)) + k * I
+                X0 = randn(k, n)
+                P.set_num_threads(1)
+                ref = copy(X0); P.trmm!(ref, G; side = 'L', uplo = up, transA = tr, diag = dg, alpha = L3Alpha.ALPHA)
+                for nt in 2:nthreads()
+                    P.set_num_threads(nt)
+                    g = copy(X0); P.trmm!(g, G; side = 'L', uplo = up, transA = tr, diag = dg, alpha = L3Alpha.ALPHA)
+                    @test bitsame(g, ref)
+                end
+            end
         end     # for k in ks
         P.set_num_threads(1)
     end
@@ -688,8 +699,12 @@ end
     k = 128
     # Widths of the off-diagonal products one side-R solve issues: the recursion halves `k` and
     # updates across the split until a level fits the base.
-    offwidths(kk) = (ws = Int[]; q = kk;
-        while q > P._trsm_base(); h = P._trsplit(q); push!(ws, h); q -= h; end; ws)
+    offwidths(kk) = (
+        ws = Int[]; q = kk;
+        while q > P._trsm_base()
+            h = P._trsplit(q); push!(ws, h); q -= h
+        end; ws
+    )
     bandlens(m, nw) = (P._trsm_rchunk(m, nw, i, Float64)[2] for i in 1:nw)
     if nthreads() < 2
         @test_skip "needs >= 2 julia threads: with no pool the rows are never split, so the \
@@ -736,6 +751,20 @@ end
     end
 end
 
+@testitem "symm: the real symmetric fill copies the stored triangle exactly, at any size and stride" begin
+    using PureBLAS, LinearAlgebra, Random
+    P = PureBLAS
+    Random.seed!(0x5f11)
+    for T in (Float64, Float32), n in (1, 7, 32, 33, 40, 67, 100, 129, 200), up in (true, false), pad in (0, 3)
+        Ap = randn(T, n + pad, n); A = view(Ap, 1:n, 1:n)
+        want = [(up ? i <= j : i >= j) ? A[i, j] : A[j, i] for i in 1:n, j in 1:n]
+        D = fill(T(NaN), n + 2, n + 1); Ad = view(D, 1:n, 1:n)
+        P._symm_materialize!(Ad, up, false, A, n)
+        @test Ad == want
+        @test all(isnan, D[(n + 1):end, :]) && all(isnan, D[:, n + 1])
+    end
+end
+
 # Regression: the complex `hemm!` PACKED path copied the Hermitian diagonal's imaginary part verbatim
 # into the packed panel. Reference zhemm never READS imag(A[i,i]) — the Hermitian convention says it is
 # zero — so a caller may legitimately leave anything there, and LinearAlgebra's own `Hermitian` wrapper
@@ -758,7 +787,7 @@ end
         PureBLAS.hemm!(pb, A, B; side = side, uplo = uplo, alpha = one(T), beta = zero(T))
         ob = zeros(T, size(B))
         BLAS.hemm!(side, uplo, one(T), A, B, zero(T), ob)
-        @test isapprox(pb, ob; rtol = T === ComplexF32 ? 1.0f-4 : 1e-12)
+        @test isapprox(pb, ob; rtol = T === ComplexF32 ? 1.0f-4 : 1.0e-12)
     end
 end
 
@@ -779,6 +808,81 @@ end
         pb = zeros(T, size(B)); ob = zeros(T, size(B))
         PureBLAS.hemm!(pb, A, B; side = 'L', uplo, alpha = one(T), beta = zero(T))
         BLAS.hemm!('L', uplo, one(T), A, B, zero(T), ob)
-        @test isapprox(pb, ob; rtol = T === ComplexF32 ? 1.0f-4 : 1e-12)
+        @test isapprox(pb, ob; rtol = T === ComplexF32 ? 1.0f-4 : 1.0e-12)
+    end
+end
+
+@testitem "trsm side-R tile solver: shapes, unreferenced triangle, row splits" begin
+    using PureBLAS, LinearAlgebra
+    const P = PureBLAS
+    bits(X) = reinterpret.(UInt64, X)
+    # The solver is called directly, so that the tile shapes of every register file run on every machine.
+    # k covers ragged columns (k % NR) and a triangle narrower than one tile;
+    # m covers full tiles and masked ones of 1 to 3 vectors.
+    solve!(B, A, tr, unit, w, nr) = P._trsmr_tiles!(tr, unit, A, B, Val(w), Val(nr))
+    for (w, nr) in ((8, 8), (4, 4), (2, 8)), tr in (false, true), unit in (false, true)
+        for k in (1, nr - 1, nr, 2nr + 3, 133), m in (1, w, 2w + 1, 3w, 7w - 1)
+            G = randn(k, k) ./ k + 2I
+            T = tr ? (unit ? UnitLowerTriangular(G) : LowerTriangular(G)) : (unit ? UnitUpperTriangular(G) : UpperTriangular(G))
+            # What the solver must not read holds NaN: the other triangle, and the diagonal if it is 1.
+            A = fill(NaN, k + 3, k)
+            for j in 1:k, i in 1:k
+                (tr ? i >= j : i <= j) && !(unit && i == j) && (A[i, j] = G[i, j])
+            end
+            parent = randn(m + 5, k); B0 = parent[3:(m + 2), :]; keep = copy(parent)
+            B = view(parent, 3:(m + 2), :)
+            solve!(B, view(A, 1:k, :), tr, unit, w, nr)
+            R = tr ? B0 / transpose(T) : B0 / T
+            @test norm(B - R) <= 1.0e-13 * k * norm(R)
+            @test parent[[1, 2, m + 3, m + 4, m + 5], :] == keep[[1, 2, m + 3, m + 4, m + 5], :]
+            for cut in unique((1, m ÷ 2, m - 1))
+                0 < cut < m || continue
+                C = copy(B0)
+                solve!(view(C, 1:cut, :), view(A, 1:k, :), tr, unit, w, nr)
+                solve!(view(C, (cut + 1):m, :), view(A, 1:k, :), tr, unit, w, nr)
+                @test bits(C) == bits(B)
+            end
+        end
+    end
+    # More rows than one L2 row block, and the public entry at a routed shape.
+    k = 300; m = 3 * (P._L2_BYTES ÷ 2) ÷ (8 * k) + 1; m = min(m, 6000)
+    A = triu(randn(k, k)) ./ k + 2I; B0 = randn(m, k); R = B0 / UpperTriangular(A)
+    @test norm(solve!(copy(B0), A, false, false, 8, 8) - R) <= 1.0e-11 * norm(R)
+    f(B, A) = P.trsm!(B, A; side = 'R', uplo = 'U')
+    @test norm(f(copy(B0), A) - R) <= 1.0e-11 * norm(R)
+    B = copy(B0); f(B, A)
+    @test @allocated(f(B, A)) == 0
+    # Worker counts split the rows of B; the split must not change a bit.
+    P.set_num_threads(1); r = f(copy(B0), A)
+    for nt in 2:Threads.nthreads()
+        P.set_num_threads(nt)
+        @test bits(f(copy(B0), A)) == bits(r)
+    end
+    P.set_num_threads(1)
+end
+
+@testitem "trmm and trsm at small orders never use the other triangle" begin
+    using LinearAlgebra
+    P = PureBLAS
+    for T in (Float64, Float32), k in vcat(1:18, 23:25, 31:34, 47:49), up in (true, false), unit in (false, true)
+        A0 = randn(T, k, k) ./ T(k) + T(2) * I
+        tri = up ? (unit ? UnitUpperTriangular(A0) : UpperTriangular(A0)) : (unit ? UnitLowerTriangular(A0) : LowerTriangular(A0))
+        R = Matrix(tri)
+        A = copy(A0)
+        for j in 1:k, i in 1:k
+            ((up ? i > j : i < j) || (unit && i == j)) && (A[i, j] = T(NaN))
+        end
+        uplo = up ? 'U' : 'L'; diag = unit ? 'U' : 'N'; tol = 64 * k * eps(T)
+        for (m, n) in ((k, k), (k, 3), (k, 21))
+            B0 = randn(T, m, n)
+            @test norm(P.trmm!(copy(B0), A; side = 'L', uplo, diag) - R * B0) <= tol * norm(B0) * norm(R)
+            @test norm(P.trmm!(copy(B0), A; side = 'L', uplo, diag, transA = 'T') - R' * B0) <= tol * norm(B0) * norm(R)
+            @test norm(R * P.trsm!(copy(B0), A; side = 'L', uplo, diag) - B0) <= tol * norm(B0) * cond(R)
+            C0 = randn(T, n, m)
+            @test norm(P.trmm!(copy(C0), A; side = 'R', uplo, diag) - C0 * R) <= tol * norm(C0) * norm(R)
+            @test norm(P.trmm!(copy(C0), A; side = 'R', uplo, diag, transA = 'T') - C0 * R') <= tol * norm(C0) * norm(R)
+            @test norm(R' * P.trsm!(copy(B0), A; side = 'L', uplo, diag, transA = 'T') - B0) <= tol * norm(B0) * cond(R)
+            @test norm(P.trsm!(copy(C0), A; side = 'R', uplo, diag) * R - C0) <= tol * norm(C0) * cond(R)
+        end
     end
 end

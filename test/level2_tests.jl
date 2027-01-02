@@ -1,8 +1,8 @@
 @testmodule L2Oracle begin
-using LinearAlgebra
-export l2err, l2tol
-l2err(a, b) = norm(a .- b) / max(norm(b), eps(Float64))
-l2tol(::Type{T}) where {T} = T <: Union{Float32, ComplexF32} ? 1.0e-3 : 1.0e-10
+    using LinearAlgebra
+    export l2err, l2tol
+    l2err(a, b) = norm(a .- b) / max(norm(b), eps(Float64))
+    l2tol(::Type{T}) where {T} = T <: Union{Float32, ComplexF32} ? 1.0e-3 : 1.0e-10
 end
 
 @testitem "gemv vs OpenBLAS" setup = [L2Oracle] begin
@@ -50,8 +50,10 @@ end
     @testset "all cfg arms are callable" begin
         T = ComplexF64
         A = randn(T, 4, 4); x = randn(T, 4); y = zeros(T, 4); a = one(T); b = zero(T)
-        for (nc, half) in ((8, true), (4, true), (4, false), (2, false),
-                (PureBLAS._CGEMVT_NC, PureBLAS._CGEMVT_HALF)), cj in (false, true)
+        for (nc, half) in (
+                    (8, true), (4, true), (4, false), (2, false),
+                    (PureBLAS._CGEMVT_NC, PureBLAS._CGEMVT_HALF),
+                ), cj in (false, true)
             @test applicable(PureBLAS._gemv_tc_run!, 4, 4, a, A, x, b, y, Val(cj), Val(nc), Val(half))
         end
     end
@@ -350,19 +352,54 @@ end
     end
 end
 
-# `_trmv_fused_min` hoisted trmv's unblocked-vs-fused8 predicate out of `_trmv_blk!` so the crossover is
-# forceable (PUREBLAS_FORCE_trmv_fused_min). The whole point is that the SHIPPED routing is byte-identical
-# to the predicate it replaced — assert that directly rather than hope, over every n the routine can see.
-@testitem "trmv fused-vs-unblocked threshold == the predicate it replaced" begin
+# Both triangles take the fused panel sweep for the T forms from two panels up. Every panel count and
+# ragged last panel from there to five panels, and the first size on each side of the register
+# block's residency bound, against the substitution of LinearAlgebra.
+@testitem "trsv T forms: fused panel sweep for both triangles" begin
+    using PureBLAS, LinearAlgebra
+    @testset "$T $ul $dg" for T in (Float32, Float64), ul in ('U', 'L'), dg in ('N', 'U')
+        nres = findlast(n -> PureBLAS._trsvt_regtri(T, n), 1:3000)
+        for n in (16:41..., nres, nres + 1)
+            A = randn(T, n, n) ./ T(2n) + I; b = randn(T, n)
+            x = PureBLAS.trsv!(A, copy(b); uplo = ul, trans = 'T', diag = dg)
+            M = ul == 'U' ? UpperTriangular(A) : LowerTriangular(A)
+            dg == 'U' && (M = ul == 'U' ? UnitUpperTriangular(A) : UnitLowerTriangular(A))
+            @test isapprox(x, transpose(M) \ b; rtol = 200 * eps(T))
+        end
+    end
+end
+
+# Past a triangle of `_TRMV_F_SWITCH` L3 sizes the N forms take the narrow panel when the leading
+# dimension is a multiple of the L1 way size and the wide panel otherwise. The first n past that
+# size, once with each kind of leading dimension, against OpenBLAS.
+@testitem "trmv N forms past the L3 switch: aliased and plain leading dimension" begin
+    using PureBLAS, LinearAlgebra
+    import LinearAlgebra.BLAS as B
+    T = Float64
+    n = isqrt(2 * PureBLAS._TRMV_F_SWITCH * PureBLAS._L3_BYTES ÷ sizeof(T)) + 1
+    way = PureBLAS._L1_WAY_BYTES ÷ sizeof(T)
+    if n * n * sizeof(T) > 1 << 29
+        @test_skip "L3 of $(PureBLAS._L3_BYTES) bytes puts the switch at n = $n"
+    else
+        @test (n * (n + 1) ÷ 2) * sizeof(T) > PureBLAS._TRMV_F_SWITCH * PureBLAS._L3_BYTES
+        @testset "lda=$lda $ul $dg" for lda in (cld(n, way) * way, cld(n, way) * way + 1), ul in ('U', 'L'), dg in ('N', 'U')
+            P = randn(T, lda, n); A = view(P, 1:n, :); x0 = randn(T, n)
+            xr = B.trmv!(ul, 'N', dg, Matrix(A), copy(x0))
+            xp = PureBLAS.trmv!(A, copy(x0); uplo = ul, trans = 'N', diag = dg)
+            @test isapprox(xp, xr; rtol = 1.0e3 * eps(T))
+        end
+    end
+end
+
+# `_trmv_fused_min` is the n below which real trmv takes the unblocked `_trmv_simd!`. Its default is 1:
+# the fused sweep at every n, for every element type and cache size.
+@testitem "trmv fused-vs-unblocked threshold: the fused sweep at every n" begin
     using PureBLAS
-    NB = PureBLAS._TRI_NB
-    L2 = PureBLAS._L2_BYTES
     # Skip under a deliberate override — a forced/pinned sweep must not read as a red suite.
     forced = !isnothing(PureBLAS._TRMV_FUSED_MIN_PREF) || haskey(ENV, "PUREBLAS_FORCE_trmv_fused_min")
     @testset "$T" for T in (Float32, Float64)
         fmin = PureBLAS._trmv_fused_min(T)
-        @test forced || fmin == max(NB, isqrt(L2 ÷ (2 * sizeof(T)))) + 1
-        @test forced || all(n -> (n <= NB || 2 * n * n * sizeof(T) <= L2) == (n < fmin), 1:16384)
+        @test forced || fmin == 1
     end
 end
 
@@ -534,7 +571,13 @@ end
         # CONCURRENT: several callers at once, so all but one LOSE the claim and run the fallback.
         # Every result must equal the serial one, which is what pins the fallback to the same arm.
         # Each task owns its operand (`let`), so no variable is shared across the spawned closures.
-        tasks = [@spawn (let w = copy(A0); P.ger!(0.75, x, y, w); w end) for _ in 1:(nt + 1)]
+        tasks = [
+            @spawn (
+                let w = copy(A0)
+                    P.ger!(0.75, x, y, w); w
+                end
+            ) for _ in 1:(nt + 1)
+        ]
         got = fetch.(tasks)
         @test allunique(objectid.(got))
         for g in got
@@ -680,7 +723,13 @@ end
             # CONCURRENT: all but one caller loses the claim and runs the fallback, which must reach
             # the same route as the winner's chunks.
             # Each task owns its operand (`let`), so no variable is shared across the spawned closures.
-            tasks = [@spawn (let w = copy(y0); P.gemv!(w, A, x; alpha = α, beta = β); w end) for _ in 1:(2 * nt)]
+            tasks = [
+                @spawn (
+                    let w = copy(y0)
+                        P.gemv!(w, A, x; alpha = α, beta = β); w
+                    end
+                ) for _ in 1:(2 * nt)
+            ]
             got = fetch.(tasks)
             @test allunique(objectid.(got))
             for g in got
@@ -731,7 +780,18 @@ end
             # re-enters it.
             m_dp = 2048
             n_dp = max(2 * P._GEMVT_BAND, (5 * P._L2_BYTES) ÷ (4 * m_dp * sz))
-            cases = (("perscan flip", m_ps, n_ps), ("deep flip", m_dp, n_dp))
+            # 505 rows: columns start mid-line, which selects `_gemvt_half` where the part qualifies.
+            m_hw = 505
+            n_hw = max(2 * P._GEMVT_BAND, 512)
+            # Rows for which 4 columns and x fit L1 and 8 do not, with A on either side of L2: the
+            # column count of the deep shape changes there (`_gemvt_deep_wide`).
+            m_c4 = (P._L1_BYTES - P._L1_WAY_BYTES) ÷ (7 * sz)
+            n_lo = max(2 * P._GEMVT_BAND, P._L2_BYTES ÷ (m_c4 * sz) - 3)
+            n_hi = max(2 * P._GEMVT_BAND, P._L2_BYTES ÷ (m_c4 * sz) + 5)
+            cases = (
+                ("perscan flip", m_ps, n_ps), ("deep flip", m_dp, n_dp), ("deep, misaligned", m_hw, n_hw),
+                ("4 columns, A in L2", m_c4, n_lo), ("4-column rows, A past L2", m_c4, n_hi),
+            )
             @testset "$nm m=$m n=$n" for (nm, m, n) in cases
                 A = randn(T, m, n)
                 x = randn(T, m)            # gemv-T consumes m and produces n
@@ -740,6 +800,7 @@ end
                 @testset "beta=$β" for β in (zero(T), one(T), T(2.5))
                     P.set_num_threads(1)
                     want = (t = copy(y0); P.gemv!(t, A, x; alpha = α, beta = β, trans = 'T'); t)
+                    @test want ≈ α * (transpose(A) * x) + β * y0
                     for nw in (2, nt)
                         P.set_num_threads(nw)
                         @test bitsame((t = copy(y0); P.gemv!(t, A, x; alpha = α, beta = β, trans = 'T'); t), want)
@@ -804,7 +865,13 @@ end
                 @test yf == y2
             end
             # Each task owns its operand (`let`), so no variable is shared across the spawned closures.
-            tasks = [@spawn (let w = copy(y0); P.gemv!(w, A, x; alpha = α, beta = β, trans = 'T'); w end) for _ in 1:(2 * nt)]
+            tasks = [
+                @spawn (
+                    let w = copy(y0)
+                        P.gemv!(w, A, x; alpha = α, beta = β, trans = 'T'); w
+                    end
+                ) for _ in 1:(2 * nt)
+            ]
             got = fetch.(tasks)
             @test allunique(objectid.(got))
             for g in got
@@ -899,7 +966,13 @@ end
                 @test bitsame(xf, want)
             end
             # Each task owns its operand (`let`), so no variable is shared across the spawned closures.
-            tasks = [@spawn (let w = copy(x0); tmv!(A, w, ul); w end) for _ in 1:(2 * nt)]
+            tasks = [
+                @spawn (
+                    let w = copy(x0)
+                        tmv!(A, w, ul); w
+                    end
+                ) for _ in 1:(2 * nt)
+            ]
             got = fetch.(tasks)
             @test allunique(objectid.(got))
             for g in got
@@ -1002,8 +1075,14 @@ end
             n = max(1024, isqrt(4 * P._L1_MT_MIN ÷ sizeof(T)) + 1)
             A = randn(T, n, n) + n * I; x0 = randn(T, n)
             @test P._trmvn_workers(n, T) > 1
-            @test n < P._TRMV_SME_MIN
-            @test ran(p, () -> nmv!(A, copy(x0), ul, dg))
+            # From `_TRMV_SME_MIN` up the N form runs as two sweeps on the calling thread, its cover
+            # on the matrix unit for Float64, and forks no task. That floor is finite only where the
+            # matrix unit exists; elsewhere every admitted n takes the pool.
+            pooled = n < P._TRMV_SME_MIN
+            @test pooled || P._SME_F64
+            sme0 = P._SME_GEMV_CALLS[]
+            @test ran(p, () -> nmv!(A, copy(x0), ul, dg)) == pooled
+            @test pooled || T !== Float64 || P._SME_GEMV_CALLS[] > sme0
             P.set_num_threads(1)
             want = (t = copy(x0); nmv!(A, t, ul, dg); t)
             P.set_num_threads(nt)
@@ -1018,10 +1097,16 @@ end
             finally
                 P._MT_CLAIM[] = false
             end
-            @test P._MT_LOST[] == lost0 + 1
+            @test P._MT_LOST[] == lost0 + pooled   # a call that asks for no pool loses no claim
             @test bitsame(xf, want)
             # Each task owns its operand (`let`), so no variable is shared across the spawned closures.
-            tasks = [@spawn (let w = copy(x0); nmv!(A, w, ul, dg); w end) for _ in 1:(2 * nt)]
+            tasks = [
+                @spawn (
+                    let w = copy(x0)
+                        nmv!(A, w, ul, dg); w
+                    end
+                ) for _ in 1:(2 * nt)
+            ]
             got = fetch.(tasks)
             @test allunique(objectid.(got))
             for g in got
@@ -1035,7 +1120,7 @@ end
             finally
                 P.deactivate()
             end
-            @test ranact
+            @test ranact == pooled
             @test bitsame(xa, want)
             xw = copy(x0)
             a_nmv(A, x, ul, dg) = @allocated P.trmv!(A, x; uplo = ul, diag = dg)
@@ -1136,7 +1221,9 @@ end
             # out. If this ever reports true, the fold is being paid at n=4096 and two serial gate
             # cells go red.
             Ao = randn(T, nout, nout); xo = randn(T, nout); yo = randn(T, nout)
-            @test !ran(p, () -> P.symv!(copy(yo), Ao, xo; uplo = 'L', alpha = α, beta = β))
+            # `beta = 1`: the scaling of `y` is a `scal!`, which has its own threading and uses the pool
+            # for a `y` of 128 KiB or more; a part with a large L3 gets there with `nout`.
+            @test !ran(p, () -> P.symv!(copy(yo), Ao, xo; uplo = 'L', alpha = α, beta = one(T)))
             # The threaded answer must equal the serial one, and the CONCURRENT case must too — all
             # but one caller loses the claim and runs `_symv_blocked!` with its own arena notepad.
             y1 = copy(yi); P.symv!(y1, Ai, xi; uplo = 'L', alpha = α, beta = β)
@@ -1162,7 +1249,13 @@ end
                 @test yf == y2
             end
             # Each task owns its operand (`let`), so no variable is shared across the spawned closures.
-            tasks = [@spawn (let w = copy(yi); P.symv!(w, Ai, xi; uplo = 'L', alpha = α, beta = β); w end) for _ in 1:(nt + 1)]
+            tasks = [
+                @spawn (
+                    let w = copy(yi)
+                        P.symv!(w, Ai, xi; uplo = 'L', alpha = α, beta = β); w
+                    end
+                ) for _ in 1:(nt + 1)
+            ]
             got = fetch.(tasks)
             @test allunique(objectid.(got))
             for g in got
@@ -1236,6 +1329,14 @@ end
                     P._gbmv_conv!(m, n, k, k, α, AB, x, yc, 0, m)     # what every worker runs
                     @test bitsame(ya, yc)
                 end
+                # An infinite x[j] reaches the rows of column j and no other row, in either kernel.
+                let xi = copy(x), ya = copy(y0), yc = copy(y0), j = n ÷ 2
+                    xi[j] = T(Inf)
+                    P._gbmv_n_simd!(m, n, k, k, α, AB, xi, ya, 0, m)
+                    P._gbmv_conv!(m, n, k, k, α, AB, xi, yc, 0, m)
+                    @test bitsame(ya, yc)
+                    @test findall(!isfinite, yc) == collect((j - k):(j + k))
+                end
                 @testset "beta=$β" for β in (zero(T), one(T), T(2.5))
                     P.set_num_threads(1)
                     want = (t = copy(y0); P.gbmv!(t, AB, x, m, k, k; alpha = α, beta = β); t)
@@ -1246,6 +1347,21 @@ end
                     P.set_num_threads(1)
                 end
             end
+        end
+    end
+end
+
+# The serial kernel of a shape and the convolution kernel, which every worker runs, give the same
+# bits: rectangular both ways, orders that leave no column, one column or a few columns clear of the
+# matrix edge, odd and even bands, and the narrowest ones.
+@testitem "gbmv-N: serial kernel and convolution kernel agree bit for bit over shapes" begin
+    using PureBLAS
+    @testset "$T" for T in (Float64, Float32)
+        for m in (1, 2, 7, 33, 34, 35, 50, 65), n in (1, 3, 17, 33, 36, 51, 67), kl in (0, 1, 2, 8, 16, 17), ku in (0, 1, 5, 16, 19)
+            AB = randn(T, kl + ku + 1, n); x = randn(T, n); y0 = randn(T, m); α = T(0.7)
+            ys = copy(y0); PureBLAS._gbmv_n_simd!(m, n, kl, ku, α, AB, x, ys, 0, m)
+            yc = copy(y0); PureBLAS._gbmv_conv!(m, n, kl, ku, α, AB, x, yc, 0, m)
+            @test all(ys .=== yc)
         end
     end
 end
@@ -1297,7 +1413,13 @@ end
         @test P._MT_LOST[] == lost0 + 1
         @test yf == y2
         # Each task owns its operand (`let`), so no variable is shared across the spawned closures.
-        tasks = [@spawn (let w = copy(y0); P.gbmv!(w, AB, x, m, kl, ku; alpha = 0.75, beta = 2.5); w end) for _ in 1:(2 * nt)]
+        tasks = [
+            @spawn (
+                let w = copy(y0)
+                    P.gbmv!(w, AB, x, m, kl, ku; alpha = 0.75, beta = 2.5); w
+                end
+            ) for _ in 1:(2 * nt)
+        ]
         got = fetch.(tasks)
         @test allunique(objectid.(got))
         for g in got
@@ -1444,6 +1566,8 @@ end
     @test route(P._L1_BYTES ÷ (sz * 64), 64)
     # (b) one row block spans the column
     @test route(last(P._GEMVN_ROWBLOCK_MRS) * W, 4096)
+    @test route(P._GEMVN_ONEBLOCK * W, 4096, P._GEMVN_ONEBLOCK * W + 1, base0 + sz)
+    @test last(P._GEMVN_ROWBLOCK_MRS) <= P._GEMVN_ONEBLOCK <= 16        # `_gemv_n_oneblock!` has arms to 16
     # (c) n within the panel route's width, stride not a multiple of the L1 way (`big` is one)
     @test route(big + 1, cs) && !route(big + 1, cs + 1, big + 1)
     @test route(big, cs) == (P._gemvn_rb() ÷ 4 >= cs)
@@ -1464,7 +1588,7 @@ end
     # matrix has every column misaligned.
     Ab = Matrix{Float64}(undef, lda_al, cs + 1)
     if UInt(pointer(Ab)) % line == 0
-        a1 = view(Ab, 1:lda_al - 1, :); a2 = view(Ab, 2:lda_al, :)
+        a1 = view(Ab, 1:(lda_al - 1), :); a2 = view(Ab, 2:lda_al, :)
         r(A) = P._gemvn_rowblock_route(size(A, 1), size(A, 2), stride(A, 2), UInt(pointer(A)), Float64)
         @test r(a1) == (rb > cs)
         @test !r(a2)
@@ -1486,6 +1610,11 @@ end
         (553, 200, 553, 1), (553, 200, 560, 1), (768, 100, 769, 1), (64, 300, 64, 1),
         (1031, 9, 1040, 1), (300, 40, 300, 1), (2048, 131, 2048, 1), (767, 100, 768, 2),
         (2879, 300, 2880, 2),
+        # one block past the tallest row-block height (`_gemv_n_oneblock!`), every vector count of both types
+        (65, 40, 65, 1), (73, 9, 80, 2), (81, 33, 81, 1), (89, 20, 89, 1), (100, 100, 100, 1),
+        (105, 17, 105, 1), (113, 30, 120, 2), (128, 50, 128, 1), (129, 40, 129, 1), (150, 33, 150, 1),
+        (161, 20, 161, 1), (180, 9, 180, 1), (200, 50, 200, 1), (209, 17, 216, 2), (230, 30, 230, 1),
+        (256, 40, 256, 1),
     )
     try
         @testset "$T m=$m n=$n lda=$lda r0=$r0" for T in (Float64, Float32), (m, n, lda, r0) in shapes
@@ -1502,5 +1631,76 @@ end
         end
     finally
         P._FKR_gemvn_rb[] = -1
+    end
+end
+
+@testitem "L2 banded and packed: a view of a larger array works with bounds checks on" begin
+    using PureBLAS, LinearAlgebra
+    P = PureBLAS
+    # Segments of an operand are validated only under --check-bounds=yes; the check must know views.
+    n = 40; k = 6
+    v(x) = (p = zeros(length(x) + 6); p[4:(end - 3)] = x; view(p, 4:(length(x) + 3)))
+    w(A) = (p = zeros(size(A, 1) + 5, size(A, 2) + 2); q = view(p, 3:(size(A, 1) + 2), 2:(size(A, 2) + 1)); q .= A; q)
+    x = [sin(i) for i in 1:n]; y = [cos(i) for i in 1:n]; AP = [sin(3i) for i in 1:(n * (n + 1) ÷ 2)]; AB = [cos(i + 5j) for i in 1:(k + 1), j in 1:n]
+    B = P.SIMDBackend()
+    for uplo in ('L', 'U')
+        @test P.spmv!(B, v(y), v(AP), v(x); uplo, alpha = 0.75, beta = 0.5) ≈ P.spmv!(B, copy(y), AP, x; uplo, alpha = 0.75, beta = 0.5)
+        @test P.sbmv!(B, v(y), w(AB), v(x); uplo, alpha = 0.75, beta = 0.5) ≈ P.sbmv!(B, copy(y), AB, x; uplo, alpha = 0.75, beta = 0.5)
+    end
+    # The check itself: inside passes, one element past either end of the view throws.
+    a = view(collect(1.0:20.0), 5:14)
+    @test isnothing(P._seg_check(a, 0, 10)) && isnothing(P._seg_check(a, 9, 1)) && isnothing(P._seg_check(a, 50, 0))
+    @test_throws BoundsError P._seg_check(a, 1, 10)
+    @test_throws BoundsError P._seg_check(a, -1, 2)
+    m = view(zeros(10, 10), 2:5, 3:6)                              # columns 10 apart, 4 rows: 34 elements
+    @test isnothing(P._seg_check(m, 30, 4))
+    @test_throws BoundsError P._seg_check(m, 31, 4)
+end
+
+@testitem "sbmv and spmv match the dense symmetric product at every band and order" begin
+    using LinearAlgebra
+    P = PureBLAS
+    steady(f::F, args::Vararg{Any, N}) where {F, N} = (f(args...); @allocated f(args...))
+    band!(y, AB, x, uplo) = PureBLAS.sbmv!(y, AB, x; uplo, alpha = 0.75, beta = -0.5)
+    for n in (1, 2, 3, 5, 8, 17, 18, 33, 40, 64, 101), k in (0, 1, 2, 3, 4, 7, 16, 17, 31, 46, 47), uplo in ('U', 'L'), pad in (0, 3)
+        k < n || k == 0 || continue
+        M = [abs(i - j) <= k ? sin(i * j + 0.3 * (i + j)) : 0.0 for i in 1:n, j in 1:n]
+        buf = fill(NaN, k + 1 + pad, n); AB = pad == 0 ? buf : view(buf, 1:(k + 1), :)
+        for j in 1:n, i in max(1, j - k):min(n, j + k)
+            (uplo == 'U' ? i <= j : i >= j) || continue
+            AB[uplo == 'U' ? k + 1 + i - j : 1 + i - j, j] = M[i, j]
+        end
+        x = [cos(2i) for i in 1:n]; y0 = [sin(5i) for i in 1:n]; y = copy(y0)
+        P.sbmv!(y, AB, x; uplo, alpha = 0.75, beta = -0.5)
+        @test y ≈ 0.75 * (M * x) - 0.5 * y0
+        @test steady(band!, y, AB, x, uplo) == 0
+        AB32 = Float32.(replace(AB, NaN => 0)); y32 = Float32.(y0)
+        PureBLAS.sbmv!(y32, AB32, Float32.(x); uplo, alpha = 0.75f0, beta = -0.5f0)
+        @test y32 ≈ Float32.(0.75 * (M * x) - 0.5 * y0) rtol = 1.0f-4
+    end
+    for n in (1, 2, 3, 4, 5, 9, 16, 17, 31, 64, 100), uplo in ('U', 'L')
+        M = [sin(i * j + 0.3 * (i + j)) for i in 1:n, j in 1:n]
+        AP = uplo == 'U' ? [M[i, j] for j in 1:n for i in 1:j] : [M[i, j] for j in 1:n for i in j:n]
+        x = [cos(2i) for i in 1:n]; y0 = [sin(5i) for i in 1:n]; y = copy(y0)
+        P.spmv!(y, AP, x; uplo, alpha = 0.75, beta = -0.5)
+        @test y ≈ 0.75 * (M * x) - 0.5 * y0
+    end
+end
+
+@testitem "symv reads only its triangle at every order" begin
+    dense!(y, A, x, uplo) = PureBLAS.symv!(y, A, x; uplo, alpha = 0.75, beta = -0.5)
+    # From four lanes on a panel is as wide as one vector, capped at `_SYMV_NB`.
+    for T in (Float64, Float32)
+        W = PureBLAS._vwidth(T)
+        @test PureBLAS._symv_nb(T) == (W >= 4 ? min(PureBLAS._SYMV_NB, W) : PureBLAS._SYMV_NB)
+    end
+    steady(f::F, args::Vararg{Any, N}) where {F, N} = (f(args...); @allocated f(args...))
+    for T in (Float64, Float32), n in vcat(1:40, 63:65, 127:129), uplo in ('U', 'L')
+        M = T[sin(i * j + 0.3 * (i + j)) for i in 1:n, j in 1:n]
+        A = T[(uplo == 'U' ? i <= j : i >= j) ? M[i, j] : NaN for i in 1:n, j in 1:n]
+        x = T[cos(2i) for i in 1:n]; y0 = T[sin(5i) for i in 1:n]; y = copy(y0)
+        dense!(y, A, x, uplo)
+        @test y ≈ T(0.75) * (M * x) - T(0.5) * y0
+        @test steady(dense!, y, A, x, uplo) == 0
     end
 end

@@ -98,3 +98,52 @@ derives it from `_ANY_MT` and never accepts it as a `cache=` argument, so asking
 overwrite the serial gate.
 """
 is_mt_cache(path) = occursin("mt_data_", basename(String(path)))
+
+# ── THE GATE AS NUMBERS ──────────────────────────────────────────────────────────────────────────
+# `gate_pass` colours one cell. Whether a version is good enough, and what to work on next, is decided
+# by four rules per machine, because a count of failing cells moves with the noise of the cells that
+# lie at the limit and weighs a loss of 0.6 % like one of 20 %:
+#   1. loss index: mean loss over the sizes of a function, then over the functions, below 0.2 %;
+#   2. worst 1 %: mean loss of the worst 1 % of all cells, below 5 %;
+#   3. floor: no cell below 0.95;
+#   4. no step backwards: no cell more than 3 % slower than master, measured directly in turns.
+# A gain never offsets a loss: a cell at or above parity has loss 0. bench/gate_index.jl prints them.
+const LOSS_INDEX_GOAL = 0.002
+const LOSS_WORST_GOAL = 0.05
+const GATE_FLOOR = 0.95
+const GATE_STEP_BACK = 0.03
+
+"""
+    cell_loss(r) -> Float64
+
+Loss of a cell with speed ratio `r` = PB / best reference: `max(0, -log(r))`, about `1 - r` for small
+losses and 0 at or above parity.
+"""
+cell_loss(r) = max(0.0, -log(r))
+
+"""
+    gate_index(ratio) -> (; index, worst, speed, functions)
+
+The loss index, the mean loss of the worst 1 % of the cells, the geometric mean speed over the functions,
+and per function `((group, function), loss, size of its worst cell, ratio there)` with the largest loss
+first. `ratio` maps `(group, function, size)` to PB / best reference.
+"""
+function gate_index(ratio::AbstractDict)
+    isempty(ratio) && error("gate_index: no cell")
+    byf = Dict{Tuple{String, String}, Vector{Pair{Int, Float64}}}()
+    for ((g, f, n), r) in ratio
+        push!(get!(byf, (g, f), Pair{Int, Float64}[]), n => r)
+    end
+    avg(f, v) = sum(f, v) / length(v)
+    functions = [
+        begin
+            w = argmin(last, v)
+            (k, avg(p -> cell_loss(p.second), v), w.first, w.second)
+        end for (k, v) in byf
+    ]
+    sort!(functions; by = x -> (-x[2], x[1]))
+    losses = sort!([cell_loss(r) for r in values(ratio)]; rev = true)
+    speed = exp(avg(v -> avg(p -> log(p.second), v), collect(values(byf))))
+    k = max(1, round(Int, length(losses) / 100))
+    return (; index = avg(x -> x[2], functions), worst = sum(losses[1:k]) / k, speed, functions)
+end

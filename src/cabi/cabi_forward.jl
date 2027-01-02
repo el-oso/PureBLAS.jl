@@ -60,6 +60,29 @@ for (p, T) in (("c", ComplexF32), ("z", ComplexF64))   # complex dot (cabi_cdot.
         _reg!($(p * "dotc_"), () -> @cfunction($(Symbol(p, "dotc_64_")), $T, (_CI, Ptr{$T}, _CI, Ptr{$T}, _CI)))
     end
 end
+# The CBLAS dot entries, which are the ones `LinearAlgebra.dot` calls. Integers by value; the complex
+# forms return through a trailing pointer. LBT's names for these carry no trailing underscore.
+for (p, T) in (("s", Float32), ("d", Float64))
+    @eval _reg!(
+        $("cblas_" * p * "dot"), () -> @cfunction(
+            $(Symbol("cblas_", p, "dot64_")), $T, (Int64, Ptr{$T}, Int64, Ptr{$T}, Int64)
+        )
+    )
+end
+for (p, T) in (("c", ComplexF32), ("z", ComplexF64)), op in ("dotu", "dotc")
+    @eval _reg!(
+        $("cblas_" * p * op * "_sub"), () -> @cfunction(
+            $(Symbol("cblas_", p, op, "_sub64_")), Cvoid, (Int64, Ptr{$T}, Int64, Ptr{$T}, Int64, Ptr{$T})
+        )
+    )
+end
+for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF64))
+    @eval _reg!(
+        $(p * "axpby_"), () -> @cfunction(
+            $(Symbol(p, "axpby_64_")), Cvoid, (_CI, Ptr{$T}, Ptr{$T}, _CI, Ptr{$T}, Ptr{$T}, _CI)
+        )
+    )
+end
 for (nm, T, R) in (
         ("snrm2", Float32, Float32), ("dnrm2", Float64, Float64),
         ("scnrm2", ComplexF32, Float32), ("dznrm2", ComplexF64, Float64),
@@ -104,7 +127,10 @@ for (nm, T) in (
         )
     )
 end
-for (nm, T) in (("ssymv", Float32), ("dsymv", Float64), ("chemv", ComplexF32), ("zhemv", ComplexF64))
+for (nm, T) in (
+        ("ssymv", Float32), ("dsymv", Float64), ("chemv", ComplexF32), ("zhemv", ComplexF64),
+        ("csymv", ComplexF32), ("zsymv", ComplexF64),
+    )
     @eval _reg!(
         $(nm * "_"), () -> @cfunction(
             $(Symbol(nm, "_64_")), Cvoid,
@@ -1518,6 +1544,16 @@ for (p, T) in (("s", Float32), ("d", Float64))
                 _CU, _CU, _CI, Ptr{$T}, Ptr{$T}, Ptr{$T}, _CI, Ptr{$T}, _CI, Ptr{$T}, _CI, Ptr{$T}, _CI, _CI,
                 Clong, Clong,
             )
+        )
+    )
+end
+# laic1 — one step of incremental condition estimation; sest/sestpr are real.
+for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF64))
+    R = real(T)
+    @eval _reg!(
+        $(p * "laic1_"), () -> @cfunction(
+            $(Symbol(p, "laic1_64_")), Cvoid,
+            (_CI, _CI, Ptr{$T}, Ptr{$R}, Ptr{$T}, Ptr{$T}, Ptr{$R}, Ptr{$T}, Ptr{$T})
         )
     )
 end

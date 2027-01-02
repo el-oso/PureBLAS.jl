@@ -41,37 +41,39 @@ function _sme_l1_ir(G::Int, kind::Symbol)
     T4 = "{ <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double> }"
     args = dotform ? "ptr %o, ptr %x, ptr %y, i64 %c" : "ptr %o, ptr %x, i64 %c"
     io = IOBuffer()
-    print(io, """
-declare void @llvm.aarch64.sme.za.enable()
-declare void @llvm.aarch64.sme.za.disable()
-declare void @llvm.aarch64.sme.zero(i32)
-declare target($(q)aarch64.svcount$(q)) @llvm.aarch64.sve.ptrue.c64()
-declare $T4 @llvm.aarch64.sve.ld1.pn.x4.nxv2f64(target($(q)aarch64.svcount$(q)), ptr)
-declare void @llvm.aarch64.sme.fmla.vg1x4.nxv2f64(i32,
-  <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>,
-  <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>)
-declare void @llvm.aarch64.sme.add.za64.vg1x4.nxv2f64(i32,
-  <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>)
-declare $T4 @llvm.aarch64.sme.read.vg1x4.nxv2f64(i32)
-declare double @llvm.vector.reduce.fadd.nxv2f64(double, <vscale x 2 x double>)
-declare <vscale x 2 x double> @llvm.fabs.nxv2f64(<vscale x 2 x double>)
+    print(
+        io, """
+        declare void @llvm.aarch64.sme.za.enable()
+        declare void @llvm.aarch64.sme.za.disable()
+        declare void @llvm.aarch64.sme.zero(i32)
+        declare target($(q)aarch64.svcount$(q)) @llvm.aarch64.sve.ptrue.c64()
+        declare $T4 @llvm.aarch64.sve.ld1.pn.x4.nxv2f64(target($(q)aarch64.svcount$(q)), ptr)
+        declare void @llvm.aarch64.sme.fmla.vg1x4.nxv2f64(i32,
+          <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>,
+          <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>)
+        declare void @llvm.aarch64.sme.add.za64.vg1x4.nxv2f64(i32,
+          <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>)
+        declare $T4 @llvm.aarch64.sme.read.vg1x4.nxv2f64(i32)
+        declare double @llvm.vector.reduce.fadd.nxv2f64(double, <vscale x 2 x double>)
+        declare <vscale x 2 x double> @llvm.fabs.nxv2f64(<vscale x 2 x double>)
 
-define void @entry($args) {
-  call void @k($args)
-  ret void
-}
-define internal void @k($args) #0 {
-entry:
-  call void @llvm.aarch64.sme.za.enable()
-  call void @llvm.aarch64.sme.zero(i32 255)
-  %pn = call target($(q)aarch64.svcount$(q)) @llvm.aarch64.sve.ptrue.c64()
-  %oe = insertelement <vscale x 2 x double> poison, double 1.0, i32 0
-  %one = shufflevector <vscale x 2 x double> %oe, <vscale x 2 x double> poison, <vscale x 2 x i32> zeroinitializer
-  %go = icmp sgt i64 %c, 0
-  br i1 %go, label %loop, label %rd
-loop:
-  %i = phi i64 [ 0, %entry ], [ %in, %loop ]
-""")
+        define void @entry($args) {
+          call void @k($args)
+          ret void
+        }
+        define internal void @k($args) #0 {
+        entry:
+          call void @llvm.aarch64.sme.za.enable()
+          call void @llvm.aarch64.sme.zero(i32 255)
+          %pn = call target($(q)aarch64.svcount$(q)) @llvm.aarch64.sve.ptrue.c64()
+          %oe = insertelement <vscale x 2 x double> poison, double 1.0, i32 0
+          %one = shufflevector <vscale x 2 x double> %oe, <vscale x 2 x double> poison, <vscale x 2 x i32> zeroinitializer
+          %go = icmp sgt i64 %c, 0
+          br i1 %go, label %loop, label %rd
+        loop:
+          %i = phi i64 [ 0, %entry ], [ %in, %loop ]
+        """
+    )
     for j in 0:(G - 1)
         println(io, "  %ox$(j) = mul nsw i64 %c, $j")
         println(io, "  %qx$(j) = add nsw i64 %i, %ox$(j)")
@@ -89,24 +91,24 @@ loop:
         else
             for k in 0:3
                 # THIS ONE OPERATION IS asum's WHOLE DEFICIT against `dot`, which reaches 998 GB/s
-            # on the same ZA machinery doing no z-register arithmetic at all. Priced by deleting it
-            # (`bench/probes/asum_fabs_cost_za.jl` — the wrong answer, timed only to cost the op):
-            #
-            #     n            65536  262144  1000000  4000000
-            #     with fabs      204     204      204      157   GB/s
-            #     without        514     512      511      157
-            #
-            # 2.5x while the operand is L2-resident and NOTHING past L2, where the memory rate binds
-            # instead. Both of asum's failing gate cells (n=100000, n=1000000) sit in the resident
-            # band, so they are bound by this.
-            #
-            # FALSIFIED: a bitwise sign-bit clear (bitcast, AND with 0x7fff..., bitcast back)
-            # measured WORSE — gate 0.847 against 0.877 — so LLVM already lowers `fabs` to the right
-            # thing and the FP pipeline is not the contention. Do not retry the bitwise form. ZA
-            # group count is falsified too (flat 174-198 across 1/2/4/8). This LLVM exposes no
-            # multi-vector `fabs` and no multi-vector `fminnm`, so the identity
-            # `sum|x| = sum(x) - 2*sum(min(x,0))` has no cheaper form here either.
-            println(io, "  %av$(j)_$(k) = call <vscale x 2 x double> @llvm.fabs.nxv2f64(<vscale x 2 x double> %xv$(j)_$(k))")
+                # on the same ZA machinery doing no z-register arithmetic at all. Priced by deleting it
+                # (`bench/probes/asum_fabs_cost_za.jl` — the wrong answer, timed only to cost the op):
+                #
+                #     n            65536  262144  1000000  4000000
+                #     with fabs      204     204      204      157   GB/s
+                #     without        514     512      511      157
+                #
+                # 2.5x while the operand is L2-resident and NOTHING past L2, where the memory rate binds
+                # instead. Both of asum's failing gate cells (n=100000, n=1000000) sit in the resident
+                # band, so they are bound by this.
+                #
+                # FALSIFIED: a bitwise sign-bit clear (bitcast, AND with 0x7fff..., bitcast back)
+                # measured WORSE — gate 0.847 against 0.877 — so LLVM already lowers `fabs` to the right
+                # thing and the FP pipeline is not the contention. Do not retry the bitwise form. ZA
+                # group count is falsified too (flat 174-198 across 1/2/4/8). This LLVM exposes no
+                # multi-vector `fabs` and no multi-vector `fminnm`, so the identity
+                # `sum|x| = sum(x) - 2*sum(min(x,0))` has no cheaper form here either.
+                println(io, "  %av$(j)_$(k) = call <vscale x 2 x double> @llvm.fabs.nxv2f64(<vscale x 2 x double> %xv$(j)_$(k))")
             end
         end
         if dotform
@@ -123,12 +125,14 @@ loop:
             println(io, "    <vscale x 2 x double> %av$(j)_2, <vscale x 2 x double> %av$(j)_3)")
         end
     end
-    print(io, """
-  %in = add nuw nsw i64 %i, $(4 * _SME_L)
-  %d = icmp sge i64 %in, %c
-  br i1 %d, label %rd, label %loop
-rd:
-""")
+    print(
+        io, """
+          %in = add nuw nsw i64 %i, $(4 * _SME_L)
+          %d = icmp sge i64 %in, %c
+          br i1 %d, label %rd, label %loop
+        rd:
+        """
+    )
     parts = String[]
     for j in 0:(G - 1)
         println(io, "  %g$(j) = call $T4 @llvm.aarch64.sme.read.vg1x4.nxv2f64(i32 $j)")
@@ -143,28 +147,32 @@ rd:
         prev = "%s$(i)"
     end
     println(io, "  %tot = call reassoc double @llvm.vector.reduce.fadd.nxv2f64(double 0.0, <vscale x 2 x double> $prev)")
-    print(io, """
-  store double %tot, ptr %o, align 8
-  call void @llvm.aarch64.sme.za.disable()
-  ret void
-}
-""")
+    print(
+        io, """
+          store double %tot, ptr %o, align 8
+          call void @llvm.aarch64.sme.za.disable()
+          ret void
+        }
+        """
+    )
     print(io, _SME_ATTRS)
     return String(take!(io))
 end
 
-const _SME_DOT_IR  = _sme_l1_ir(_SME_L1_G, :dot)
-const _SME_ASUM_IR = _sme_l1_ir(_SME_L1_G, :asum)
+const _SME_DOT_K = _sme_kernel(_sme_l1_ir(_SME_L1_G, :dot))
+const _SME_ASUM_K = _sme_kernel(_sme_l1_ir(_SME_L1_G, :asum))
 
-@inline _sme_dot_k(o::Ptr{Float64}, x::Ptr{Float64}, y::Ptr{Float64}, c::Int) =
-    Base.llvmcall((_SME_DOT_IR, "entry"), Cvoid,
-                  Tuple{Ptr{Float64}, Ptr{Float64}, Ptr{Float64}, Int64}, o, x, y, Int64(c))
-@inline _sme_asum_k(o::Ptr{Float64}, x::Ptr{Float64}, c::Int) =
-    Base.llvmcall((_SME_ASUM_IR, "entry"), Cvoid,
-                  Tuple{Ptr{Float64}, Ptr{Float64}, Int64}, o, x, Int64(c))
+# `c` is the per-group chunk length; the kernel covers `c * G` elements and the caller finishes the
+# remainder. Both are whole multiples of the block, so no partial vector is ever loaded.
+@inline _sme_dot_k(o::Ptr{Float64}, x::Ptr{Float64}, y::Ptr{Float64}, c::Int) = ccall(
+    _SME_K[_SME_DOT_K], Cvoid, (Ptr{Float64}, Ptr{Float64}, Ptr{Float64}, Int64), o, x, y, c
+)
+@inline _sme_asum_k(o::Ptr{Float64}, x::Ptr{Float64}, c::Int) = ccall(
+    _SME_K[_SME_ASUM_K], Cvoid, (Ptr{Float64}, Ptr{Float64}, Int64), o, x, c
+)
 
-const _SME_DOT_CALLS  = Threads.Atomic{Int}(0)
-const _SME_ASUM_CALLS = Threads.Atomic{Int}(0)
+const _SME_DOT_CALLS = _SmeCount(0)
+const _SME_ASUM_CALLS = _SmeCount(0)
 
 # THE FLOOR IS A COLD CROSSING, NOT A WARM ONE, and that distinction is the whole of it. Warm, the
 # ZA prologue amortizes over repeated passes and the route turns at n = 1024; cold it is paid once,
@@ -178,49 +186,38 @@ const _SME_ASUM_CALLS = Threads.Atomic{Int}(0)
 #     asum      0.30   0.46   0.61   0.70    1.12    1.32    1.51    1.42
 #
 # THE FOUR OPERATIONS DO NOT SHARE ONE CROSSING, which is why each floor is its own constant rather
-# than one shared cut: dot turns at 65536, asum only at 131072, and the two streaming forms later
-# still (see `_SME_SCAL_MIN` / `_SME_AXPY_MIN`). A floor BELOW its crossing admits a kernel that
+# than one shared cut: dot turns at 65536, asum only at 131072, and the two streaming forms at 80000
+# (see `_SME_SCAL_MIN` / `_SME_AXPY_MIN`). A floor BELOW its crossing admits a kernel that
 # loses — asum at 65536 reads 0.70, i.e. the ZA route is 41% slower there than the one it displaces.
 # A floor set from the wrong regime is what put dot at 0.842 of OpenBLAS on the first attempt.
 # PDM: Measured — where a fixed ZA prologue disappears into the stream; a ratio between two kernels, not a residency criterion. | tune: 4.2 s
-const _SME_DOT_MIN  = @load_preference("sme_dot_min", 65536)::Int   # req8-ok: measured crossover, table above
+const _SME_DOT_MIN = @load_preference("sme_dot_min", 65536)::Int   # req8-ok: measured crossover, table above
 # PDM: Measured — this operation's own cold crossing, 131072 against dot's 65536; the four level-1 floors do not share one and no stream count predicts the ordering. | tune: 4.2 s
 const _SME_ASUM_MIN = @load_preference("sme_asum_min", 131072)::Int # req8-ok: measured crossover, table above
 
-const _SME_DOT_TRAMPOLINE  = Ref{Any}(nothing)
-const _SME_DOT_ENTRY       = Ref{Ptr{Cvoid}}(C_NULL)
-const _SME_ASUM_TRAMPOLINE = Ref{Any}(nothing)
-const _SME_ASUM_ENTRY      = Ref{Ptr{Cvoid}}(C_NULL)
-
-# `c` is the per-group chunk length; the kernel covers `c * G` elements and the caller finishes the
-# remainder. Both are whole multiples of the block, so no partial vector is ever loaded.
-function _sme_dot_cabi(o::Ptr{Float64}, x::Ptr{Float64}, y::Ptr{Float64}, c::Int)
-    _sme_dot_k(o, x, y, c)
-    return nothing
-end
-function _sme_asum_cabi(o::Ptr{Float64}, x::Ptr{Float64}, c::Int)
-    _sme_asum_k(o, x, c)
-    return nothing
-end
+# Non-null once the kernel is published (`_sme_init!`); the route predicates read them.
+const _SME_DOT_ENTRY = Ref{Ptr{Cvoid}}(C_NULL)
+const _SME_ASUM_ENTRY = Ref{Ptr{Cvoid}}(C_NULL)
 
 @inline _sme_l1_chunk(n::Int) = ((n ÷ _SME_L1_G) ÷ _SME_L1_BLK) * _SME_L1_BLK
 
+# The kernel reads both operands through `Ptr{Float64}`, so BOTH must hold `Float64`: `_dense1` says
+# nothing about the element type, and a pointer to another type is reinterpreted, not converted.
 @inline _sme_dot_ok(::Type{T}, n::Int, x, y) where {T} =
-    T === Float64 && _SME_F64 && n >= _SME_DOT_MIN &&
-        _dense1(x) && _dense1(y) && _SME_DOT_ENTRY[] !== C_NULL
+    T === Float64 && _all_eltype(Float64, x, y) && _SME_F64 && n >= _SME_DOT_MIN &&
+    _dense1(x) && _dense1(y) && _SME_DOT_ENTRY[] !== C_NULL
 @inline _sme_asum_ok(::Type{T}, n::Int, x) where {T} =
     T === Float64 && _SME_F64 && n >= _SME_ASUM_MIN &&
-        _dense1(x) && _SME_ASUM_ENTRY[] !== C_NULL
+    _dense1(x) && _SME_ASUM_ENTRY[] !== C_NULL
 
 @noinline function _sme_dot(n::Int, x, y)
-    Threads.atomic_add!(_SME_DOT_CALLS, 1)
+    _sme_count!(_SME_DOT_CALLS)
     c = _sme_l1_chunk(n)
     m = c * _SME_L1_G
     o = Ref(0.0)
     GC.@preserve x y o begin
         po = Base.unsafe_convert(Ptr{Float64}, o)
-        ccall(_SME_DOT_ENTRY[], Cvoid, (Ptr{Float64}, Ptr{Float64}, Ptr{Float64}, Int),
-              po, _sme_p(x), _sme_p(y), c)
+        _sme_dot_k(po, _sme_p(x), _sme_p(y), c)
     end
     s = o[]
     px = _sme_p(x); py = _sme_p(y)
@@ -233,13 +230,13 @@ end
 end
 
 @noinline function _sme_asum(n::Int, x)
-    Threads.atomic_add!(_SME_ASUM_CALLS, 1)
+    _sme_count!(_SME_ASUM_CALLS)
     c = _sme_l1_chunk(n)
     m = c * _SME_L1_G
     o = Ref(0.0)
     GC.@preserve x o begin
         po = Base.unsafe_convert(Ptr{Float64}, o)
-        ccall(_SME_ASUM_ENTRY[], Cvoid, (Ptr{Float64}, Ptr{Float64}, Int), po, _sme_p(x), c)
+        _sme_asum_k(po, _sme_p(x), c)
     end
     s = o[]
     px = _sme_p(x)
@@ -272,7 +269,11 @@ end
 #
 # which is where the floors below come from. `axpy` seeds the cleared
 # group with `y` at weight one and then accumulates `a*x` into it, so both operands arrive through
-# the same fused multiply-add the NEON kernel uses and the result is bit-for-bit `muladd(a, x, y)`.
+# the same fused multiply-add the NEON kernel uses and the result equals `muladd(a, x, y)` in every
+# bit EXCEPT THE SIGN OF A ZERO. The group starts at `+0.0`, and `+0.0 + (-0.0)` is `+0.0`, so in the
+# blocks the groups cover `scal` stores `+0.0` where `a*x` is `-0.0`, and `axpy` stores `+0.0` where
+# `y` and `a*x` are both `-0.0`. The `whilelt` remainder below is a plain `fmul`/`fma` and keeps
+# `-0.0`, as the NEON and x86 kernels do everywhere.
 #
 # ⛔ THE KERNEL COVERS THE WHOLE VECTOR, DOWN TO THE LAST ELEMENT, and that is a performance
 # requirement, not tidiness. Ordinary floating-point work in a function that also calls a
@@ -321,129 +322,128 @@ function _sme_rmw_ir(G::Int, kind::Symbol)
         for k in 0:3
             println(io, "  %q$(sfx)_$k = extractvalue $T4 %z$sfx, $k")
         end
-        println(io, "  call void @llvm.aarch64.sve.st1.pn.x4.nxv2f64(<vscale x 2 x double> %q$(sfx)_0, <vscale x 2 x double> %q$(sfx)_1, <vscale x 2 x double> %q$(sfx)_2, <vscale x 2 x double> %q$(sfx)_3, $SC %pn, ptr %py$sfx)")
+        return println(io, "  call void @llvm.aarch64.sve.st1.pn.x4.nxv2f64(<vscale x 2 x double> %q$(sfx)_0, <vscale x 2 x double> %q$(sfx)_1, <vscale x 2 x double> %q$(sfx)_2, <vscale x 2 x double> %q$(sfx)_3, $SC %pn, ptr %py$sfx)")
     end
-    print(io, """
-declare void @llvm.aarch64.sme.za.enable()
-declare void @llvm.aarch64.sme.za.disable()
-declare void @llvm.aarch64.sme.zero(i32)
-declare $SC @llvm.aarch64.sve.ptrue.c64()
-declare <vscale x 2 x i1> @llvm.aarch64.sve.whilelt.nxv2i1.i64(i64, i64)
-declare $T4 @llvm.aarch64.sve.ld1.pn.x4.nxv2f64($SC, ptr)
-declare void @llvm.aarch64.sve.st1.pn.x4.nxv2f64(<vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>, $SC, ptr)
-declare <vscale x 2 x double> @llvm.aarch64.sve.ld1.nxv2f64(<vscale x 2 x i1>, ptr)
-declare void @llvm.aarch64.sve.st1.nxv2f64(<vscale x 2 x double>, <vscale x 2 x i1>, ptr)
-declare void @llvm.aarch64.sme.fmla.single.vg1x4.nxv2f64(i32, <vscale x 2 x double>,
-  <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>)
-declare $T4 @llvm.aarch64.sme.read.vg1x4.nxv2f64(i32)
-declare <vscale x 2 x double> @llvm.fma.nxv2f64(<vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>)
-declare i64 @llvm.vscale.i64()
+    print(
+        io, """
+        declare void @llvm.aarch64.sme.za.enable()
+        declare void @llvm.aarch64.sme.za.disable()
+        declare void @llvm.aarch64.sme.zero(i32)
+        declare $SC @llvm.aarch64.sve.ptrue.c64()
+        declare <vscale x 2 x i1> @llvm.aarch64.sve.whilelt.nxv2i1.i64(i64, i64)
+        declare $T4 @llvm.aarch64.sve.ld1.pn.x4.nxv2f64($SC, ptr)
+        declare void @llvm.aarch64.sve.st1.pn.x4.nxv2f64(<vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>, $SC, ptr)
+        declare <vscale x 2 x double> @llvm.aarch64.sve.ld1.nxv2f64(<vscale x 2 x i1>, ptr)
+        declare void @llvm.aarch64.sve.st1.nxv2f64(<vscale x 2 x double>, <vscale x 2 x i1>, ptr)
+        declare void @llvm.aarch64.sme.fmla.single.vg1x4.nxv2f64(i32, <vscale x 2 x double>,
+          <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>)
+        declare $T4 @llvm.aarch64.sme.read.vg1x4.nxv2f64(i32)
+        declare <vscale x 2 x double> @llvm.fma.nxv2f64(<vscale x 2 x double>, <vscale x 2 x double>, <vscale x 2 x double>)
+        declare i64 @llvm.vscale.i64()
 
-define void @entry(ptr %y, ptr %x, double %a, i64 %n) {
-  call void @k(ptr %y, ptr %x, double %a, i64 %n)
-  ret void
-}
-define internal void @k(ptr %y, ptr %x, double %a, i64 %n) #0 {
-entry:
-  call void @llvm.aarch64.sme.za.enable()
-  %pn = call $SC @llvm.aarch64.sve.ptrue.c64()
-  %vs = call i64 @llvm.vscale.i64()
-  %lanes = shl i64 %vs, 1
-  %w = shl i64 %vs, 3
-  %e0 = insertelement <vscale x 2 x double> poison, double %a, i32 0
-  %av = shufflevector <vscale x 2 x double> %e0, <vscale x 2 x double> poison, <vscale x 2 x i32> zeroinitializer
-  %e1 = insertelement <vscale x 2 x double> poison, double 1.0, i32 0
-  %one = shufflevector <vscale x 2 x double> %e1, <vscale x 2 x double> poison, <vscale x 2 x i32> zeroinitializer
-  %nb = sdiv i64 %n, %w
-  %whole = mul nsw i64 %nb, %w
-  %cb = sdiv i64 %nb, $G
-  %cov = mul nsw i64 %cb, $G
-  %go = icmp sgt i64 %cb, 0
-  br i1 %go, label %loop, label %tailchk
-loop:
-  %b = phi i64 [ 0, %entry ], [ %bn, %loop ]
-  call void @llvm.aarch64.sme.zero(i32 255)
-""")
+        define void @entry(ptr %y, ptr %x, double %a, i64 %n) {
+          call void @k(ptr %y, ptr %x, double %a, i64 %n)
+          ret void
+        }
+        define internal void @k(ptr %y, ptr %x, double %a, i64 %n) #0 {
+        entry:
+          call void @llvm.aarch64.sme.za.enable()
+          %pn = call $SC @llvm.aarch64.sve.ptrue.c64()
+          %vs = call i64 @llvm.vscale.i64()
+          %lanes = shl i64 %vs, 1
+          %w = shl i64 %vs, 3
+          %e0 = insertelement <vscale x 2 x double> poison, double %a, i32 0
+          %av = shufflevector <vscale x 2 x double> %e0, <vscale x 2 x double> poison, <vscale x 2 x i32> zeroinitializer
+          %e1 = insertelement <vscale x 2 x double> poison, double 1.0, i32 0
+          %one = shufflevector <vscale x 2 x double> %e1, <vscale x 2 x double> poison, <vscale x 2 x i32> zeroinitializer
+          %nb = sdiv i64 %n, %w
+          %whole = mul nsw i64 %nb, %w
+          %cb = sdiv i64 %nb, $G
+          %cov = mul nsw i64 %cb, $G
+          %go = icmp sgt i64 %cb, 0
+          br i1 %go, label %loop, label %tailchk
+        loop:
+          %b = phi i64 [ 0, %entry ], [ %bn, %loop ]
+          call void @llvm.aarch64.sme.zero(i32 255)
+        """
+    )
     for g in 0:(G - 1)
         println(io, "  %m$g = mul nsw i64 %cb, $g")
         println(io, "  %s$g = add nsw i64 %b, %m$g")
         blk(g, "%s$g", "g$g")
     end
-    print(io, """
-  %bn = add nuw nsw i64 %b, 1
-  %ld = icmp eq i64 %bn, %cb
-  br i1 %ld, label %tailchk, label %loop
-tailchk:
-  %hastail = icmp slt i64 %cov, %nb
-  br i1 %hastail, label %tail, label %scrapchk
-tail:
-  %j = phi i64 [ %cov, %tailchk ], [ %jn, %tail ]
-  call void @llvm.aarch64.sme.zero(i32 255)
-""")
+    print(
+        io, """
+          %bn = add nuw nsw i64 %b, 1
+          %ld = icmp eq i64 %bn, %cb
+          br i1 %ld, label %tailchk, label %loop
+        tailchk:
+          %hastail = icmp slt i64 %cov, %nb
+          br i1 %hastail, label %tail, label %scrapchk
+        tail:
+          %j = phi i64 [ %cov, %tailchk ], [ %jn, %tail ]
+          call void @llvm.aarch64.sme.zero(i32 255)
+        """
+    )
     blk(0, "%j", "t")
-    print(io, """
-  %jn = add nuw nsw i64 %j, 1
-  %td = icmp eq i64 %jn, %nb
-  br i1 %td, label %scrapchk, label %tail
-scrapchk:
-  %hasscrap = icmp slt i64 %whole, %n
-  br i1 %hasscrap, label %scrap, label %done
-scrap:
-  %i = phi i64 [ %whole, %scrapchk ], [ %in, %scrap ]
-  %pg = call <vscale x 2 x i1> @llvm.aarch64.sve.whilelt.nxv2i1.i64(i64 %i, i64 %n)
-  %sx = getelementptr inbounds double, ptr %x, i64 %i
-  %sy = getelementptr inbounds double, ptr %y, i64 %i
-  %sv = call <vscale x 2 x double> @llvm.aarch64.sve.ld1.nxv2f64(<vscale x 2 x i1> %pg, ptr %sx)
-""")
+    print(
+        io, """
+          %jn = add nuw nsw i64 %j, 1
+          %td = icmp eq i64 %jn, %nb
+          br i1 %td, label %scrapchk, label %tail
+        scrapchk:
+          %hasscrap = icmp slt i64 %whole, %n
+          br i1 %hasscrap, label %scrap, label %done
+        scrap:
+          %i = phi i64 [ %whole, %scrapchk ], [ %in, %scrap ]
+          %pg = call <vscale x 2 x i1> @llvm.aarch64.sve.whilelt.nxv2i1.i64(i64 %i, i64 %n)
+          %sx = getelementptr inbounds double, ptr %x, i64 %i
+          %sy = getelementptr inbounds double, ptr %y, i64 %i
+          %sv = call <vscale x 2 x double> @llvm.aarch64.sve.ld1.nxv2f64(<vscale x 2 x i1> %pg, ptr %sx)
+        """
+    )
     if axpy
-        print(io, """
-  %syv = call <vscale x 2 x double> @llvm.aarch64.sve.ld1.nxv2f64(<vscale x 2 x i1> %pg, ptr %sy)
-  %sr = call <vscale x 2 x double> @llvm.fma.nxv2f64(<vscale x 2 x double> %av, <vscale x 2 x double> %sv, <vscale x 2 x double> %syv)
-""")
+        print(
+            io, """
+              %syv = call <vscale x 2 x double> @llvm.aarch64.sve.ld1.nxv2f64(<vscale x 2 x i1> %pg, ptr %sy)
+              %sr = call <vscale x 2 x double> @llvm.fma.nxv2f64(<vscale x 2 x double> %av, <vscale x 2 x double> %sv, <vscale x 2 x double> %syv)
+            """
+        )
     else
         println(io, "  %sr = fmul <vscale x 2 x double> %sv, %av")
     end
-    print(io, """
-  call void @llvm.aarch64.sve.st1.nxv2f64(<vscale x 2 x double> %sr, <vscale x 2 x i1> %pg, ptr %sy)
-  %in = add nsw i64 %i, %lanes
-  %sd = icmp slt i64 %in, %n
-  br i1 %sd, label %scrap, label %done
-done:
-  call void @llvm.aarch64.sme.za.disable()
-  ret void
-}
-""")
+    print(
+        io, """
+          call void @llvm.aarch64.sve.st1.nxv2f64(<vscale x 2 x double> %sr, <vscale x 2 x i1> %pg, ptr %sy)
+          %in = add nsw i64 %i, %lanes
+          %sd = icmp slt i64 %in, %n
+          br i1 %sd, label %scrap, label %done
+        done:
+          call void @llvm.aarch64.sme.za.disable()
+          ret void
+        }
+        """
+    )
     print(io, _SME_ATTRS)
     return String(take!(io))
 end
 
-const _SME_SCAL_IR = _sme_rmw_ir(_SME_RMW_G, :scal)
-const _SME_AXPY_IR = _sme_rmw_ir(_SME_RMW_G, :axpy)
+const _SME_SCAL_K = _sme_kernel(_sme_rmw_ir(_SME_RMW_G, :scal))
+const _SME_AXPY_K = _sme_kernel(_sme_rmw_ir(_SME_RMW_G, :axpy))
 
-@inline _sme_scal_k(y::Ptr{Float64}, x::Ptr{Float64}, a::Float64, n::Int) =
-    Base.llvmcall((_SME_SCAL_IR, "entry"), Cvoid,
-                  Tuple{Ptr{Float64}, Ptr{Float64}, Float64, Int64}, y, x, a, Int64(n))
-@inline _sme_axpy_k(y::Ptr{Float64}, x::Ptr{Float64}, a::Float64, n::Int) =
-    Base.llvmcall((_SME_AXPY_IR, "entry"), Cvoid,
-                  Tuple{Ptr{Float64}, Ptr{Float64}, Float64, Int64}, y, x, a, Int64(n))
+@inline _sme_scal_k(y::Ptr{Float64}, x::Ptr{Float64}, a::Float64, n::Int) = ccall(
+    _SME_K[_SME_SCAL_K], Cvoid, (Ptr{Float64}, Ptr{Float64}, Float64, Int64), y, x, a, n
+)
+@inline _sme_axpy_k(y::Ptr{Float64}, x::Ptr{Float64}, a::Float64, n::Int) = ccall(
+    _SME_K[_SME_AXPY_K], Cvoid, (Ptr{Float64}, Ptr{Float64}, Float64, Int64), y, x, a, n
+)
 
-const _SME_SCAL_CALLS = Threads.Atomic{Int}(0)
-const _SME_AXPY_CALLS = Threads.Atomic{Int}(0)
-const _SME_SCAL_TRAMPOLINE = Ref{Any}(nothing)
-const _SME_SCAL_ENTRY      = Ref{Ptr{Cvoid}}(C_NULL)
-const _SME_AXPY_TRAMPOLINE = Ref{Any}(nothing)
-const _SME_AXPY_ENTRY      = Ref{Ptr{Cvoid}}(C_NULL)
+const _SME_SCAL_CALLS = _SmeCount(0)
+const _SME_AXPY_CALLS = _SmeCount(0)
+const _SME_SCAL_ENTRY = Ref{Ptr{Cvoid}}(C_NULL)
+const _SME_AXPY_ENTRY = Ref{Ptr{Cvoid}}(C_NULL)
 
-function _sme_scal_cabi(y::Ptr{Float64}, x::Ptr{Float64}, a::Float64, n::Int)
-    _sme_scal_k(y, x, a, n)
-    return nothing
-end
-function _sme_axpy_cabi(y::Ptr{Float64}, x::Ptr{Float64}, a::Float64, n::Int)
-    _sme_axpy_k(y, x, a, n)
-    return nothing
-end
-
-# ⚠ THE FLOOR IS A COLD CROSSING, AND WARM IT SITS 64x LOWER. Warm, with a rep loop over one
+# ⚠ THE FLOOR IS A COLD CROSSING, AND WARM IT SITS FAR LOWER. Warm, with a rep loop over one
 # buffer, the ZA route already wins at n=1536 for `scal` and n=1024 for `axpy` (1.36x and 1.31x).
 # BLAS-1 on this machine is graded COLD — one call per freshly allocated operand — and in that shape
 # the ZA route carries several hundred ns of cost per call that a rep loop does not. Gate cells,
@@ -454,51 +454,52 @@ end
 #     axpy     1.00   0.25   0.62   0.83    0.99    1.38     0.97
 #
 # Below the floor that cost is most of the call and the NEON kernel is far better; above it the 3.3x
-# streaming rate dominates. THE TWO STREAMING FORMS TURN LATER THAN `dot` AND LATER THAN EACH OTHER,
-# so the crossing is a property of the individual operation and not of the ZA route alone. Both
-# kernels called directly, cold, three draws (`bench/probes/l1_za_cold_floor_all4.jl`; gain =
-# displaced kernel / ZA, so above 1 the ZA route is the right one):
+# streaming rate dominates. Both kernels called directly, cold, one thread, seven rounds of fresh
+# operands in each of two process starts (gain = displaced kernel / ZA, so above 1 the ZA route is
+# the right one; the two starts are the two rows):
 #
-#     n         8192  16384  32768  65536  131072  262144  524288  976000
-#     scal      0.30   0.51   0.68   0.85    0.87    1.18    2.19    2.02
-#     axpy      0.43   0.60   0.75   0.93    1.67    2.50    1.90    1.58
+#     n        30000  50000  65536  80000  100000  131072  200000  262144  300000
+#     scal      0.97   1.02   1.07   1.08    1.46    2.37    2.94    3.07    3.18
+#               0.95   1.00   1.05   1.09    1.54    2.48    3.07    2.91    3.19
+#     axpy      0.80   0.89   1.01   1.05    1.24    1.67    2.34    2.63    2.81
+#               0.80   0.89   0.95   1.06    1.24    1.71    2.39    2.58    2.77
 #
-# `scal` reaches 262144 before it turns and `axpy` 131072, against `dot`'s 65536 and `asum`'s 131072.
+# Both floors are 80000, the smallest size measured at which the ZA route wins by 5 % in both
+# starts. `dot` turns at 65536 and `asum` at 131072.
 # ⛔ STREAM COUNT DOES NOT ORDER THEM, so do not reach for it as the explanation: `dot` moves two
-# streams and turns FIRST, `scal` also moves two and turns LAST, four times higher. `asum` moves one
-# and `axpy` three, and those two land on the same 131072.
+# streams and `scal` also two, `asum` one and `axpy` three.
 #
 # ⛔ THE MECHANISM IS NOT IDENTIFIED, so do not tune against a model of it. Ruled out by measurement:
-# the `@cfunction` trampoline, `za.enable` (1 ns), `za.disable`, the GC, and the kernel's own
+# `za.enable` (1 ns), `za.disable`, the GC, and the kernel's own
 # instruction mix — a staged kernel (copy / +zero / +fmla / +read) called once per sample on a
 # REUSED buffer shows no penalty at any stage. It appears only with a freshly allocated operand per
 # call, which is what the gate does and what a real caller streaming over new data does.
 # PDM: Measured — where a fixed ZA prologue disappears into the stream on a single cold pass; a ratio between two kernels, not a residency criterion. | tune: 4.2 s
-const _SME_SCAL_MIN = @load_preference("sme_scal_min", 262144)::Int  # req8-ok: measured crossover, table above
-# PDM: Measured — this operation's own cold crossing, 131072, half of scal's; the four level-1 floors do not share one and no stream count predicts the ordering. | tune: 4.2 s
-const _SME_AXPY_MIN = @load_preference("sme_axpy_min", 131072)::Int  # req8-ok: measured crossover, table above
+const _SME_SCAL_MIN = @load_preference("sme_scal_min", 80000)::Int  # req8-ok: measured crossover, table above
+# PDM: Measured — this operation's own cold crossing, the same size as scal's; the four level-1 floors do not share one and no stream count predicts the ordering. | tune: 4.2 s
+const _SME_AXPY_MIN = @load_preference("sme_axpy_min", 80000)::Int  # req8-ok: measured crossover, table above
 
 @inline _sme_scal_ok(::Type{T}, n::Int, x) where {T} =
     T === Float64 && _SME_F64 && n >= _SME_SCAL_MIN &&
-        _dense1(x) && _SME_SCAL_ENTRY[] !== C_NULL
+    _dense1(x) && _SME_SCAL_ENTRY[] !== C_NULL
+# Both operands must hold `Float64`, as for `_sme_dot_ok`: the kernel WRITES `n` doubles through `y`.
 @inline _sme_axpy_ok(::Type{T}, n::Int, x, y) where {T} =
-    T === Float64 && _SME_F64 && n >= _SME_AXPY_MIN &&
-        _dense1(x) && _dense1(y) && _SME_AXPY_ENTRY[] !== C_NULL
+    T === Float64 && _all_eltype(Float64, x, y) && _SME_F64 && n >= _SME_AXPY_MIN &&
+    _dense1(x) && _dense1(y) && _SME_AXPY_ENTRY[] !== C_NULL
 
 @noinline function _sme_scal!(n::Int, a::Float64, x)
-    Threads.atomic_add!(_SME_SCAL_CALLS, 1)
+    _sme_count!(_SME_SCAL_CALLS)
     GC.@preserve x begin
         p = _sme_p(x)
-        ccall(_SME_SCAL_ENTRY[], Cvoid, (Ptr{Float64}, Ptr{Float64}, Float64, Int), p, p, a, n)
+        _sme_scal_k(p, p, a, n)
     end
     return x
 end
 
 @noinline function _sme_axpy!(n::Int, a::Float64, x, y)
-    Threads.atomic_add!(_SME_AXPY_CALLS, 1)
+    _sme_count!(_SME_AXPY_CALLS)
     GC.@preserve x y begin
-        ccall(_SME_AXPY_ENTRY[], Cvoid, (Ptr{Float64}, Ptr{Float64}, Float64, Int),
-              _sme_p(y), _sme_p(x), a, n)
+        _sme_axpy_k(_sme_p(y), _sme_p(x), a, n)
     end
     return y
 end

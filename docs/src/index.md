@@ -32,7 +32,7 @@ PureBLAS.dot(x, y)               # conjugated inner product
 ```
 
 Or hand the whole ecosystem over. `PureBLAS.activate()` registers in-process `@cfunction` pointers to
-the native `@ccallable` kernels — 492 symbols — after which `A*B`, `mul!`, `cholesky`, `qr`, `svd`,
+the C entry points of the native kernels — 508 symbols — after which `A*B`, `mul!`, `cholesky`, `qr`, `svd`,
 `eigen` and `LinearAlgebra.BLAS.*` all land in PureBLAS. `deactivate()` puts OpenBLAS back.
 
 ```julia
@@ -43,7 +43,7 @@ U, S, V = svd(B)                 # → PureBLAS gesdd
 PureBLAS.deactivate()
 ```
 
-Those same `@ccallable` symbols compile to `libpureblas.so` through `juliac --trim`, so a C, C++ or Rust
+Those same symbols compile to `libpureblas.so` through `juliac --trim`, so a C, C++ or Rust
 program can link PureBLAS as its BLAS backend. The kernels are trim-compatible.
 
 ## What is covered
@@ -57,7 +57,8 @@ general eigensolvers. [Coverage](coverage.md) lists them with current numbers.
 Results are checked against OpenBLAS and LAPACK across types, sizes, strides and edge cases, and
 StrictMode contracts run against the hot paths as part of the suite — type stability and ownership
 through StrictMode's own `@assert_*`, and the allocation and `juliac --trim` guarantees through
-StrictModeTest's `@test_noalloc` / `@test_trim_compatible`, which prove rather than report.
+StrictModeTest's AllocCheck proofs (`@test_noalloc`) and `@test_trim_compatible`, which prove rather than
+report. The proof of a routine whose workspace grows with the problem accepts that growth by name.
 
 ## Differentiation
 
@@ -81,7 +82,7 @@ detail.
 
 This is the one structural advantage a JIT-compiled BLAS has over a statically shipped one, and much of
 the point of the project. OpenBLAS and BLIS have to choose their block sizes when *they* are compiled;
-PureBLAS chooses yours when it loads.
+PureBLAS chooses yours when it is precompiled on your machine.
 
 MIT licensed. See the [Guide](guide.md), [Design](design.md), [Scratch Arena](arena.md) and
 [SIMD & Hardware Adaptation](simd.md).

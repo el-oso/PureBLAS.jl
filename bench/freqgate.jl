@@ -33,8 +33,10 @@ _freq_offlock(khz::Integer, ref::Integer) = ref > 0 && khz > 0 && khz > 1.01 * r
 # `freq_backfilled=`). A backfilled file can never flag anything (every cell equals the reference by
 # construction), and callers say so rather than reporting a clean bill of health it did not earn.
 function _freq_ref(header::AbstractString)
-    kv = Dict(String(p[1]) => String(p[2])
-        for p in (split(x, "=", limit = 2) for x in split(header, "\t")[2:end]) if length(p) == 2)
+    kv = Dict(
+        String(p[1]) => String(p[2])
+            for p in (split(x, "=", limit = 2) for x in split(header, "\t")[2:end]) if length(p) == 2
+    )
     khz(k) = something(tryparse(Int, replace(get(kv, k, ""), "kHz" => "")), 0)
     return khz("freq"), haskey(kv, "freq_backfilled")
 end
@@ -82,7 +84,7 @@ _window_of(p) = length(p) >= 8 ?
 # (405, 80 and 0), with only 69 cells fleet-wide anywhere between 2% and 10%. 10% also matches what the
 # lock methodology already treats as close enough to the pin, since `lock` steps a power-limited box
 # down to 90% of its sustained clock.
-function _freq_window_mismatch(windows, tol::Float64 = 0.10)
+function _freq_window_mismatch(windows, tol::Float64 = 0.1)
     los = Int[]
     for (lo, hi) in windows
         (lo > 0 && hi > 0) || continue
@@ -121,7 +123,7 @@ end
 #
 # `arms` is any iterable of `(name, flo, fhi, span)`. Returns the names to discard, empty when the
 # cell is sound or carries too little information to judge.
-function _throttled_ref_arms(arms, tol::Float64 = 0.10)
+function _throttled_ref_arms(arms, tol::Float64 = 0.1)
     drop = Set{String}()
     spans = unique(a[4] for a in arms)
     for sp in spans

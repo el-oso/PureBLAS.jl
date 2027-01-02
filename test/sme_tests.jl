@@ -1,4 +1,4 @@
-    # Non-unit increments: the kernel indexes both vectors contiguously.
+# Non-unit increments: the kernel indexes both vectors contiguously.
 @testitem "SME detection is consistent" begin
     using PureBLAS
     const P = PureBLAS
@@ -38,6 +38,95 @@ end
     end
 end
 
+@testitem "SME kernel table is published whole" begin
+    using PureBLAS
+    const P = PureBLAS
+    @test length(P._SME_K) == length(P._SME_KIR) == length(P._SME_KF32)
+    # A route is open exactly when every kernel of its precision has an address: a call through a
+    # null entry of the table is a jump to address zero.
+    for (f32, entry) in ((false, P._SME_ENTRY), (true, P._SME_ENTRY32))
+        ks = [P._SME_K[i] for i in eachindex(P._SME_K) if P._SME_KF32[i] == f32]
+        if entry[] === C_NULL
+            @test all(==(C_NULL), ks)
+        else
+            @test !isempty(ks) && all(!=(C_NULL), ks) && allunique(ks)
+        end
+    end
+    # The call counter is exact under concurrent updates.
+    c = P._SmeCount(0)
+    @sync for _ in 1:4
+        Threads.@spawn for _ in 1:10_000
+            P._sme_count!(c)
+        end
+    end
+    @test c[] == 40_000
+    c[] = 0
+    @test iszero(c[])
+end
+
+@testitem "SME kernels call only LLVM intrinsics" begin
+    using PureBLAS
+    const P = PureBLAS
+    # What a kernel's IR holds that is not its own code: every callee that is not an `@llvm.`
+    # intrinsic or a function the IR defines (a runtime function, an external symbol, a call through
+    # a value), every declaration of a symbol that is no intrinsic, and every instruction of an
+    # inline assembly block that leaves the block (a call, a return, a trap, or a branch to anything
+    # but a local numeric label). An empty answer for every kernel means that a call through
+    # `_SME_K` runs no code that could allocate, take a lock or throw.
+    function foreign(ir)
+        own = Set(m[1] for m in eachmatch(r"^\s*define\b[^@\n]*@([\w.$]+)\("m, ir))
+        bad = String[]
+        for ln in eachline(IOBuffer(ir))
+            asm = match(r"\bcall\b[^\x22@%]*\basm\b[^\x22]*\x22([^\x22]*)\x22", ln)
+            if !isnothing(asm)
+                for ins in split(asm[1], "\\0A")
+                    occursin(r"^\s*(b|cb|tb|ret|er|svc|hvc|smc|udf)", ins) || continue
+                    occursin(r"^\s*(b|b\.\w+|cbn?z|tbn?z)\s(.*,\s*)?\d+[bf]\s*$", ins) ||
+                        push!(bad, String(strip(ins)))
+                end
+                continue
+            end
+            code = replace(first(split(ln, ';'; limit = 2)), r"target\(\x22[^\x22]*\x22\)" => "T")
+            d = match(r"^\s*declare\b[^@]*@([\w.$]+)", code)
+            isnothing(d) || startswith(d[1], "llvm.") || push!(bad, String(strip(ln)))
+            occursin(r"\b(invoke|callbr|asm)\b", code) && push!(bad, String(strip(ln)))
+            for c in eachmatch(r"\bcall\b([^@%(]*)([@%][\w.$]*)?", code)
+                callee = c[2]
+                ok = !isnothing(callee) && startswith(callee, "@") &&
+                    (startswith(callee, "@llvm.") || callee[2:end] in own)
+                ok || push!(bad, String(strip(ln)))
+            end
+        end
+        return bad
+    end
+    @test !isempty(P._SME_KIR)
+    @test all(ir -> occursin(r"^\s*define\b[^@\n]*@entry\("m, ir), P._SME_KIR)
+    for ir in P._SME_KIR
+        bad = foreign(ir)
+        isempty(bad) || foreach(println, bad)
+        @test isempty(bad)
+        # The kernel with its address function appended, as it is compiled.
+        @test isempty(foreign(ir * P._SME_GETADDR))
+    end
+    # Negative controls: each of these must be reported.
+    body(call) = "define void @entry(ptr %p) {\n  " * call * "\n  ret void\n}\n"
+    @test isempty(foreign("declare void @llvm.aarch64.sme.zero(i32)\n" * body("call void @llvm.aarch64.sme.zero(i32 255)")))
+    @test isempty(foreign("define void @helper() {\n  ret void\n}\n" * body("tail call void @helper()")))
+    @test length(foreign("declare ptr @ijl_gc_small_alloc(ptr, i32, i32, i64)\n" * body("%o = call ptr @ijl_gc_small_alloc(ptr %p, i32 0, i32 16, i64 0)"))) == 2
+    @test length(foreign(body("call void @malloc(i64 8)"))) == 1
+    @test length(foreign(body("call void %p()"))) == 1
+    @test length(foreign(body("call <vscale x 2 x double> %p(ptr %p)"))) == 1
+    @test isempty(foreign(body("%pn = call target(\"aarch64.svcount\") @llvm.aarch64.sve.ptrue.c64()")))
+    @test length(foreign(body("%pn = call target(\"aarch64.svcount\") @other()"))) == 1
+    asm(text) = body("call void asm sideeffect \"" * text * "\", \"r,~{x9}\"(ptr %p)")
+    @test isempty(foreign(asm("mov x9, #0\\0A1:\\0Aadd x9, x9, #8\\0Acmp x9, \$0\\0Ab.lt 1b\\0Acbnz x9, 2f\\0A2:")))
+    @test length(foreign(asm("mov x9, #0\\0Abl _malloc"))) == 1
+    @test length(foreign(asm("blr \$0"))) == 1
+    @test length(foreign(asm("b _jl_gc_collect"))) == 1
+    @test length(foreign(asm("cbz x9, _exit\\0Aret\\0Asvc #0x80"))) == 3
+    @test length(foreign(body("invoke void @llvm.donothing() to label %a unwind label %b"))) == 1
+end
+
 @testitem "SME gemm! matches the oracle on ragged shapes" begin
     using PureBLAS, LinearAlgebra
     const P = PureBLAS
@@ -48,8 +137,8 @@ end
         # tiles are exercised, not just the straight-through one. beta == 0 takes the overwrite
         # path, which writes C directly instead of zeroing it first.
         @testset "m=$m n=$n k=$k alpha=$al beta=$be" for (m, n, k) in (
-                (64, 64, 64), (65, 67, 69), (100, 37, 53), (129, 130, 131), (300, 200, 150),
-            ),
+                    (64, 64, 64), (65, 67, 69), (100, 37, 53), (129, 130, 131), (300, 200, 150),
+                ),
                 (al, be) in ((1.0, 0.0), (1.0, 1.0), (-2.5, 0.75), (0.0, 2.0), (3.0, -1.0))
             A = randn(m, k); B = randn(k, n); C0 = randn(m, n)
             C = copy(C0)
@@ -100,8 +189,10 @@ end
         # FLOAT32 HAS ITS OWN ROUTE, with its own feature gate, its own tile floor and its own entry
         # pointer, so the predicate admits it on its own terms instead of falling through. `n` here
         # is a multiple of both register tiles and above both floors.
-        f32(cA, cB, nn) = P._sme_eligible(Float32, nn, nn, nn, false, false, cA, cB,
-            zeros(Float32, nn, nn), rand(Float32, nn, nn), rand(Float32, nn, nn))
+        f32(cA, cB, nn) = P._sme_eligible(
+            Float32, nn, nn, nn, false, false, cA, cB,
+            zeros(Float32, nn, nn), rand(Float32, nn, nn), rand(Float32, nn, nn)
+        )
         if P._SME_F32 && P._SME_ENTRY32[] !== C_NULL
             @test f32(false, false, n)
             # Conjugation is declined at BOTH precisions: these kernels are real.
@@ -124,12 +215,16 @@ end
         # longer needs a higher floor. Measured at the sizes that separates — n=40
         # loses 0.81x and stays out, n=50 wins 1.25x and comes in.
         small = P._SME_MIN_EXACT - 1
-        @test !P._sme_eligible(Float64, small, small, small, false, false, false, false,
-                               zeros(small, small), rand(small, small), rand(small, small))
+        @test !P._sme_eligible(
+            Float64, small, small, small, false, false, false, false,
+            zeros(small, small), rand(small, small), rand(small, small)
+        )
         # A shape too NARROW for the tile geometry is still declined however large its other side:
         # `min >= 2*_SME_MR` is a geometry bound, not a crossover, and padding does not lift it.
-        @test !P._sme_eligible(Float64, 8, 4096, 4096, false, false, false, false,
-                               zeros(8, 4096), rand(8, 4096), rand(4096, 4096))
+        @test !P._sme_eligible(
+            Float64, 8, 4096, 4096, false, false, false, false,
+            zeros(8, 4096), rand(8, 4096), rand(4096, 4096)
+        )
     end
 end
 
@@ -148,7 +243,14 @@ end
                 C = zeros(m, n)
                 P.gemm!(C, A, B; transA = ta, transB = tb, alpha = 1.0, beta = 0.0)
                 R = (ta == 'N' ? A : transpose(A)) * (tb == 'N' ? B : transpose(B))
-                @test maximum(abs, C .- R) / maximum(abs, R) < 1e-13
+                @test maximum(abs, C .- R) / maximum(abs, R) < 1.0e-13
+                # alpha == -1 subtracts in the kernel: the same bits as the product, negated.
+                D = fill(NaN, m, n)
+                P.gemm!(D, A, B; transA = ta, transB = tb, alpha = -1.0, beta = 0.0)
+                @test D == -C
+                C0 = randn(m, n); D = copy(C0)
+                P.gemm!(D, A, B; transA = ta, transB = tb, alpha = -1.0, beta = 1.0)
+                @test maximum(abs, D .- (C0 .- R)) / maximum(abs, R) < 1.0e-13
             end
         end
     end
@@ -163,8 +265,10 @@ end
     # future eligibility test that forgets to check the element type.
     n = max(96, P._SME_MIN + 16)
     A0 = randn(n, n); B0 = randn(n, n)
-    @test !P._sme_eligible(eltype(ForwardDiff.Dual{Nothing, Float64, 1}[]), n, n, n,
-                           false, false, false, false, A0, A0, B0) skip = false
+    @test !P._sme_eligible(
+        eltype(ForwardDiff.Dual{Nothing, Float64, 1}[]), n, n, n,
+        false, false, false, false, A0, A0, B0
+    ) skip = false
 
     # d/dt tr(A(t) * B) at t = 0 with A(t) = A0 + t*E is tr(E * B), computed independently.
     E = randn(n, n)
@@ -202,8 +306,10 @@ end
         @test !el(m, n, true, false, 0.0)
         @test !el(m, n, false, true, 0.0)
         # Float32 and complex share no kernel with this path.
-        @test !P._sme_gemv_eligible(Float32, m, n, false, false,
-                                    rand(Float32, m, n), rand(Float32, n), zeros(Float32, m), 1, 1, 0.0)
+        @test !P._sme_gemv_eligible(
+            Float32, m, n, false, false,
+            rand(Float32, m, n), rand(Float32, n), zeros(Float32, m), 1, 1, 0.0
+        )
         # Non-unit increments: the kernel indexes both vectors contiguously.
         @test !P._sme_gemv_eligible(Float64, m, n, false, false, A, x, y, 2, 1, 0.0)
         @test !P._sme_gemv_eligible(Float64, m, n, false, false, A, x, y, 1, 2, 0.0)
@@ -232,7 +338,7 @@ end
                 A = randn(m, n); x = randn(n); y0 = randn(m)
                 want = al .* (A * x) .+ be .* y0
                 y = copy(y0); P.gemv!(y, A, x; alpha = al, beta = be)
-                @test maximum(abs, y .- want) / max(1e-300, maximum(abs, want)) < 1e-12
+                @test maximum(abs, y .- want) / max(1.0e-300, maximum(abs, want)) < 1.0e-12
             end
         end
     end
@@ -286,14 +392,14 @@ end
     else
         # `_sme_init!` runs this before publishing the pointers; a kernel that builds is not a
         # kernel that is correct, and a wrong geometry produces numbers rather than an exception.
-        @test P._sme_selftest() < 1e-12
+        @test P._sme_selftest() < 1.0e-12
         # POSITIVE CONTROL: the comparison must be able to see a row permutation, which is what
         # asymmetric `i + 1000j` data is for. Symmetric data hides it entirely.
         m = P._SME_GEMV_BLK * 3; n = 7
         A = [i + 1000.0 * j for i in 1:m, j in 1:n]; x = [1.0 + 0.25j for j in 1:n]
         want = A * x
         swapped = copy(want); swapped[1], swapped[2] = swapped[2], swapped[1]
-        @test maximum(abs, swapped .- want) / maximum(abs, want) > 1e-12
+        @test maximum(abs, swapped .- want) / maximum(abs, want) > 1.0e-12
     end
 end
 
@@ -330,6 +436,33 @@ end
         # And the witness agrees with the predicate rather than being a second opinion.
         @test P._sme_gemv_eligible(Float64, n, n, false, false, A, x, y, 1, 1, 0.0)
         @test !P._sme_gemv_eligible(Float64, n, n, true, false, At, x, y, 1, 1, 0.0)
+    end
+end
+
+@testitem "Transposed trsv takes the blocked path where the matrix unit runs its product" begin
+    using PureBLAS, LinearAlgebra
+    P = PureBLAS
+    steady(f, args...; kw...) = (f(args...; kw...); @allocated f(args...; kw...))
+    for n in (P._TRSVT_SME_MIN - 1, P._TRSVT_SME_MIN, P._TRSVT_SME_MIN + 61), ul in ('U', 'L'), dg in ('N', 'U')
+        M = randn(n, n) ./ n
+        for i in 1:n
+            M[i, i] = 2.0
+        end
+        A = ul == 'U' ? triu(M) : tril(M)
+        T = dg == 'U' ? (ul == 'U' ? UnitUpperTriangular(A) : UnitLowerTriangular(A)) :
+            (ul == 'U' ? UpperTriangular(A) : LowerTriangular(A))
+        b = randn(n)
+        x = copy(b)
+        calls = P._SME_GEMVT_CALLS[]
+        P.trsv!(A, x; uplo = ul, trans = 'T', diag = dg)
+        @test norm(transpose(T) * x - b) <= 1.0e-12 * norm(b)
+        # The matrix unit runs exactly at and above the floor, and only where it exists.
+        @test (P._SME_GEMVT_CALLS[] > calls) == (P._SME_F64 && n >= P._TRSVT_SME_MIN)
+        @test steady(P.trsv!, A, x; uplo = ul, trans = 'T', diag = dg) == 0
+        xf = Float32.(b)
+        calls = P._SME_GEMVT_CALLS[]
+        P.trsv!(Float32.(A), xf; uplo = ul, trans = 'T', diag = dg)
+        @test P._SME_GEMVT_CALLS[] == calls          # Float32 never reaches the Float64 kernel
     end
 end
 
@@ -448,8 +581,10 @@ end
         # otherwise each worker chunk reaches the route separately and contends for one shared unit.
         Cs = zeros(Float32, 4MR, 4MR); Bs = rand(Float32, 4MR, 4MR)
         @test P._symm_sme_owns(Float32, 4MR, 4MR, 4MR, Cs, Bs)
-        @test !P._symm_sme_owns(Float32, MR - 1, MR - 1, MR - 1,
-                                zeros(Float32, MR - 1, MR - 1), rand(Float32, MR - 1, MR - 1))
+        @test !P._symm_sme_owns(
+            Float32, MR - 1, MR - 1, MR - 1,
+            zeros(Float32, MR - 1, MR - 1), rand(Float32, MR - 1, MR - 1)
+        )
     end
 end
 
@@ -482,5 +617,346 @@ end
             end
             P.set_num_threads(1)
         end
+    end
+end
+
+@testitem "SME one-pass syrk and syr2k match the reference, allocate nothing, ignore the worker count" begin
+    using PureBLAS, LinearAlgebra
+    const P = PureBLAS
+    if !P._SME_F64 || P._SME_SYRK_ENTRY[] === C_NULL
+        @test_skip "no SME on this machine"
+    else
+        rk!(C, A, B, two, u, t, al, be) = two ?
+            P.syr2k!(C, A, B; uplo = u, trans = t, alpha = al, beta = be) :
+            P.syrk!(C, A; uplo = u, trans = t, alpha = al, beta = be)
+        alloc(f, a...) = (f(a...); @allocated f(a...))
+        # n on and off the tile, at the floor of one register tile and below it; k below one depth
+        # block, ragged, and deep.
+        @testset "two=$two n=$n k=$k $u$t alpha=$al beta=$be" for two in (false, true),
+                n in (9, 16, 17, 32, 50, 97, 128, 200, 257), k in (1, 7, 33, 300), u in ('U', 'L'),
+                t in ('N', 'T'), (al, be) in ((1.0, 0.0), (-1.0, 1.0), (0.5, 0.3))
+            A = t == 'N' ? randn(n, k) : randn(k, n); B = randn(size(A)...); C0 = randn(n, n)
+            G = t == 'N' ? (two ? A * B' + B * A' : A * A') : (two ? A' * B + B' * A : A' * A)
+            pick = u == 'U' ? triu : tril
+            rest = u == 'U' ? (X -> tril(X, -1)) : (X -> triu(X, 1))
+            c0 = P._SME_CALLS[]
+            C = copy(C0); rk!(C, A, B, two, u, t, al, be)
+            P._sme_syrk_owns(Float64, n, C, A, two ? B : A) && @test P._SME_CALLS[] > c0
+            @test pick(C) ≈ pick(al * G + be * C0) rtol = 1.0e-12
+            @test rest(C) == rest(C0)                      # the other triangle is not written
+            # C inside a parent whose leading dimension is not a whole number of vectors.
+            if k == 7
+                W0 = randn(n + 3, n + 2); W = copy(W0); V = view(W, 2:(n + 1), 2:(n + 1))
+                rk!(V, A, B, two, u, t, al, be)
+                @test pick(V) ≈ pick(al * G + be * W0[2:(n + 1), 2:(n + 1)]) rtol = 1.0e-12
+                @test rest(V) == rest(W0[2:(n + 1), 2:(n + 1)]) && W[1, :] == W0[1, :] &&
+                    W[end, :] == W0[end, :] && W[:, 1] == W0[:, 1] && W[:, end] == W0[:, end]
+            end
+            if k == 33 && n in (97, 200)
+                @test alloc(rk!, C, A, B, two, u, t, al, be) == 0
+                bits = map((1, Threads.nthreads())) do nt
+                    P.set_num_threads(nt); C1 = copy(C0); rk!(C1, A, B, two, u, t, al, be)
+                    copy(reinterpret(UInt64, C1))
+                end
+                P.set_num_threads(1)
+                @test bits[1] == bits[2]
+            end
+        end
+    end
+end
+
+@testitem "SME symmetric expansion mirrors one triangle and symm reaches it" begin
+    using PureBLAS, LinearAlgebra
+    const P = PureBLAS
+    if !P._SME_F64 || P._SME_SYRK_ENTRY[] === C_NULL
+        @test_skip "no SME on this machine"
+    else
+        @testset "n=$n up=$up" for n in (1, 7, 8, 9, 16, 31, 50, 64, 100), up in (true, false)
+            A = randn(n, n); A[1, 1] = -0.0
+            # The triangle that is not stored holds NaN.
+            for j in 1:n, i in 1:n
+                (up ? i > j : i < j) && (A[i, j] = NaN)
+            end
+            np = cld(n, P._SME_L) * P._SME_L
+            D = fill(7.0, np + 3, n + 1)
+            P._sme_symexp!(view(D, 1:n, 1:n), up, A, n)
+            want = up ? Matrix(Symmetric(A, :U)) : Matrix(Symmetric(A, :L))
+            @test reinterpret(UInt64, D[1:n, 1:n]) == reinterpret(UInt64, want)
+            @test all(==(7.0), D[(np + 1):end, :]) && all(==(7.0), D[:, n + 1])
+        end
+        alloc(f, a...) = (f(a...); @allocated f(a...))
+        sm!(C, A, B, s, u) = P.symm!(C, A, B; side = s, uplo = u, alpha = 0.7, beta = 0.3)
+        @testset "symm n=$n $s$u" for n in (32, 50, 100, 129), s in ('L', 'R'), u in ('U', 'L')
+            A = randn(n, n); S = Matrix(Symmetric(A, Symbol(u)))
+            for j in 1:n, i in 1:n
+                (u == 'U' ? i > j : i < j) && (A[i, j] = NaN)
+            end
+            B = s == 'L' ? randn(n, 40) : randn(40, n); C0 = randn(size(B)...); C = copy(C0)
+            sm!(C, A, B, s, u)
+            @test C ≈ 0.7 * (s == 'L' ? S * B : B * S) + 0.3 * C0 rtol = 1.0e-12
+            @test alloc(sm!, C, A, B, s, u) == 0
+            # Float32 takes the expansion of the core.
+            A4 = Float32.(S); B4 = Float32.(B); C4 = zeros(Float32, size(B)...)
+            P.symm!(C4, A4, B4; side = s, uplo = u)
+            @test C4 ≈ (s == 'L' ? A4 * B4 : B4 * A4) rtol = 1.0f-4
+        end
+    end
+end
+
+@testitem "SME one-pass trmm matches the reference, allocates nothing, ignores the worker count" begin
+    using PureBLAS, LinearAlgebra
+    const P = PureBLAS
+    if !P._SME_F64 || P._SME_TRMM_ENTRY[] === C_NULL
+        @test_skip "no SME on this machine"
+    else
+        tm!(B, A, s, u, t, d, al) = P.trmm!(B, A; side = s, uplo = u, transA = t, diag = d, alpha = al)
+        alloc(f, a...) = (f(a...); @allocated f(a...))
+        # k on and off the tile, one group and several; `o` is B's extent across the triangle.
+        @testset "k=$k o=$o $s$u$t$d alpha=$al" for k in (12, 16, 21, 32, 33, 48, 65, 100, 128, 257), o in (8, 13, 40, 100),
+                s in ('L', 'R'), u in ('U', 'L'), t in ('N', 'T'), d in ('N', 'U'), al in (1.0, 0.7)
+            A = randn(k, k)
+            M = u == 'U' ? triu(A) : tril(A)
+            d == 'U' && (M[diagind(M)] .= 1)
+            # The triangle trmm must not reference holds NaN.
+            for j in 1:k, i in 1:k
+                ((u == 'U' && i > j) || (u == 'L' && i < j)) && (A[i, j] = NaN)
+            end
+            Mo = t == 'N' ? M : Matrix(M')
+            B0 = s == 'L' ? randn(k, o) : randn(o, k)
+            want = s == 'L' ? al * (Mo * B0) : al * (B0 * Mo)
+            c0 = P._SME_CALLS[]
+            B = copy(B0); tm!(B, A, s, u, t, d, al)
+            P._sme_trmm_owns(k, o, A, B) && @test P._SME_CALLS[] > c0
+            @test B ≈ want rtol = 1.0e-12
+            if o == 100 && k in (48, 100)
+                @test alloc(tm!, B, A, s, u, t, d, al) == 0
+                bits = map((1, Threads.nthreads())) do nt
+                    P.set_num_threads(nt); B1 = copy(B0); tm!(B1, A, s, u, t, d, al)
+                    copy(reinterpret(UInt64, B1))
+                end
+                P.set_num_threads(1)
+                @test bits[1] == bits[2]
+            end
+        end
+    end
+end
+
+@testitem "SME trmv kernel matches the reference, allocates nothing, ignores the worker count" begin
+    using PureBLAS, LinearAlgebra
+    const P = PureBLAS
+    if !P._SME_F64 || P._SME_GEMV_ENTRY[] === C_NULL
+        @test_skip "no SME on this machine"
+    else
+        tv!(A, x, d) = P.trmv!(A, x; uplo = 'U', trans = 'N', diag = d)
+        alloc(f, a...) = (f(a...); @allocated f(a...))
+        lo = P._SME_TRMV_MIN; hi = P._SME_TRMV_MAX
+        # Both bounds, every block width, orders on and off a whole block; `pad` rows below the
+        # triangle make the column stride differ from the order.
+        @testset "n=$n diag=$d pad=$pad" for n in (lo - 1, lo, 100, 127, 128, 129, 200, 255, 256, 300, 511, 512, 700, 1023, 1030, hi, hi + 1),
+                d in ('N', 'U'), pad in (0, 3)
+            (n > 1030 && (d == 'U' || pad != 0)) && continue
+            B = fill(NaN, n + pad, n); A = view(B, 1:n, :)
+            for j in 1:n, i in 1:j
+                A[i, j] = randn()
+            end
+            M = triu(A[1:n, 1:n]); d == 'U' && (M[diagind(M)] .= 1)
+            xx = randn(n + 16); x = view(xx, 9:(n + 8)); x0 = copy(x); guard = copy(xx)
+            c0 = P._SME_GEMV_CALLS[]
+            tv!(A, x, d)
+            # Past `hi` the two-sweep path runs its cover on the unit as well.
+            n <= hi && @test (P._SME_GEMV_CALLS[] > c0) == (n >= lo)
+            @test x ≈ M * x0 rtol = 1.0e-12
+            @test xx[1:8] == guard[1:8] && xx[(n + 9):end] == guard[(n + 9):end]
+            if pad == 0 && n in (lo, 129, 512)
+                @test alloc(tv!, A, x, d) == 0
+                bits = map((1, Threads.nthreads())) do nt
+                    P.set_num_threads(nt); x1 = copy(x0); tv!(A, x1, d)
+                    copy(reinterpret(UInt64, x1))
+                end
+                P.set_num_threads(1)
+                @test bits[1] == bits[2]
+                # Float32 never reaches the Float64 kernel.
+                A4 = Float32.(M); x4 = Float32.(x0); c1 = P._SME_GEMV_CALLS[]
+                P.trmv!(A4, x4; uplo = 'U', trans = 'N', diag = d)
+                @test P._SME_GEMV_CALLS[] == c1
+                @test x4 ≈ Float32.(M * x0) rtol = 1.0f-3
+            end
+        end
+    end
+end
+
+@testitem "SME one-pass trsm matches the reference, allocates nothing, ignores the worker count" begin
+    using PureBLAS, LinearAlgebra
+    const P = PureBLAS
+    if !P._SME_F64 || P._SME_TRMM_ENTRY[] === C_NULL
+        @test_skip "no SME on this machine"
+    else
+        ts!(B, A, s, u, t, d, al) = P.trsm!(B, A; side = s, uplo = u, transA = t, diag = d, alpha = al)
+        alloc(f, a...) = (f(a...); @allocated f(a...))
+        # k on and off the tile, one block and several, above the ceiling; `o` is B's extent across
+        # the triangle; `pad` rows of padding make the leading dimensions differ from the extents.
+        @testset "k=$k o=$o $s$u$t$d alpha=$al pad=$pad" for k in (31, 32, 33, 48, 65, 100, 128, 257, 530), o in (8, 32, 45, 100),
+                s in ('L', 'R'), u in ('U', 'L'), t in ('N', 'T'), d in ('N', 'U'), (al, pad) in ((1.0, 0), (0.7, 3))
+            (k > 257 && (o != 45 || d == 'U')) && continue
+            Af = randn(k + pad, k) ./ 2k
+            A = view(Af, 1:k, :)
+            for i in 1:k
+                A[i, i] = 1 + abs(A[i, i])
+            end
+            M = u == 'U' ? triu(A) : tril(A)
+            d == 'U' && (M[diagind(M)] .= 1)
+            # The triangle trsm must not reference holds NaN.
+            for j in 1:k, i in 1:k
+                ((u == 'U' && i > j) || (u == 'L' && i < j)) && (A[i, j] = NaN)
+            end
+            Mo = t == 'N' ? M : Matrix(M')
+            B0 = s == 'L' ? randn(k + pad, o) : randn(o + pad, k)
+            rows = 1:(s == 'L' ? k : o)
+            want = s == 'L' ? al * (Mo \ B0[rows, :]) : al * (B0[rows, :] / Mo)
+            c0 = P._SME_CALLS[]
+            Bf = copy(B0); B = view(Bf, rows, :); ts!(B, A, s, u, t, d, al)
+            P._sme_trsm_owns(s == 'L', k, o, A, B) && @test P._SME_CALLS[] > c0
+            @test B ≈ want rtol = 1.0e-11
+            @test Bf[(last(rows) + 1):end, :] == B0[(last(rows) + 1):end, :]
+            if al == 1.0 && P._sme_trsm_owns(s == 'L', k, o, A, B)
+                # Inverses from the core at an order that inverts in streaming mode by default.
+                B2 = copy(B0); P._sme_trsm!(s == 'L', u == 'U', t == 'T', d == 'U', A, view(B2, rows, :), true)
+                @test view(B2, rows, :) ≈ want rtol = 1.0e-11
+            end
+            if o == 100 && k in (48, 100) || k == 530
+                @test alloc(ts!, B, A, s, u, t, d, al) == 0
+                bits = map((1, Threads.nthreads())) do nt
+                    P.set_num_threads(nt); B1 = copy(B0); ts!(view(B1, rows, :), A, s, u, t, d, al)
+                    copy(reinterpret(UInt64, B1))
+                end
+                P.set_num_threads(1)
+                @test bits[1] == bits[2]
+            end
+        end
+        # getri solves with a triangle it has just written (inverses from the core).
+        for n in (32, 40, 64)
+            G = randn(n, n) + n * I; F = copy(G); ip = zeros(Int, n)
+            P.getrf!(F, ip); P.getri!(F, ip)
+            @test F * G ≈ I rtol = 1.0e-10
+            @test alloc(P.getri!, F, ip) == 0
+        end
+        # The solve for a triangle the core has just written: the one-pass route where it owns
+        # the shape, the public routine elsewhere, the same solution either way.
+        fr!(B, A, s, u, t) = P._trsm_fresh!(B, A; side = s, uplo = u, transA = t, diag = 'N')
+        for k in (16, 32, 48, 100), s in ('L', 'R'), u in ('U', 'L'), t in ('N', 'T')
+            A = (u == 'U' ? triu(randn(k, k)) : tril(randn(k, k))) + 8I
+            B0 = s == 'L' ? randn(k, 40) : randn(40, k); B = copy(B0); c0 = P._SME_CALLS[]
+            fr!(B, A, s, u, t)
+            @test (P._SME_CALLS[] > c0) == P._sme_trsm_owns(s == 'L', k, 40, A, B)
+            Ao = t == 'N' ? A : Matrix(A')
+            @test (s == 'L' ? Ao * B : B * Ao) ≈ B0 rtol = 1.0e-11
+            @test alloc(fr!, B, A, s, u, t) == 0
+        end
+        # Float32 keeps the routes of the core.
+        A4 = Float32.(triu(randn(64, 64)) + 8I); B4 = randn(Float32, 64, 64); X4 = copy(B4)
+        P.trsm!(X4, A4; side = 'L', uplo = 'U')
+        @test A4 * X4 ≈ B4 rtol = 1.0f-3
+        # The inverses of the diagonal blocks in both layouts; the other triangle holds NaN.
+        for k in (1, 7, 16, 39), up in (true, false), unit in (true, false), trn in (false, true)
+            T = up ? triu(randn(k, k)) + 4I : tril(randn(k, k)) + 4I
+            Tn = copy(T)
+            for j in 1:k, i in 1:k
+                (up ? i > j : i < j) && (Tn[i, j] = NaN)
+            end
+            unit && (T[diagind(T)] .= 1; Tn[diagind(Tn)] .= NaN)
+            nblk = cld(k, 16); D = fill(NaN, 16, 16 * nblk)
+            GC.@preserve Tn D P._sme_trsm_inv!(pointer(D), pointer(Tn), k, k, up, unit, trn)
+            for g in 0:(nblk - 1)
+                r = (16g + 1):min(k, 16g + 16); nb = length(r); S = D[:, (16g + 1):(16g + 16)]
+                @test (trn ? S[1:nb, 1:nb]' : S[1:nb, 1:nb]) ≈ inv(T[r, r]) rtol = 1.0e-12
+                @test all(iszero, S[(nb + 1):end, 1:nb])
+            end
+        end
+    end
+end
+
+@testitem "SME streaming packs equal the generic pack and keep one triangle" begin
+    using PureBLAS
+    const P = PureBLAS
+    if !P._SME_F64 || P._SME_TRMM_ENTRY[] === C_NULL
+        @test_skip "no SME on this machine"
+    else
+        MR = P._SME_MR; L = P._SME_L
+        generic!(Ap, A, lda, ic, pc, mce, kce, kpad, al) = invoke(
+            P._sme_pack_A!, Tuple{Ptr{T}, Ptr{T}, Int, Int, Int, Int, Int, Int, T} where {T},
+            Ap, A, lda, ic, pc, mce, kce, kpad, al
+        )
+        A = randn(70, 60); lda = 70
+        p1 = fill(NaN, 8192); p2 = fill(NaN, 8192)
+        same(len) = all(i -> isequal(p1[i], p2[i]) || p1[i] == p2[i], 1:len) && all(isnan, view(p2, (len + 1):(len + 64)))
+        @testset "plain and scaled, mce=$mce kce=$kce alpha=$al" for mce in (0, 1, 8, 15, 16, 17, 33, 50),
+                kce in (0, 1, 8, 9, 33), al in (1.0, -0.3), (ic, pc) in ((0, 0), (3, 5))
+            kpad = cld(kce, L) * L; len = cld(mce, MR) * MR * kpad
+            fill!(p1, NaN); fill!(p2, NaN)
+            GC.@preserve A p1 p2 begin
+                generic!(pointer(p1), pointer(A), lda, ic, pc, mce, kce, kpad, al)
+                P._sme_pack_A!(pointer(p2), pointer(A), lda, ic, pc, mce, kce, kpad, al)
+            end
+            @test same(len)
+        end
+        # A block of a triangular matrix: rows `ic ..`, columns `pc ..`, against the plain pack of
+        # a copy that holds zero outside the triangle. The source holds NaN there.
+        @testset "triangle, upper=$up strict=$st mce=$mce kce=$kce at ($ic, $pc)" for up in (true, false),
+                st in (true, false), mce in (1, 9, 16, 21, 40), kce in (1, 8, 19, 40),
+                (ic, pc) in ((0, 0), (16, 16), (16, 0), (0, 16), (5, 11), (19, 3))
+            keep(i, j) = up ? (i < j || (i == j && !st)) : (i > j || (i == j && !st))
+            M = [keep(i, j) ? A[i, j] : 0.0 for i in 1:70, j in 1:60]
+            N = [keep(i, j) ? A[i, j] : NaN for i in 1:70, j in 1:60]
+            kpad = cld(kce, L) * L; len = cld(mce, MR) * MR * kpad
+            fill!(p1, NaN); fill!(p2, NaN)
+            GC.@preserve M N p1 p2 begin
+                P._sme_pack_A!(pointer(p1), pointer(M), lda, ic, pc, mce, kce, kpad, 1.0)
+                P._sme_pack_A_tri!(pointer(p2), pointer(N), lda, ic, pc, mce, kce, kpad, up, st)
+            end
+            @test same(len)
+            # The B layout: depth along the rows `ic ..`, `kce` of them, over `mce` columns `pc ..`.
+            dpad = cld(mce, L) * L; ncb = cld(kce, MR) * MR ÷ L; blen = ncb * L * dpad
+            fill!(p1, NaN); fill!(p2, NaN)
+            GC.@preserve M N p1 p2 begin
+                P._sme_packb!(pointer(p1), pointer(M) + (ic + pc * lda) * 8, lda, dpad, mce, kce, ncb)
+                P._sme_packb_tri!(pointer(p2), pointer(N) + (ic + pc * lda) * 8, lda, dpad, mce, kce, ncb, pc - ic, up, st)
+            end
+            @test same(blen)
+        end
+    end
+end
+
+@testitem "dsymm through the C entry at the orders of the matrix unit" begin
+    using LinearAlgebra
+    for (m, n) in ((32, 32), (33, 40), (64, 48), (100, 64), (16, 100)), side in ('L', 'R'), uplo in ('U', 'L')
+        ka = side == 'L' ? m : n
+        S = [sin(i * j + 0.3 * (i + j)) for i in 1:ka, j in 1:ka]
+        A = [(uplo == 'U' ? i <= j : i >= j) ? S[i, j] : NaN for i in 1:ka, j in 1:ka]
+        B = [cos(i + 2j) for i in 1:m, j in 1:n]; C0 = [sin(3i - j) for i in 1:m, j in 1:n]; C = copy(C0)
+        ch = UInt8[side, uplo]; dims = Int64[m, n, ka]; sc = [0.75, -0.5]
+        GC.@preserve A B C ch dims sc PureBLAS.dsymm_64_(
+            pointer(ch, 1), pointer(ch, 2), pointer(dims, 1), pointer(dims, 2), pointer(sc, 1), pointer(A), pointer(dims, 3),
+            pointer(B), pointer(dims, 1), pointer(sc, 2), pointer(C), pointer(dims, 1), Clong(1), Clong(1)
+        )
+        @test C ≈ (side == 'L' ? 0.75 * S * B : 0.75 * B * S) - 0.5 * C0
+    end
+end
+
+@testitem "getrf and getri: same bits at one thread and at all threads, orders 64 to 768" begin
+    using Random
+    P = PureBLAS
+    bits(A) = collect(reinterpret(UInt64, vec(A)))
+    nt0 = P.get_num_threads()
+    try
+        for n in (64, 128, 192, 256, 384, 448, 512, 640, 768), m in (n, n + 40)
+            G = randn(Xoshiro(n + m), m, n)
+            lu(nt) = (P.set_num_threads(nt); X = copy(G); ip = zeros(Int, n); P.getrf!(X, ip); (bits(X), ip))
+            @test lu(1) == lu(Threads.nthreads())
+            m == n || continue
+            inv(nt) = (P.set_num_threads(nt); X = copy(G); ip = zeros(Int, n); P.getrf!(X, ip); P.getri!(X, ip); bits(X))
+            @test inv(1) == inv(Threads.nthreads())
+        end
+    finally
+        P.set_num_threads(nt0)
     end
 end

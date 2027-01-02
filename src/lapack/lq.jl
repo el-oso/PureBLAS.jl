@@ -13,25 +13,6 @@
 # Ports LAPACK's UNBLOCKED kernels (dgelq2/dorgl2/dorml2 + complex duals). Correct for all shapes;
 # ponytail: blocked (compact-WY, gemm trailing update) deferred — add when this path is perf-gated.
 
-# Apply H = I − τ·v·vᴴ (v[1]≡1 implicit, essential in v[2:]) to C from the RIGHT: C := C·H.
-# Generic over T (conj is identity on reals) — covers the Float32 gap svd.jl's _house_right! leaves.
-@inline function _lq_apply_right!(C::AbstractMatrix{T}, v::AbstractVector{T}, τ::T) where {T}
-    iszero(τ) && return C
-    nr, len = size(C)
-    @inbounds for i in 1:nr
-        w = C[i, 1]
-        for j in 2:len
-            w += C[i, j] * v[j]
-        end            # (C·v)_i, v[1]=1
-        w *= τ
-        C[i, 1] -= w
-        for j in 2:len
-            C[i, j] -= w * conj(v[j])
-        end       # C − τ(Cv)vᴴ
-    end
-    return C
-end
-
 # Apply H = I − τ·v·vᴴ (v[1]≡1 implicit) to C from the LEFT: C := H·C = C − τ·v·(vᴴC).
 @inline function _lq_apply_left!(C::AbstractMatrix{T}, v::AbstractVector{T}, τ::T) where {T}
     iszero(τ) && return C
@@ -58,7 +39,7 @@ trapezoid holds L (m×min), the strict upper part of each row holds the essentia
 `tau[i]` (standard LAPACK convention) the coefficients. `A = L·Q`, Q = H(k)…H(1) (real) /
 H(k)ᴴ…H(1)ᴴ (complex), k = min(m,n).
 """
-function gelqf!(A::AbstractMatrix{T}, tau::AbstractVector{T}) where {T}
+@gated function gelqf!(A::AbstractMatrix{T}, tau::AbstractVector{T}) where {T}
     Base.require_one_based_indexing(A, tau)
     m, n = size(A); k = min(m, n)
     length(tau) >= k || throw(DimensionMismatch("gelqf!: length(tau) < min(size(A))"))
@@ -71,7 +52,7 @@ function gelqf!(A::AbstractMatrix{T}, tau::AbstractVector{T}) where {T}
         tau[i] = τ
         if i < m
             row[1] = one(T)                                  # A[i,i] := 1 (v[1] implicit)
-            _lq_apply_right!(view(A, (i + 1):m, i:n), row, τ)    # H(i) to trailing rows, from the right
+            _larf_right!(view(A, (i + 1):m, i:n), row, τ)        # H(i) to trailing rows, from the right
         end
         row[1] = T(β)                                        # A[i,i] := β  (β is real)
         for t in eachindex(row)
@@ -82,7 +63,7 @@ function gelqf!(A::AbstractMatrix{T}, tau::AbstractVector{T}) where {T}
 end
 
 # Convenience: allocate tau, return (A overwritten, tau).
-function gelqf!(A::AbstractMatrix{T}) where {T}
+@gated function gelqf!(A::AbstractMatrix{T}) where {T}
     Base.require_one_based_indexing(A)
     tau = Vector{T}(undef, min(size(A)...))
     gelqf!(A, tau)
@@ -97,7 +78,7 @@ Form Q (LAPACK dorglq/zunglq, unblocked dorgl2/zungl2). On entry A (mq×n, mq �
 reflectors in its rows; on exit A holds the mq×n matrix Q with orthonormal rows. `k = length(tau)`
 reflectors are used (mq ≥ k).
 """
-function orglq!(A::AbstractMatrix{T}, tau::AbstractVector{T}) where {T}
+@gated function orglq!(A::AbstractMatrix{T}, tau::AbstractVector{T}) where {T}
     Base.require_one_based_indexing(A, tau)
     mq, n = size(A); k = length(tau)
     mq <= n || throw(DimensionMismatch("orglq!: rows(A) > cols(A)"))
@@ -116,7 +97,7 @@ function orglq!(A::AbstractMatrix{T}, tau::AbstractVector{T}) where {T}
                 end  # ZLACGV
                 if i < mq
                     A[i, i] = one(T)
-                    _lq_apply_right!(view(A, (i + 1):mq, i:n), view(A, i, i:n), τc)
+                    _larf_right!(view(A, (i + 1):mq, i:n), view(A, i, i:n), τc)
                 end
                 for t in (i + 1):n
                     A[i, t] = -tau[i] * A[i, t]
@@ -143,15 +124,20 @@ Apply Q from the reflectors in `A` (gelqf output, k×nq with reflectors in rows)
 the LEFT (`side='L'`, C := op(Q)·C, Q order nq=m) or RIGHT (`side='R'`, C := C·op(Q), Q order nq=n).
 LAPACK dormlq/zunmlq (unblocked dorml2/zunml2). op = Q (`trans='N'`) or Qᴴ (`trans='T'`/`'C'`).
 """
-function ormlq!(
+@gated function ormlq!(
         side::Char, trans::Char, A::AbstractMatrix{T}, tau::AbstractVector{T},
         C::AbstractMatrix{T}
     ) where {T}
     Base.require_one_based_indexing(A, tau, C)
     m, n = size(C); k = length(tau)
+    side = _upper_ascii(side); trans = _upper_ascii(trans)
+    _orm_chars(:ormlq!, side, trans, T)
     left = side == 'L'
     notran = trans == 'N'
     nq = left ? m : n
+    size(A, 2) == nq || _throw_orm_eq(:ormlq!, "size(A, 2)", size(A, 2), nq)
+    k <= size(A, 1) || _throw_orm_dim(:ormlq!, "length(tau)", k, "size(A, 1)", size(A, 1))
+    k <= nq || _throw_orm_dim(:ormlq!, "length(tau)", k, "the order of Q", nq)
     # Forward order when applying Q from left or Qᴴ from right; reverse otherwise (dorml2/zunml2).
     if (left && notran) || (!left && !notran)
         i1, i2, i3 = 1, k, 1
@@ -170,7 +156,7 @@ function ormlq!(
             if left
                 _lq_apply_left!(view(C, i:m, 1:n), seg, taui)
             else
-                _lq_apply_right!(view(C, 1:m, i:n), seg, taui)
+                _larf_right!(view(C, 1:m, i:n), seg, taui)
             end
             A[i, i] = aii
             for t in eachindex(seg)

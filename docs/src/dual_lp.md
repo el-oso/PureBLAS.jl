@@ -58,6 +58,11 @@ comparison** can therefore take a different branch depending on the seed directi
 factorization that is correct-looking and whose derivative is wrong — and no ordinary correctness
 test detects it, because any single seed is self-consistent.
 
+`sytrf`/`hetrf`, `gbtrf`, `gttrf` and `gtsv` choose pivots from the magnitudes of the values alone, so
+their pivoting cannot depend on the seed. A pivot whose value is zero is reported as singular (`sytrf`
+and `gbtrf` through `info`, `gtsv`/`gttrf` by `SingularException`) and as not positive definite by
+`pbtrf`, `pptrf` and `pttrf`, whatever its partials.
+
 `bench/probes/dual_seed_independence.jl` holds the value plane fixed, varies only the partial plane,
 and asserts the value part of the output is bit-identical. It is clean for everything that dispatches:
 
@@ -175,8 +180,7 @@ gemms. For `jobz='V'` (`dual_syev_v_ratio.jl`, vs ForwardDiff's `eigen(Symmetric
 
 ### 6.4 The `!` contract
 
-`bench/probes/lapack_entry_alloc.jl` (warm first, `@allocated` on the 2nd and 3rd call, n=64): all 14
-LAPACK bang entries read 0 B on Float64 and on Dual. `geqrf!` runs the blocked loop `_geqrf_wy!` over a
+A warm `!` call on dual numbers allocates 0 B. `geqrf!` runs the blocked loop `_geqrf_wy!` over a
 supplied workspace: Float64 uses the owned pool, every other `T` borrows inside a `@scope`. In
 `_sytrd_lower!` non-BlasReal reals borrow `W`/`tmp` (`_sytrd_blocked!`). Both `_sytd2_lower!` and
 `_hetd2_lower!` borrow their `v`/`w` scratch from the arena inside the leaf: 0 B on Float64, ComplexF64

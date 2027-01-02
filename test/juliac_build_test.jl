@@ -59,6 +59,26 @@
             @test !isnothing(m)
             @test parse(Float64, m.captures[1]) < 1.0e-9
             @test parse(Float64, m.captures[2]) < 1.0e-9
+            # trsm at a size the matrix coprocessor of an Apple part solves in its static branch
+            mt = match(r"dtrsm n=64: left\|err\|=([0-9.eE+-]+) right\|err\|=([0-9.eE+-]+)", out)
+            @test !isnothing(mt)
+            @test parse(Float64, mt.captures[1]) < 1.0e-12
+            @test parse(Float64, mt.captures[2]) < 1.0e-12
+            # trmv at a size the same static branch multiplies on the coprocessor
+            mv = match(r"dtrmv n=256: \|err\|=([0-9.eE+-]+)", out)
+            @test !isnothing(mv)
+            @test parse(Float64, mv.captures[1]) < 1.0e-12
+
+            # The processor check (juliac/cpucheck.c). With a missing feature simulated, loading the
+            # library prints the message and aborts before any kernel runs.
+            outbuf = IOBuffer(); errbuf = IOBuffer()
+            fake = addenv(ignorestatus(`$exe`), "PUREBLAS_CPUCHECK_SIMULATE_MISSING" => "AVX2")
+            p = cd(() -> run(pipeline(fake; stdout = outbuf, stderr = errbuf)), root)
+            @test !success(p)
+            msg = String(take!(errbuf))
+            @test occursin("does not support AVX2", msg)
+            @test occursin("julia juliac/build.jl", msg)
+            @test !occursin("daxpy:", String(take!(outbuf)))
         end
     end
 end

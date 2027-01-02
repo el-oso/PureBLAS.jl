@@ -21,34 +21,16 @@
 # leading dimension an earlier call asked for (`_gemm_3m_scratch` measured 1.16 → 0.57 from exactly
 # that); and a role stops needing a name, a field, a grow rule and a lint entry each.
 #
-# The SEVEN that remain are the GEMM and syr2k PACK BUFFERS, and they stay on purpose:
-#   * they are touched on every single `gemm!` call — the one frequency at which a bump-allocate could
-#     plausibly cost more than a const-dispatched field load;
-#   * they are genuinely SHARED allocator state, not per-routine scratch: `gpackA`/`gpackB` are the
-#     packed panels the microkernel streams, reused across the whole blocked loop nest;
-#   * `str` is a POOL (`Vector{Matrix{T}}`) whose disjointness is slot-index arithmetic in `_str_fit!`
-#     across seven recursive Winograd children, not a field split — the arena's scope model does not
-#     express it, and rewriting Strassen's slot allocation is a separate change.
-# Converting them is a decision that has NOT been taken. If it is, it needs its own gate run.
+# TWO FIELDS REMAIN in `L3Workspace`: `cg`, the complex split pack, and `s2`, the syr2k two-product
+# pack. Each is touched on every call of its routine and is shared state of a blocked loop nest, not
+# the scratch of one routine. The other pack buffers have per-task owners, defined below: `_gpackws`
+# (the gemm A and B panels), `_strws` (the Strassen slots) and `_m3ws` (the 3M planes).
 #
-# ── THREADING: WHAT ACTUALLY HAPPENED, vs what this note used to predict ────────────────────────────
-# This said "single-thread only (multithreading is deferred). M4 threading swaps _l3ws for a
-# per-task/per-thread owner — the ~4 lines below, nothing else." M4 HAS landed and that swap was NOT
-# made: `_l3ws` is still `OncePerThread`. The prediction was wrong about which change M4 needed.
-#
-# WHY IT IS SAFE ANYWAY, and the argument is narrower than "it is per-thread". These seven buffers are
-# claimed INSIDE `_gemm_core!` — i.e. inside a worker's chunk body — and a chunk never yields
-# (`test/yield_lint.jl` is the guard). So they are per-CHUNK in practice, and a task cannot migrate
-# while holding one. That is the one place the "a worker runs as a nested interval" argument genuinely
-# holds; `test/perthread_lint_baseline.txt` records it as the reviewed reason these stay per-thread.
-#
-# WHAT WOULD BREAK IT. Any caller that holds one of these ACROSS a threaded `gemm!` — which is what a
-# threaded dual/3M path would do, since `_gemm_3m_scratch` (the `m3` field) is held by the driver across
-# all three plane products. That is the same shape that made concurrent `getrf!` return wrong answers
-# 20 times in 96 before its owner became per-task. Threading the 3M/dual planes therefore requires
-# converting this owner FIRST, not as an afterthought (docs/src/threading.md records the same).
-#
-# NOTE the arena has the SAME precondition, and more sharply: see the standing caveat in arena.jl.
+# ── THREADING ───────────────────────────────────────────────────────────────────────────────────────
+# `_l3ws` is `OncePerThread`. That is sound because `cg` and `s2` are claimed inside a packed kernel
+# and not used after it returns, and such a kernel contains no task switch (`test/yield_lint.jl`;
+# `test/perthread_lint_baseline.txt` holds the reviewed reason). A buffer that is held across a
+# threaded call, a `_pool_barrier` or any other call that can yield needs a per-task owner.
 
 # NB×NB diagonal-block scratch side; caps trmm/syrk materialize (the _trmm_small! `_mat_tri!` M tile is
 # re-read across all B columns → it must stay L2-resident: NB²·8 ≲ ¼·L2 ⇒ NB ≤ √(L2/32)). req#8: DERIVED as
@@ -233,9 +215,11 @@ end
 # edge when the leaf call was added, and its closing instruction is to switch the owner rather than
 # baseline the yield — `_gpackws` and `_m3ws` are the precedents.
 const _STR_F64 = Base.OncePerTask{Tuple{Vector{Vector{Float64}}, Vector{Float64}}}(
-    () -> (Vector{Float64}[], Float64[]))
+    () -> (Vector{Float64}[], Float64[])
+)
 const _STR_F32 = Base.OncePerTask{Tuple{Vector{Vector{Float32}}, Vector{Float32}}}(
-    () -> (Vector{Float32}[], Float32[]))
+    () -> (Vector{Float32}[], Float32[])
+)
 const _STR_OTHER = Base.OncePerTask{IdDict{DataType, Any}}(IdDict{DataType, Any})
 @noinline _strws(::Type{Float64}) = _STR_F64()
 @noinline _strws(::Type{Float32}) = _STR_F32()
@@ -355,6 +339,8 @@ end
 # The slots come from the blocked-gemm pool because the two can never be live together — the gemm pool
 # admits one job at a time under `_MT_CLAIM`, a side-R job never reaches `_gemm_blocked!`, and a serial
 # gemm takes its private buffer rather than this one (`coop = nw > 1`).
+# The side-L packed driver takes its worker slot here as well (`_trmm_packed!`, `_trmml_prefit!`), on
+# the same argument: its bands never reach `_gemm_blocked!` either.
 #
 # THE DRIVER MUST SIZE THESE BEFORE PUBLISHING THE JOB. A chunk body that grows a buffer allocates
 # inside the published job, and an allocation there stalls the pool: the driver and the idle workers

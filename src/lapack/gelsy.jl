@@ -165,7 +165,14 @@ function ormrz!(
         C::AbstractMatrix{T}
     ) where {T <: BlasFloat}
     Base.require_one_based_indexing(A, tau, C)
+    side = _upper_ascii(side); trans = _upper_ascii(trans)
     k = length(tau); L = size(A, 2) - k
+    L >= 0 || _throw_orm_dim(:ormrz!, "length(tau)", k, "size(A, 2)", size(A, 2))
+    # The tzrzf! factor has as many columns as the order of Z. An invalid `side` is reported below.
+    if side == 'L' || side == 'R'
+        nq = side == 'L' ? size(C, 1) : size(C, 2)
+        size(A, 2) == nq || _throw_orm_eq(:ormrz!, "size(A, 2)", size(A, 2), nq)
+    end
     return _ormrz_v!(side, trans, view(A, :, (k + 1):(k + L)), tau, C)
 end
 
@@ -179,8 +186,14 @@ function _ormrz_v!(
     (T <: Complex && trans == 'T') &&
         throw(ArgumentError("ormrz!: trans='T' invalid for complex — use 'C'"))
     k = length(tau); L = size(V, 2)
-    k == 0 && return C
     mC, nC = size(C); notran = trans == 'N'; left = side == 'L'
+    # dormr3's conditions: k ≤ nq and L ≤ nq, with nq the order of Z. The loops below index C[i, ·] for
+    # i ≤ k and the last L rows (side='L') or columns (side='R') of C.
+    nq = left ? mC : nC
+    k <= size(V, 1) || _throw_orm_dim(:ormrz!, "length(tau)", k, "the reflector rows", size(V, 1))
+    k <= nq || _throw_orm_dim(:ormrz!, "length(tau)", k, "the order of Z", nq)
+    L <= nq || _throw_orm_dim(:ormrz!, "the reflector length", L, "the order of Z", nq)
+    iszero(k) && return C
     # loop direction (dormr3): forward when (left & apply-Zᴴ) or (right & apply-Z)
     forward = (left && !notran) || (!left && notran)
     rng = forward ? (1:k) : (k:-1:1)
@@ -227,10 +240,19 @@ const unmrz! = ormrz!
 # Solve min‖A·X − B‖₂ (rank-deficient A, m×n) for the minimum-norm solution over the effective rank
 # ≤ min(m,n), determined so the leading R-submatrix has 2-norm condition ≤ 1/rcond. B is size
 # ≥ max(m,n) × nrhs (LAPACK ldb): input rows 1:m hold b, output rows 1:n hold X. `jpvt` (length ≥ n)
-# receives the geqp3 pivots. Overwrites A and B. Returns (B, rank).
-function gelsy!(
+# receives the geqp3 pivots; its contents on entry are ignored. Overwrites A and B. Returns (B, rank).
+@gated function gelsy!(
         A::AbstractMatrix{T}, B::AbstractMatrix{T}, jpvt::AbstractVector{<:Integer},
         rcond::Real
+    ) where {T <: BlasFloat}
+    Base.require_one_based_indexing(A, B, jpvt)
+    return _gelsy!(A, B, jpvt, rcond, false)
+end
+# `usemask = true` is dgelsy's contract for `jpvt` on entry: a nonzero entry fixes that column at the
+# front of the pivoted QR (see `_geqp3!`).
+function _gelsy!(
+        A::AbstractMatrix{T}, B::AbstractMatrix{T}, jpvt::AbstractVector{<:Integer},
+        rcond::Real, usemask::Bool
     ) where {T <: BlasFloat}
     Base.require_one_based_indexing(A, B, jpvt)
     m, n = size(A); mn = min(m, n); R = real(T); nrhs = size(B, 2)
@@ -246,7 +268,7 @@ function gelsy!(
         xmin = borrow!(arn, T, max(mn, 1))
         xmax = borrow!(arn, T, max(mn, 1))
         work = borrow!(arn, T, n)
-        geqp3!(A, jpvt, tau)                             # A·P = Q·R  (rank-revealing)
+        _geqp3!(A, jpvt, tau, usemask)                   # A·P = Q·R  (rank-revealing)
         # ---- effective rank via the incremental condition estimator (dgelsy loop) ----
         rank = 0
         if mn > 0 && abs(A[1, 1]) != zero(R)

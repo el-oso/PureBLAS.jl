@@ -1,8 +1,8 @@
 # LAPACK general-banded LU with partial pivoting — faithful port of Reference-LAPACK
 # dgbtf2 (unblocked banded LU) + dgbtrs (banded LU solve), generic over s/d/c/z (and any
 # T<:Number, so Mode 2 / ForwardDiff-traceable). `_gbtf2!` depends only on Base, which is what
-# keeps the generic-T / ForwardDiff path alive: a `Dual` fails the `T<:BlasFloat` gate in
-# `gbtrf!` and lands here unchanged.
+# keeps the generic-T path alive: a type that is neither a BLAS nor a pair type fails the gate in
+# `gbtrf!` and lands here.
 #
 # ── LAPACK band storage (GB) ────────────────────────────────────────────────────────────────
 # An n×n matrix with `kl` subdiagonals and `ku` superdiagonals is held in an `ldab × n` array
@@ -19,8 +19,9 @@
 # izamax). ipiv[j] = global 1-based pivot row. `ju` tracks the last column any pivot has reached
 # (bounds the trailing rank-1 update to the live band). Pivoting is a correctness boundary.
 
-@inline _gb_cabs1(x::Real) = abs(x)
-@inline _gb_cabs1(z::Complex) = abs(real(z)) + abs(imag(z))
+# The pivot search and the zero-pivot test look at the VALUE of a ForwardDiff Dual only (`_cabs1v`,
+# `_valzero`), so `ipiv` and `info` do not depend on the partials.
+@inline _gb_cabs1(x) = _cabs1v(x)
 
 # PDM tier: DERIVE, as a formula over the BAND WIDTH kl — a problem parameter, not a machine one, so
 # it const-folds, is trim-safe, and needs nothing pinned in juliac/build.jl.
@@ -137,7 +138,7 @@ end
 # takes the caller's pivot buffer so `gbtrf!` can honour its `!` and factor allocation-free. AB is
 # overwritten with L\U in band storage; ipiv receives the min(m,n) pivot rows; info = index of the
 # first exactly-zero pivot (0 if none). This is Netlib's dgbtrf(M,N,KL,KU,AB,LDAB,IPIV,INFO) shape.
-function gbtrf!(
+@gated function gbtrf!(
         kl::Integer, ku::Integer, m::Integer,
         AB::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}
     ) where {T}
@@ -151,8 +152,8 @@ function gbtrf!(
     # collapse `_pbtrf_nb` documents (banded_chol.jl:173-186), where clamping the width to kd turned
     # a 1.6× win into the routine's only gate miss. Narrow bands stay on the unblocked kernel, where
     # PureBLAS already gates.
-    if T <: BlasFloat && _strided1(AB) && Int(kl) >= max(2 * nb, _gbtrf_cross(T)) &&
-min(Int(m), n) > nb
+    if _blas_or_pair(T) && _strided1(AB) && Int(kl) >= max(2 * nb, _gbtrf_cross(T)) &&
+            min(Int(m), n) > nb
         info = _gbtrf_blocked!(kl, ku, m, AB, ipiv, nb)
     else
         info = _gbtf2!(kl, ku, m, AB, ipiv)
@@ -162,14 +163,14 @@ end
 
 # Convenience: allocate ipiv, return (AB overwritten with L\U, ipiv, info). The arity and the 3-tuple
 # are load-bearing (the C-ABI wrapper destructures them).
-function gbtrf!(kl::Integer, ku::Integer, m::Integer, AB::AbstractMatrix{T}) where {T}
+@gated function gbtrf!(kl::Integer, ku::Integer, m::Integer, AB::AbstractMatrix{T}) where {T}
     Base.require_one_based_indexing(AB)
     _, n = size(AB)
     return gbtrf!(kl, ku, m, AB, Vector{Int}(undef, min(Int(m), n)))
 end
 
 # _gbtf2!(kl, ku, m, AB, ipiv) → info.  Reference dgbtf2: UNBLOCKED banded LU, one rank-1 downdate
-# per column, no BLAS calls. Base-only, so it serves every non-BlasFloat eltype as well as being the
+# per column, no BLAS calls. Base-only, so it serves every other eltype as well as being the
 # narrow-band path (blocking cannot pay when the panel does not fit inside kl).
 function _gbtf2!(
         kl::Integer, ku::Integer, m::Integer,
@@ -202,7 +203,7 @@ function _gbtf2!(
             a = _gb_cabs1(AB[kv + i, j]); a > pmax && (pmax = a; jp = i)
         end
         ipiv[j] = jp + j - 1
-        if AB[kv + jp, j] != z
+        if !_valzero(AB[kv + jp, j])
             ju = max(ju, min(j + ku + jp - 1, n))         # last column the pivot reaches
             if jp != 1                                    # swap A-row j ↔ A-row (jp+j-1) over cols j..ju
                 for jj in j:ju
@@ -218,7 +219,7 @@ function _gbtf2!(
                 end
                 for jj in (j + 1):ju                       # rank-1 trailing update within the band
                     ujj = AB[kv + 1 + j - jj, jj]          # U(j,jj)
-                    if ujj != z
+                    if !_exactzero(ujj)
                         # `ivdep`: the loop STORES into column jj and LOADS from column j, and
                         # jj > j always (jj runs j+1:ju), so they are distinct columns of AB and
                         # cannot alias — but alias analysis cannot see that and otherwise has to
@@ -344,7 +345,7 @@ function _gbtrf_blocked!(
                         a = _gb_cabs1(AB[kv + i, jj]); a > pmax && (pmax = a; jp = i)
                     end
                     ipiv[jj] = jp + jj - j             # PANEL-LOCAL; +j-1 is applied below
-                    if AB[kv + jp, jj] != z
+                    if !_valzero(AB[kv + jp, jj])
                         ju = max(ju, min(jj + KU + jp - 1, n))
                         if jp != 1
                             if jp + jj - 1 < j + KL
@@ -379,7 +380,7 @@ function _gbtrf_blocked!(
                             jm = min(ju, j + jb - 1)
                             for c in 1:(jm - jj)
                                 ujj = AB[kv + 1 - c, jj + c]
-                                if ujj != z
+                                if !_exactzero(ujj)
                                     @simd ivdep for i in 1:km
                                         AB[kv + 1 + i - c, jj + c] -= AB[kv + 1 + i, jj] * ujj
                                     end
@@ -433,17 +434,23 @@ function _gbtrf_blocked!(
                     # L11 → dense scratch (deviation (1)): unit lower, strictly-upper zeroed so the
                     # kernel never reads live U11 through the aliasing triangle.
                     for q in 1:jb
-                        for p in 1:(q - 1); S[p, q] = z; end
+                        for p in 1:(q - 1)
+                            S[p, q] = z
+                        end
                         S[q, q] = one(T)
-                        for p in (q + 1):jb; S[p, q] = AB[kv + 1 + p - q, j + q - 1]; end
+                        for p in (q + 1):jb
+                            S[p, q] = AB[kv + 1 + p - q, j + q - 1]
+                        end
                     end
                     Lv = PtrMatrix(ps, jb, jb, nb)
                     A21v = _pb_blk(p0, ld2, ldabs, kv + 1 + jb, j, i2, jb)
 
                     if j2 > 0
                         A12v = _pb_blk(p0, ld2, ldabs, kv + 1 - jb, j + jb, jb, j2)
-                        trsm!(A12v, Lv; side = 'L', uplo = 'L', transA = 'N', diag = 'U',
-                            alpha = one(T))
+                        trsm!(
+                            A12v, Lv; side = 'L', uplo = 'L', transA = 'N', diag = 'U',
+                            alpha = one(T)
+                        )
                         if i2 > 0
                             A22v = _pb_blk(p0, ld2, ldabs, kv + 1, j + jb, i2, j2)
                             _gemm_core!(A22v, A21v, A12v, -one(T), one(T), false, false, false, false)
@@ -462,8 +469,10 @@ function _gbtrf_blocked!(
                             end
                         end
                         W13v = PtrMatrix(p13, jb, j3, ldw)
-                        trsm!(W13v, Lv; side = 'L', uplo = 'L', transA = 'N', diag = 'U',
-                            alpha = one(T))
+                        trsm!(
+                            W13v, Lv; side = 'L', uplo = 'L', transA = 'N', diag = 'U',
+                            alpha = one(T)
+                        )
                         if i2 > 0
                             A23v = _pb_blk(p0, ld2, ldabs, 1 + jb, j + kv, i2, j3)
                             _gemm_core!(A23v, A21v, W13v, -one(T), one(T), false, false, false, false)
@@ -518,6 +527,8 @@ function _gbtrf_blocked!(
 end
 
 # gbtrs!(trans, kl, ku, m, AB, ipiv, B) → B.  Solve op(A)·X = B in place from gbtrf!'s factors.
+# `m`, the row count gbtrf! was given, is accepted for the argument order of LinearAlgebra.LAPACK and not
+# used: the system is n×n with n = size(AB, 2).
 # trans ∈ {'N','T','C'}. Mirrors dgbtrs: for 'N', apply L⁻¹·P then a banded upper back-substitution
 # (band width kl+ku); for 'T'/'C', a banded upper Uᵀ/Uᴴ forward solve then Lᵀ/Lᴴ with reverse swaps.
 function gbtrs!(
@@ -527,12 +538,33 @@ function gbtrs!(
     ) where {T}
     Base.require_one_based_indexing(AB, ipiv, B)
     ldab, n = size(AB)
+    kl >= 0 || throw(ArgumentError("gbtrs!: kl < 0"))
+    ku >= 0 || throw(ArgumentError("gbtrs!: ku < 0"))
+    notran = trans == 'N' || trans == 'n'
+    cj = trans == 'C' || trans == 'c'
+    (notran || cj || trans == 'T' || trans == 't') ||
+        throw(ArgumentError(lazy"gbtrs!: trans must be 'N', 'T' or 'C', got '$trans'"))
+    ldab >= 2 * kl + ku + 1 ||
+        throw(DimensionMismatch(lazy"gbtrs!: size(AB,1) = $ldab must be ≥ 2kl+ku+1 = $(2 * kl + ku + 1)"))
+    length(ipiv) >= n ||
+        throw(DimensionMismatch(lazy"gbtrs!: length(ipiv) = $(length(ipiv)) must be at least n = $n"))
+    size(B, 1) == n ||
+        throw(DimensionMismatch(lazy"gbtrs!: size(B,1) = $(size(B, 1)) must equal n = $n"))
+    _check_ipiv(:gbtrs!, ipiv, n, n)
+    return _gbtrs!(notran, cj, Int(kl), Int(ku), AB, ipiv, B)
+end
+# The solve on checked arguments: `notran` for A·X = B, else `cj` chooses Aᴴ over Aᵀ.
+function _gbtrs!(
+        notran::Bool, cj::Bool, kl::Int, ku::Int, AB::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer},
+        B::AbstractVecOrMat{T}
+    ) where {T}
+    n = size(AB, 2)
     kv = ku + kl
     kd = kv + 1                                           # diagonal row; multipliers at rows kd+1..
-    Bm = B isa AbstractVector ? reshape(B, :, 1) : B
+    Bm = B                                                # a vector is indexed as Bm[i, 1], not reshaped
     nrhs = size(Bm, 2)
     lnoti = kl > 0
-    if trans == 'N' || trans == 'n'
+    if notran
         if lnoti                                          # forward: L·y = P·b
             @inbounds for j in 1:(n - 1)
                 lm = min(kl, n - j)
@@ -560,7 +592,6 @@ function gbtrs!(
             end
         end
     else
-        cj = (trans == 'C' || trans == 'c')
         @inbounds for c in 1:nrhs                          # forward: Uᵀ/Uᴴ·z = b
             for j in 1:n
                 s = Bm[j, c]

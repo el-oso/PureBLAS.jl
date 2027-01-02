@@ -1,7 +1,8 @@
 # The M1 backend. High-level `AbstractVector` operations satisfying the `AbstractBLAS1` contract,
 # delegating to the shared low-level kernels (level1.jl). Native arrays are indexed *logically*
-# (increment 1 over 1:n); a dense real vector still reaches the SIMD fast path through `pointer`,
-# while strided/complex/AD-element vectors take the generic scalar loop. Return-type annotations
+# (increment 1 over 1:n); a dense real, complex or one-partial dual vector still reaches the SIMD fast
+# paths through `pointer`, while strided vectors, mixed element types and every other element type take
+# the generic scalar loop. Return-type annotations
 # are explicit so inference matches the contract (zero-cost typeasserts).
 
 struct SIMDBackend <: AbstractLAPACK end
@@ -15,49 +16,49 @@ const DEFAULT_BACKEND = SIMDBackend()
     return length(x)
 end
 
-@inline function axpy!(::SIMDBackend, y::AbstractVector, a::Number, x::AbstractVector)::AbstractVector
+@gated @inline function axpy!(::SIMDBackend, y::AbstractVector, a::Number, x::AbstractVector)::AbstractVector
     Base.require_one_based_indexing(y, x)
     _axpy!(_eqlen(x, y), a, x, 1, y, 1)
     return y
 end
 
-@inline function scal!(::SIMDBackend, a::Number, x::AbstractVector)::AbstractVector
+@gated @inline function scal!(::SIMDBackend, a::Number, x::AbstractVector)::AbstractVector
     Base.require_one_based_indexing(x)
     _scal!(length(x), a, x, 1)
     return x
 end
 
 # Copy src `x` into dest `y` (`y .= x`).
-@inline function blascopy!(::SIMDBackend, y::AbstractVector, x::AbstractVector)::AbstractVector
+@gated @inline function blascopy!(::SIMDBackend, y::AbstractVector, x::AbstractVector)::AbstractVector
     Base.require_one_based_indexing(y, x)
     _copy!(_eqlen(x, y), x, 1, y, 1)
     return y
 end
 
-@inline function swap!(::SIMDBackend, x::AbstractVector, y::AbstractVector)::Nothing
+@gated @inline function swap!(::SIMDBackend, x::AbstractVector, y::AbstractVector)::Nothing
     Base.require_one_based_indexing(x, y)
     _swap!(_eqlen(x, y), x, 1, y, 1)
     return nothing
 end
 
 # Conjugated inner product conj(x)·y (matches LinearAlgebra.dot for complex).
-@inline function dot(::SIMDBackend, x::AbstractVector, y::AbstractVector)::Number
+@gated @inline function dot(::SIMDBackend, x::AbstractVector, y::AbstractVector)::Number
     Base.require_one_based_indexing(x, y)
     return _dotc(_eqlen(x, y), x, 1, y, 1)
 end
 
 # Unconjugated inner product x·y (BLAS ?dotu).
-@inline function dotu(::SIMDBackend, x::AbstractVector, y::AbstractVector)::Number
+@gated @inline function dotu(::SIMDBackend, x::AbstractVector, y::AbstractVector)::Number
     Base.require_one_based_indexing(x, y)
     return _dotu(_eqlen(x, y), x, 1, y, 1)
 end
 
-@inline function nrm2(::SIMDBackend, x::AbstractVector)::Real
+@gated @inline function nrm2(::SIMDBackend, x::AbstractVector)::Real
     Base.require_one_based_indexing(x)
     return _nrm2(length(x), x, 1)
 end
 
-@inline function asum(::SIMDBackend, x::AbstractVector)::Real
+@gated @inline function asum(::SIMDBackend, x::AbstractVector)::Real
     Base.require_one_based_indexing(x)
     return _asum(length(x), x, 1)
 end
@@ -69,7 +70,7 @@ end
 
 # ── Level 2 ──────────────────────────────────────────────────────────────────────────────────
 # y := β·op(A)·x·α + β·y form; trans ∈ {'N','T','C'}. Native arrays index logically (inc 1).
-@inline function gemv!(
+@gated @inline function gemv!(
         ::SIMDBackend, y::AbstractVector, A::AbstractMatrix, x::AbstractVector;
         alpha = one(eltype(A)), beta = zero(eltype(A)), trans::Char = 'N'
     )::AbstractVector
@@ -89,7 +90,7 @@ end
 end
 
 # A := α·x·yᵀ + A  (conj=true ⇒ α·x·yᴴ).
-@inline function ger!(
+@gated @inline function ger!(
         ::SIMDBackend, alpha::Number, x::AbstractVector, y::AbstractVector,
         A::AbstractMatrix; conj::Bool = false
     )::AbstractMatrix
@@ -111,7 +112,7 @@ end
 end
 
 # y := α·A·x + β·y, A symmetric; uplo ∈ {'U','L'} selects the stored triangle.
-@inline function symv!(
+@gated @inline function symv!(
         ::SIMDBackend, y::AbstractVector, A::AbstractMatrix, x::AbstractVector;
         uplo::Char = 'U', alpha = one(eltype(A)), beta = zero(eltype(A))
     )::AbstractVector
@@ -123,7 +124,7 @@ end
 end
 
 # y := α·A·x + β·y, A Hermitian.
-@inline function hemv!(
+@gated @inline function hemv!(
         ::SIMDBackend, y::AbstractVector, A::AbstractMatrix, x::AbstractVector;
         uplo::Char = 'U', alpha = one(eltype(A)), beta = zero(eltype(A))
     )::AbstractVector
@@ -154,7 +155,7 @@ end
 end
 
 # x := op(A)·x, A triangular. uplo∈{'U','L'}, trans∈{'N','T','C'}, diag∈{'N','U'} (U⇒unit diagonal).
-@inline function trmv!(
+@gated @inline function trmv!(
         ::SIMDBackend, A::AbstractMatrix, x::AbstractVector;
         uplo::Char = 'U', trans::Char = 'N', diag::Char = 'N'
     )::AbstractVector
@@ -165,7 +166,7 @@ end
 end
 
 # x := op(A)⁻¹·x, A triangular (solve).
-@inline function trsv!(
+@gated @inline function trsv!(
         ::SIMDBackend, A::AbstractMatrix, x::AbstractVector;
         uplo::Char = 'U', trans::Char = 'N', diag::Char = 'N'
     )::AbstractVector
@@ -182,7 +183,7 @@ end
     return n
 end
 
-@inline function spmv!(
+@gated @inline function spmv!(
         ::SIMDBackend, y::AbstractVector, AP::AbstractVector, x::AbstractVector;
         uplo::Char = 'U', alpha = one(eltype(AP)), beta = zero(eltype(AP))
     )::AbstractVector
@@ -191,7 +192,7 @@ end
     _spmv!(uplo == 'U', n, alpha, AP, x, 1, beta, y, 1)
     return y
 end
-@inline function hpmv!(
+@gated @inline function hpmv!(
         ::SIMDBackend, y::AbstractVector, AP::AbstractVector, x::AbstractVector;
         uplo::Char = 'U', alpha = one(eltype(AP)), beta = zero(eltype(AP))
     )::AbstractVector
@@ -253,7 +254,7 @@ end
 end
 
 # ── Level 2 band storage (AB::AbstractMatrix, leading dim = #band rows) ─────────────────────────
-@inline function gbmv!(
+@gated @inline function gbmv!(
         ::SIMDBackend, y::AbstractVector, AB::AbstractMatrix, x::AbstractVector,
         m::Integer, kl::Integer, ku::Integer; trans::Char = 'N',
         alpha = one(eltype(AB)), beta = zero(eltype(AB))
@@ -272,7 +273,7 @@ end
     length(y) == n || throw(DimensionMismatch(lazy"$op: length(y)=$(length(y)) ≠ n=$n"))
     return n, size(AB, 1) - 1
 end
-@inline function sbmv!(
+@gated @inline function sbmv!(
         ::SIMDBackend, y::AbstractVector, AB::AbstractMatrix, x::AbstractVector;
         uplo::Char = 'U', alpha = one(eltype(AB)), beta = zero(eltype(AB))
     )::AbstractVector
@@ -281,7 +282,7 @@ end
     _sbmv!(uplo == 'U', n, k, alpha, AB, x, 1, beta, y, 1)
     return y
 end
-@inline function hbmv!(
+@gated @inline function hbmv!(
         ::SIMDBackend, y::AbstractVector, AB::AbstractMatrix, x::AbstractVector;
         uplo::Char = 'U', alpha = one(eltype(AB)), beta = zero(eltype(AB))
     )::AbstractVector

@@ -22,14 +22,14 @@ for NB in (2, 4, 6, 8)
     orexpr = foldl((a, b) -> :($a | $b), [:($(Symbol(:v, j)) > thr) for j in 0:(NB - 1)])
     cold = [
         quote
-                let v = $(Symbol(:v, j))
-                    bm = v[1]; bl = 1
-                    for l in 2:W
-                        v[l] > bm && (bm = v[l]; bl = l)
+            let v = $(Symbol(:v, j))
+                bm = v[1]; bl = 1
+                for l in 2:W
+                    v[l] > bm && (bm = v[l]; bl = l)
                 end
-                    bm > gmax && (gmax = bm; bi = o + $j * W + bl; thr = V(gmax))
+                bm > gmax && (gmax = bm; bi = o + $j * W + bl; thr = V(gmax))
             end
-            end for j in 0:(NB - 1)
+        end for j in 0:(NB - 1)
     ]
     @eval @inline function $fname(n::Int, xp::Ptr{T}) where {T}
         W = _vwidth(T); V = Vec{W, T}; sz = sizeof(T); step = $NB * W

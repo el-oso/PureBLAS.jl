@@ -12,6 +12,8 @@ ForwardDiff = "f6369f11-7733-5829-9624-2563aa707210"
 # does not put unlisted stdlibs on the load path. UUID from `Base.PkgId(InteractiveUtils)`.
 InteractiveUtils = "b77e0a4c-d291-57a0-90e8-8db25a27a240"
 LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+# stdlib; bench/quick_tune.jl prints with it, and tuner_tests.jl includes that file for its pick rules.
+Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 StrictMode = "0e98b4f4-d0e6-42ac-af0a-707c24852f32"
 # StrictMode 0.4 split the PROVING half out into this package: AllocCheck, JET and TrimCheck are
@@ -44,10 +46,11 @@ TrimCheck = "f940d764-e397-4179-96e0-76ce55cfe39b"
 # against 245 pass / 0 errored on 0.4.9.
 # Each StrictModeTest release bounds StrictMode to its own minor series (0.5.0 declares
 # `StrictMode = "0.5.0"`), so the two move together and the main Project.toml bound must agree.
-# 0.5.18 (with StrictMode 0.5.20) also audits the keyword-call methods of registered signatures, and
-# `test/registered_proof_baseline.txt` lists the ones that do not pass; an older release reports them
-# as fixed.
-StrictModeTest = "0.5.18"
+# 0.5.18 (with StrictMode 0.5.20) also registers the keyword-call methods of the listed signatures,
+# which `test/strict_kernel_tests.jl` proves. From 0.5.26 (with StrictMode 0.5.30) the allocation proof
+# keeps a caught throw behind a generated forward that carries no line number, which the C entries
+# rely on, and it names the call-graph limit in its failure reason.
+StrictModeTest = "0.5.26"
 TrimCheck = "0.1.5"
 Chairmarks = "1"
 
@@ -62,6 +65,8 @@ checks_enabled = true
 # proof. Value is arbitrary here (any of 1/2/4/8) — the dogfood checks alloc-freeness, not perf.
 [preferences.PureBLAS]
 ger_panel_np = 4
+# Run the checks of src/verify.jl while PureBLAS precompiles; they are off by default.
+strict_checks = true
 # Same reason for gemv-T's column-route decision: its OncePerProcess probe allocates a calibration
 # buffer, so leaving it unpinned reddens the same all-paths noalloc proof (trmv! reaches gemv-T).
 # `false` = the always-blocked shipping arm. Value is arbitrary for this job -- the dogfood checks

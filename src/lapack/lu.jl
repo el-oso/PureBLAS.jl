@@ -124,13 +124,15 @@ function _getf2!(A, mp::Int, pb::Int, roff::Int, ipiv, ioff::Int)
     end
     info = 0
     @inbounds for jl in 1:pb
-        piv = jl; pmax = abs(A[jl, jl])                  # partial pivot: max |·| in column jl, rows jl:mp
+        # The largest magnitude in column jl, rows jl:mp, by value: comparing Dual numbers would let the
+        # partials break a tie, and the pivots would depend on the seed.
+        piv = jl; pmax = _l1v(A[jl, jl])
         for il in (jl + 1):mp
-            a = abs(A[il, jl]); a > pmax && (pmax = a; piv = il)
+            a = _l1v(A[il, jl]); a > pmax && (pmax = a; piv = il)
         end
         ipiv[ioff + jl] = roff + piv
-        if !iszero(A[piv, jl])
-            if piv != jl                                  # swap rows jl ↔ piv across the panel
+        if !_valzero(A[piv, jl])                          # judged on the value: see `_valzero` (core.jl)
+            if piv != jl                                # swap rows jl ↔ piv across the panel
                 for jc in 1:pb
                     A[jl, jc], A[piv, jc] = A[piv, jc], A[jl, jc]
                 end
@@ -382,6 +384,66 @@ function _laswp!(A, ipiv, k1::Int, k2::Int, j1::Int, j2::Int)
     end
 end
 
+# Whether every pivot in ipiv[1:n] names a row in 1:m. `ipiv` holds at least n entries: `_check_ipiv`
+# tests that, and a C entry wraps exactly n. The scan has no early exit, so valid pivots cost one pass of
+# compares and no per-swap bounds check, and `@inbounds` lets the loop vectorize. On Zen4 the scan of 32
+# pivots takes 5 ns vectorized and 27 ns as a scalar loop, 8 % of a getrs! with one right side.
+@inline function _ipiv_ok(ipiv::AbstractVector{<:Integer}, n::Int, m::Int)
+    bad = false; um = unsigned(m)
+    @inbounds @simd for i in 1:n
+        bad |= unsigned(Int(ipiv[i]) - 1) >= um            # one compare for p < 1 and p > m
+    end
+    return !bad
+end
+# Throw unless they do, for a native entry.
+@inline function _check_ipiv(routine::Symbol, ipiv::AbstractVector{<:Integer}, n::Int, m::Int)
+    checkbounds(ipiv, 1:n)
+    _ipiv_ok(ipiv, n, m) || _throw_ipiv(routine, m)
+    return nothing
+end
+@noinline _throw_ipiv(routine::Symbol, m::Int) =
+    throw(ArgumentError(lazy"$routine: ipiv holds a row index outside 1:$m"))
+# The same for the Bunch-Kaufman pivots of an n×n matrix. A 2×2 block is marked by two adjacent equal
+# negative entries. The solvers step over both, so a negative entry without its partner would lead them
+# to a row outside the matrix.
+#
+# A list is valid if every entry is in range and every negative entry equals exactly one of its two
+# neighbors: equal negative entries then come in groups of two. That test vectorizes (32 pivots on Zen4:
+# 15 ns, against 54 ns for the exact scan, which is 8 % of a sytrs! with one right side). Two neighboring
+# blocks may share a pivot row, and then the test fails on a valid list, so `_ipiv_bk_valid` decides.
+# `@inbounds` is covered by the n entries `ipiv` holds, as for `_ipiv_ok`, and the loop range 2:n-1.
+@inline function _ipiv_bk_ok(ipiv::AbstractVector{<:Integer}, n::Int)
+    n < 1 && return true
+    un = unsigned(n)
+    @inbounds begin
+        a = Int(ipiv[1]); z = Int(ipiv[n])
+        odd = (unsigned(abs(a) - 1) >= un) | (unsigned(abs(z) - 1) >= un)      # one compare for 1 <= |p| <= n
+        odd |= (a < 0) & (n == 1 || ipiv[2] != a)
+        odd |= (z < 0) & (n == 1 || ipiv[n - 1] != z)
+        @simd for i in 2:(n - 1)
+            p = Int(ipiv[i])
+            odd |= (unsigned(abs(p) - 1) >= un) | ((p < 0) & ((p == ipiv[i - 1]) == (p == ipiv[i + 1])))
+        end
+    end
+    return !odd || _ipiv_bk_valid(ipiv, n)
+end
+@inline function _check_ipiv_bk(routine::Symbol, ipiv::AbstractVector{<:Integer}, n::Int)
+    checkbounds(ipiv, 1:n)
+    _ipiv_bk_ok(ipiv, n) || _throw_ipiv_bk(routine, n)
+    return nothing
+end
+@noinline function _ipiv_bk_valid(ipiv::AbstractVector{<:Integer}, n::Int)
+    bad = false; second = false; prev = 0                 # `second`: entry i belongs to the block of i-1
+    for i in 1:n
+        p = Int(ipiv[i])
+        bad |= iszero(p) | (p > n) | (p < -n) | (second & (p != prev))
+        second = (p < 0) & !second; prev = p
+    end
+    return !(bad | second)
+end
+@noinline _throw_ipiv_bk(routine::Symbol, n::Int) =
+    throw(ArgumentError(lazy"$routine: ipiv holds a row index outside 1:$n or half of a 2×2 block"))
+
 # Reusable padded scratch (like Cholesky): a po2 / stride%512==0 leading dim aliases cache sets, slowing
 # the panel + laswp at large n; factor in an ld=m+8 buffer and copy back.
 #
@@ -415,7 +477,7 @@ const _LU_PAD = Base.OncePerTask{Base.RefValue{Matrix{Float64}}}(() -> Ref(Matri
 # `_getrf_core!`, `_getf2!` and `_laswp!` were all already untyped, so the blocked driver, the panel
 # factorisation and the row swaps are shared verbatim. Float64 keeps every fast path it had: with
 # `T === Float64` the guard below is a compile-time constant and folds away.
-function getrf!(A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}; nb::Int = _lu_nb(min(size(A)...))) where {T <: Real}
+@gated ptr function getrf!(A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}; nb::Int = _lu_nb(min(size(A)...))) where {T <: Real}
     Base.require_one_based_indexing(A, ipiv)
     m, n = size(A); k = min(m, n)
     k == 0 && return A, ipiv, 0
@@ -424,37 +486,50 @@ function getrf!(A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}; nb::Int =
     # above — the C-ABI hands this a `PtrMatrix{Float64}`, which failed the `isa` and so skipped the pad
     # entirely, factoring straight onto a 512-aliased leading dimension for m >= 512. `_strided1`
     # short-circuits before any `stride` call, preserving the property the original guard was picked for.
-    if T === Float64 && _strided1(A) && _lu_needs_pad(A, m)   # factor in a non-conflicting (ld=m+8) scratch
-        R = m + 8
-        pad = _opt(_LU_PAD)
-        b = pad[]
-        (size(b, 1) < R || size(b, 2) < n) && (b = _lu_pad_grow!(pad, R, n))
-        # The buffer is REUSED whenever it is already big enough, so after a larger call it is WIDER
-        # than m+8 — and `Mw` below strides by `size(b, 1)`, not by `R`. Copying at stride `R` then
-        # writes the columns to different addresses than `_getrf_core!` reads them from: a SILENT wrong
-        # factorization (measured: 1024 then 512 in one task gave relerr 140 on ‖PLU − A‖). Take the
-        # buffer's true leading dimension so the two can never disagree. Reallocating down to exactly
-        # `m+8` on every descent would also be correct, and would throw the buffer away each time.
-        # ponytail: a REUSED width is some earlier `m'+8`, and that is 512-aliased when `m' ≡ 504 (mod
-        # 512)` — reachable only from a view whose row count is not its leading dimension, since the
-        # predicate keys on `stride(A,2)`. That shape loses the pad's de-aliasing (perf, not
-        # correctness) and is equally reachable on a FIRST call, so it is pre-existing, not new here.
-        # Fix by choosing a pad that is never aliased if a gate cell ever lands on it.
-        R = size(b, 1)
-        Mw = view(b, 1:m, 1:n)
-        ld = stride(A, 2)
-        # Both copies go through the pool in column bands: at n=1024 the pair is 1.3 ms of a 9.6 ms
-        # three-worker call on Zen4, and it does not shrink with the worker count unless it is split.
-        info = GC.@preserve A b begin
-            pA = pointer(A); pB = pointer(b)
-            _copy2d_mt!(pB, R, pA, ld, m, n)                   # contiguous per-column copy in (A → scratch)
-            (_, _, i3) = _getrf_core!(Mw, ipiv, nb)
-            _copy2d_mt!(pA, ld, pB, R, m, n)                   # and back
-            i3
+    if T === Float64 && _strided1(A)
+        _lu_needs_pad(A, m) && return _getrf_padded!(A, ipiv, m, n, nb)
+        # One flat panel: what `_getrf_core!` would run for this shape, without its panel loop.
+        if n <= m && n <= min(nb, _GETF2_BASE)
+            info = GC.@preserve A _getf2_simd!(pointer(A), stride(A, 2), m, n, 0, ipiv, 0)
+            return A, ipiv, info
         end
-        return A, ipiv, info
     end
     return _getrf_core!(A, ipiv, nb)
+end
+
+# `getrf!` in a scratch copy whose leading dimension (m + 8) does not alias. Out of line, so that a small
+# `getrf!` does not carry its frame.
+@noinline function _getrf_padded!(A::AbstractMatrix{Float64}, ipiv::AbstractVector{<:Integer}, m::Int, n::Int, nb::Int)
+    R = m + 8
+    pad = _opt(_LU_PAD)
+    b = pad[]
+    # Grow each dimension to the largest seen, so alternating tall and wide shapes settle on one
+    # buffer instead of replacing it on every call.
+    (size(b, 1) < R || size(b, 2) < n) && (b = _lu_pad_grow!(pad, max(R, size(b, 1)), max(n, size(b, 2))))
+    # The buffer is REUSED whenever it is already big enough, so after a larger call it is WIDER
+    # than m+8 — and `Mw` below strides by `size(b, 1)`, not by `R`. Copying at stride `R` then
+    # writes the columns to different addresses than `_getrf_core!` reads them from: a SILENT wrong
+    # factorization (measured: 1024 then 512 in one task gave relerr 140 on ‖PLU − A‖). Take the
+    # buffer's true leading dimension so the two can never disagree. Reallocating down to exactly
+    # `m+8` on every descent would also be correct, and would throw the buffer away each time.
+    # ponytail: a REUSED width is some earlier `m'+8`, and that is 512-aliased when `m' ≡ 504 (mod
+    # 512)` — reachable only from a view whose row count is not its leading dimension, since the
+    # predicate keys on `stride(A,2)`. That shape loses the pad's de-aliasing (perf, not
+    # correctness) and is equally reachable on a FIRST call, so it is pre-existing, not new here.
+    # Fix by choosing a pad that is never aliased if a gate cell ever lands on it.
+    R = size(b, 1)
+    Mw = view(b, 1:m, 1:n)
+    ld = stride(A, 2)
+    # Both copies go through the pool in column bands: at n=1024 the pair is 1.3 ms of a 9.6 ms
+    # three-worker call on Zen4, and it does not shrink with the worker count unless it is split.
+    info = GC.@preserve A b begin
+        pA = pointer(A); pB = pointer(b)
+        _copy2d_mt!(pB, R, pA, ld, m, n)                   # contiguous per-column copy in (A → scratch)
+        (_, _, i3) = _getrf_core!(Mw, ipiv, nb)
+        _copy2d_mt!(pA, ld, pB, R, m, n)                   # and back
+        i3
+    end
+    return A, ipiv, info
 end
 
 # Panel width for the panel starting with `rem` columns left: a tail narrower than one vector of T
@@ -497,8 +572,10 @@ function _laswp_mt!(A, ipiv, k1::Int, k2::Int, j1::Int, j2::Int)
     GC.@preserve r ipiv begin
         C = _pm(Aj)
         lup = LuPanel{T}(Ptr{T}(0), 1, 0, k2 - k1 + 1, pointer(ipiv), 0, k1 - 1, -1)
-        _gemm_threaded!(C, C, C, one(T), zero(T), false, false, false, false, nw,
-            _MT_KIND_LASWP, false, false, false, lup)
+        _gemm_threaded!(
+            C, C, C, one(T), zero(T), false, false, false, false, nw,
+            _MT_KIND_LASWP, false, false, false, lup
+        )
     end
     return
 end
@@ -509,8 +586,10 @@ function _copy2d_mt!(dst::Ptr{T}, ldd::Int, src::Ptr{T}, lds::Int, m::Int, n::In
     nw = _lu_move_workers(m, n, T)
     nw > 1 || return _copy2d!(dst, ldd, src, lds, m, n)
     S = PtrMatrix{T}(src, m, n, lds)
-    _gemm_threaded!(PtrMatrix{T}(dst, m, n, ldd), S, S, one(T), zero(T), false, false, false, false,
-        nw, _MT_KIND_COPY2D)
+    _gemm_threaded!(
+        PtrMatrix{T}(dst, m, n, ldd), S, S, one(T), zero(T), false, false, false, false,
+        nw, _MT_KIND_COPY2D
+    )
     return nothing
 end
 
@@ -565,8 +644,10 @@ function _getrf_lookahead!(A, ipiv, m::Int, n::Int, k::Int, pc::Int, pb::Int, jt
         rAn = _root(L21); rUn = _root(Un); rCn = _root(Cn)
         GC.@preserve rAn rUn rCn begin
             lupn = LuPanel{T}(Ptr{T}(0), 1, 0, 0, Ptr{Int}(0), 0, 0, wid)
-            _gemm_threaded!(_pm(Cn), _pm(L21), _pm(Un), mo, bo, false, false, false, false,
-                nwn, _MT_KIND_GEMM, false, false, false, lupn)
+            _gemm_threaded!(
+                _pm(Cn), _pm(L21), _pm(Un), mo, bo, false, false, false, false,
+                nwn, _MT_KIND_GEMM, false, false, false, lupn
+            )
         end
     else
         _gemm_core!(Cn, L21, Un, mo, bo, false, false, false, false, (-1, wid, -1))
@@ -582,12 +663,16 @@ function _getrf_lookahead!(A, ipiv, m::Int, n::Int, k::Int, pc::Int, pb::Int, jt
     Pn = view(A, jt0:m, jt0:(jt0 + pb2 - 1))
     rA = _root(A); rU = _root(Uw); rC = _root(Cw); rP = _root(Pn)
     GC.@preserve rA rU rC rP ipiv begin
-        lup = LuPanel{T}(pointer(Pn), stride(Pn, 2), m - jt0 + 1, pb2,
-            pointer(ipiv), jt0 - 1, jt0 - 1, wid)
+        lup = LuPanel{T}(
+            pointer(Pn), stride(Pn, 2), m - jt0 + 1, pb2,
+            pointer(ipiv), jt0 - 1, jt0 - 1, wid
+        )
         # The panel's `info` is the return value, read inside the claim (or by a loser from its own
         # panel); the pool field belongs to the next job once the claim is released.
-        pinfo = _gemm_threaded!(_pm(Cw), _pm(L21), _pm(Uw), mo, bo, false, false, false, false,
-            nw, _MT_KIND_LUAHEAD, false, false, false, lup)
+        pinfo = _gemm_threaded!(
+            _pm(Cw), _pm(L21), _pm(Uw), mo, bo, false, false, false, false,
+            nw, _MT_KIND_LUAHEAD, false, false, false, lup
+        )
     end
     return Int(pinfo)
 end
@@ -645,14 +730,15 @@ struct LuStep{T}
     pb2::Int         # next panel width
     ipiv::Ptr{Int}
     g0::Int          # participants in the driver's group, the driver included
+    iv::Ptr{T}       # inverse of the panel's unit lower block (leading dimension `_L3_NB`), or null
 end
 # The step as the pool job carries it: `C` is the whole of A, `lup` is the next panel as the
 # look-ahead job describes it, with the local participant count in the slot that job uses for the
 # panel's row count (which is `m - jt0 + 1` here and needs no slot).
 @inline _lustep(C::PtrMatrix{T}, pb::Int, lup::LuPanel{T}) where {T} =
-    LuStep{T}(C.ptr, C.ld, C.m, C.n, pb, lup.roff + 1, lup.nb, lup.ipiv, lup.m)
+    LuStep{T}(C.ptr, C.ld, C.m, C.n, pb, lup.roff + 1, lup.nb, lup.ipiv, lup.m, lup.ptr)
 @inline _lustep(p::GemmPool{T}) where {T} =
-    LuStep{T}(p.Cp, p.ldc, p.m, p.n, p.k, p.laroff + 1, p.lanb, p.laipiv, p.lam)
+    LuStep{T}(p.Cp, p.ldc, p.m, p.n, p.k, p.laroff + 1, p.lanb, p.laipiv, p.lam, p.lap)
 
 # Swap, solve and update trailing columns `j0+1 : j0+len` (counted from `jt0`).
 @inline function _lustep_band!(s::LuStep{T}, j0::Int, len::Int) where {T}
@@ -663,7 +749,22 @@ end
     _laswp!(PtrMatrix{T}(col, s.m, len, s.ld), PtrVector{Int}(s.ipiv, s.jt0 - 1), pc, s.jt0 - 1, 1, len)
     pan = s.a + (pc - 1) * s.ld * sz
     U = PtrMatrix{T}(col + (pc - 1) * sz, s.pb, len, s.ld)
-    _trsm_left!(false, false, false, true, PtrMatrix{T}(pan + (pc - 1) * sz, s.pb, s.pb, s.ld), U, wid)
+    if s.iv == C_NULL
+        _trsm_left!(false, false, false, true, PtrMatrix{T}(pan + (pc - 1) * sz, s.pb, s.pb, s.ld), U, wid)
+    else
+        # The product `_trsm_base_invL!` runs for the unsplit solve, with the inverse the driver
+        # computed once for every band.
+        @scope arn begin
+            tmp = borrow!(arn, T, s.pb, len)
+            _gemm_core!(
+                tmp, PtrMatrix{T}(s.iv, s.pb, s.pb, _L3_NB), U, one(T), zero(T),
+                false, false, false, false, (-1, wid, -1)
+            )
+            for j in 1:len, i in 1:s.pb
+                U[i, j] = tmp[i, j]
+            end
+        end
+    end
     mt = s.m - s.jt0 + 1
     mt > 0 || return nothing
     # A private pack of the panel (`nw = 1`): a shared one would be written by one group and read
@@ -759,12 +860,24 @@ function _lustep_try!(A, ipiv, m::Int, n::Int, k::Int, pc::Int, pb::Int, jt0::In
     # `g0` and the chunk roles are true for a driver on the pool creator's thread only.
     Threads.threadid() == _MT_HOME[] || return -2
     r = _root(A)
-    info = GC.@preserve r ipiv begin
-        C = _pm(A)
-        lup = LuPanel{T}(Ptr{T}(0), 1, g0, pb2, pointer(ipiv), jt0 - 1, jt0 - 1, wid)
+    info = GC.@preserve r ipiv @scope arn begin
+        C = _pm(A); sz = sizeof(T)
+        # Where the solve of the whole row block is one inverse and one product
+        # (`_tri_sme_leaf`), the inverse is computed here once and every band multiplies by it.
+        # `_tri_sme_route` is the question `_trsm_left!` asks: a solve the one-pass route owns is
+        # one pass in every band too, so the step computes what `trsm!` computes for the whole
+        # block at one thread.
+        L11 = PtrMatrix{T}(C.ptr + (pc - 1) * (C.ld + 1) * sz, pb, pb, C.ld)
+        U = PtrMatrix{T}(C.ptr + ((jt0 - 1) * C.ld + pc - 1) * sz, pb, wid, C.ld)
+        ivM = borrow!(arn, T, _L3_NB, _L3_NB)
+        leaf = _tri_sme_route(true, pb, wid, L11, U) == 1
+        leaf && _trtri!(view(ivM, 1:pb, 1:pb), L11, pb, false, true)
+        lup = LuPanel{T}(leaf ? pointer(ivM) : Ptr{T}(0), 1, g0, pb2, pointer(ipiv), jt0 - 1, jt0 - 1, wid)
         Threads.atomic_add!(_MT_LUSTEPS, 1)
-        _gemm_threaded!(C, PtrMatrix{T}(C.ptr, C.m, pb, C.ld), C, -one(T), one(T),
-            false, false, false, false, nw, _MT_KIND_LUSTEP, false, false, false, lup)
+        _gemm_threaded!(
+            C, PtrMatrix{T}(C.ptr, C.m, pb, C.ld), C, -one(T), one(T),
+            false, false, false, false, nw, _MT_KIND_LUSTEP, false, false, false, lup
+        )
     end
     return Int(info)
 end
@@ -875,7 +988,7 @@ end
 # ponytail: an aliased size falls back to the blocked path (measured faster than aliased-flat at 64/96).
 # Flat on a de-aliased ld=n+pad copy would win a further ~17% there — add it if 64/96 ever matter.
 
-function getrf!(A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}; nb::Int = _clu_nb(min(size(A)...), T)) where {T <: BlasComplex}
+@gated ptr function getrf!(A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}; nb::Int = _clu_nb(min(size(A)...), T)) where {T <: BlasComplex}
     Base.require_one_based_indexing(A, ipiv)
     m, n = size(A); k = min(m, n)
     k == 0 && return A, ipiv, 0
@@ -889,7 +1002,7 @@ function getrf!(A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}; nb::Int =
     if _clu_needs_pad(A, m, T)                            # factor in a non-conflicting scratch
         R = m + 8                                          # +8 breaks the set-aliasing (measured: offset ≥8 saturates)
         pref = _clu_pad(T); b = pref[]
-        (size(b, 1) < R || size(b, 2) < n) && (b = _clu_pad_grow!(pref, R, n))
+        (size(b, 1) < R || size(b, 2) < n) && (b = _clu_pad_grow!(pref, max(R, size(b, 1)), max(n, size(b, 2))))
         R = size(b, 1)                                     # true width of the REUSED buffer — see the real twin
         Mw = view(b, 1:m, 1:n)
         ld = stride(A, 2); sz = sizeof(T)
@@ -911,12 +1024,12 @@ end
 # Convenience: allocate ipiv, return (A overwritten with L\U, ipiv, info).
 # `AbstractMatrix{<:Real}` to match the two-argument method — a Dual/BigFloat caller should not have to
 # hand-allocate ipiv just because its element type is not Float64.
-function getrf!(A::AbstractMatrix{<:Real})
+@gated ptr function getrf!(A::AbstractMatrix{<:Real})
     Base.require_one_based_indexing(A)
     ipiv = Vector{Int}(undef, min(size(A)...))
     return getrf!(A, ipiv)
 end
-function getrf!(A::StridedMatrix{T}) where {T <: BlasComplex}
+@gated function getrf!(A::StridedMatrix{T}) where {T <: BlasComplex}
     Base.require_one_based_indexing(A)
     ipiv = Vector{Int}(undef, min(size(A)...))
     return getrf!(A, ipiv)

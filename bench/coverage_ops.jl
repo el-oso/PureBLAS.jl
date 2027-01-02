@@ -231,44 +231,46 @@ end
 
 # One stylesheet for every table below. Vitepress toggles `.dark` on <html>, so that is the hook;
 # `prefers-color-scheme` is kept as a fallback for a bare Documenter build.
-println("""
-```@raw html
-<style>
-.pbg{--l:#e3e6ee;--m:#5d6675;--ok:#1f8a5b;--b1:#7a8496;--b2:#c07d12;--b3:#cf5a35;--b4:#b3243a;
- --okbg:#e9f6ef;--b1bg:#f1f3f7;--b2bg:#fdf3e2;--b3bg:#fceee9;--b4bg:#fbe9ed;
- border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;display:table}
-/* The scroll container. Vitepress gets wide tables to scroll with `.vp-doc table{display:block;
-   overflow-x:auto}`; `.pbg` needs display:table for column sizing, and setting it removes that
-   container. Every th/td here is white-space:nowrap, so the table's min-content width exceeds a
-   narrow content column and it then overflows into the page outline instead of scrolling. Wrap
-   rather than drop the nowrap: a wrapped ratio cell is worse to read than a scrollbar. */
-.pbg-wrap{overflow-x:auto;margin:20px 0;max-width:100%}
-html.dark .pbg{--l:#242c3b;--m:#98a1b3;--ok:#4cc98d;--b1:#8891a3;--b2:#e0a63c;--b3:#f08055;--b4:#ff5f7a;
- --okbg:#12271d;--b1bg:#1a2130;--b2bg:#2a2113;--b3bg:#2c1a15;--b4bg:#2c1420}
-@media (prefers-color-scheme:dark){html:not(.light) .pbg{--l:#242c3b;--m:#98a1b3;--ok:#4cc98d;--b1:#8891a3;
- --b2:#e0a63c;--b3:#f08055;--b4:#ff5f7a;--okbg:#12271d;--b1bg:#1a2130;--b2bg:#2a2113;--b3bg:#2c1a15;--b4bg:#2c1420}}
-.pbg th,.pbg td{border-bottom:1px solid var(--l);padding:7px 12px;text-align:left}
-.pbg thead th{font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--m);white-space:nowrap}
-.pbg tbody th{font-weight:400}
-.pbg td{border-left:1px solid var(--l);white-space:nowrap}
-.pbg .v{font-weight:600}
-.pbg .n{font-size:.82em;color:var(--m);margin-left:7px}
-/* provenance column: the revision a row's numbers were measured at. `hx` (mixed) is deliberately loud —
-   a row whose boxes were swept at different commits is not a uniform measurement and must not read as one. */
-.pbg td.h .n{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;margin-left:0}
-.pbg td.hx{background:var(--b3bg)} .pbg td.hx .n{color:var(--b3);font-weight:600;margin-left:0}
-.pbg td.ok{background:var(--okbg)} .pbg td.ok .v{color:var(--ok)}
-.pbg td.b1{background:var(--b1bg)} .pbg td.b1 .v{color:var(--b1)}
-.pbg td.b2{background:var(--b2bg)} .pbg td.b2 .v{color:var(--b2)}
-.pbg td.b3{background:var(--b3bg)} .pbg td.b3 .v{color:var(--b3)}
-.pbg td.b4{background:var(--b4bg)} .pbg td.b4 .v{color:var(--b4)}
-.pbg-key{display:flex;flex-wrap:wrap;gap:14px;margin:10px 0 0;font-size:12px;color:#5d6675}
-html.dark .pbg-key{color:#98a1b3}
-.pbg-key i{font-style:normal;display:inline-block;width:11px;height:11px;border-radius:2px;
- margin-right:5px;vertical-align:-1px}
-</style>
-```
-""")
+println(
+    """
+    ```@raw html
+    <style>
+    .pbg{--l:#e3e6ee;--m:#5d6675;--ok:#1f8a5b;--b1:#7a8496;--b2:#c07d12;--b3:#cf5a35;--b4:#b3243a;
+     --okbg:#e9f6ef;--b1bg:#f1f3f7;--b2bg:#fdf3e2;--b3bg:#fceee9;--b4bg:#fbe9ed;
+     border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;display:table}
+    /* The scroll container. Vitepress gets wide tables to scroll with `.vp-doc table{display:block;
+       overflow-x:auto}`; `.pbg` needs display:table for column sizing, and setting it removes that
+       container. Every th/td here is white-space:nowrap, so the table's min-content width exceeds a
+       narrow content column and it then overflows into the page outline instead of scrolling. Wrap
+       rather than drop the nowrap: a wrapped ratio cell is worse to read than a scrollbar. */
+    .pbg-wrap{overflow-x:auto;margin:20px 0;max-width:100%}
+    html.dark .pbg{--l:#242c3b;--m:#98a1b3;--ok:#4cc98d;--b1:#8891a3;--b2:#e0a63c;--b3:#f08055;--b4:#ff5f7a;
+     --okbg:#12271d;--b1bg:#1a2130;--b2bg:#2a2113;--b3bg:#2c1a15;--b4bg:#2c1420}
+    @media (prefers-color-scheme:dark){html:not(.light) .pbg{--l:#242c3b;--m:#98a1b3;--ok:#4cc98d;--b1:#8891a3;
+     --b2:#e0a63c;--b3:#f08055;--b4:#ff5f7a;--okbg:#12271d;--b1bg:#1a2130;--b2bg:#2a2113;--b3bg:#2c1a15;--b4bg:#2c1420}}
+    .pbg th,.pbg td{border-bottom:1px solid var(--l);padding:7px 12px;text-align:left}
+    .pbg thead th{font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--m);white-space:nowrap}
+    .pbg tbody th{font-weight:400}
+    .pbg td{border-left:1px solid var(--l);white-space:nowrap}
+    .pbg .v{font-weight:600}
+    .pbg .n{font-size:.82em;color:var(--m);margin-left:7px}
+    /* provenance column: the revision a row's numbers were measured at. `hx` (mixed) is deliberately loud —
+       a row whose boxes were swept at different commits is not a uniform measurement and must not read as one. */
+    .pbg td.h .n{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;margin-left:0}
+    .pbg td.hx{background:var(--b3bg)} .pbg td.hx .n{color:var(--b3);font-weight:600;margin-left:0}
+    .pbg td.ok{background:var(--okbg)} .pbg td.ok .v{color:var(--ok)}
+    .pbg td.b1{background:var(--b1bg)} .pbg td.b1 .v{color:var(--b1)}
+    .pbg td.b2{background:var(--b2bg)} .pbg td.b2 .v{color:var(--b2)}
+    .pbg td.b3{background:var(--b3bg)} .pbg td.b3 .v{color:var(--b3)}
+    .pbg td.b4{background:var(--b4bg)} .pbg td.b4 .v{color:var(--b4)}
+    .pbg-key{display:flex;flex-wrap:wrap;gap:14px;margin:10px 0 0;font-size:12px;color:#5d6675}
+    html.dark .pbg-key{color:#98a1b3}
+    .pbg-key i{font-style:normal;display:inline-block;width:11px;height:11px;border-radius:2px;
+     margin-right:5px;vertical-align:-1px}
+    </style>
+    ```
+    """
+)
 
 for section in ("BLAS-1", "BLAS-2", "BLAS-3", "LAPACK", "Dual BLAS-1", "Dual BLAS-2", "Dual BLAS-3", "Dual LAPACK")
     # Ops are drawn from EXCLUDED as well as `cells`: a routine whose every cell was off-lock must still
@@ -284,10 +286,13 @@ for section in ("BLAS-1", "BLAS-2", "BLAS-3", "LAPACK", "Dual BLAS-1", "Dual BLA
     startswith(section, "Dual") && println(
         "Reference is **LinearAlgebra's generic fallback** over `ForwardDiff.Dual{Tag,Float64,1}` — ",
         "what a forward-mode AD user gets without PureBLAS. `Dual` is not a `BlasFloat`, so no ",
-        "vendor BLAS has a path for it.\n")
+        "vendor BLAS has a path for it.\n"
+    )
     println("```@raw html")
-    println("<div class=\"pbg-wrap\"><table class=\"pbg\"><thead><tr><th>routine</th>",
-            join(("<th>$ua</th>" for ua in UARCH)), "<th>swept at</th><th>toolchain</th></tr></thead><tbody>")
+    println(
+        "<div class=\"pbg-wrap\"><table class=\"pbg\"><thead><tr><th>routine</th>",
+        join(("<th>$ua</th>" for ua in UARCH)), "<th>swept at</th><th>toolchain</th></tr></thead><tbody>"
+    )
     for op in ops
         print("<tr><th><code>$op</code></th>")
         for ua in UARCH
@@ -296,8 +301,10 @@ for section in ("BLAS-1", "BLAS-2", "BLAS-3", "LAPACK", "Dual BLAS-1", "Dual BLA
             if isempty(cs)
                 # "—" means NOT MEASURED. If cells exist but every one was off-lock, say that instead:
                 # the two are opposite situations and must not print the same glyph.
-                print(nx == 0 ? "<td><span class=\"n\">—</span></td>" :
-                    "<td><span class=\"n\">off-lock ($nx)</span></td>")
+                print(
+                    nx == 0 ? "<td><span class=\"n\">—</span></td>" :
+                        "<td><span class=\"n\">off-lock ($nx)</span></td>"
+                )
                 continue
             end
             gs = [c[2] for c in cs]
@@ -323,24 +330,30 @@ for section in ("BLAS-1", "BLAS-2", "BLAS-3", "LAPACK", "Dual BLAS-1", "Dual BLA
     println("```")
 end
 
-println("""
-```@raw html
-<p class="pbg-key">
- <span><i style="background:#1f8a5b"></i>gates (≥ 1.0)</span>
- <span><i style="background:#7a8496"></i>≥ 0.99</span>
- <span><i style="background:#c07d12"></i>≥ 0.95</span>
- <span><i style="background:#cf5a35"></i>≥ 0.85</span>
- <span><i style="background:#b3243a"></i>below 0.85</span>
-</p>
-```
-""")
+println(
+    """
+    ```@raw html
+    <p class="pbg-key">
+     <span><i style="background:#1f8a5b"></i>gates (≥ 1.0)</span>
+     <span><i style="background:#7a8496"></i>≥ 0.99</span>
+     <span><i style="background:#c07d12"></i>≥ 0.95</span>
+     <span><i style="background:#cf5a35"></i>≥ 0.85</span>
+     <span><i style="background:#b3243a"></i>below 0.85</span>
+    </p>
+    ```
+    """
+)
 
 # ── FREQUENCY REPORT → STDERR (stdout is the doc page) ────────────────────────────────────────────
 for (f, ref, bf) in FREQMETA
-    println(stderr, "freq ref  ", rpad(replace(f, "plots_data_" => "", ".txt" => ""), 24),
+    println(
+        stderr, "freq ref  ", rpad(replace(f, "plots_data_" => "", ".txt" => ""), 24),
         ref == 0 ? "(none in header — no cell can be judged off-lock)" :
-        string(ref, "kHz", bf ? "  BACKFILLED from the run header — the per-cell clocks in this cache " *
-            "are NOT measured samples and cannot flag anything" : "  (header achieved clock; cells >1% above it are excluded)"))
+            string(
+                ref, "kHz", bf ? "  BACKFILLED from the run header — the per-cell clocks in this cache " *
+                "are NOT measured samples and cannot flag anything" : "  (header achieved clock; cells >1% above it are excluded)"
+            )
+    )
 end
 if !isempty(OFFLOCK)
     println(stderr, "\nOFF-LOCK: $(length(OFFLOCK)) cell(s) EXCLUDED from the table above — measured >1% \
@@ -348,8 +361,10 @@ if !isempty(OFFLOCK)
     Any routine\nrow marked \"off-lock\" is a partial verdict; re-measure those cells (`op=`/`group=`) and \
     re-splice.")
     for (f, sect, op, ua, sz, drift) in OFFLOCK
-        println(stderr, "  ", rpad("$sect $op@$sz", 30), rpad(ua, 18),
+        println(
+            stderr, "  ", rpad("$sect $op@$sz", 30), rpad(ua, 18),
             rpad(replace(f, "plots_data_" => "", ".txt" => ""), 24),
-            join(("$a=$(k)kHz" for (a, k) in drift), " "))
+            join(("$a=$(k)kHz" for (a, k) in drift), " ")
+        )
     end
 end

@@ -73,12 +73,34 @@ thread pool, and a banded flat loop is never reachable. The side-R recursion bot
 tiles down rather than at `_L3_NB`, and `trmm!`'s tiny fast path carries the same base so the two
 cannot disagree about which calls it may answer directly.
 
-`gemv` reaches SME in both forms, with floors that are not the same quantity: the untransposed form
-asks for `m·n` work (half of L1 in elements), the transposed form asks for **m alone** (256 rows),
+`gemv`, `ger` and `trmv` share one floor: a call goes to the unit when the elements it moves (`m·n` for
+`gemv`, `2·m·n` for `ger`, `n·n/2` for `trmv`) reach half of L1. With 128 KiB of L1 that is order 91, 64
+and 128. The preference `sme_gemv_minwork` sets this number. The transposed `gemv` asks for **m alone**
+(`sme_gemvt_minm` rows),
 because its per-column-group fold is O(1) against O(m) of streamed column and does not care how many
 columns follow. `trmv` hands its off-diagonal scatter to `gemv` from n = 512; `symv` splits its
 off-diagonal into a `gemv`-N and a `gemv`-T from n = 384, reading that block twice in exchange for
 the bandwidth.
+
+What a small call to the unit costs depends on the code around it (measured on an M6, one thread):
+
+- **Calls back to back overlap.** A call returns while the unit is still storing its result. Code that
+  reads the result at once waits for it, and so does every call through the C interface, which ends
+  with a release store.
+- **A call that follows core work is slower.** A 64 x 64 `gemv!` takes about 0.13 µs in a tight loop and
+  0.6 to 0.9 µs when the core works for a microsecond between the calls. The shared floor above is set
+  for such callers, so a tight loop runs some small orders on the core although the unit would be faster.
+- **The core itself runs about 17 % slower for some 35 µs after it first uses the unit.** A program that
+  mixes many tiny calls with its own computation can be faster without the unit. Setting the preference
+  `sme_f64 = false` for PureBLAS and restarting Julia keeps every `Float64` call on the core;
+  `sme_f32 = false` does the same for `Float32`.
+
+Three properties of the SME routes that a caller can observe:
+
+- The SME `scal!` and `axpy!` kernels store `+0.0` where the other kernels store `-0.0`.
+- The SME kernels do not follow the lazy-save protocol of the SME ABI (`TPIDR2_EL0` is not read). A
+  non-Julia program that keeps ZA live across a call into `libpureblas` loses its contents.
+- The `sme_min` preference changes no routing: no route reads it.
 
 ## Two harness properties this page depends on
 
@@ -106,8 +128,9 @@ either way, so vecLib appears to auto-parallelize only certain BLAS-3 routines a
 
 ## Tuning: `tune!()` and its limits
 
-`PureBLAS.tune!(dryrun=true, unlocked=true)` is the on-host auto-calibrator (`src/tune.jl`). It checks
-gemv tile shape, `gemvT` routing, `ger` panel width, `potrf`'s upper-direct cutoff, `sytrf` and banded LU.
+`PureBLAS.tune!(:full; dryrun=true, unlocked=true)` is the on-host auto-calibrator (`src/tune.jl`) at its
+widest level. It checks gemv tile shape, `gemvT` routing, `ger` panel width, `potrf`'s upper-direct cutoff,
+`sytrf`, banded LU, the `pbtrf` kernel switches and the `geqp3` entry area.
 `gemm`'s microkernel tile shape (`_MR`x`_NR`) is derived from `_ILP_TARGET=16` and is not calibrated by
 `tune!()`.
 

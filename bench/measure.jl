@@ -77,8 +77,10 @@ statistic produced it; `169.9 (median of 5)` does not, and that is the differenc
 estimator swap in the first message and catching it in the fortieth.
 """
 function report(label, ts::AbstractVector{<:Real}; unit = "ms", scale = 1.0e3)
-    return string(label, " ", round(tstat(ts) * scale; digits = 4), " ", unit,
-                  " (", ESTIMATOR, " of ", length(ts), ")")
+    return string(
+        label, " ", round(tstat(ts) * scale; digits = 4), " ", unit,
+        " (", ESTIMATOR, " of ", length(ts), ")"
+    )
 end
 
 """
@@ -102,10 +104,12 @@ Choosing badly is only possible if choosing is possible, so this makes those fiv
 
 `arms` is a vector of `name => f` where `f(ctx)` does the work; `ctx` is whatever `setup()` returned.
 """
-function ab(arms::AbstractVector; rounds::Int = 8, reps::Int = 1, setup = () -> nothing,
-            samples::Int = 48, seconds::Float64 = 0.5, nboot::Int = 4000, seed::Int = 20260804,
-            alternate::Bool = false,   # measured unnecessary — see the null test cited below
-            check = nothing)           # ctx -> Bool, run once per arm BEFORE timing
+function ab(
+        arms::AbstractVector; rounds::Int = 8, reps::Int = 1, setup = () -> nothing,
+        samples::Int = 48, seconds::Float64 = 0.5, nboot::Int = 4000, seed::Int = 20260804,
+        alternate::Bool = false,   # measured unnecessary — see the null test cited below
+        check = nothing
+    )           # ctx -> Bool, run once per arm BEFORE timing
     n = length(arms)
     # CORRECTNESS BEFORE SPEED. `check` receives the ctx AFTER an arm has run and must return true.
     # A fast arm computing the wrong thing is not a datapoint, and an arm whose ROUTING silently fell
@@ -143,11 +147,13 @@ function ab(arms::AbstractVector; rounds::Int = 8, reps::Int = 1, setup = () -> 
             # Two /sys reads against a ≥0.5 s window is unmeasurable overhead, and it is what lets a
             # calibration run on an unlocked machine: cycles are invariant to boost, wall time is not.
             k0 = _khz()
-            b = @be setup() (c -> begin
-                for _ in 1:reps
-                    f(c)
+            b = @be setup() (
+                c -> begin
+                    for _ in 1:reps
+                        f(c)
+                    end
                 end
-            end) evals = 1 samples = samples seconds = seconds
+            ) evals = 1 samples = samples seconds = seconds
             k1 = _khz()
             t = tstat(Float64[s.time for s in b.samples])
             push!(ts[i], t)
@@ -173,10 +179,14 @@ function ab(arms::AbstractVector; rounds::Int = 8, reps::Int = 1, setup = () -> 
         m = tstat(rel)
         bs = [tstat(rel[rand(rng, 1:rounds, rounds)]) for _ in 1:nboot]
         sort!(bs)
-        push!(out, (name = arms[i][1], ratio = m,
-                    lo = bs[max(1, round(Int, 0.025nboot))], hi = bs[min(nboot, round(Int, 0.975nboot))],
-                    secs = tstat(ts[i]), cycles = havecyc ? tstat(cyc[i]) : NaN,
-                    usecycles = havecyc, khz_spread = kspread, rounds = rounds))
+        push!(
+            out, (
+                name = arms[i][1], ratio = m,
+                lo = bs[max(1, round(Int, 0.025nboot))], hi = bs[min(nboot, round(Int, 0.975nboot))],
+                secs = tstat(ts[i]), cycles = havecyc ? tstat(cyc[i]) : NaN,
+                usecycles = havecyc, khz_spread = kspread, rounds = rounds,
+            )
+        )
     end
     return out
 end
@@ -193,8 +203,14 @@ who is faster, never whether either is near the machine's ceiling. Compare the r
 `achievable_bandwidth()` below.
 """
 function roofline(res; bytes::Real = 0, flops::Real = 0, reps::Int = 1)
-    return [merge(r, (gbs = bytes > 0 ? bytes * reps / r.secs / 1e9 : NaN,
-                      gflops = flops > 0 ? flops * reps / r.secs / 1e9 : NaN)) for r in res]
+    return [
+        merge(
+            r, (
+                gbs = bytes > 0 ? bytes * reps / r.secs / 1.0e9 : NaN,
+                gflops = flops > 0 ? flops * reps / r.secs / 1.0e9 : NaN,
+            )
+        ) for r in res
+    ]
 end
 
 # NO `achievable_bandwidth` YET — DELIBERATELY. Two attempts were both wrong and would have produced
@@ -222,9 +238,11 @@ function abshow(res; label = "")
     isempty(label) || println(label)
     println("  ", rpad("arm", 12), rpad("rel", 8), rpad("95% CI", 18), "$(ESTIMATOR) of $(res[1].rounds) rounds")
     for r in res
-        println("  ", rpad(r.name, 12), rpad(round(r.ratio; digits = 3), 8),
-                rpad(string("[", round(r.lo; digits = 3), ", ", round(r.hi; digits = 3), "]"), 18),
-                round(r.secs * 1e3; digits = 3), " ms")
+        println(
+            "  ", rpad(r.name, 12), rpad(round(r.ratio; digits = 3), 8),
+            rpad(string("[", round(r.lo; digits = 3), ", ", round(r.hi; digits = 3), "]"), 18),
+            round(r.secs * 1.0e3; digits = 3), " ms"
+        )
     end
     return nothing
 end

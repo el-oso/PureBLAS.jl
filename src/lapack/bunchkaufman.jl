@@ -9,22 +9,31 @@
 #   ipiv[k] = ipiv[k+1] < 0 (uplo='U')  : 2×2 pivot in (k-1,k); rows/cols k-1 and -ipiv[k] interchanged.
 #
 # The pivot decision copies LAPACK's `dsytf2`/`zhetf2`/`zsytf2` EXACTLY: the α=(1+√17)/8 threshold and
-# the 1×1-vs-2×2 selection (ABSAKK ≥ α·COLMAX → 1×1; else the ROWMAX branch). This is the UNBLOCKED
-# Bunch-Kaufman (partial pivoting, LAPACK default `dsytrf`'s base case). Generic scalar loops keep the
-# path AD-traceable and trim-safe over any T<:Number; the rank-1/rank-2 trailing updates are written as
-# explicit triangular loops (the LAPACK `dsyr`/`dsyr2`/`dger` calls).
+# the 1×1-vs-2×2 selection (ABSAKK ≥ α·COLMAX → 1×1; else the ROWMAX branch).
+#
+# Two kernels, chosen by `_bk_factor!`:
+#   • `_sytf2_lower!`/`_sytf2_upper!` — the UNBLOCKED factorization (`dsytf2`/`zhetf2`/`zsytf2`). Generic
+#     scalar loops over any T<:Number, so the path is AD-traceable and trim-safe; the rank-1/rank-2
+#     trailing updates are explicit triangular loops (the LAPACK `dsyr`/`dsyr2`/`dger` calls).
+#   • `_sytrf_blocked_lower!`/`_sytrf_blocked_upper!` — the BLOCKED factorization (`dsytrf` over
+#     `dlasyf`/`zlasyf`/`zlahef` panels) for the BLAS and pair types with unit row stride, real and
+#     complex, symmetric and Hermitian.
 #
 # `sytrs!`/`hetrs!` solve A·X=B from the factors (mirrors `dsytrs`/`zhetrs`/`zsytrs`).
-#
-# ponytail: scalar-generic, not SIMD-tuned — correctness-first standalone kernel; the trailing update is
-# the syr/ger hot spot to vectorize later when assembled behind the L2 fast paths.
 
-# LAPACK CABS1 / IDAMAX-IZAMAX magnitude: |re|+|im| (== abs on reals). Used for all off-diagonal
-# comparisons and the column/row index-max, matching idamax (real) and izamax (complex).
+# LAPACK CABS1: |re|+|im| (== abs on reals).
 @inline _bk_cabs1(x::Real) = abs(x)
 @inline _bk_cabs1(x::Complex) = abs(real(x)) + abs(imag(x))
 
+# LAPACK CABS1 / IDAMAX-IZAMAX magnitude, |re|+|im| (== abs on reals), of the VALUE: a plain real number for a
+# ForwardDiff Dual (`_l1v`). Every pivot COMPARISON uses it, so that the pivot sequence, `ipiv` and
+# `info` are decided by the values alone and do not depend on the partials.
+@inline _cabs1v(x::Real) = _l1v(x)
+@inline _cabs1v(x::Complex) = _l1v(real(x)) + _l1v(imag(x))
+
 const _BK_ALPHA = (1 + sqrt(17.0)) / 8   # (1+√17)/8 ≈ 0.6403882, the Bunch-Kaufman pivot threshold
+# α in the type of the pivot magnitudes (`real(T)` for plain numbers, the value type for a Dual).
+@inline _bk_alpha(::Type{T}) where {T} = oftype(_cabs1v(zero(T)), _BK_ALPHA)
 
 # ---------------------------------------------------------------------------------------------------
 # Factorization
@@ -32,9 +41,9 @@ const _BK_ALPHA = (1 + sqrt(17.0)) / 8   # (1+√17)/8 ≈ 0.6403882, the Bunch-
 
 # Index of the max |·| (CABS1) entry among A[rows, col]; returns the row index. rows must be non-empty.
 @inline function _bk_colmax(A, rows::UnitRange{Int}, col::Int)
-    imax = first(rows); cmax = _bk_cabs1(A[imax, col])
+    imax = first(rows); cmax = _cabs1v(A[imax, col])
     @inbounds for i in rows
-        v = _bk_cabs1(A[i, col])
+        v = _cabs1v(A[i, col])
         if v > cmax
             cmax = v; imax = i
         end
@@ -43,9 +52,9 @@ const _BK_ALPHA = (1 + sqrt(17.0)) / 8   # (1+√17)/8 ≈ 0.6403882, the Bunch-
 end
 # Index of the max |·| entry among A[row, cols] (a row scan); returns the col index.
 @inline function _bk_rowmax(A, row::Int, cols::UnitRange{Int})
-    jmax = first(cols); rmax = _bk_cabs1(A[row, jmax])
+    jmax = first(cols); rmax = _cabs1v(A[row, jmax])
     @inbounds for j in cols
-        v = _bk_cabs1(A[row, j])
+        v = _cabs1v(A[row, j])
         if v > rmax
             rmax = v; jmax = j
         end
@@ -57,16 +66,16 @@ end
 function _sytf2_lower!(A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}, herm::Bool) where {T}
     n = size(A, 1)
     Tr = real(T)
-    alpha = Tr(_BK_ALPHA)
+    alpha = _bk_alpha(T)
     info = 0
     k = 1
     @inbounds while k <= n
         kstep = 1
-        absakk = herm ? abs(real(A[k, k])) : _bk_cabs1(A[k, k])
+        absakk = herm ? _cabs1v(real(A[k, k])) : _cabs1v(A[k, k])
         if k < n
             imax, colmax = _bk_colmax(A, (k + 1):n, k)
         else
-            imax = k; colmax = zero(Tr)
+            imax = k; colmax = zero(alpha)
         end
         kp = k
         if max(absakk, colmax) == 0 || isnan(absakk)     # dsytf2: a NaN pivot is singular, step 1×1
@@ -85,7 +94,7 @@ function _sytf2_lower!(A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}, he
                 end
                 if absakk >= alpha * colmax * (colmax / rowmax)
                     kp = k                               # 1×1 pivot
-                elseif (herm ? abs(real(A[imax, imax])) : _bk_cabs1(A[imax, imax])) >= alpha * rowmax
+                elseif (herm ? _cabs1v(real(A[imax, imax])) : _cabs1v(A[imax, imax])) >= alpha * rowmax
                     kp = imax                            # 1×1 pivot, interchange k <-> imax
                 else
                     kp = imax; kstep = 2                 # 2×2 pivot
@@ -201,16 +210,16 @@ end
 function _sytf2_upper!(A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}, herm::Bool) where {T}
     n = size(A, 1)
     Tr = real(T)
-    alpha = Tr(_BK_ALPHA)
+    alpha = _bk_alpha(T)
     info = 0
     k = n
     @inbounds while k >= 1
         kstep = 1
-        absakk = herm ? abs(real(A[k, k])) : _bk_cabs1(A[k, k])
+        absakk = herm ? _cabs1v(real(A[k, k])) : _cabs1v(A[k, k])
         if k > 1
             imax, colmax = _bk_colmax(A, 1:(k - 1), k)
         else
-            imax = k; colmax = zero(Tr)
+            imax = k; colmax = zero(alpha)
         end
         kp = k
         if max(absakk, colmax) == 0 || isnan(absakk)     # dsytf2: a NaN pivot is singular, step 1×1
@@ -228,7 +237,7 @@ function _sytf2_upper!(A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}, he
                 end
                 if absakk >= alpha * colmax * (colmax / rowmax)
                     kp = k
-                elseif (herm ? abs(real(A[imax, imax])) : _bk_cabs1(A[imax, imax])) >= alpha * rowmax
+                elseif (herm ? _cabs1v(real(A[imax, imax])) : _cabs1v(A[imax, imax])) >= alpha * rowmax
                     kp = imax
                 else
                     kp = imax; kstep = 2
@@ -363,8 +372,7 @@ function _lasyf_lower!(
         W::AbstractMatrix{T}, xs::AbstractVector{T}, nb::Int
     ) where {T}
     n = size(A, 1)
-    Tr = real(T)
-    alpha = Tr(_BK_ALPHA)
+    alpha = _bk_alpha(T)
     info = 0
     k = 1
     @inbounds while !(k >= nb && nb < n) && k <= n
@@ -377,19 +385,21 @@ function _lasyf_lower!(
             for t in 1:(k - 1)
                 xs[t] = W[k, t]
             end
-            _gemv!(false, false, n - k + 1, k - 1, -one(T),
-                view(A, k:n, 1:(k - 1)), xs, 1, one(T), view(W, k:n, k), 1)
+            _gemv!(
+                false, false, n - k + 1, k - 1, -one(T),
+                view(A, k:n, 1:(k - 1)), xs, 1, one(T), view(W, k:n, k), 1
+            )
         end
 
         kstep = 1
-        absakk = _bk_cabs1(W[k, k])
+        absakk = _cabs1v(W[k, k])
         if k < n
             imax, colmax = _bk_colmax(W, (k + 1):n, k)
         else
-            imax = k; colmax = zero(Tr)
+            imax = k; colmax = zero(alpha)
         end
 
-        if max(absakk, colmax) == zero(Tr) || isnan(absakk)     # dlasyf: a NaN pivot is singular, 1×1
+        if max(absakk, colmax) == 0 || isnan(absakk)     # dlasyf: a NaN pivot is singular, 1×1
             info == 0 && (info = k)
             kp = k
             # Column k of A still holds its values from before this panel's update; the updated
@@ -414,8 +424,10 @@ function _lasyf_lower!(
                     for t in 1:(k - 1)
                         xs[t] = W[imax, t]
                     end
-                    _gemv!(false, false, n - k + 1, k - 1, -one(T),
-                        view(A, k:n, 1:(k - 1)), xs, 1, one(T), view(W, k:n, k + 1), 1)
+                    _gemv!(
+                        false, false, n - k + 1, k - 1, -one(T),
+                        view(A, k:n, 1:(k - 1)), xs, 1, one(T), view(W, k:n, k + 1), 1
+                    )
                 end
                 _, rowmax = _bk_colmax(W, k:(imax - 1), k + 1)
                 if imax < n
@@ -424,7 +436,7 @@ function _lasyf_lower!(
                 end
                 if absakk >= alpha * colmax * (colmax / rowmax)
                     kp = k
-                elseif _bk_cabs1(W[imax, k + 1]) >= alpha * rowmax
+                elseif _cabs1v(W[imax, k + 1]) >= alpha * rowmax
                     kp = imax
                     for i in k:n                          # updated imax column becomes the pivot col
                         W[i, k] = W[i, k + 1]
@@ -498,17 +510,21 @@ function _lasyf_lower!(
         j = k
         while j <= n
             jb = min(nb, n - j + 1)
-            _lasyf_diag!(view(A, j:(j + jb - 1), j:(j + jb - 1)),
-                view(A, j:(j + jb - 1), 1:kb), view(W, j:(j + jb - 1), 1:kb), false)  # up=false
+            _lasyf_diag!(
+                view(A, j:(j + jb - 1), j:(j + jb - 1)),
+                view(A, j:(j + jb - 1), 1:kb), view(W, j:(j + jb - 1), 1:kb), false
+            )  # up=false
             if j + jb <= n
                 # `_gemm_trailing!`, not the kwarg `gemm!`: the latter gates on `C isa StridedMatrix`,
                 # which PtrMatrix is NOT, so a Mode-1 / .so caller would silently take the generic
                 # kernel (banded_chol.jl:517-521 documents the same trap). It threads when the shape
                 # earns it; a bare `_gemm_core!` cannot, because its `nw` says which worker the caller
                 # IS rather than asking for any.
-                _gemm_trailing!(view(A, (j + jb):n, j:(j + jb - 1)),
+                _gemm_trailing!(
+                    view(A, (j + jb):n, j:(j + jb - 1)),
                     view(A, (j + jb):n, 1:kb), view(W, j:(j + jb - 1), 1:kb),
-                    -one(T), one(T), false, true, false)
+                    -one(T), one(T), false, true, false
+                )
             end
             j += jb
         end
@@ -581,8 +597,10 @@ function _lahef_lower!(
             for t in 1:(k - 1)
                 xs[t] = conj(W[k, t])                      # see deviation (1)
             end
-            _gemv!(false, false, n - k + 1, k - 1, -one(T),
-                view(A, k:n, 1:(k - 1)), xs, 1, one(T), view(W, k:n, k), 1)
+            _gemv!(
+                false, false, n - k + 1, k - 1, -one(T),
+                view(A, k:n, 1:(k - 1)), xs, 1, one(T), view(W, k:n, k), 1
+            )
         end
         W[k, k] = real(W[k, k])
 
@@ -591,7 +609,7 @@ function _lahef_lower!(
         if k < n
             imax, colmax = _bk_colmax(W, (k + 1):n, k)
         else
-            imax = k; colmax = zero(Tr)
+            imax = k; colmax = zero(alpha)
         end
 
         if max(absakk, colmax) == zero(Tr) || isnan(absakk)     # dlasyf: a NaN pivot is singular, 1×1
@@ -617,8 +635,10 @@ function _lahef_lower!(
                     for t in 1:(k - 1)
                         xs[t] = conj(W[imax, t])
                     end
-                    _gemv!(false, false, n - k + 1, k - 1, -one(T),
-                        view(A, k:n, 1:(k - 1)), xs, 1, one(T), view(W, k:n, k + 1), 1)
+                    _gemv!(
+                        false, false, n - k + 1, k - 1, -one(T),
+                        view(A, k:n, 1:(k - 1)), xs, 1, one(T), view(W, k:n, k + 1), 1
+                    )
                 end
                 W[imax, k + 1] = real(W[imax, k + 1])
                 _, rowmax = _bk_colmax(W, k:(imax - 1), k + 1)
@@ -701,13 +721,17 @@ function _lahef_lower!(
             jb = min(nb, n - j + 1)
             # her2k additionally zeroes the imaginary diagonal for free, which is what zlahef's
             # A(JJ,JJ) = DBLE(...) bracketing exists to do.
-            her2k!(view(A, j:(j + jb - 1), j:(j + jb - 1)),
+            her2k!(
+                view(A, j:(j + jb - 1), j:(j + jb - 1)),
                 view(A, j:(j + jb - 1), 1:kb), view(W, j:(j + jb - 1), 1:kb);
-                uplo = 'L', trans = 'N', alpha = -one(T) / 2, beta = one(Tr))
+                uplo = 'L', trans = 'N', alpha = -one(T) / 2, beta = one(Tr)
+            )
             if j + jb <= n
-                _gemm_trailing!(view(A, (j + jb):n, j:(j + jb - 1)),
+                _gemm_trailing!(
+                    view(A, (j + jb):n, j:(j + jb - 1)),
                     view(A, (j + jb):n, 1:kb), view(W, j:(j + jb - 1), 1:kb),
-                    -one(T), one(T), false, true, true)             # cB=true ⇒ Wᴴ
+                    -one(T), one(T), false, true, true
+                )             # cB=true ⇒ Wᴴ
             end
             j += jb
         end
@@ -741,8 +765,7 @@ function _lasyf_upper!(
         W::AbstractMatrix{T}, xs::AbstractVector{T}, nb::Int
     ) where {T}
     n = size(A, 1)
-    Tr = real(T)
-    alpha = Tr(_BK_ALPHA)
+    alpha = _bk_alpha(T)
     info = 0
     k = n
     @inbounds while true
@@ -756,19 +779,21 @@ function _lasyf_upper!(
             for t in 1:(n - k)
                 xs[t] = W[k, kw + t]
             end
-            _gemv!(false, false, k, n - k, -one(T),
-                view(A, 1:k, (k + 1):n), xs, 1, one(T), view(W, 1:k, kw), 1)
+            _gemv!(
+                false, false, k, n - k, -one(T),
+                view(A, 1:k, (k + 1):n), xs, 1, one(T), view(W, 1:k, kw), 1
+            )
         end
 
         kstep = 1
-        absakk = _bk_cabs1(W[k, kw])
+        absakk = _cabs1v(W[k, kw])
         if k > 1
             imax, colmax = _bk_colmax(W, 1:(k - 1), kw)
         else
-            imax = k; colmax = zero(Tr)
+            imax = k; colmax = zero(alpha)
         end
 
-        if max(absakk, colmax) == zero(Tr) || isnan(absakk)     # dlasyf: a NaN pivot is singular, 1×1
+        if max(absakk, colmax) == 0 || isnan(absakk)     # dlasyf: a NaN pivot is singular, 1×1
             info == 0 && (info = k)
             kp = k
             # Column k of A still holds its values from before this panel's update; the updated
@@ -790,8 +815,10 @@ function _lasyf_upper!(
                     for t in 1:(n - k)
                         xs[t] = W[imax, kw + t]
                     end
-                    _gemv!(false, false, k, n - k, -one(T),
-                        view(A, 1:k, (k + 1):n), xs, 1, one(T), view(W, 1:k, kw - 1), 1)
+                    _gemv!(
+                        false, false, k, n - k, -one(T),
+                        view(A, 1:k, (k + 1):n), xs, 1, one(T), view(W, 1:k, kw - 1), 1
+                    )
                 end
                 _, rowmax = _bk_colmax(W, (imax + 1):k, kw - 1)
                 if imax > 1
@@ -800,7 +827,7 @@ function _lasyf_upper!(
                 end
                 if absakk >= alpha * colmax * (colmax / rowmax)
                     kp = k
-                elseif _bk_cabs1(W[imax, kw - 1]) >= alpha * rowmax
+                elseif _cabs1v(W[imax, kw - 1]) >= alpha * rowmax
                     kp = imax
                     for i in 1:k
                         W[i, kw] = W[i, kw - 1]
@@ -871,14 +898,18 @@ function _lasyf_upper!(
         while j >= 1
             jb = min(nb, k - j + 1)
             if jb > 0
-                _lasyf_diag!(view(A, j:(j + jb - 1), j:(j + jb - 1)),
+                _lasyf_diag!(
+                    view(A, j:(j + jb - 1), j:(j + jb - 1)),
                     view(A, j:(j + jb - 1), (k + 1):n),
-                    view(W, j:(j + jb - 1), (kw + 1):nb), true)
+                    view(W, j:(j + jb - 1), (kw + 1):nb), true
+                )
                 if j > 1
-                    _gemm_trailing!(view(A, 1:(j - 1), j:(j + jb - 1)),
+                    _gemm_trailing!(
+                        view(A, 1:(j - 1), j:(j + jb - 1)),
                         view(A, 1:(j - 1), (k + 1):n),
                         view(W, j:(j + jb - 1), (kw + 1):nb),
-                        -one(T), one(T), false, true, false)
+                        -one(T), one(T), false, true, false
+                    )
                 end
             end
             j -= nb
@@ -911,7 +942,7 @@ end
 #      `+= k-1` corrupts every 2×2 block outside the first panel.
 #  (3) info is offset by k-1 (the sub-problem is the TRAILING block here; the upper driver's is the
 #      LEADING one and needs neither remap nor offset).
-# `_sytf2_lower!` remains the tail (k > n-nb), the whole path for non-BlasFloat T, and the small-n
+# `_sytf2_lower!` remains the tail (k > n-nb), the whole path for any other T, and the small-n
 # path — the last falls out structurally from nb >= n with no extra threshold.
 function _sytrf_blocked_lower!(
         A::AbstractMatrix{T}, ipiv::AbstractVector{<:Integer}, nb::Int, herm::Bool = false
@@ -977,8 +1008,10 @@ function _lahef_upper!(
             for t in 1:(n - k)
                 xs[t] = conj(W[k, kw + t])
             end
-            _gemv!(false, false, k, n - k, -one(T),
-                view(A, 1:k, (k + 1):n), xs, 1, one(T), view(W, 1:k, kw), 1)
+            _gemv!(
+                false, false, k, n - k, -one(T),
+                view(A, 1:k, (k + 1):n), xs, 1, one(T), view(W, 1:k, kw), 1
+            )
             W[k, kw] = real(W[k, kw])
         end
 
@@ -987,7 +1020,7 @@ function _lahef_upper!(
         if k > 1
             imax, colmax = _bk_colmax(W, 1:(k - 1), kw)
         else
-            imax = k; colmax = zero(Tr)
+            imax = k; colmax = zero(alpha)
         end
 
         if max(absakk, colmax) == zero(Tr) || isnan(absakk)     # dlasyf: a NaN pivot is singular, 1×1
@@ -1013,8 +1046,10 @@ function _lahef_upper!(
                     for t in 1:(n - k)
                         xs[t] = conj(W[imax, kw + t])
                     end
-                    _gemv!(false, false, k, n - k, -one(T),
-                        view(A, 1:k, (k + 1):n), xs, 1, one(T), view(W, 1:k, kw - 1), 1)
+                    _gemv!(
+                        false, false, k, n - k, -one(T),
+                        view(A, 1:k, (k + 1):n), xs, 1, one(T), view(W, 1:k, kw - 1), 1
+                    )
                     W[imax, kw - 1] = real(W[imax, kw - 1])
                 end
                 _, rowmax = _bk_colmax(W, (imax + 1):k, kw - 1)
@@ -1096,15 +1131,19 @@ function _lahef_upper!(
         while j >= 1
             jb = min(nb, k - j + 1)
             if jb > 0
-                her2k!(view(A, j:(j + jb - 1), j:(j + jb - 1)),
+                her2k!(
+                    view(A, j:(j + jb - 1), j:(j + jb - 1)),
                     view(A, j:(j + jb - 1), (k + 1):n),
                     view(W, j:(j + jb - 1), (kw + 1):nb);
-                    uplo = 'U', trans = 'N', alpha = -one(T) / 2, beta = one(Tr))
+                    uplo = 'U', trans = 'N', alpha = -one(T) / 2, beta = one(Tr)
+                )
                 if j > 1
-                    _gemm_trailing!(view(A, 1:(j - 1), j:(j + jb - 1)),
+                    _gemm_trailing!(
+                        view(A, 1:(j - 1), j:(j + jb - 1)),
                         view(A, 1:(j - 1), (k + 1):n),
                         view(W, j:(j + jb - 1), (kw + 1):nb),
-                        -one(T), one(T), false, true, true)          # cB=true ⇒ Wᴴ
+                        -one(T), one(T), false, true, true
+                    )          # cB=true ⇒ Wᴴ
                 end
             end
             j -= nb
@@ -1259,16 +1298,15 @@ end
 # Dispatch. Gated on `_strided1`, NOT `A isa StridedMatrix`: cabi_lapack.jl calls sytrf!/hetrf! with
 # a PtrMatrix, so a StridedMatrix gate would leave Mode 1 and the .so on the unblocked kernel — the
 # port would be invisible exactly where LBT users live.
-# REAL (symmetric) is blocked in BOTH triangles. Complex is NOT: `zlahef` is not `dlasyf` plus a few
-# conjugations — it stores conj(W) so the trailing update can stay a plain transpose ("note that
-# conjg(W) is actually stored"), and it realifies the diagonal and conjugates the crossing strip at
-# points that have no symmetric counterpart. That is a separate kernel and gets its own port, not a
-# Val{HERM} thread through this one. Complex-symmetric (herm=false, T<:Complex) is also excluded: the
-# real panel's `_bk_cabs1`/α logic carries over but the syr2k-based trailing update does not without
-# the same care, so it stays on the validated unblocked path until measured.
+# The BLAS types and the pair types are blocked in BOTH triangles: real and complex-symmetric through the `_lasyf_*`
+# panels, complex Hermitian (`herm`) through the `_lahef_*` panels. `zlahef` is not `dlasyf` plus a
+# few conjugations — it stores conj(W) so the trailing update can stay a plain transpose, and it
+# realifies the diagonal and conjugates the crossing strip at points that have no symmetric
+# counterpart — which is why it is a separate kernel. Any other T (complex duals included), a non-unit row stride, and
+# n ≤ nb take the unblocked kernel.
 @inline function _bk_factor!(A::AbstractMatrix{T}, ipiv, lower::Bool, herm::Bool) where {T}
     n = size(A, 1)
-    if T <: BlasFloat && _strided1(A)
+    if _blas_or_pair(T) && _strided1(A)
         nb = _sytrf_nb(T, n)
         if nb > 1 && nb < n
             return lower ? _sytrf_blocked_lower!(A, ipiv, nb, herm) :
@@ -1285,7 +1323,7 @@ Bunch-Kaufman factorization of a symmetric (or complex-symmetric) matrix A = L·
 in place in the `uplo` triangle. `ipiv` (length n) receives the LAPACK pivot encoding. Returns
 `info` (0, or the index of the first zero pivot block). Generic over T<:Number.
 """
-function sytrf!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer}; uplo::Char = 'L')
+@gated function sytrf!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer}; uplo::Char = 'L')
     Base.require_one_based_indexing(A, ipiv)
     n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("sytrf!: A must be square"))
@@ -1301,7 +1339,7 @@ Bunch-Kaufman factorization of a Hermitian matrix A = L·D·Lᴴ / U·D·Uᴴ. F
 identical to `sytrf!` (real symmetric). Otherwise the Hermitian variant (real diagonal, conjugated
 off-diagonals) is used, mirroring LAPACK `zhetf2`.
 """
-function hetrf!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer}; uplo::Char = 'L')
+@gated function hetrf!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer}; uplo::Char = 'L')
     Base.require_one_based_indexing(A, ipiv)
     n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("hetrf!: A must be square"))
@@ -1511,7 +1549,9 @@ function sytrs!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer}, B::AbstractV
     n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("sytrs!: A must be square"))
     size(B, 1) == n || throw(DimensionMismatch("sytrs!: size(B,1) must equal size(A,1)"))
+    length(ipiv) == n || throw(DimensionMismatch("sytrs!: length(ipiv) must equal size(A,1)"))
     (uplo == 'L' || uplo == 'U') || throw(ArgumentError("sytrs!: uplo must be 'L' or 'U'"))
+    _check_ipiv_bk(:sytrs!, ipiv, n)
     # B goes to the kernels AS GIVEN — no `reshape(B, n, 1)` for a vector RHS. The kernels touch B only
     # through `size(B,2)` (== 1 for a vector), `axes(B,2)` and `B[i,j]`, all legal on an AbstractVector
     # with a trailing index of 1. The reshape cost 48 B (the Array header) on every vector-RHS call, and
@@ -1531,7 +1571,9 @@ function hetrs!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer}, B::AbstractV
     n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("hetrs!: A must be square"))
     size(B, 1) == n || throw(DimensionMismatch("hetrs!: size(B,1) must equal size(A,1)"))
+    length(ipiv) == n || throw(DimensionMismatch("hetrs!: length(ipiv) must equal size(A,1)"))
     (uplo == 'L' || uplo == 'U') || throw(ArgumentError("hetrs!: uplo must be 'L' or 'U'"))
+    _check_ipiv_bk(:hetrs!, ipiv, n)
     herm = eltype(A) <: Complex
     uplo == 'L' ? _sytrs_lower!(A, ipiv, B, herm) : _sytrs_upper!(A, ipiv, B, herm)   # see sytrs!
     return B

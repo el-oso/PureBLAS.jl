@@ -80,7 +80,7 @@ function routetoken_scan()
         for (i, ln) in enumerate(lines)
             # Crude function tracking: a `function` at column 0 opens, `end` at column 0 closes. Good
             # enough because every token-bearing routine here is a top-level function.
-            if occursin(r"^(function|@inline function|@noinline function)\b", ln)
+            if occursin(r"^(@gated (ptr )?)?(function|@inline function|@noinline function)\b", ln)
                 depth = 1
                 intoken = occursin(_RT_HAS_TOKEN, ln)
             elseif depth == 1 && occursin(r"^end\b", ln)
@@ -132,9 +132,13 @@ if abspath(PROGRAM_FILE) == @__FILE__
             println("route-token lint: PASS ($(length(r.hits)) size-keyed predicates reviewed)")
         else
             println("route-token lint: FAIL")
-            foreach(x -> println("  NEW   ", x,
-                "\n          → read the token (`_rt_m`/`_rt_n`/`_rt_k`), or baseline it with the reason, ",
-                "or mark `# route-ok:` if it is a FLOOR on the tile actually handed to a kernel"), r.new)
+            foreach(
+                x -> println(
+                    "  NEW   ", x,
+                    "\n          → read the token (`_rt_m`/`_rt_n`/`_rt_k`), or baseline it with the reason, ",
+                    "or mark `# route-ok:` if it is a FLOOR on the tile actually handed to a kernel"
+                ), r.new
+            )
             foreach(x -> println("  STALE ", x, "  — the site moved or was fixed; update the baseline"), r.stale)
             exit(1)
         end

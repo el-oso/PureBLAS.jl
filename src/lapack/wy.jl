@@ -58,7 +58,7 @@ bs×bs scratch (`VᵀV`, upper triangle only is read back). `Tm` is written in F
 explicit-zero strict lower triangle, so `wy_apply!`/any `gemm!`-based consumer may read the
 whole matrix safely.
 """
-function wy_t!(
+@gated function wy_t!(
         Tm::AbstractMatrix{T}, Apanel::AbstractMatrix{T}, tau::AbstractVector{T},
         G::AbstractMatrix{T}
     ) where {T}
@@ -95,7 +95,7 @@ sweeps are the CALLER'S responsibility (loop panels forward for `'T'`, reverse f
 mirrors of `Qᵀ = H_k⋯H_1` / `Q = H_1⋯H_k`); this kernel is single-block by design (dissolves the
 "reversed block order" concern into caller-side looping rather than an internal direction flag).
 """
-function wy_apply!(
+@gated function wy_apply!(
         trans::Char, C::AbstractMatrix{T}, Apanel::AbstractMatrix{T},
         Tm::AbstractMatrix{T}, ws::WYApplyWorkspace{T}
     ) where {T}
@@ -120,6 +120,8 @@ Query PureBLAS's own derived QR panel width for an m×n problem (the `geqrf!`/`_
 logic, made queryable — design_qr_m5b.md §A7.1: PureSparse's frontal block width must be
 PureBLAS-derived, never a PureSparse literal, mirroring `faer`'s own `recommended_block_size`
 query as precedent, not spec). Float64 only (the tuned path); returns the same cache-residency-
-derived panel width `geqrf!` uses (`_qr_nb`, `qr.jl`) — grows `_vwidth`→`4·_vwidth` with m·n vs L2.
+derived panel width `geqrf!` uses (`_geqrf_nb`, `qr.jl`): `256 ÷ _NVREG` while the matrix fits L2, one
+more such step per further L2 size the matrix spans, capped at 32; with a matrix coprocessor, two to
+four of its register tiles.
 """
-qr_block_size(m::Int, n::Int) = _qr_nb(m, n)
+qr_block_size(m::Int, n::Int) = _geqrf_nb(Float64, m, n)

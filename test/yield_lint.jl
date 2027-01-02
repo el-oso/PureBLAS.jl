@@ -1,15 +1,16 @@
 # Yield lint — a task-switch point inside a kernel breaks per-thread scratch ownership, silently.
 #
-# WHY THIS FILE EXISTS. Every buffer a routine writes during a call is one per THREAD
-# (`Base.OncePerThread`: `_arena()`, `_l3ws`, the trmm/symm/LU/QR/SVD/eigen/trsv owners). That is correct
+# WHY THIS FILE EXISTS. Some buffers a routine writes during a call are one per THREAD
+# (`Base.OncePerThread`: `_l3ws`, the serial symm scratch, the trsv and trmv caches). That is correct
 # while a call holds its owner without ever yielding: Julia switches tasks only at a yield point, so no
-# second task can run on this thread between a scope's enter and its exit. One `@warn` in a kernel, one
-# `@spawn`/`wait` join inside a live scope, and two tasks share the thread's arena — arbitrary cross-role
-# aliasing, wrong answers, no test failure.
+# second task can run on this thread while the buffer is held. One `@warn` in a kernel, one
+# `@spawn`/`wait` join while a buffer is held, and two tasks write the same bytes — wrong answers, no
+# test failure. The arena has one owner task at a time (src/arena.jl), and the LU, QR, SVD and eigen
+# pools are one per task; they do not depend on this.
 #
 # The check is lexical, like every lint here: it reads `src/` for the shapes that can yield. It cannot see
-# a yield inside a callee in another package, which is why the design note in `src/arena.jl` names the
-# per-task owner (`Base.OncePerTask`, one line) as the answer if a kernel ever has to yield.
+# a yield inside a callee in another package; a kernel that has to yield needs a per-task owner
+# (`Base.OncePerTask`) for what it holds.
 #
 # WHAT IS BASELINED. `tune.jl` (the calibration driver) and `lbt.jl` (activate/status printing) are not
 # kernels and hold no scope; their entries live in `test/yield_lint_baseline.txt` with a reason, exactly

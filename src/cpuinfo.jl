@@ -104,8 +104,10 @@ function _sysctl_probe(name::String)
     return try
         out = Ref{Int64}(0)
         sz = Ref{Csize_t}(sizeof(Int64))
-        rc = ccall(:sysctlbyname, Cint, (Cstring, Ptr{Cvoid}, Ptr{Csize_t}, Ptr{Cvoid}, Csize_t),
-                   name, out, sz, C_NULL, 0)
+        rc = ccall(
+            :sysctlbyname, Cint, (Cstring, Ptr{Cvoid}, Ptr{Csize_t}, Ptr{Cvoid}, Csize_t),
+            name, out, sz, C_NULL, 0
+        )
         rc == 0 ? (true, Int(out[])) : (false, 0)
     catch
         (false, 0)
@@ -202,8 +204,8 @@ function _check_l1_geometry(l1::Int, assoc::Int, line::Int; assoc_pinned::Bool =
         "no cache-geometry preference is set, so all three values come from detection; this indicates an unsupported or virtualized CPU"
     error(
         "PureBLAS: inconsistent L1d cache geometry: L1 size $l1 B is not a whole multiple of " *
-        "associativity $assoc x line $line B (way size $(l1 / max(assoc, 1)) B is not a whole " *
-        "number of lines); $src."
+            "associativity $assoc x line $line B (way size $(l1 / max(assoc, 1)) B is not a whole " *
+            "number of lines); $src."
     )
 end
 const _L1_GEOMETRY_CHECKED = _check_l1_geometry(
@@ -328,8 +330,10 @@ function _sysctl_i32(name::String)
     return try
         out = Ref{Int32}(0)
         sz = Ref{Csize_t}(sizeof(Int32))
-        rc = ccall(:sysctlbyname, Cint, (Cstring, Ptr{Cvoid}, Ptr{Csize_t}, Ptr{Cvoid}, Csize_t),
-                   name, out, sz, C_NULL, 0)
+        rc = ccall(
+            :sysctlbyname, Cint, (Cstring, Ptr{Cvoid}, Ptr{Csize_t}, Ptr{Cvoid}, Csize_t),
+            name, out, sz, C_NULL, 0
+        )
         (rc == 0 && sz[] == sizeof(Int32)) ? Int(out[]) : 0
     catch
         0
@@ -444,17 +448,32 @@ const _NVREG = _nvreg(_SIMD_BYTES)
 # max-leaf guard and Intel returns the highest basic leaf's data for out-of-range queries, which would
 # make bit 2 garbage there.
 # PDM: Derived — the detected FP datapath width itself (CPUID Fn8000_001A FP128/FP256/FP512, else the register width); the preference exists for cross-compile and trim builds. | tune: n/a
-const _FP_DATAPATH_BYTES = @load_preference("fp_datapath_bytes", let w = _SIMD_BYTES
-        ok = (Sys.ARCH === :x86_64 || Sys.ARCH === :i686) && (try
+const _FP_DATAPATH_BYTES = @load_preference(
+    "fp_datapath_bytes", let w = _SIMD_BYTES
+        ok = (Sys.ARCH === :x86_64 || Sys.ARCH === :i686) && (
+            try
                 hasleaf(0x8000_001a)
             catch
                 false
-            end)
+            end
+        )
         if !ok
             w
-        elseif (try cpufeature(:FP128) catch; false end)
+        elseif (
+                try
+                    cpufeature(:FP128)
+                catch
+                    false
+                end
+            )
             min(w, 16)
-        elseif (try cpufeature(:FP256) catch; false end)
+        elseif (
+                try
+                    cpufeature(:FP256)
+                catch
+                    false
+                end
+            )
             min(w, 32)
         else
             w
@@ -599,6 +618,13 @@ const _GEMM_SPLIT_S = 2
 # NOTE `_double_pumped` alone is NOT the criterion: it would say Zen3 wants the wide arm, and Zen3
 # measures narrow 6/6. Only the datapath WIDTH separates the three correctly.
 @inline _at_zaxpy_narrow(hw) = _datapath_bytes(hw) <= 32
+# (c4b) Copy with half-vector stores past L1 (`_COPY_HALVES`). A KEYED LITERAL, NOT A DERIVATION: the
+# gain is measured on Zen3 (table at `_COPY_HALVES`), no property of the store path that a detected
+# const reports is known to produce it, and the key is the vector size because that is what sets the
+# two store sizes compared. Every machine with 64-byte or 16-byte vectors keeps whole-vector stores;
+# halves of a 64-byte vector are not measured.
+# req8-ok: keyed literal, measured on Zen3 only
+@inline _at_copy_halves(hw) = hw.simd == 32
 # (c5) gemv-T route mode. ⚠ THIS IS A KEYED LITERAL, NOT A DERIVATION, AND IT IS LABELLED AS ONE.
 # The label is CORRECT, and was re-confirmed the hard way on 2026-08-20: a `_wide_simd` "derivation"
 # was written, argued from a loads-per-cache-line mechanism, and FALSIFIED by measurement before it
@@ -765,7 +791,7 @@ const _GEMM_SPLIT_S = 2
 # route. They are recorded so the tuner has a derived candidate set to search rather than a blind one.
 @inline _at_gemvt_percol_amin(hw) = hw.l2
 @inline _at_gemvt_percol_xmax(hw) = hw.l1 ÷ 2
-# (c6) Banded-Cholesky panel widths and crossovers. THE FLEET SPLITS BY VECTOR WIDTH, not by µarch:
+# (c6) Banded-Cholesky panel widths. THE FLEET SPLITS BY VECTOR WIDTH, not by µarch:
 # resolved 6 fresh processes on each of three boxes (2026-08-19), Zen4 and Zen5
 # agree on every row below and Zen3 differs on every one — and what Zen4/Zen5 share
 # is simd=64, while `_double_pumped` SEPARATES them. Width is also the physically right unit here: a
@@ -776,7 +802,6 @@ const _GEMM_SPLIT_S = 2
 #   pbtrf_nb      C32/C64      32         32            24
 #   pbtrf_nb_small F32         16         16             8      (= exactly _lanes(hw, Float32))
 #   pbtrf_nb_small F64          8          8            16
-#   pbtrf_ucross  F32/C32     256        256           128      (= exactly hw.l2 ÷ 4096)
 # Only rows stable in ALL SIX processes on ALL THREE boxes are here; the rest keep their duel.
 @inline _wide_simd(hw) = hw.simd >= 64
 @inline _at_pbtrf_nb(hw, ::Type{Float32}) = _wide_simd(hw) ? 8 : 16
@@ -785,31 +810,19 @@ const _GEMM_SPLIT_S = 2
 # F32 is a real formula, not a table: one vector of lanes per panel step, reproduced on all three boxes.
 @inline _at_pbtrf_nbs(hw, ::Type{Float32}) = _lanes(hw, Float32)
 @inline _at_pbtrf_nbs(hw, ::Type{Float64}) = _wide_simd(hw) ? 8 : 16
-# Likewise a formula: the native-upper kernel wins once the band no longer fits this L2 fraction.
-@inline _at_pbtrf_ucross(hw) = hw.l2 ÷ 4096
-# (c7) Banded-LU / banded-Cholesky crossovers and the bidiagonalisation panel — same vector-width
+# (c7) Banded-LU crossovers and the bidiagonalisation panel — same vector-width
 # criterion as (c6), same three-box evidence. Rows marked MODAL had one box flip; its 5-of-6 value is
 # used and named, so nobody has to re-derive where the number came from.
 #          knob                   Zen4      Zen5         Zen3
 #   gbtrf_cross  F32               48         48          64
 #   gbtrf_cross  F64               32         32          64  MODAL (64,64,48,64,64,64)
 #   gbtrf_cross  C64                8          8          16
-#   pbtrf_cross  F32               32         32          40  MODAL (40,40,32,40,40,40)
-#   pbtrf_cross  C32               24 MODAL   24          16      (24,24,24,24,24,16)
-#   pbtrf_ucross F64              256        256         192  MODAL (192x4, 256, 192)
 #   brd_nb                          4          4           8      (= exactly 32 ÷ _lanes(hw, Float64))
 # NOT converted, deliberately: gbtrf_cross C32 is a true 3-3 TIE on Zen4 (16,16,8,16,8,8) — not a
-# modal; pbtrf_cross F64 flips on ALL THREE boxes; pbtrf_ucross C64 flips on two. Those need the
-# offline tuner, not a scan.
+# modal.
 @inline _at_gbtrf_cross(hw, ::Type{Float32}) = _wide_simd(hw) ? 48 : 64
 @inline _at_gbtrf_cross(hw, ::Type{Float64}) = _wide_simd(hw) ? 32 : 64
 @inline _at_gbtrf_cross(hw, ::Type{ComplexF64}) = _wide_simd(hw) ? 8 : 16
-@inline _at_pbtrf_cross(hw, ::Type{Float32}) = _wide_simd(hw) ? 32 : 40
-@inline _at_pbtrf_cross(hw, ::Type{ComplexF32}) = _wide_simd(hw) ? 24 : 16
-# F64 does NOT follow the `l2 ÷ 4096` formula the F32/C32 siblings obey — Zen3 measures 192 where the
-# formula says 128 — so it is an explicit table row, not folded in. Papering over that would make the
-# formula look more general than it is.
-@inline _at_pbtrf_ucross(hw, ::Type{Float64}) = _wide_simd(hw) ? 256 : 192
 
 # (c8) The last two convertible rows. WEAKER EVIDENCE THAN EVERYTHING ABOVE — labelled, not hidden.
 # gbtrf_cross C32: Zen4 is a true 3-3 TIE across 6 processes (16,16,8,16,8,8) while Zen5
@@ -818,13 +831,26 @@ const _GEMM_SPLIT_S = 2
 # itself returns. Note this row does NOT follow the width split its C64 sibling does (8 / 16); the
 # AVX-512 boxes disagree with each other here, which is exactly why it is a literal and not a formula.
 @inline _at_gbtrf_cross(hw, ::Type{ComplexF32}) = 16
-# pbtrf_cross F64: flips on ALL THREE boxes, so this is a MODAL-of-modals — the weakest thing shipped
-# in this campaign. Zen4 32 (5/6), Zen5 32 (4/6), Zen3 36 (4/6). The modals do split by
-# width, which is the only reason it is here rather than left to the tuner. Zen3's candidates (36,40)
-# are not even in the same set as the other two boxes' (24,32), so do not read 32-vs-36 as one
-# crossover measured noisily — the ladders differ. Re-measure before trusting this on a new µarch.
+
+# (c9) The banded-Cholesky kernel switches of a machine that `tune!()` has not measured. They match the
+# machines in the table; elsewhere they are a starting point, and `tune!()` replaces them.
+#          knob                   Zen4      Zen5         Zen3      (6 processes each)
+#   pbtrf_cross  F32               32         32          40  MODAL (40,40,32,40,40,40)
+#   pbtrf_cross  F64               32         32          36  modes of 5, 4 and 4 processes
+#   pbtrf_cross  C32               24 MODAL   24          16      (24,24,24,24,24,16)
+#   pbtrf_cross  C64               16                     16
+#   pbtrf_ucross F32/C32          256        256         128      (= exactly hw.l2 ÷ 4096)
+#   pbtrf_ucross F64              256        256         192  MODAL (192x4, 256, 192)
+# C64 `ucross` moves between 176 and 256 from process to process, where the two kernels tie, so it
+# follows the F32/C32 formula. F64 does not follow that formula: Zen3 measures 192 where it gives 128.
+@inline _at_pbtrf_cross(hw, ::Type{Float32}) = _wide_simd(hw) ? 32 : 40
 @inline _at_pbtrf_cross(hw, ::Type{Float64}) = _wide_simd(hw) ? 32 : 36
-# (d) Complex-Cholesky tuning. cpotf2 base row-unroll: line-rate match — unroll until one step consumes a
+@inline _at_pbtrf_cross(hw, ::Type{ComplexF32}) = _wide_simd(hw) ? 24 : 16
+@inline _at_pbtrf_cross(hw, ::Type{ComplexF64}) = 16
+@inline _at_pbtrf_ucross(hw) = hw.l2 ÷ 4096
+@inline _at_pbtrf_ucross(hw, ::Type) = _at_pbtrf_ucross(hw)
+@inline _at_pbtrf_ucross(hw, ::Type{Float64}) = _wide_simd(hw) ? 256 : 192
+# (d)Complex-Cholesky tuning. cpotf2 base row-unroll: line-rate match — unroll until one step consumes a
 # 64B cache line at datapath width (native-512 → 1 op, MR=1; double-pump/AVX2 32B → MR=2). base/nbmax:
 # implementation crossovers (fleet-measured cache-independent, width-dominant) → affine in W (width-
 # independent overhead floor + per-lane slope): base 32+4W (48/64), nbmax 64+16W (128/192).
@@ -1022,12 +1048,14 @@ Reading `ENV` here is trim-safe by placement, not by luck: every call site sits 
 #
 # ALWAYS COMPILED, the trimmed shared library included: every `_fh_<knob>()` accessor reads its
 # `_FKR_<knob>` Ref unconditionally, so the Refs cannot be switched off without the accessors.
-const _FK_NAMES = ("gbtrf_cmult", "bt_nb", "cgemm_3m_kmin", "cgemm_3m_max", "cgemm_3m_min", "cgemm_tiny", "csyr2k_pack_cut", "csyrk_3m_min", "csyrk_pack_cut", "csyrk_pack_cut_t", "ctrmm_pack_min", "ctrsm_direct_max", "ctrsm_ncut", "ctrsm_rec_l", "qr_nb_c", "strassen_maxdepth", "strassen_min", "syrk_dbase", "syrk_pack_cut", "syr2k_pack_cut", "syrk_unified_max", "potrf_unative_min", "tri_c_t_unb", "tri_t_unb", "trmm_ddirect", "trmm_rkc", "trmm_rpack", "trsm_narrow_max", "zhemv_pf_tiles", "trsm_base", "trsm_ncut", "trsm_ncut_r", "trsm_dbase", "trsm_r_fuse", "trmm_rpanel", "trtri_base", "syrk_base",
-                   "ger_panel_np", "brd_nb", "potrf_upper_direct_max", "sytrf_cmult", "gbtrf_cross",
-                   "pbtrf_nb", "pbtrf_nb_small", "pbtrf_cross_kd", "pbtrf_u_native_kd",
-                   "axpy_unroll", "axpy_dram", "zaxpy_narrow", "gemvt_perscan", "gemm_split_max",
-                   "gemvn_rb", "gemvn_mb", "cger_cold_den", "strassen_nopad", "strassen_base",
-                   "geqp3_blk_area")
+const _FK_NAMES = (
+    "gbtrf_cmult", "bt_nb", "cgemm_3m_kmin", "cgemm_3m_max", "cgemm_3m_min", "cgemm_tiny", "csyr2k_pack_cut", "csyrk_3m_min", "csyrk_pack_cut", "csyrk_pack_cut_t", "ctrmm_pack_min", "ctrsm_direct_max", "ctrsm_ncut", "ctrsm_rec_l", "qr_nb_c", "strassen_maxdepth", "strassen_min", "syrk_dbase", "syrk_pack_cut", "syr2k_pack_cut", "syrk_unified_max", "potrf_unative_min", "tri_c_t_unb", "tri_t_unb", "trmm_ddirect", "trmm_rkc", "trmm_rpack", "trsm_narrow_max", "zhemv_pf_tiles", "trsm_base", "trsm_ncut", "trsm_ncut_r", "trsm_dbase", "trsm_r_fuse", "trmm_rpanel", "trtri_base", "syrk_base",
+    "ger_panel_np", "brd_nb", "brd_unb", "potrf_upper_direct_max", "sytrf_cmult", "gbtrf_cross",
+    "pbtrf_nb", "pbtrf_nb_small", "pbtrf_cross_kd", "pbtrf_u_native_kd",
+    "axpy_unroll", "axpy_dram", "zaxpy_narrow", "gemvt_perscan", "gemm_split_max",
+    "gemvn_rb", "gemvn_mb", "cger_cold_den", "strassen_nopad", "strassen_base",
+    "geqp3_blk_area",
+)
 # One NAMED const Ref per knob, so a knob read is a const-resolved Ref load — never a keyed lookup.
 #
 # This block used to be a `Dict{String,Ref}` read through `_fk(name) = _FK[name][]`, and its own
@@ -1043,10 +1071,47 @@ for _n in _FK_NAMES
     @eval const $(Symbol("_FKR_", _n)) = Ref(-1)
 end
 const _FK = Dict{String, Base.RefValue{Int}}(
-    n => getfield(@__MODULE__, Symbol("_FKR_", n)) for n in _FK_NAMES)
+    n => getfield(@__MODULE__, Symbol("_FKR_", n)) for n in _FK_NAMES
+)
 # Keyed reader — for __init__ and probes ONLY. Never call it from a kernel: it is the very lookup
 # the named Refs exist to avoid.
 @inline _fk(name::String) = _FK[name][]
+
+# ── Values measured on this host ────────────────────────────────────────────────────────────────────
+# No formula over the detected consts places a few switches, and a wrong value can cost a multiple of
+# the run time. `tune!()` measures them and keeps the results in a per-host store (tune.jl), which
+# `__init__` reads into the Refs below; -1 means "not measured on this host", and the built-in value
+# then applies. Each knob holds one value per element type; a knob that is not per type keeps the same
+# value in all four slots.
+const _TUNE_ELTYPES = (Float32, Float64, ComplexF32, ComplexF64)
+const _TUNE_STORE = (
+    pbtrf_cross_kd = ntuple(_ -> Ref(-1), 4),
+    pbtrf_u_native_kd = ntuple(_ -> Ref(-1), 4),
+    geqp3_blk_area = ntuple(_ -> Ref(-1), 4),
+)
+
+"""
+    _tune_pin(pref, T, key) -> Union{Nothing, Int}
+
+The value a Preference pins for element type `T`. `pref` is what `@load_preference(key, nothing)`
+returned: `nothing` (not pinned), an integer (every type), or a table from element-type name to
+integer (`{Float32 = 32, ComplexF64 = 24}`), which pins only the types it names.
+"""
+function _tune_pin(pref, ::Type{T}, key::String) where {T}
+    isnothing(pref) && return nothing
+    pref isa Integer && return Int(pref)
+    names = string.(_TUNE_ELTYPES)
+    pref isa AbstractDict && all(in(names), keys(pref)) && all(v -> v isa Integer, values(pref)) ||
+        error("PureBLAS: preference `$key` must be an integer or a table of integers keyed by $(join(names, ',')); got $(repr(pref))")
+    v = get(pref, string(T), nothing)
+    return isnothing(v) ? nothing : Int(v)
+end
+
+# What a knob resolves to: the `PUREBLAS_FORCE_<knob>` instrument, then the Preference pin, then the
+# value measured on this host, then the fallback.
+@inline _tune_value(force::Int, pin::Int, stored::Int, fallback::Int) = force >= 0 ? force : pin
+@inline _tune_value(force::Int, ::Nothing, stored::Int, fallback::Int) =
+    force >= 0 ? force : stored >= 0 ? stored : fallback
 
 @inline function _force_knob(name::String)::Int
     v = get(ENV, "PUREBLAS_FORCE_" * name, "")
@@ -1338,8 +1403,10 @@ Advisory and best-effort: any failure is ignored. Returns nothing.
                     s = (p + _HUGEPAGE_BYTES - 1) & ~UInt(_HUGEPAGE_BYTES - 1)
                     if s < p + nb
                         len = (p + nb - s) & ~UInt(_HUGEPAGE_BYTES - 1)
-                        len == 0 || @ccall madvise(Ptr{Cvoid}(s)::Ptr{Cvoid}, len::Csize_t,
-                                                   _MADV_HUGEPAGE::Cint)::Cint
+                        len == 0 || @ccall madvise(
+                            Ptr{Cvoid}(s)::Ptr{Cvoid}, len::Csize_t,
+                            _MADV_HUGEPAGE::Cint
+                        )::Cint
                     end
                 end
             end
@@ -1358,8 +1425,10 @@ end
                 s = (p + _HUGEPAGE_BYTES - 1) & ~UInt(_HUGEPAGE_BYTES - 1)
                 if s < p + nb
                     len = (p + nb - s) & ~UInt(_HUGEPAGE_BYTES - 1)
-                    len == 0 || @ccall madvise(Ptr{Cvoid}(s)::Ptr{Cvoid}, len::Csize_t,
-                                               _MADV_HUGEPAGE::Cint)::Cint
+                    len == 0 || @ccall madvise(
+                        Ptr{Cvoid}(s)::Ptr{Cvoid}, len::Csize_t,
+                        _MADV_HUGEPAGE::Cint
+                    )::Cint
                 end
             end
         end

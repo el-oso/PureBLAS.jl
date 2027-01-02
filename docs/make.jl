@@ -41,6 +41,7 @@ makedocs(;
             "Benchmarks" => "performance.md",
             "Apple Silicon" => "performance_apple.md",
             "Multi-threading" => "threading.md",
+            "Comparison with faer" => "performance_faer.md",
             "LAPACK/BLAS Coverage" => "coverage.md",
             "Methodology & Provenance" => "methodology.md",
             "Performance Notes" => "notes.md",

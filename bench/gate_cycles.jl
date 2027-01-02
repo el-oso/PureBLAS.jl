@@ -71,7 +71,7 @@ function cells(path)
             lo = length(q) >= 8 ? something(tryparse(Float64, q[6]), NaN) : NaN
             hi = length(q) >= 8 ? something(tryparse(Float64, q[7]), NaN) : NaN
             khz, spread = (!isnan(lo) && !isnan(hi) && lo > 0) ? ((lo + hi) / 2, 100 * (hi - lo) / lo) :
-                          (khz1, NaN)
+                (khz1, NaN)
             arms[q[1]] = (secs, khz, spread)
         end
         isempty(arms) || push!(out, (p[1], p[2], n, arms))
@@ -104,15 +104,19 @@ for path in ARGS
         rc = any(isnan, rc_all) ? NaN : minimum(rc_all)
         wob = maximum(x -> isnan(x[3]) ? -1.0 : x[3], values(arms))
         margin = 100 * abs(rs - GATE_MIN) / GATE_MIN      # how far this cell sits from the gate line, in %
-        wob > margin && push!(remeasure,
-            "$lvl $op@$n  ratio $(round(rs; digits = 3))  margin $(round(margin; digits = 2))% < wobble $(round(wob; digits = 1))%")
+        wob > margin && push!(
+            remeasure,
+            "$lvl $op@$n  ratio $(round(rs; digits = 3))  margin $(round(margin; digits = 2))% < wobble $(round(wob; digits = 1))%"
+        )
         isnan(rc) && continue
         if gate_pass(rs) == gate_pass(rc)
             agree += 1
         else
             disagree += 1
-            push!(flips, "$lvl $op@$n  secs $(round(rs; digits = 3)) $(gate_pass(rs) ? "PASS" : "FAIL")" *
-                         "   cycles $(round(rc; digits = 3)) $(gate_pass(rc) ? "PASS" : "FAIL")")
+            push!(
+                flips, "$lvl $op@$n  secs $(round(rs; digits = 3)) $(gate_pass(rs) ? "PASS" : "FAIL")" *
+                    "   cycles $(round(rc; digits = 3)) $(gate_pass(rc) ? "PASS" : "FAIL")"
+            )
         end
     end
     println("   verdict agreement: $agree cells agree, $disagree DISAGREE between the seconds gate and the cycles gate")

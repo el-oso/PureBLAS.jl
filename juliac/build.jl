@@ -48,8 +48,14 @@ if Sys.isapple() && Sys.ARCH === :aarch64 && !haskey(ENV, "JULIA_CPU_TARGET")
     @info "PureBLAS: AOT target carries +sme so the coprocessor kernels reach the artifact" target =
         ENV["JULIA_CPU_TARGET"]
 end
+# THE LIBRARY CHECKS THE PROCESSOR WHEN IT IS LOADED. `driver.jl` runs JuliaC and links `cpucheck.c`
+# into the library with one `-DPB_REQ_<FEATURE>` for each instruction-set feature of the AOT target;
+# see the header of `cpucheck.c` for what happens on a processor that lacks one. JuliaC writes the
+# object file beside the C source, so the source is copied into the build directory first.
+const CPUCHECK = joinpath(OUTDIR, "cpucheck.c")
+cp(joinpath(@__DIR__, "cpucheck.c"), CPUCHECK; force = true)
 cmd = `$(Base.julia_cmd()) --startup-file=no --project=$TOOLENV
-       -e "using JuliaC; JuliaC.main(ARGS)" -- --project=$ROOT $JCFLAGS $ENTRY`
+       $(joinpath(@__DIR__, "driver.jl")) $CPUCHECK --project=$ROOT $JCFLAGS $ENTRY`
 
 # Pin `ger_panel_np` for the trim build ONLY. ger!'s OncePerProcess auto-calibration branch (a runtime
 # benchmark) is not trim-safe; setting the preference makes the `@static if` compile that branch out. The
@@ -155,11 +161,14 @@ set_preferences!(PUREBLAS_UUID, "gbtrf_cross" => 16; force = true)         # ban
 const STRICTMODE_UUID = Base.UUID("0e98b4f4-d0e6-42ac-af0a-707c24852f32")
 const _prev_checks = load_preference(STRICTMODE_UUID, "checks_enabled")
 set_preferences!(STRICTMODE_UUID, "checks_enabled" => false; force = true)
+# The package's Project.toml, active here, turns on the checks its developers run; the library is for users.
+set_preferences!(PUREBLAS_UUID, "strict_checks" => false; force = true)
 
 @info "PureBLAS: building trimmed library" OUT
 try
     run(cmd)
 finally
+    delete_preferences!(PUREBLAS_UUID, "strict_checks"; force = true)     # back to the Project.toml value
     if _prev_ger === nothing
         delete_preferences!(PUREBLAS_UUID, "ger_panel_np"; force = true)
     else
@@ -231,15 +240,15 @@ finally
         set_preferences!(PUREBLAS_UUID, "pbtrf_nb_small" => _prev_pbns; force = true)
     end
     if _prev_gbcr === nothing
-    delete_preferences!(PUREBLAS_UUID, "gbtrf_cross"; force = true)
-else
-    set_preferences!(PUREBLAS_UUID, "gbtrf_cross" => _prev_gbcr; force = true)
-end
-if _prev_gbnb === nothing
-    delete_preferences!(PUREBLAS_UUID, "gbtrf_nb"; force = true)
-else
-    set_preferences!(PUREBLAS_UUID, "gbtrf_nb" => _prev_gbnb; force = true)
-end
+        delete_preferences!(PUREBLAS_UUID, "gbtrf_cross"; force = true)
+    else
+        set_preferences!(PUREBLAS_UUID, "gbtrf_cross" => _prev_gbcr; force = true)
+    end
+    if _prev_gbnb === nothing
+        delete_preferences!(PUREBLAS_UUID, "gbtrf_nb"; force = true)
+    else
+        set_preferences!(PUREBLAS_UUID, "gbtrf_nb" => _prev_gbnb; force = true)
+    end
     if _prev_checks === nothing
         delete_preferences!(STRICTMODE_UUID, "checks_enabled"; force = true)
     else
@@ -247,15 +256,35 @@ end
     end
     _had_localprefs || rm(LOCALPREFS; force = true)
 end
-# Strip DWARF debug info: juliac emits it (`-g1` default) and it dominates the file — ~110 MB of ~154 MB
-# is `.debug_*` sections, dead weight in a distributed drop-in. `--strip-debug` keeps the full symbol
-# table AND all 492 dynamic `_64_` exports (verified present after strip), so the library is functionally
-# identical; only the debug sections go (154 MB → ~48 MB). Best-effort: skip silently if `strip` is absent.
+# Strip the DWARF debug info and the static symbol table: juliac emits both, and in a distributed drop-in
+# they are dead weight. `--strip-unneeded` keeps the dynamic symbol table, so all 492 `_64_` exports stay
+# and `juliac/ctest.c` runs unchanged against the stripped file. Best-effort: skip silently if `strip` is
+# absent.
+# The largest compiled functions, read from the static symbol table before the strip removes it: the
+# library's size is set by a few functions compiled many times over, and this list names them.
+if isfile(OUT) && Sys.islinux() && !isnothing(Sys.which("nm"))
+    try
+        bytes = Dict{String, Int}(); copies = Dict{String, Int}()
+        for ln in eachline(`nm --print-size --defined-only $OUT`)
+            f = split(ln)
+            length(f) == 4 && f[3] in ("t", "T") || continue
+            name = replace(f[4], r"^(j_|julia_|jfptr_)" => "", r"_\d+$" => "")   # one entry per function
+            bytes[name] = get(bytes, name, 0) + parse(Int, f[2]; base = 16)
+            copies[name] = get(copies, name, 0) + 1
+        end
+        println("PureBLAS: largest functions (KB, compiled copies)")
+        for name in first(sort!(collect(keys(bytes)); by = n -> -bytes[n]), 15)
+            println(lpad(round(Int, bytes[name] / 1024), 8), lpad(copies[name], 6), "  ", name)
+        end
+    catch e
+        @warn "PureBLAS: nm failed" exception = e
+    end
+end
 if isfile(OUT) && Sys.which("strip") !== nothing
     presz = filesize(OUT)
     try
-        run(`strip --strip-debug $OUT`)
-        @info "PureBLAS: stripped debug info" before_MB = round(presz / 2^20; digits = 1) after_MB = round(filesize(OUT) / 2^20; digits = 1)
+        run(`strip --strip-unneeded $OUT`)
+        @info "PureBLAS: stripped debug info and static symbols" before_MB = round(presz / 2^20; digits = 1) after_MB = round(filesize(OUT) / 2^20; digits = 1)
     catch e
         @warn "PureBLAS: strip failed (keeping debug info)" exception = e
     end

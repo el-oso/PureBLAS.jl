@@ -126,11 +126,13 @@ const _GBMV_MT_BAND_MAX = @load_preference("gbmv_mt_band_max", 24 * _vwidth(Floa
             # slowdown. Clamping `hi2` up to `lo2-1` makes the middle empty instead.
             lo2 = mm == W ? min(max(jlo, ku + i0 + 2 - (b - W + 1)), jhi + 1) : jhi + 1
             hi2 = mm == W ? max(lo2 - 1, min(jhi, ku + i0 + 1)) : jhi
+            # A lane that a column does not reach keeps its value: the product with the zero a
+            # masked load leaves there is NaN for an infinite x[j].
             for j in jlo:(lo2 - 1)
                 r1 = ku + i0 + 2 - j                        # AB row (1-based) for output row i0+1
                 msk = orow & (lanes >= (1 - r1)) & (lanes <= (b - r1))
                 av = vload(V, Ap + ((r1 - 1) + (j - 1) * ldb) * sz, msk)
-                acc = muladd(V(α * unsafe_load(xp, j)), av, acc)
+                acc = vifelse(msk, muladd(V(α * unsafe_load(xp, j)), av, acc), acc)
             end
             for j in lo2:hi2
                 r1 = ku + i0 + 2 - j
@@ -141,10 +143,125 @@ const _GBMV_MT_BAND_MAX = @load_preference("gbmv_mt_band_max", 24 * _vwidth(Floa
                 r1 = ku + i0 + 2 - j
                 msk = orow & (lanes >= (1 - r1)) & (lanes <= (b - r1))
                 av = vload(V, Ap + ((r1 - 1) + (j - 1) * ldb) * sz, msk)
-                acc = muladd(V(α * unsafe_load(xp, j)), av, acc)
+                acc = vifelse(msk, muladd(V(α * unsafe_load(xp, j)), av, acc), acc)
             end
             _vstc!(yc, yp, i0, mm, acc, orow)   # mm = ACTIVE lanes, not W (masked tail is legitimate)
             i0 += W
+        end
+    end
+    return y
+end
+
+# gbmv-N window kernel: W columns per pass, and the rows they reach stay in registers. The W columns
+# j … j+W-1 reach rows j-ku … j+W-1+kl, which are `NV = cld(b + W - 1, W)` vectors ("slots") counted
+# from row j-ku. A pass adds each column to every slot it reaches, stores the top slot, which no later
+# column reaches, and moves every other slot up by one, so a row is loaded once and stored once. Each
+# row receives its columns in ascending order, one fused multiply-add per column, exactly as in the
+# convolution kernel and the per-column arm: the three agree bit for bit.
+#
+# A column covers only some lanes of its first and last slot. There the product is formed on the
+# whole vector and the lanes the column does not reach keep their value; what the load brings into
+# those lanes is the neighboring column's band (up to W-1 elements before the column, up to W-1 after
+# it), so a pass at column j reads up to column j+2W-2.
+#
+# The convolution kernel runs one accumulator per W rows through all b columns in turn, so it is
+# bound by the latency of the multiply-add; here the NV slots are NV independent chains. Apple
+# (two lanes), Float64, kl = ku = 16, time of the convolution kernel over time of this one, order
+# 64 | 128 | 1000 | 2048: 2.0 | 2.8 | 2.9 | 3.0. Not measured at wider vectors, hence the literal.
+# PDM: Literal — on where a Float64 vector has two lanes; measured on one Apple part, table above. It acts on two-lane element types only. | tune: candidate
+const _GBMV_WIN = @load_preference("gbmv_win", _vwidth(Float64) == 2)::Bool
+
+# Widest band of the window kernel: the slots, one broadcast per column of a pass and one product
+# must fit the vector registers, NV + W + 1 <= _NVREG.
+# PDM: Derived — formula over `_NVREG` and `_vwidth`.
+@inline _gbmv_win_bmax(::Type{T}) where {T} = (W = _vwidth(T); W * (_NVREG - W - 1) - (W - 1))
+
+# Passes at columns j, j+W, … <= jlast for band `B`; returns the first column not done. The caller
+# guarantees for every pass: j > ku, j + 2W - 2 <= n and j - ku + W*NV - 1 <= m.
+@generated function _gbmv_win_pass!(
+        yp::Ptr{T}, Ap::Ptr{T}, xp::Ptr{T}, α::T, ku::Int, ldb::Int, j::Int, jlast::Int, ::Val{B}
+    ) where {T <: BlasReal, B}
+    W = _vwidth(T); V = Vec{W, T}; sz = sizeof(T); NV = cld(B + W - 1, W)
+    acc = [Symbol(:acc, s) for s in 0:(NV - 1)]
+    pass = Expr(:block)
+    for c in 0:(W - 1)
+        push!(pass.args, :($(Symbol(:v, c)) = $V(α * unsafe_load(xp, j + $c))))
+    end
+    push!(pass.args, :($(acc[NV]) = vload($V, q + $((NV - 1) * W * sz))))
+    for c in 0:(W - 1), s in 0:(NV - 1)
+        cov = ntuple(l -> 0 <= W * s + (l - 1) - c < B, W)      # lanes of slot s that column c reaches
+        any(cov) || continue
+        t = :(muladd($(Symbol(:v, c)), vload($V, cp + $((W * s - c) * sz) + $c * cs), $(acc[s + 1])))
+        if !all(cov)
+            t = :(shufflevector($(acc[s + 1]), $t, Val($(ntuple(l -> cov[l] ? W + l - 1 : l - 1, W)))))
+        end
+        push!(pass.args, :($(acc[s + 1]) = $t))
+    end
+    push!(pass.args, :(vstore($(acc[1]), q)))
+    append!(pass.args, [:($(acc[s]) = $(acc[s + 1])) for s in 1:(NV - 1)])
+    return quote
+        q = yp + (j - ku - 1) * $sz; cs = ldb * $sz; cp = Ap + (j - 1) * cs
+        $([:($(acc[s + 1]) = vload($V, q + $(s * W * sz))) for s in 0:(NV - 2)]...)
+        while j <= jlast
+            $pass
+            j += $W; q += $(W * sz); cp += $W * cs
+        end
+        $([:(vstore($(acc[s + 1]), q + $(s * W * sz))) for s in 0:(NV - 2)]...)
+        return j
+    end
+end
+
+# The band is a run-time value and the kernel is compiled per band: one comparison chain.
+@generated function _gbmv_win_sel!(
+        yp::Ptr{T}, Ap::Ptr{T}, xp::Ptr{T}, α::T, ku::Int, ldb::Int, j::Int, jlast::Int, b::Int
+    ) where {T <: BlasReal}
+    ex = :(j)
+    for B in _gbmv_win_bmax(T):-1:1
+        ex = :(b == $B ? _gbmv_win_pass!(yp, Ap, xp, α, ku, ldb, j, jlast, Val($B)) : $ex)
+    end
+    return ex
+end
+
+# Last column a pass may start at: it reads up to column j+2W-2 and holds rows up to j-ku+W*NV-1.
+@inline _gbmv_win_jmax(W::Int, m::Int, n::Int, kl::Int, ku::Int) =
+    min(n - 2W + 2, m + ku - W * cld(kl + ku + W, W) + 1)
+
+# The window kernel takes a call when the band fits the registers and at least one pass runs.
+@inline _gbmv_win_ok(::Type{T}, m::Int, n::Int, kl::Int, ku::Int) where {T} =
+    _GBMV_WIN && _vwidth(T) == 2 && kl + ku + 1 <= _gbmv_win_bmax(T) &&
+    ku + 1 <= _gbmv_win_jmax(_vwidth(T), m, n, kl, ku)
+
+# One column whose rows the matrix edge may cut.
+@inline function _gbmv_col!(y, yp::Ptr{T}, AB, Ap::Ptr{T}, xp::Ptr{T}, α::T, m::Int, kl::Int, ku::Int, ldb::Int, j::Int) where {T <: BlasReal}
+    ilo = max(1, j - ku); len = min(m, j + kl) - ilo + 1
+    len <= 0 && return nothing
+    p = _seg(AB, Ap, (ku + ilo - j) + (j - 1) * ldb, len); q = _seg(y, yp, ilo - 1, len)
+    a = α * unsafe_load(xp, j)
+    @simd ivdep for t in 1:len
+        unsafe_store!(q, muladd(a, unsafe_load(p, t), unsafe_load(q, t)), t)
+    end
+    return nothing
+end
+
+# Columns 1 … ku and the last columns are cut by the matrix edge and go one at a time; the columns
+# between them go through the passes. All in ascending order.
+@inline function _gbmv_win!(m::Int, n::Int, kl::Int, ku::Int, α::T, AB, x, y) where {T <: BlasReal}
+    W = _vwidth(T); b = kl + ku + 1; NV = cld(b + W - 1, W)
+    GC.@preserve AB x y begin
+        Ap = pointer(AB); xp = _ptr(x); yp = _ptr(y); ldb = stride(AB, 2)
+        j0 = ku + 1; jmax = _gbmv_win_jmax(W, m, n, kl, ku)          # first and last start of a pass
+        for j in 1:min(n, ku)
+            _gbmv_col!(y, yp, AB, Ap, xp, α, m, kl, ku, ldb, j)
+        end
+        j = j0
+        if j0 <= jmax
+            jlast = j0 + ((jmax - j0) ÷ W) * W
+            _seg(y, yp, 0, jlast - ku - 1 + W * NV)                   # extents of all passes
+            _seg(AB, Ap, (j0 - 1) * ldb, (jlast + W - 1 - j0) * ldb + b + W - 1)
+            j = _gbmv_win_sel!(yp, Ap, xp, α, ku, ldb, j0, jlast, b)
+        end
+        while j <= n
+            _gbmv_col!(y, yp, AB, Ap, xp, α, m, kl, ku, ldb, j); j += 1
         end
     end
     return y
@@ -187,7 +304,9 @@ end
     # all identical under `reinterpret`. `test/level2_tests.jl` gates it, because req#11 now rests on
     # it: the lost-claim path runs the unsplit entry and therefore the OTHER arm from the winner's
     # workers, and that is only permissible while the two agree bit for bit.
-    ((kl + ku + 1) <= _GBMV_CONV_MAX || ib0 > 0 || ib1 < m) &&
+    band = ib0 > 0 || ib1 < m
+    !band && _gbmv_win_ok(T, m, n, kl, ku) && return _gbmv_win!(m, n, kl, ku, α, AB, x, y)
+    ((kl + ku + 1) <= _GBMV_CONV_MAX || band) &&
         return _gbmv_conv!(m, n, kl, ku, α, AB, x, y, ib0, ib1)
     GC.@preserve AB x y begin
         Ap = pointer(AB); xp = _ptr(x); yp = _ptr(y); ldb = stride(AB, 2); sz = sizeof(T)
@@ -293,7 +412,10 @@ end
     for c in 0:(W - 1)
         sh = Expr(:tuple, (c:(c + W - 1))...)
         push!(mb.args, :($(Symbol(:a, c)) = vload($V, Ap + (nf + (j + $c - 1) * ldb) * sz, msk)))
-        push!(mb.args, :($(Symbol(:acc, c)) = muladd($(Symbol(:a, c)), shufflevector(sv0, sv1, Val($sh)), $(Symbol(:acc, c)))))
+        # A lane past the band takes zero for x: x there belongs to rows the column does not reach,
+        # and its product with the zero of the masked load is NaN when that x is infinite. The
+        # select sits on x, outside the chain of sums.
+        push!(mb.args, :($(Symbol(:acc, c)) = muladd($(Symbol(:a, c)), vifelse(msk, shufflevector(sv0, sv1, Val($sh)), zero($V)), $(Symbol(:acc, c)))))
     end
     push!(
         body.args, :(
@@ -361,17 +483,18 @@ end
 function _gbmv!(tr::Bool, cj::Bool, m::Integer, n::Integer, kl::Integer, ku::Integer, α::Number, AB, x, incx::Integer, β::Number, y, incy::Integer)
     m = Int(m); n = Int(n); kl = Int(kl); ku = Int(ku)
     ylen = tr ? n : m
+    cj &= !(eltype(AB) <: Real)          # conj is the identity on a real band: 'C' is 'T'
     if !cj && _l2_simd_ok(AB, x, y, incx, incy)
         αT = convert(eltype(AB), α); βT = convert(eltype(AB), β)
         if tr
             # α==0 ⇒ y := βy, AB and x unreferenced. The T kernel fuses β, so it is entered before any
             # α check — unlike the N arm below and the generic arm at the bottom, which both guard.
-            if iszero(α)
+            if _exactzero(α)
                 _scale_y!(ylen, βT, y, 1); return y
             end
             return _gbmv_t_simd!(m, n, kl, ku, αT, AB, x, βT, y)         # β fused (no pre-scale pass)
         else
-            _scale_y!(ylen, βT, y, 1); iszero(α) && return y
+            _scale_y!(ylen, βT, y, 1); _exactzero(α) && return y
             # β is already applied, so the threaded bands only ACCUMULATE and are write-disjoint in
             # `y`. Each `y[i]` keeps its whole column chain on one worker in the same ascending order
             # the unsplit sweep uses, so this is bit-identical at any worker count with no partial,
@@ -388,11 +511,11 @@ function _gbmv!(tr::Bool, cj::Bool, m::Integer, n::Integer, kl::Integer, ku::Int
         end
     elseif !tr && !cj && _l2c_simd_ok(AB, x, y, incx, incy)              # complex non-trans → complex axpy band
         αT = convert(eltype(AB), α); βT = convert(eltype(AB), β)
-        _scale_y!(ylen, βT, y, 1); iszero(α) && return y
+        _scale_y!(ylen, βT, y, 1); _exactzero(α) && return y
         return _gbmv_n_cmplx_simd!(m, n, kl, ku, αT, AB, x, y)
     end
     _scale_y!(ylen, β, y, incy)
-    iszero(α) && return y
+    _exactzero(α) && return y
     sx = _start(tr ? m : n, incx); sy = _start(ylen, incy); s0 = zero(_et(AB)) * zero(_et(x))
     @inbounds for j in 1:n
         ilo = max(1, j - ku); ihi = min(m, j + kl)
@@ -415,10 +538,161 @@ function _gbmv!(tr::Bool, cj::Bool, m::Integer, n::Integer, kl::Integer, ku::Int
 end
 
 # ── sbmv: y := α·A·x + β·y, A symmetric banded (k diagonals on `up` side) ───────────────────────
-@inline function _sbmv_simd!(up::Bool, n::Int, k::Int, α::T, AB, x, y) where {T <: BlasReal}
+# Two-lane vectors: sbmv takes its columns in pairs through the fused panels of the packed product
+# (`_spmv_upanel!`, `_spmv_lpanel!`), which load and store each y vector once for both columns. The
+# two columns of a pair share all their rows but one: the first column of an upper pair reaches one
+# row higher, the second column of a lower pair one row lower, and that element is applied here.
+# Apple, k = 16, upper, time of one column at a time with one dot accumulator over time of this
+# route at order 50 | 128 | 512 | 2048: 1.25 | 1.25 | 1.28 | 1.17.
+# Takes the pairs at columns jb+1, jb+3, … that end at or before `jend`; returns the last column done.
+@inline function _sbmv_pairs!(up::Bool, n::Int, k::Int, α::T, AB, x, y, jb::Int = 0, jend::Int = n) where {T <: BlasReal}
     GC.@preserve AB x y begin
         Ap = pointer(AB); xp = _ptr(x); yp = _ptr(y); ldb = stride(AB, 2); sz = sizeof(T)
-        @inbounds for j in 1:n
+        @inbounds while jb + 2 <= jend
+            if up
+                r0 = max(1, jb + 2 - k); e = zero(T)          # rows r0:jb+2 are in both columns
+                if jb + 1 - k >= 1
+                    h = jb + 1 - k; a = unsafe_load(Ap + jb * ldb * sz)          # A[h, jb+1] = AB[1, jb+1]
+                    _stc!(y, yp, h, muladd(α * unsafe_load(xp, jb + 1), a, unsafe_load(yp, h)))
+                    e = a * unsafe_load(xp, h)
+                end
+                bc = (
+                    Ap + ((k + r0 - (jb + 1)) + jb * ldb) * sz,
+                    Ap + ((k + r0 - (jb + 2)) + (jb + 1) * ldb) * sz,
+                )
+                _spmv_upanel!(jb + 3 - r0, α, bc, xp + (r0 - 1) * sz, yp + (r0 - 1) * sz, _carrier(y), _cbase(r0 - 1), Val(_SYMV_MR), Val(min(_SYMV_NB, _vwidth(T))))
+                _stc!(y, yp, jb + 1, muladd(α, e, unsafe_load(yp, jb + 1)))
+            else
+                e1 = min(n, jb + 1 + k); e = zero(T)          # rows jb+1:e1 are in both columns
+                bc = (Ap + jb * ldb * sz, Ap + ((jb + 1) * ldb - 1) * sz)
+                _spmv_lpanel!(e1 - jb, α, bc, xp + jb * sz, yp + jb * sz, _carrier(y), _cbase(jb), Val(_SYMV_MR), Val(min(_SYMV_NB, _vwidth(T))))
+                if jb + 2 + k <= n
+                    t = jb + 2 + k; a = unsafe_load(Ap + (k + (jb + 1) * ldb) * sz)  # A[t, jb+2] = AB[k+1, jb+2]
+                    _stc!(y, yp, t, muladd(α * unsafe_load(xp, jb + 2), a, unsafe_load(yp, t)))
+                    e = a * unsafe_load(xp, t)
+                    _stc!(y, yp, jb + 2, muladd(α, e, unsafe_load(yp, jb + 2)))
+                end
+            end
+            jb += 2
+        end
+    end
+    return jb
+end
+const _SBMV_PAIRS = _vwidth(Float64) == 2   # req8-ok: measured at two lanes only, table above
+
+# sbmv window kernel: the window of `_gbmv_win_pass!` for a band stored as one triangle. The W
+# columns of a pass add their stored elements, the diagonal included, to the rows they reach, which
+# are the slots in registers. The other triangle of a column is the dot product of its elements off
+# the diagonal with x over the same rows, so it takes no second load; it goes to the column's own
+# row, which is in the window too. Each dot product runs on two accumulators. A column does not
+# reach every lane of its first and last slot: for the update such a lane keeps its value, for the
+# dot product it is zero in both factors.
+# Apple (two lanes), Float64, upper, time of `_sbmv_pairs!` alone over time of this route: k = 16 at
+# order 34 | 50 | 128 | 1000 | 2048: 1.4 | 1.6 | 2.2 | 2.4 | 2.3; order 1000 at k = 2 | 8 | 24 | 32 |
+# 46: 2.8 | 2.8 | 1.9 | 1.7 | 1.15. Not measured at wider vectors, hence the literal.
+# PDM: Literal — on where a Float64 vector has two lanes; measured on one Apple part, table above. It acts on two-lane element types only. | tune: candidate
+const _SBMV_WIN = @load_preference("sbmv_win", _vwidth(Float64) == 2)::Bool
+
+# Largest k of the window kernel: the slots, a broadcast and two dot accumulators per column of a
+# pass, and the loaded vectors of A and x must fit the vector registers, NV + 3W + 2 <= _NVREG.
+# PDM: Derived — formula over `_NVREG` and `_vwidth`.
+@inline _sbmv_win_kmax(::Type{T}) where {T} = (W = _vwidth(T); W * (_NVREG - 3W - 2) - W)
+
+# Passes at columns j, j+W, … <= jlast. The window starts at row j-K (upper) or j (lower) and holds
+# W*NV rows; the caller guarantees that they exist in x and y and that j + 2W - 2 <= n.
+@generated function _sbmv_win_pass!(
+        yp::Ptr{T}, Ap::Ptr{T}, xp::Ptr{T}, α::T, ldb::Int, j::Int, jlast::Int, ::Val{K}, ::Val{UP}
+    ) where {T <: BlasReal, K, UP}
+    W = _vwidth(T); V = Vec{W, T}; sz = sizeof(T); B = K + 1; NV = cld(B + W - 1, W)
+    acc = [Symbol(:acc, s) for s in 0:(NV - 1)]
+    pass = Expr(:block)
+    for c in 0:(W - 1)
+        push!(pass.args, :($(Symbol(:v, c)) = $V(α * unsafe_load(xp, j + $c))))
+        push!(pass.args, :($(Symbol(:d, c, :_0)) = zero($V)), :($(Symbol(:d, c, :_1)) = zero($V)))
+    end
+    push!(pass.args, :($(acc[NV]) = vload($V, q + $((NV - 1) * W * sz))))
+    for c in 0:(W - 1), s in 0:(NV - 1)
+        off(l) = W * s + (l - 1) - c                               # row of the band column, 0-based
+        cov = ntuple(l -> 0 <= off(l) <= K, W)                     # stored elements
+        dcv = ntuple(l -> cov[l] && off(l) != (UP ? K : 0), W)     # … off the diagonal
+        any(cov) || continue
+        push!(pass.args, :(a = vload($V, cp + $((W * s - c) * sz) + $c * cs)))
+        t = :(muladd($(Symbol(:v, c)), a, $(acc[s + 1])))
+        if !all(cov)
+            t = :(shufflevector($(acc[s + 1]), $t, Val($(ntuple(l -> cov[l] ? W + l - 1 : l - 1, W)))))
+        end
+        if any(dcv)
+            d = Symbol(:d, c, :_, s % 2)
+            xs = :(vload($V, xq + $(s * W * sz)))
+            if all(dcv)
+                push!(pass.args, :($d = muladd(a, $xs, $d)))
+            else
+                m = Val(ntuple(l -> dcv[l] ? l - 1 : W + l - 1, W))
+                push!(pass.args, :($d = muladd(shufflevector(a, zero($V), $m), shufflevector($xs, zero($V), $m), $d)))
+            end
+        end
+        push!(pass.args, :($(acc[s + 1]) = $t))
+    end
+    for c in 0:(W - 1)
+        o = UP ? c + K : c; a = acc[o ÷ W + 1]; l = o % W + 1
+        push!(pass.args, :($a = Base.setindex($a, muladd(α, sum($(Symbol(:d, c, :_0)) + $(Symbol(:d, c, :_1))), $a[$l]), $l)))
+    end
+    push!(pass.args, :(vstore($(acc[1]), q)))
+    append!(pass.args, [:($(acc[s]) = $(acc[s + 1])) for s in 1:(NV - 1)])
+    return quote
+        top = $(UP ? :(j - $K) : :j)
+        q = yp + (top - 1) * $sz; xq = xp + (top - 1) * $sz; cs = ldb * $sz; cp = Ap + (j - 1) * cs
+        $([:($(acc[s + 1]) = vload($V, q + $(s * W * sz))) for s in 0:(NV - 2)]...)
+        while j <= jlast
+            $pass
+            j += $W; q += $(W * sz); xq += $(W * sz); cp += $W * cs
+        end
+        $([:(vstore($(acc[s + 1]), q + $(s * W * sz))) for s in 0:(NV - 2)]...)
+        return j
+    end
+end
+
+# The kernel is compiled per k and triangle: one comparison chain over k.
+@generated function _sbmv_win_sel!(
+        yp::Ptr{T}, Ap::Ptr{T}, xp::Ptr{T}, α::T, ldb::Int, j::Int, jlast::Int, k::Int, up::Val{UP}
+    ) where {T <: BlasReal, UP}
+    ex = :(j)
+    for K in _sbmv_win_kmax(T):-1:1
+        ex = :(k == $K ? _sbmv_win_pass!(yp, Ap, xp, α, ldb, j, jlast, Val($K), up) : $ex)
+    end
+    return ex
+end
+
+# Runs the passes from column j0 on, as far as the window stays inside the matrix; returns the last
+# column done (j0 - 1 when no pass fits).
+@inline function _sbmv_win!(up::Bool, n::Int, k::Int, α::T, AB, x, y, j0::Int) where {T <: BlasReal}
+    W = _vwidth(T); rows = W * cld(k + W, W)
+    jmax = min(n - 2W + 2, n - rows + 1 + (up ? k : 0))
+    (j0 <= jmax && (!up || j0 > k)) || return j0 - 1
+    jlast = j0 + ((jmax - j0) ÷ W) * W; top = up ? j0 - k : j0
+    GC.@preserve AB x y begin
+        Ap = pointer(AB); xp = _ptr(x); yp = _ptr(y); ldb = stride(AB, 2)
+        _seg(y, yp, top - 1, jlast - j0 + rows); _seg(x, xp, top - 1, jlast - j0 + rows)   # extents of all passes
+        _seg(AB, Ap, (j0 - 1) * ldb, (jlast + W - 1 - j0) * ldb + k + W)
+        j = up ? _sbmv_win_sel!(yp, Ap, xp, α, ldb, j0, jlast, k, Val(true)) :
+            _sbmv_win_sel!(yp, Ap, xp, α, ldb, j0, jlast, k, Val(false))
+    end
+    return j - 1
+end
+
+@inline function _sbmv_simd!(up::Bool, n::Int, k::Int, α::T, AB, x, y) where {T <: BlasReal}
+    j0 = 0
+    if _SBMV_PAIRS && _vwidth(T) == 2 && k >= 2
+        if _SBMV_WIN && k <= _sbmv_win_kmax(T)
+            # an upper window starts below row k: the columns before it go in pairs
+            up && (j0 = _sbmv_pairs!(up, n, k, α, AB, x, y, 0, min(n, k + k % 2)))
+            j0 = _sbmv_win!(up, n, k, α, AB, x, y, j0 + 1)
+        end
+        j0 = _sbmv_pairs!(up, n, k, α, AB, x, y, j0)
+    end
+    GC.@preserve AB x y begin
+        Ap = pointer(AB); xp = _ptr(x); yp = _ptr(y); ldb = stride(AB, 2); sz = sizeof(T)
+        @inbounds for j in (j0 + 1):n
             axj = α * unsafe_load(xp, j)
             if up                                       # band A[max(1,j-k):j, j]; diag AB[k+1,j]
                 ilo = max(1, j - k); len = j - ilo
@@ -475,7 +749,7 @@ end
 # Generic symmetric/Hermitian banded (herm=true ⇒ conj + real diagonal). Covers sbmv complex & hbmv.
 function _sbmv_generic!(up::Bool, herm::Bool, n::Int, k::Int, α::Number, AB, x, incx::Integer, β::Number, y, incy::Integer)
     _scale_y!(n, β, y, incy)
-    iszero(α) && return y
+    _exactzero(α) && return y
     sx = _start(n, incx); sy = _start(n, incy); s0 = zero(_et(AB)) * zero(_et(x))
     @inbounds for j in 1:n
         tmp = α * _ld(x, sx + (j - 1) * incx); s = s0
@@ -495,14 +769,14 @@ function _sbmv!(up::Bool, n::Integer, k::Integer, α::Number, AB, x, incx::Integ
     n = Int(n); k = Int(k)
     if _l2_simd_ok(AB, x, y, incx, incy)
         _scale_y!(n, β, y, incy)
-        iszero(α) && return y
+        _exactzero(α) && return y
         return _sbmv_simd!(up, n, k, convert(eltype(AB), α), AB, x, y)
     end
     return _sbmv_generic!(up, false, n, k, α, AB, x, incx, β, y, incy)
 end
 function _hbmv!(up, n, k, α, AB, x, incx, β, y, incy)
     if _l2c_simd_ok(AB, x, y, incx, incy)                        # complex contiguous → fused hemv-col band kernel
-        _scale_y!(Int(n), convert(eltype(AB), β), y, 1); iszero(α) && return y
+        _scale_y!(Int(n), convert(eltype(AB), β), y, 1); _exactzero(α) && return y
         return _hbmv_cmplx_simd!(up, Int(n), Int(k), convert(eltype(AB), α), AB, x, y)
     end
     return _sbmv_generic!(up, true, Int(n), Int(k), α, AB, x, incx, β, y, incy)
@@ -595,14 +869,15 @@ function _tb_generic!(solve::Bool, up::Bool, tr::Bool, cj::Bool, unit::Bool, n::
     return x
 end
 
+# `_l2v_simd_ok` admits real element types only, where conj is the identity: `cj` does not gate it.
 function _tbmv!(up::Bool, tr::Bool, cj::Bool, unit::Bool, n::Integer, k::Integer, AB, x, incx::Integer)
-    if !cj && _l2v_simd_ok(AB, x, incx)
+    if _l2v_simd_ok(AB, x, incx)
         return _tb_simd!(false, up, tr, unit, Int(n), Int(k), AB, x)
     end
     return _tb_generic!(false, up, tr, cj, unit, Int(n), Int(k), AB, x, incx)
 end
 function _tbsv!(up::Bool, tr::Bool, cj::Bool, unit::Bool, n::Integer, k::Integer, AB, x, incx::Integer)
-    if !cj && _l2v_simd_ok(AB, x, incx)
+    if _l2v_simd_ok(AB, x, incx)
         return _tb_simd!(true, up, tr, unit, Int(n), Int(k), AB, x)
     end
     return _tb_generic!(true, up, tr, cj, unit, Int(n), Int(k), AB, x, incx)

@@ -61,8 +61,10 @@ function liveness_scan()
             name = isnothing(m) ? "<unnamed>" : m.captures[1]
             key = "$f::$name"
             key in base && continue
-            push!(bad, "$key  asserts `p.gen` moved but names neither `_L1_MT_MIN` nor an " *
-                       "`_sme_*` route predicate, so its size is guessed rather than derived")
+            push!(
+                bad, "$key  asserts `p.gen` moved but names neither `_L1_MT_MIN` nor an " *
+                    "`_sme_*` route predicate, so its size is guessed rather than derived"
+            )
         end
     end
     return bad

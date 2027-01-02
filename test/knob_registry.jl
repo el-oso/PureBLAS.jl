@@ -136,10 +136,14 @@ function bind_knobs(lines, rel = "?")
             pdm = near ? pending : ""
             tier = near ? pending_tier : "Unaudited"
             pending, pending_at, pending_tier = "", 0, ""
-            push!(rows, (; key, file = rel, family = _kr_family(rel),
-                         const_name = isnothing(cm) ? "—" : String(cm.captures[1]),
-                         default = isempty(default) ? "—" : default,
-                         form = _kr_form(default), tier, pdm))
+            push!(
+                rows, (;
+                    key, file = rel, family = _kr_family(rel),
+                    const_name = isnothing(cm) ? "—" : String(cm.captures[1]),
+                    default = isempty(default) ? "—" : default,
+                    form = _kr_form(default), tier, pdm,
+                )
+            )
         end
     end
     return rows
@@ -175,9 +179,13 @@ function bare_rows()
             m = match(r"^const (_[A-Z][A-Z_0-9]{2,})\s*=\s*(-?\d+(?:_\d+)*|true|false)\s*(?:#.*)?$", ln)
             isnothing(m) && continue
             near = !isempty(pending) && i - pending_at <= 12
-            push!(rows, (; name = String(m.captures[1]), value = String(m.captures[2]),
-                         family = _kr_family(rel), tier = near ? pending_tier : "Unaudited",
-                         pdm = near ? pending : ""))
+            push!(
+                rows, (;
+                    name = String(m.captures[1]), value = String(m.captures[2]),
+                    family = _kr_family(rel), tier = near ? pending_tier : "Unaudited",
+                    pdm = near ? pending : "",
+                )
+            )
             pending, pending_at, pending_tier = "", 0, ""
         end
     end
@@ -233,7 +241,7 @@ function knob_markdown()
     println(io, "| Tier | Meaning |")
     println(io, "|---|---|")
     println(io, "| **Derived** | The default is a formula over detected hardware consts, or the detection itself. |")
-    println(io, "| **Measured** | The optimum depends on something that cannot be detected, so it is set with a `tune!()` pin. |")
+    println(io, "| **Measured** | The optimum depends on something that cannot be detected, so `tune!()` measures it on the machine. |")
     println(io, "| **Measured, orphaned** | A Measured knob that `bench/calibrate.jl` has no calibrator for; its `tune!()` cell reads `none`. |")
     println(io, "| **Literal** | The default is a fixed value. |")
     println(io)
@@ -254,10 +262,16 @@ function knob_markdown()
     orph = count(r -> r.tier == "Measured" && _kr_orphaned(r.pdm), rows)
     meas = get(tiers, "Measured", 0)
     print(io, "**Tier:** ")
-    println(io, join([t == "Measured" && meas > 0 ?
-                      "$meas Measured ($(meas - orph) calibrated · $orph orphaned)" :
-                      "$(get(tiers, t, 0)) $t" for t in _KR_TIERS if get(tiers, t, 0) > 0], " · "),
-            unaud > 0 ? " · **$unaud Unaudited**" : "", ".")
+    println(
+        io, join(
+            [
+                t == "Measured" && meas > 0 ?
+                    "$meas Measured ($(meas - orph) calibrated · $orph orphaned)" :
+                    "$(get(tiers, t, 0)) $t" for t in _KR_TIERS if get(tiers, t, 0) > 0
+            ], " · "
+        ),
+        unaud > 0 ? " · **$unaud Unaudited**" : "", "."
+    )
     print(io, "**Default form** (mechanical): ")
     println(io, join(["$(get(forms, f, 0)) $f" for f in ("formula", "delegates", "sibling", "literal", "flag", "other") if get(forms, f, 0) > 0], " · "), ".")
     println(io)
@@ -284,8 +298,10 @@ function knob_markdown()
         # The marker's ` | tune: …` tail is a SEPARATE column, not text — escaping it into the prose
         # (`\|`) is what it looked like first, and it read as noise.
         why, tune = _kr_split(r.pdm)
-        println(io, "| `$(r.key)` | $(r.form) | $(r.tier) | $(isempty(why) ? "—" : _kr_esc(why)) | ",
-                isempty(tune) ? "—" : _kr_esc(tune), " |")
+        println(
+            io, "| `$(r.key)` | $(r.form) | $(r.tier) | $(isempty(why) ? "—" : _kr_esc(why)) | ",
+            isempty(tune) ? "—" : _kr_esc(tune), " |"
+        )
     end
     println(io)
     println(io, "---")

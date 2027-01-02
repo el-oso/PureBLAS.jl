@@ -7,89 +7,11 @@
 # dlaexc reflector-based swap (dlanv2 restandardization — the conj-pair 2×2 swap is the top bug locus);
 # the complex path is a Givens sweep. SEP uses the Hager 1-norm estimator (dlacn2) over the Sylvester
 # operator, which is why this file DEPENDS ON trsyl.jl (`_dtrsyl!`/`_ztrsyl!`, `_syl_dlasy2`,
-# `_syl_safmin`) — `include("trsyl.jl")` first.  STANDALONE: not wired into the module includes / C-ABI.
+# `_syl_safmin`), which PureBLAS.jl includes first. The C-ABI `?trexc_`/`?trsen_` shims call
+# `_trexc_dispatch!` and `_trsen_dispatch!`, which return LAPACK's `info`; the public
+# `trexc!`/`trsen!` throw `LAPACKException(info)` instead.
 
 using LinearAlgebra: givensAlgorithm
-
-# ── DLANV2 (Reference-LAPACK verbatim) — standardize real 2×2 [a b; c d] to Schur form ────────────────
-function _exc_dlanv2(a::R, b::R, c::R, d::R) where {R <: Real}
-    Z0 = zero(R); ONE = one(R); HALF = R(0.5); TWO = R(2); MULTPL = R(4)
-    eps_p = eps(R)
-    safmin = _syl_safmin(R)
-    safmn2 = TWO^trunc(Int, log(safmin / eps_p) / log(TWO) / 2)
-    safmx2 = ONE / safmn2
-    cs = ONE; sn = Z0
-    if c == Z0
-    elseif b == Z0
-        cs = Z0; sn = ONE
-        temp = d; d = a; a = temp; b = -c; c = Z0
-    elseif (a - d) == Z0 && copysign(ONE, b) != copysign(ONE, c)
-    else
-        temp = a - d
-        p = HALF * temp
-        bcmax = max(abs(b), abs(c))
-        bcmis = min(abs(b), abs(c)) * copysign(ONE, b) * copysign(ONE, c)
-        scale = max(abs(p), bcmax)
-        z = (p / scale) * p + (bcmax / scale) * bcmis
-        if z >= MULTPL * eps_p
-            z = p + copysign(sqrt(scale) * sqrt(z), p)
-            a = d + z
-            d = d - (bcmax / z) * bcmis
-            tau = hypot(c, z)
-            cs = z / tau; sn = c / tau
-            b = b - c; c = Z0
-        else
-            count = 0
-            sigma = b + c
-            while true
-                count += 1
-                scale = max(abs(temp), abs(sigma))
-                if scale >= safmx2
-                    sigma *= safmn2; temp *= safmn2
-                    count <= 20 && continue
-                end
-                if scale <= safmn2
-                    sigma *= safmx2; temp *= safmx2
-                    count <= 20 && continue
-                end
-                break
-            end
-            p = HALF * temp
-            tau = hypot(sigma, temp)
-            cs = sqrt(HALF * (ONE + abs(sigma) / tau))
-            sn = -(p / (tau * cs)) * copysign(ONE, sigma)
-            aa = a * cs + b * sn; bb = -a * sn + b * cs
-            cc = c * cs + d * sn; dd = -c * sn + d * cs
-            a = aa * cs + cc * sn; b = bb * cs + dd * sn
-            c = -(aa * sn) + cc * cs; d = -bb * sn + dd * cs
-            temp = HALF * (a + d); a = temp; d = temp
-            if c != Z0
-                if b != Z0
-                    if copysign(ONE, b) == copysign(ONE, c)
-                        sab = sqrt(abs(b)); sac = sqrt(abs(c))
-                        p = copysign(sab * sac, c)
-                        tau = ONE / sqrt(abs(b + c))
-                        a = temp + p; d = temp - p
-                        b = b - c; c = Z0
-                        cs1 = sab * tau; sn1 = sac * tau
-                        temp2 = cs * cs1 - sn * sn1
-                        sn = cs * sn1 + sn * cs1; cs = temp2
-                    end
-                else
-                    b = -c; c = Z0
-                    temp2 = cs; cs = -sn; sn = temp2
-                end
-            end
-        end
-    end
-    rt1r = a; rt2r = d
-    if c == Z0
-        rt1i = Z0; rt2i = Z0
-    else
-        rt1i = sqrt(abs(b)) * sqrt(abs(c)); rt2i = -rt1i
-    end
-    return a, b, c, d, rt1r, rt1i, rt2r, rt2i, cs, sn
-end
 
 # ── DLARFG on a short real vector: alpha (scalar) over x (essential tail, mutated to v) ────────────────
 function _exc_larfg!(alpha::R, x::AbstractVector{R}) where {R <: Real}
@@ -260,7 +182,7 @@ function _dlaexc!(
         end
         # ---- restandardize the swapped blocks (dlanv2 + rotations) ----
         if n2 == 2
-            a, b, c, d, _, _, _, _, cs, sn = _exc_dlanv2(T[j1, j1], T[j1, j2], T[j2, j1], T[j2, j2])
+            a, b, c, d, _, _, _, _, cs, sn = _dlanv2(T[j1, j1], T[j1, j2], T[j2, j1], T[j2, j2])
             T[j1, j1] = a; T[j1, j2] = b; T[j2, j1] = c; T[j2, j2] = d
             _exc_rot_rows!(T, j1, j2, j1 + 2, n, cs, sn)
             _exc_rot_cols!(T, j1, j2, 1, j1 - 1, cs, sn)
@@ -268,7 +190,7 @@ function _dlaexc!(
         end
         if n1 == 2
             j3b = j1 + n2; j4b = j3b + 1
-            a, b, c, d, _, _, _, _, cs, sn = _exc_dlanv2(T[j3b, j3b], T[j3b, j4b], T[j4b, j3b], T[j4b, j4b])
+            a, b, c, d, _, _, _, _, cs, sn = _dlanv2(T[j3b, j3b], T[j3b, j4b], T[j4b, j3b], T[j4b, j4b])
             T[j3b, j3b] = a; T[j3b, j4b] = b; T[j4b, j3b] = c; T[j4b, j4b] = d
             j3b + 2 <= n && _exc_rot_rows!(T, j3b, j4b, j3b + 2, n, cs, sn)
             _exc_rot_cols!(T, j3b, j4b, 1, j3b - 1, cs, sn)
@@ -394,15 +316,23 @@ Move the diagonal block of the (quasi-)upper-triangular Schur form `T` at positi
 `ilst` by orthogonal (real) / unitary (complex) similarity swaps, accumulating them into `Q` when
 `compq='V'` (`compq='N'` leaves `Q` untouched). LAPACK `dtrexc`/`ztrexc`. For real `T`, 1×1 and 2×2
 (conjugate-pair) blocks are swapped by `dlaexc`; `ifst`/`ilst` snap to block boundaries as in LAPACK.
+
+`Q` must be n×n for `compq='V'` (`DimensionMismatch` otherwise). Throws `LAPACKException(1)` when two
+adjacent blocks are too close to swap (`dtrexc` `INFO = 1`); `T` is then a Schur form with the block
+moved only part of the way, and `Q` is consistent with it.
 """
-function trexc!(compq::AbstractChar, T::AbstractMatrix, Q::AbstractMatrix, ifst::Integer, ilst::Integer)
+@gated function trexc!(compq::AbstractChar, T::AbstractMatrix, Q::AbstractMatrix, ifst::Integer, ilst::Integer)
     Base.require_one_based_indexing(T, Q)
     (compq === 'V' || compq === 'N') || throw(ArgumentError("trexc!: compq must be 'V' or 'N'"))
     n = size(T, 1)
     size(T, 2) == n || throw(DimensionMismatch("trexc!: T must be square"))
     wantq = compq === 'V'
+    (!wantq || (size(Q, 1) == n && size(Q, 2) == n)) ||
+        throw(DimensionMismatch(lazy"trexc!: Q must be $n×$n for compq = 'V', got $(size(Q, 1))×$(size(Q, 2))"))
+    iszero(n) && return T, Q
     (1 <= ifst <= n && 1 <= ilst <= n) || throw(ArgumentError("trexc!: ifst, ilst must be in 1:n"))
-    _trexc_dispatch!(wantq, T, Q, Int(ifst), Int(ilst))
+    info, _ = _trexc_dispatch!(wantq, T, Q, Int(ifst), Int(ilst))
+    iszero(info) || throw(LAPACKException(info))
     return T, Q
 end
 _trexc_dispatch!(wantq, T::AbstractMatrix{<:Real}, Q, ifst, ilst) = _dtrexc!(wantq, T, Q, ifst, ilst)
@@ -431,13 +361,13 @@ function _lacn2_estimate(n::Int, apply!::F, ::Type{V}) where {F, V}
     # therefore defensive, not required — kept because they are O(n) against an O(n²) estimator and they
     # keep the buffer state independent of call history, which is what makes the poison-invariance test
     # meaningful. Do not "optimise" them away without re-running that test.
-    # ESCAPE AUDIT: `x` crosses the `apply!` callback five times. The three closures that reach here are
-    # `applyf` (trrfs.jl) and the two `apply!`s (`_dtrsen!`/`_ztrsen!` below); each writes through `x`
-    # and returns, none stores it. `v`/`isgn` never leave this function.
+    # ESCAPE AUDIT: `x` crosses the `apply!` callback five times. The closures that reach here are
+    # `applyf` (trrfs.jl), the two `apply!`s (`_dtrsen!`/`_ztrsen!` below) and the three `applyop!`s
+    # (gecon.jl); each writes through `x` and returns, none stores it. `v`/`isgn` never leave this function.
     @scope arn begin
         x = borrow!(arn, V, n)
         v = borrow!(arn, V, n)
-        isgn = borrow!(arn, Int, n)          # length n for BOTH real and complex (unlike gecon's lacnsgn)
+        isgn = borrow!(arn, Int, n)          # read for real V only
         fill!(x, V(one(R) / R(n))); fill!(v, zero(V)); fill!(isgn, 0)
         onenorm(w) = (
             s = zero(R); @inbounds for wi in w
@@ -485,8 +415,8 @@ end
         end
     else
         @inbounds for i in eachindex(x)
-            s = x[i] >= zero(R) ? one(R) : -one(R)
-            x[i] = s; isgn[i] = round(Int, s)
+            pos = x[i] >= zero(R)
+            x[i] = pos ? one(R) : -one(R); isgn[i] = pos ? 1 : -1
         end
     end
 end
@@ -547,7 +477,14 @@ function _dtrsen!(
                 ks += 1
                 if k != ks
                     ierr, _ = _dtrexc!(wantq, T, Q, k, ks)
-                    (ierr == 1 || ierr == 2) && (info = 1)
+                    if ierr == 1 || ierr == 2
+                        # Blocks too close to swap (dtrsen INFO = 1): stop reordering; T is still a
+                        # Schur form, and the condition numbers are reported as zero.
+                        info = 1
+                        wants && (s = ZERO)
+                        wantsp && (sep = ZERO)
+                        break
+                    end
                 end
                 pair && (ks += 1)
             end
@@ -725,8 +662,14 @@ function _diag_eigs!(w::AbstractVector{<:Complex}, T::AbstractMatrix{R}) where {
     end
     @inbounds for k in 1:(n - 1)
         if T[k + 1, k] != zero(R)
-            wi = sqrt(abs(T[k, k + 1])) * sqrt(abs(T[k + 1, k]))
-            w[k] = Complex(real(w[k]), wi); w[k + 1] = Complex(real(w[k + 1]), -wi)
+            if _plainfloat(R)
+                wi = sqrt(abs(T[k, k + 1])) * sqrt(abs(T[k + 1, k]))
+                w[k] = Complex(real(w[k]), wi); w[k + 1] = Complex(real(w[k + 1]), -wi)
+            else
+                # A dual block is standardized in value only: the pair comes from the whole block.
+                _, _, _, _, r1r, r1i, r2r, r2i, _, _ = _dlanv2(T[k, k], T[k, k + 1], T[k + 1, k], T[k + 1, k + 1])
+                w[k] = Complex(r1r, r1i); w[k + 1] = Complex(r2r, r2i)
+            end
         end
     end
     return w
@@ -763,8 +706,12 @@ conjugate pair selects the whole 2×2 block.
 
 `w` is the only allocated output; the 6-argument form takes the caller's (complex, length ≥ n) buffer
 and allocates nothing. It must not overlap `T` — `w` is filled from `T`'s diagonal at the very end.
+
+`Q` must be n×n for `compq='V'` (`DimensionMismatch` otherwise). Throws `LAPACKException(1)` when two
+blocks are too close to swap (`dtrsen` `INFO = 1`): the reordering stops there, `T` is still a Schur
+form with `Q` consistent with it, and `w` holds its eigenvalues in their current order.
 """
-function trsen!(
+@gated function trsen!(
         job::AbstractChar, compq::AbstractChar, select::AbstractVector,
         T::AbstractMatrix, Q::AbstractMatrix, w::AbstractVector{<:Complex}
     )
@@ -779,12 +726,15 @@ function trsen!(
     # `_diag_eigs!` reads T[k,k]/T[k+1,k] while writing w[k]/w[k+1] — an overlapping w corrupts both.
     Base.mightalias(w, T) && throw(ArgumentError("trsen!: `w` must not alias `T`"))
     wantq = compq === 'V'
-    Tr, Qr, s, sep, _ = _trsen_dispatch!(job, wantq, select, T, Q, w)
+    (!wantq || (size(Q, 1) == n && size(Q, 2) == n)) ||
+        throw(DimensionMismatch(lazy"trsen!: Q must be $n×$n for compq = 'V', got $(size(Q, 1))×$(size(Q, 2))"))
+    Tr, Qr, s, sep, info = _trsen_dispatch!(job, wantq, select, T, Q, w)
+    iszero(info) || throw(LAPACKException(info))
     return Tr, Qr, w, s, sep
 end
 
-# Allocating convenience form — unchanged behaviour and return value.
-function trsen!(
+# Allocating convenience form.
+@gated function trsen!(
         job::AbstractChar, compq::AbstractChar, select::AbstractVector,
         T::AbstractMatrix, Q::AbstractMatrix
     )
@@ -795,11 +745,3 @@ end
 
 _trsen_dispatch!(job, wantq, sel, T::AbstractMatrix{<:Real}, Q, w) = _dtrsen!(job, wantq, sel, T, Q, w)
 _trsen_dispatch!(job, wantq, sel, T::AbstractMatrix{<:Complex}, Q, w) = _ztrsen!(job, wantq, sel, T, Q, w)
-
-# 5-argument engine entry kept for the C-ABI shims (cabi_lapack.jl:2607/2635), which need `info` and the
-# allocated `w`. Same kernels; the buffer is the only difference.
-function _trsen_dispatch!(job, wantq, sel, T::AbstractMatrix, Q)
-    w = Vector{Complex{real(eltype(T))}}(undef, size(T, 1))
-    Tr, Qr, s, sep, info = _trsen_dispatch!(job, wantq, sel, T, Q, w)
-    return Tr, Qr, w, s, sep, info
-end

@@ -36,9 +36,11 @@ const _CO_REF = r"@cfunction\(\s*([A-Za-z_][A-Za-z0-9_!]*)\s*,"
 # A top-level definition of `name`: `function name(`, `name(args) = `, `const name =`, with any number
 # of leading macro invocations — `@inline`, `@ccallable`, `Base.@ccallable`, `@noinline` — since the
 # `@ccallable` entry points carry one and a missed prefix reads as "no definition found".
-_co_defpat(name) = Regex("^\\s*(?:(?:[A-Za-z_][A-Za-z0-9_.]*\\.)?@[A-Za-z_][A-Za-z0-9_!]*\\s+)*" *
-                         "(?:function\\s+|const\\s+)?" *
-                         "\\Q" * name * "\\E\\s*(?:\\(|=[^=])")
+_co_defpat(name) = Regex(
+    "^\\s*(?:(?:[A-Za-z_][A-Za-z0-9_.]*\\.)?@[A-Za-z_][A-Za-z0-9_!]*\\s+)*" *
+        "(?:function\\s+|const\\s+)?" *
+        "\\Q" * name * "\\E\\s*(?:\\(|=[^=])"
+)
 
 """
     cfunction_order_files() -> Vector{String}
@@ -104,8 +106,10 @@ function cfunction_order_violations()
         if isnothing(d)
             push!(bad, "$where: @cfunction($name, …) — no definition of `$name` found in src/")
         elseif d[1] > fi || (d[1] == fi && d[2] > lno)
-            push!(bad, "$where: @cfunction($name, …) resolves its callee at DEFINITION time, but " *
-                       "`$name` is defined later, at $(relpath(files[d[1]], _CO_SRC)):$(d[2])")
+            push!(
+                bad, "$where: @cfunction($name, …) resolves its callee at DEFINITION time, but " *
+                    "`$name` is defined later, at $(relpath(files[d[1]], _CO_SRC)):$(d[2])"
+            )
         end
     end
     return sort!(bad)

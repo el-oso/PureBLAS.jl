@@ -25,6 +25,24 @@ portable interleaved `Vec` operations rather than anything x86-specific. Strided
 element types fall to a generic scalar loop, which is slower but is also what lets `Dual` numbers
 through.
 
+### Options, element types and special values
+
+- `gemm!` takes `transA`/`transB` as uppercase `'N'`, `'T'` or `'C'`; anything else is an
+  `ArgumentError`.
+- `trmm!`, `trsm!`, `syrk!`, `herk!`, `syr2k!`, `her2k!`, `symm!` and `hemm!` read their option letters
+  in either case; anything else is an `ArgumentError`. Complex `syrk!`/`syr2k!` accept `'N'` and `'T'`
+  only, and complex `herk!`/`her2k!` accept `'N'` and `'C'` only.
+- When the output has a BLAS float element type, level-3 operands of a narrower element type are
+  promoted through arena scratch, which allocates only when it grows to a new largest size. An operand the output
+  cannot hold (complex into real, `Float64` into `Float32`) is an `ArgumentError`.
+- With alpha exactly zero, level 3 does not read `A` (or `B`): `trsm!`/`trmm!` set `B` to zero, and the
+  rank-k routines and `symm!`/`hemm!` compute `C := beta*C`.
+- Complex `gemm!` and the Strassen shapes can return NaN where the reference returns Inf, when an
+  intermediate overflows or an operand holds Inf.
+- The LAPACK drivers throw `LinearAlgebra.LAPACKException(info)` when an iteration does not converge,
+  `DimensionMismatch` for an output that is too small, and `ArgumentError` for an unknown option.
+  `stein!` needs its eigenvalues in block order (`stebz!` with `order = 'B'`).
+
 ### Differentiating
 
 ```julia
@@ -40,10 +58,13 @@ handle, so it runs on the scalar path. Reverse mode is not supported.
 
 `PureBLAS.activate()` reroutes LinearAlgebra's BLAS and LAPACK calls to PureBLAS inside the running
 process, MKL.jl-style. After it, `A*B`, `mul!`, `\`, `cholesky`, `qr`, `svd`, `eigen` and
-`LinearAlgebra.BLAS.*` all go to PureBLAS. `deactivate()` puts the original backend back.
+`LinearAlgebra.BLAS.*` all go to PureBLAS. `deactivate()` reloads the libraries that were loaded when
+`activate()` was called; without a preceding `activate()` it does nothing.
 
-Every LAPACK symbol `LinearAlgebra` can `ccall` is covered — see [Coverage](coverage.md), which a
-ratchet test keeps honest by failing if anything falls through to OpenBLAS.
+Nearly every BLAS and LAPACK symbol `LinearAlgebra` can `ccall` is covered. The symbols that are not
+(`gemmt`, `syr`, `her`, `rot`, `geqrt3`, `ilaver`) stay on the previous library, and a test fails if
+the standard library calls a symbol that is neither routed nor on that list. The README lists them
+together with the options that are not implemented.
 
 ```julia
 using LinearAlgebra, PureBLAS
@@ -56,25 +77,56 @@ PureBLAS.deactivate()
 ```
 
 `BLAS.get_config()` still lists `libopenblas` after `activate()`. `activate()` overlays per-symbol `@cfunction` forwards on top of the loaded OpenBLAS rather
-than swapping the loaded library, and `get_config()` reports libraries, so it cannot show PureBLAS.
+than swapping the loaded library. `get_config()` also lists PureBLAS's package image under its
+cache-file name, loaded so that `BLAS.set_num_threads` reaches PureBLAS, but it reports libraries,
+not which one handles a call.
 Use `PureBLAS.is_active()` or `PureBLAS.status()` to check, or compare `BLAS.lbt_get_forward(sym, …)`
 before and after — a changed pointer means PureBLAS is handling it.
 
 ## Installing on a machine with little memory
 
-Precompiling PureBLAS peaks at about 16 GB of memory, in its last step, when Julia compiles the saved
-code to machine code on several threads at once. Two environment variables lower the peak to about 7 GB,
-at the cost of a precompilation about twice as long (12 minutes instead of 6):
+Precompiling PureBLAS peaks at about 4 GB of memory, measured with Julia 1.13 on an Apple arm64 machine.
+The peak comes in the last step, when Julia compiles the saved code to machine code. Two things keep it
+low:
+
+- PureBLAS asks for one thread in that step, because every further thread holds its own part of the code
+  in memory.
+- The LAPACK entries that `activate()` registers are compiled in two further processes, the package
+  extensions `PureBLASLapack1Ext` and `PureBLASLapack2Ext`. Julia runs them one after the other, after
+  PureBLAS itself, and loads them with PureBLAS; there is nothing to install or to set.
+
+On a machine with enough memory, more threads make the precompilation faster. Set the number before the
+first `using PureBLAS` after an install or an update:
 
 ```bash
-export JULIA_IMAGE_THREADS=1      # compile the saved code on one thread
-export JULIA_HEAP_SIZE_HINT=2G    # collect garbage earlier
+export JULIA_IMAGE_THREADS=8
 julia -e 'using PureBLAS'
 ```
 
-Set them before the first `using PureBLAS` after an install or an update; later sessions load the saved
-result and do not need them. These figures were measured with Julia 1.13 on an x86-64 machine with
-AVX-512.
+On the machine above, 8 threads take 80 s instead of 150 s, and the peak is about 11 GB. A value that is
+already set is kept. Later sessions load the saved result and need neither the memory nor the setting.
+
+## Tuning at install
+
+Installing PureBLAS measures a few switch points on the machine, which takes one to two minutes and
+needs the machine to be idle. `PUREBLAS_BUILD_TUNE` controls it:
+
+```bash
+export PUREBLAS_BUILD_TUNE=skip     # measure nothing (containers)
+export PUREBLAS_BUILD_TUNE=common   # measure in three processes and keep what two agree on
+```
+
+Where `CI=true` is set, as on CI services, nothing is measured unless `PUREBLAS_BUILD_TUNE` is set too.
+
+If the step was skipped, or the machine was busy, PureBLAS uses built-in values, which can be a little
+slower for `pbtrf!` and `geqp3!`. Measure later with
+
+```julia
+using PureBLAS
+PureBLAS.tune!()
+```
+
+[Tuning Constants](tuning.md) describes the levels, the `routines` filter and where the values are kept.
 
 ## Building the shared library
 
@@ -84,6 +136,29 @@ julia juliac/build.jl     # -> juliac/build/libpureblas.so, exporting daxpy_64_,
 
 This is for calling PureBLAS from C, C++ or Rust; `juliac/ctest.c` is a worked example. Inside a live Julia
 process use `activate()`; see [Design](design.md).
+
+### Build it on the machine that will run it
+
+The library is compiled for one processor target and uses that target's instruction-set extensions
+(AVX2, FMA and AVX-512 on x86; SVE and SME on ARM). Build it on the machine that will run it, or on one
+with the same extensions. Set `JULIA_CPU_TARGET` before the build to choose another target, for
+example `x86-64-v3` for a library that runs on any x86 processor with AVX2 and FMA.
+
+When the library is loaded it compares the extensions it was built for with those of the running
+processor. If one is missing it prints a line like this to standard error and calls `abort()`:
+
+```
+libpureblas: this processor does not support AVX-512F, which this library was built to use. The library was built for another processor; rebuild it on this machine with `julia juliac/build.jl`.
+```
+
+The fix is to rebuild on that machine. The program is stopped because a BLAS routine cannot return
+this error, and the first kernel would otherwise end in an "illegal instruction" signal with no
+message. A different cache size or processor model is not an error: the library runs, possibly with
+block sizes that suit the build machine better.
+
+The check covers x86 (with GCC or Clang) and AArch64 on Linux and macOS. Elsewhere nothing is checked.
+When the target is a processor name other than `native`, `generic` or `x86-64-v2`/`v3`/`v4`, only
+the features the target string adds with `+` are checked; the build log says so.
 
 ## Testing
 
@@ -132,14 +207,41 @@ the system setting, and is a no-op where transparent huge pages are set to `neve
 
 ## Sending a performance report
 
-If PureBLAS is slower than expected on your machine, run
+A report shows how PureBLAS performs on a processor we may not own. It is useful whether PureBLAS is
+slow or fast there. Close other programs, connect a laptop to its charger, and run
 
 ```bash
 julia path/to/PureBLAS/diagnostics/report.jl
 ```
 
-It runs in a temporary environment, takes a few minutes at most, and writes `pureblas_report_<date>.txt` in
-the current directory. The file holds your Julia and PureBLAS versions, the CPU model, the cache sizes
-and block sizes PureBLAS derived for it, and a table of single-threaded Float64 timings of `gemm`,
-`gemv`, `syrk`, `trsm`, `trmm`, `potrf` and `getrf` against OpenBLAS. It contains no hostname,
-username or file paths. Attach it to a GitHub issue using the "Performance report" issue form.
+It runs in a temporary environment. On an Apple M6 it takes about four to five minutes, most of it for
+building PureBLAS; a slower processor takes longer. It writes `pureblas_report_<date>.txt` in the current directory.
+Read the file, then attach it to a GitHub issue using the "Performance report" issue form. Nothing is
+sent automatically.
+
+The file holds:
+- the CPU model, its instruction-set extensions, the number of cores and the operating system;
+- the versions of Julia and PureBLAS, and the name of the BLAS library it was compared with;
+- the cache sizes PureBLAS detected and the block sizes it derived or that were tuned;
+- a table that compares the single-threaded Float64 speed of `gemm`, `gemv`, `syrk`, `trsm`, `trmm`,
+  `potrf` and `getrf` with the BLAS that Julia ships, at three sizes.
+
+It contains no hostname, username or file paths.
+
+The processor's clock does not have to be locked. The script measures the clock before, between and
+after the two libraries in every round, and compares cycles instead of seconds. A round in which the
+clock moves by more than 3 % is discarded and does not enter the ratio. Each row of the table is based on
+12 rounds; when fewer than 6 of them are clean, up to 6 more follow. The columns are:
+
+| column | meaning |
+|---|---|
+| `ratio` | time of the reference library divided by the time of PureBLAS, in clock cycles: the median over the clean rounds. Above 1, PureBLAS is faster |
+| `q1`, `q3` | quartiles of the ratio over the clean rounds |
+| `clean`, `rounds` | number of clean rounds, and of all rounds |
+| `drift` | largest clock change in any round, the discarded ones included |
+| `correct` | whether both libraries give the same result, up to rounding |
+| `usable`, `reason` | `false` with a reason when the results differ, fewer than 6 rounds are clean, or `q1` and `q3` are more than 5 % of the ratio apart |
+
+A few unusable rows are normal; if most rows are unusable, run the script again when the machine is
+idle. A usable row is not exact either: another run on the same machine can give a ratio that differs by
+more than `q1` and `q3` suggest, so a single report does not settle a difference of a few percent.

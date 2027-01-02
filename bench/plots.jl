@@ -225,8 +225,10 @@ ENV["VECLIB_MAXIMUM_THREADS"] = string(_VECLIB_NT)
 # file cannot change after the fact: vecLib takes `VECLIB_MAXIMUM_THREADS` at its first use, so the
 # count is fixed by `_VECLIB_NT` above, before any forward. `BLAS.set_num_threads` below is a no-op
 # for it — harmless, and left in place because the arm is otherwise identical to the others.
-const _REF_MT = Dict("openblas_mt" => "openblas", "aocl_mt" => "aocl",
-                     "accelerate_mt" => "accelerate")
+const _REF_MT = Dict(
+    "openblas_mt" => "openblas", "aocl_mt" => "aocl",
+    "accelerate_mt" => "accelerate"
+)
 _is_mt_ref(a::AbstractString) = haskey(_REF_MT, a)
 
 function _use_ref!(name::AbstractString)
@@ -290,8 +292,27 @@ const _DO_PB_MT = !isnothing(_ARMS_SEL) && (_ARM_PB_MT in _ARMS_SEL)
 # explicit per-run authorisation; measuring one THREADED is a second, larger ask (it doubles the sweep).
 const _REF_MT_ARMS = isnothing(_ARMS_SEL) ? String[] :
     [a for a in ("openblas_mt", "aocl_mt", "accelerate_mt") if a in _ARMS_SEL]
-const _ACTIVE_ARMS = vcat(_DO_PB ? [_ARM_PB] : String[], _DO_PB_MT ? [_ARM_PB_MT] : String[],
-    _REF_ARMS, _REF_MT_ARMS)
+# ── THE faer ARM: A COMPARISON, NEVER A REFERENCE ────────────────────────────────────────────────────
+# `faer` times the Rust library faer through the C wrappers in bench/faer (see bench/faer_arm.jl and
+# docs/src/performance_faer.md). It is not a member of `_REF_ALL`, `_is_vendor_ref` or gatecrit.jl's
+# `REF_ARMS`, so no view, table or verdict divides by it, and a run that asks for it writes its own
+# cache file (see `CACHE`), which is outside the `plots_data_*` glob the gate tools read.
+# test/faerarm_lint.jl checks each of those statements.
+const _ARM_FAER = "faer"
+const _DO_FAER = !isnothing(_ARMS_SEL) && (_ARM_FAER in _ARMS_SEL)
+# A run over the faer rows that reads and writes the faer cache. The word `faer-rows` selects it without
+# timing faer: `arms=pb faer-rows` replaces the PureBLAS times and keeps the cached faer times.
+const _FAER_RUN = _DO_FAER || "faer-rows" in ARGS
+# (lvl, op) => closure over the op's own operand tuple. Filled by bench/faer_arm.jl; an op without an
+# entry is not measured in a faer run.
+const _FAER_OPS = Dict{Tuple{String, String}, Any}()
+_faer_op(lvl, nm) = get(_FAER_OPS, (lvl, nm), nothing)
+# faer runs on the calling thread only (`Par::Seq`); this quiets the other libraries, as `_use_pb!` does.
+_use_faer!() = (BLAS.set_num_threads(1); PureBLAS.set_num_threads(1); _ARM_FAER)
+const _ACTIVE_ARMS = vcat(
+    _DO_PB ? [_ARM_PB] : String[], _DO_PB_MT ? [_ARM_PB_MT] : String[],
+    _REF_ARMS, _REF_MT_ARMS, _DO_FAER ? [_ARM_FAER] : String[]
+)
 # ANY threaded arm puts this run in the mt family, and that has to be true for the REFERENCE arms too,
 # not just `pb_mt`. Keying the cache on `_DO_PB_MT` alone meant `arms=openblas_mt,aocl_mt` — a run with
 # no `pb_mt` at all — selected the GATE cache and would have written threaded references into the
@@ -416,14 +437,16 @@ function _pin_threads!()
     # from honest ones once merged. `bench/fleet_refresh.sh` already refuses the same spec at launch;
     # this is the backstop for a run started by hand.
     if Threads.threadpool() !== :default
-        error("""
-        main thread is on the `:$(Threads.threadpool())` pool, so the gemm pool's driver cannot be
-        pinned and will collide with a pinned worker. Relaunch with an EMPTY interactive pool:
+        error(
+            """
+            main thread is on the `:$(Threads.threadpool())` pool, so the gemm pool's driver cannot be
+            pinned and will collide with a pinned worker. Relaunch with an EMPTY interactive pool:
 
-            julia -t $(Threads.nthreads(:default)),0 --project=bench bench/plots.jl …
+                julia -t $(Threads.nthreads(:default)),0 --project=bench bench/plots.jl …
 
-        A bare `-t <n>` reserves one interactive thread and puts main there. Measured cost: gemm
-        self-speedup 2.6x against 4.7x at n=1024 on Zen4.""")
+            A bare `-t <n>` reserves one interactive thread and puts main there. Measured cost: gemm
+            self-speedup 2.6x against 4.7x at n=1024 on Zen4."""
+        )
     end
     cpus = _core_cpus()
     isempty(cpus) && return nothing
@@ -448,28 +471,40 @@ _ANY_MT && _pin_threads!()
 # at first use, so a run holding both arms would measure ONE of them at the other's count and record
 # it under the wrong name. They are separate runs, and the cache merge is what joins them.
 if "accelerate_mt" in _REF_MT_ARMS && "accelerate" in _REF_ARMS
-    error("""
+    error(
+        """
         accelerate and accelerate_mt cannot be measured in the same process. vecLib reads
         VECLIB_MAXIMUM_THREADS at its FIRST USE and ignores `BLAS.set_num_threads` thereafter, so one
         of the two arms would be recorded at the other's thread count. Run them separately — the
         cache merge joins them:
           julia --project=bench bench/plots.jl bench arms=pb,accelerate …
-          julia --project=bench -t $_MT_NT bench/plots.jl bench mt=$_MT_NT arms=pb_mt,accelerate_mt …""")
+          julia --project=bench -t $_MT_NT bench/plots.jl bench mt=$_MT_NT arms=pb_mt,accelerate_mt …"""
+    )
 end
 if "aocl_mt" in _REF_MT_ARMS
-    _BLIS_INIT_NT >= _MT_NT || error("""
+    _BLIS_INIT_NT >= _MT_NT || error(
+        """
         aocl_mt requested but BLIS initialised with BLIS_NUM_THREADS=$_BLIS_INIT_NT (need >= $_MT_NT).
         BLIS reads it at INIT — `BLAS.set_num_threads` cannot fix it later, so this run would record a
         SINGLE-THREADED AOCL under a threaded arm name. Relaunch as:
           BLIS_NUM_THREADS=$_MT_NT OMP_NUM_THREADS=$_MT_NT taskset -c … julia --project=bench -t $_MT_NT …
-        Verify first with bench/probes/mt_reference_witness.jl.""")
+        Verify first with bench/probes/mt_reference_witness.jl."""
+    )
 end
-isempty(_ACTIVE_ARMS) && error("arms=$(join(something(_ARMS_SEL, []), ",")) selected nothing; valid: " *
-    "$_ARM_PB,$_ARM_PB_MT,$(join(_REF_ALL, ",")),$(join((r * "_mt" for r in _REF_ALL if r != "mkl"), ","))")
+isempty(_ACTIVE_ARMS) && error(
+    "arms=$(join(something(_ARMS_SEL, []), ",")) selected nothing; valid: " *
+        "$_ARM_PB,$_ARM_PB_MT,$(join(_REF_ALL, ",")),$(join((r * "_mt" for r in _REF_ALL if r != "mkl"), ","))"
+)
+# The faer arm is serial, and its cache must not receive threaded arms.
+_FAER_RUN && _ANY_MT && error("a faer run cannot be combined with a threaded arm (pb_mt, *_mt): run them separately")
+# Loads the library, checks every wrapper against LinearAlgebra, and fills `_FAER_OPS`. It throws
+# before anything is timed when the library is missing or a wrapper returns a wrong result.
+_FAER_RUN && include(joinpath(@__DIR__, "faer_arm.jl"))
 if _DO_PB_MT
     Threads.nthreads() >= _MT_NT || error(
         "arms=…,$_ARM_PB_MT needs at least $_MT_NT julia threads, got $(Threads.nthreads()). " *
-        "Run with -t $_MT_NT under this box's mask — see the _ARM_PB_MT comment for the per-box masks.")
+            "Run with -t $_MT_NT under this box's mask — see the _ARM_PB_MT comment for the per-box masks."
+    )
     println(stderr, "▶ $_ARM_PB_MT arm ON at $_MT_NT threads — SCALING measurement, not a gate comparison")
 end
 
@@ -570,7 +605,9 @@ function _stamp(acc::ArmData)
             # Julia patch release can carry a new LLVM, and a locally built Julia can carry a different
             # one at the same version. Same two values the header records, now attached to the arm that
             # was actually compiled by them.
-            "$(VERSION)/$(Base.libllvm_version)", q
+            # The faer arm is compiled by rustc, not by this Julia: it carries the faer version, the
+            # rustc version and the SIMD width faer's runtime dispatch selected (`_FAER_STAMP`).
+            a == _ARM_FAER ? _FAER_STAMP : "$(VERSION)/$(Base.libllvm_version)", q
         )
     end
     _arm_khz_reset!()
@@ -670,11 +707,13 @@ end
 # lazily-measured shape as `_run_anchor`.
 const _MT_ANCHOR_REF = Ref{Union{Nothing, Float64}}(nothing)
 function _mt_anchor_ref()
-    isnothing(_MT_ANCHOR_REF[]) && (_MT_ANCHOR_REF[] = try
+    isnothing(_MT_ANCHOR_REF[]) && (
+        _MT_ANCHOR_REF[] = try
             _anchor_mt_secs()
         catch
             0.0
-        end)
+        end
+    )
     return _MT_ANCHOR_REF[]::Float64
 end
 # An EFFECTIVE kHz for a threaded window, so the stored field keeps its unit and every existing reader
@@ -761,7 +800,7 @@ end
 # `arms=pb` there IS no reference in this round (that is the point of the mode), so fall back to pb's
 # median time in µs — a bare NaN told you nothing, and the per-round time is exactly what you want to
 # eyeball for stability when iterating on the kernel. `_ROUNDLBL` says which you are looking at.
-const _ROUNDLBL = !isempty(_REF_ARMS) ? "rounds" :
+const _ROUNDLBL = !isempty(_REF_ARMS) ? "rounds" : _DO_FAER ? "rounds (faer time / pb time)" :
     _DO_PB_MT ? "rounds (pb/pb_mt speedup)" : "rounds (pb µs)"
 function _round_med(qs::ArmData)
     haskey(qs, _ARM_PB) || return NaN
@@ -772,6 +811,7 @@ function _round_med(qs::ArmData)
     # pb_mt arm would be INVISIBLE for the whole sweep — ~86 min of flying blind, with no way to notice
     # that the arm had silently degenerated to 1.00. Report the SPEEDUP instead: pb / pb_mt, so >1 means
     # threading paid. Same orientation as the reference ratio above (bigger is better for PureBLAS).
+    haskey(qs, _ARM_FAER) && return median(_ratio(qs[_ARM_FAER], qs[_ARM_PB]))
     (_DO_PB_MT && haskey(qs, _ARM_PB_MT)) && return median(_ratio(qs[_ARM_PB], qs[_ARM_PB_MT]))
     return median(qs[_ARM_PB]) * 1.0e6
 end
@@ -917,7 +957,8 @@ end
 #   bench op=gemm    → measure ONLY that op, full methodology, MERGE into the (v2) cache
 #   bench group=L3   → measure ONLY that level, merge
 const _LITE = "lite" in ARGS
-const _NODRAW = "nodraw" in ARGS   # fleet boxes: measure + cache only, skip SVG/table render (so their
+# A faer run never renders: the gate figures do not depend on its cache (bench/gen_faer.jl draws from it).
+const _NODRAW = "nodraw" in ARGS || _FAER_RUN   # fleet boxes: measure + cache only, skip SVG/table render (so their
 # working tree stays clean → `git pull` never blocks). Render centrally.
 # `outdir=<dir>` redirects BOTH render outputs (the SVGs and gen_table*.md) into one directory instead of
 # docs/src/assets + bench/. Only bench/check_artifacts_current.sh uses it: it re-renders from the current
@@ -941,7 +982,26 @@ end
 const _MAXSZ = let i = findfirst(a -> startswith(a, "maxsize="), ARGS)
     isnothing(i) ? nothing : parse(Int, ARGS[i][9:end])
 end
-_want(lvl, nm) = (isnothing(_SELOP) && isnothing(_SELGRP)) || _SELOP == nm || _SELGRP == lvl
+# `cells=<op>:<n>,<n>;<op>:<n>;...` measures any mix of cells in ONE process. Starting this file costs far
+# more than a small cell does (about 40 s against 2 s), so a comparison of scattered cells belongs in one
+# run per round. An op without sizes takes its whole ladder.
+const _SELCELLS = let i = findfirst(a -> startswith(a, "cells="), ARGS)
+    isnothing(i) ? nothing :
+        Dict(
+            let (op, ns...) = split(c, ':')
+                String(op) => isempty(ns) ? nothing : Set(parse.(Int, split(only(ns), ',')))
+        end for c in split(ARGS[i][7:end], ';'; keepempty = false)
+        )
+end
+const _CUROP = Ref("")          # the op `_meas!` is running, for the sizes `cells=` gives it
+# In a faer run only the ops faer has a wrapper for are measured (`_FAER_OPS`).
+_selected(lvl, nm) = isnothing(_SELCELLS) ?
+    (isnothing(_SELOP) && isnothing(_SELGRP)) || _SELOP == nm || _SELGRP == lvl : haskey(_SELCELLS, nm)
+_want(lvl, nm) = _selected(lvl, nm) && (!_FAER_RUN || haskey(_FAER_OPS, (lvl, nm)))
+function _skip_size(n)
+    ns = isnothing(_SELCELLS) ? _SELSIZE : get(_SELCELLS, _CUROP[], nothing)
+    return !isnothing(ns) && n ∉ ns
+end
 _cap(szs, maxn) = Tuple(s for s in szs if s <= maxn)   # per-op size cap (e.g. skip 4096 for slow ops)
 # lite caps sizes at 1024 (drops the expensive 2048/4096 tail) — keeps the meaningful mid-n range while
 # skipping the O(n³) large-n sink that dominates wall time. Guarded so a cap never yields an empty tuple.
@@ -953,7 +1013,8 @@ function _sizes(szs)
 end
 
 # Repeated rounds reject the one-unlucky-window failure (gemm n=32 read 0.83 in a single window vs 1.01
-# true). Keyed on SIZE, deterministic (never on measured duration → identical protocol on every host).
+# true). The number of rounds is keyed on SIZE; a cell with 5 s of measurement per arm ends early, after an
+# even number of rounds when several arms run, so that the order balance holds.
 # CRUCIAL: mid-size heavy windows (n=512–1024) are SAMPLES-capped, not seconds-capped, so a single window
 # there is exactly the unlucky-window regime — repeat 8×. Only n≥2048 fills a 2 s seconds-bound window;
 # still keep 2 rounds there so ABBA order-balance applies (windows are hottest/most order-biased there).
@@ -966,6 +1027,7 @@ _rounds_heavy(sz) = _LITE ? 1 : (sz <= 1024 ? 8 : 4)   # n≥2048 was 2 → unde
 const _MISSING = String[]   # ops that threw during measurement (surfaced at the end, not just scrolled past)
 function _meas!(vec, lvl, nm, sweeper)
     _want(lvl, nm) || return
+    _CUROP[] = nm
     print(stderr, "  [$lvl $nm] "); flush(stderr)
     try
         push!(vec, nm => sweeper()); println(stderr, "done"); flush(stderr)
@@ -1019,10 +1081,12 @@ function sweep(mk, sizes, work_ob, work_pb, repfn; samples = 400, seconds = 0.15
     # The dual groups are the rows that override `refs`, and their L3 paths do thread — through the
     # public real entries.
     armlist = isnothing(refs) ? nothing :
-        vcat(_DO_PB ? [_ARM_PB] : String[], _DO_PB_MT ? [_ARM_PB_MT] : String[],
-            [a for a in refs if isnothing(_ARMS_SEL) || a in _ARMS_SEL])
+        vcat(
+            _DO_PB ? [_ARM_PB] : String[], _DO_PB_MT ? [_ARM_PB_MT] : String[],
+            [a for a in refs if isnothing(_ARMS_SEL) || a in _ARMS_SEL]
+        )
     for s in sizes
-        !isnothing(_SELSIZE) && s ∉ _SELSIZE && continue     # `size=` selects the listed cells
+        _skip_size(s) && continue                            # `size=` or `cells=` selects
         reps = repfn(s)
         rounds = _rounds_light(s); rmeds = Float64[]
         # Accumulate per arm. Every arm is measured inside the SAME round, so the quantile vectors that
@@ -1115,7 +1179,7 @@ _reps_quadratic(s) = clamp(20_000_000 ÷ (s * s), 1, 512)
 # reps hack needed — Chairmarks amortizes internally).
 # ⚠ STILL REQUIRES CPU BOOST DISABLED (`echo 0 | sudo tee /sys/devices/system/cpu/cpufreq/boost`,
 # performance governor) so the fixed clock keeps OB vs PB comparable. See memory dev-fleet.
-                                       # `refs` mirrors `sweep`'s override, for DL3 — see the note there.
+# `refs` mirrors `sweep`'s override, for DL3 — see the note there.
 # A context is one array (`getrf`, `potrf`), a tuple of arrays (most cells), or a tuple mixing arrays
 # with immutable parameters — `gbtrf`'s is `(kl, ku, AB)`, two bandwidths and the band storage. Cloning
 # and restoring dispatch on that. A `Vector` here would be a context LIST, which the caller walks and
@@ -1131,14 +1195,18 @@ _ctx_restore!(w::AbstractArray, m::AbstractArray) = (copyto!(w, m); w)
 _ctx_restore!(w::Tuple, m::Tuple) = (foreach(_ctx_restore!, w, m); w)
 _ctx_restore!(w::Union{Number, AbstractChar, Symbol}, ::Union{Number, AbstractChar, Symbol}) = w
 
-function sweep_heavy(mk, ob1, pb1, sizes; samples = 64, seconds = 4.0, repsof = _reps_cubic, refs = nothing)
+# `faer1` is the faer arm's closure for this op (`_faer_op`), or `nothing` when the op has none; it is
+# timed in the same windows, on the same restored operands, as `ob1` and `pb1`.
+function sweep_heavy(mk, ob1, pb1, sizes; samples = 64, seconds = 4.0, repsof = _reps_cubic, refs = nothing, faer1 = nothing)
     # Both PB arms belong in an explicit list — see the note in `sweep`.
     armlist = isnothing(refs) ? nothing :
-        vcat(_DO_PB ? [_ARM_PB] : String[], _DO_PB_MT ? [_ARM_PB_MT] : String[],
-            [a for a in refs if isnothing(_ARMS_SEL) || a in _ARMS_SEL])
+        vcat(
+            _DO_PB ? [_ARM_PB] : String[], _DO_PB_MT ? [_ARM_PB_MT] : String[],
+            [a for a in refs if isnothing(_ARMS_SEL) || a in _ARMS_SEL]
+        )
     out = Tuple{Int, CellData}[]
     for s in sizes
-        !isnothing(_SELSIZE) && s ∉ _SELSIZE && continue     # `size=` selects the listed cells
+        _skip_size(s) && continue                            # `size=` or `cells=` selects
         # reps contexts per sample, RESTORED rather than reallocated: setup (EXCLUDED from timing)
         # `copyto!`s each working context back from a pristine master, so the destructive op still gets
         # untouched input on every sample while nothing is allocated or freed in the loop.
@@ -1163,16 +1231,19 @@ function sweep_heavy(mk, ob1, pb1, sizes; samples = 64, seconds = 4.0, repsof = 
         reps = repsof(s)
         masters = [mk(s) for _ in 1:reps]
         works = [_ctx_clone(c) for c in masters]
-        restore_all!() = (for i in 1:reps
+        restore_all!() = (
+            for i in 1:reps
                 _ctx_restore!(works[i], masters[i])
-            end; works)
-        rounds = _rounds_heavy(s)
+            end; works
+        )
+        rounds = _rounds_heavy(s); spent = 0.0
         secs = s >= 1024 ? 2.0 : seconds   # large-n windows are seconds-bound; 2.0 is plenty and ~halves cost
         acc = ArmData(); rmeds = Float64[]
         for r in 1:rounds
             qs = ArmData()
             for a in (isnothing(armlist) ? _round_arms(r) : circshift(armlist, r - 1))  # rotated (generalised ABBA); reference switch is outside the window
-                f = _is_pb_arm(a) ? (_use_pb!(a); pb1) : (_use_ref!(a); ob1)   # see the note in `sweep`
+                f = _is_pb_arm(a) ? (_use_pb!(a); pb1) : a == _ARM_FAER ? (_use_faer!(); faer1) :
+                    (_use_ref!(a); ob1)   # see the note in `sweep`
                 # Bracket each arm's window with a clock sample. One sample AFTER the fact (what
                 # `_cell_khz()` alone gives) records the clock when we finished, not the clock the work
                 # actually ran at — fine while the box is pinned, wrong the moment it is not. Keeping
@@ -1189,12 +1260,16 @@ function sweep_heavy(mk, ob1, pb1, sizes; samples = 64, seconds = 4.0, repsof = 
                     )
                 ) evals = 1 samples = samples seconds = secs
                 _khz_sample!(a)
+                spent += sum(x -> x.time, b.samples)
                 qs[a] = _qvec(b)
             end
             for (a, q) in qs
                 append!(get!(acc, a, Float64[]), q)
             end
             push!(rmeds, _round_med(qs))
+            # A cell with 5 s of measurement per arm is not repeated: a call of 5 s or more is timed in
+            # one window only.
+            spent >= 5 * length(qs) && (length(qs) == 1 || iseven(r)) && break
         end
         rounds > 1 && (println(stderr, "    n=$s $_ROUNDLBL: ", join((@sprintf("%.3f", m) for m in rmeds), " ")); flush(stderr))
         push!(out, (s, _stamp(acc)))
@@ -1430,14 +1505,38 @@ function run_benchmarks()
         # kink rather than hiding between cells. Largest operand 505x2880x8 = 11.6 MB, L3-resident.
         rN(s) = (randn(_RECT_ROWS, s), randn(s), randn(_RECT_ROWS))   # 'N': y(rows) = A*x(cols)
         rT(s) = (randn(_RECT_ROWS, s), randn(_RECT_ROWS), randn(s))   # 'T': y(cols) = A'*x(rows)
-        _meas!(l2, "L2", "gemvNrect", () -> sweep(rN, _sizes(RECTSZ),
-            (c, m) -> (for _ in 1:m; B.gemv!(TN, 1.0, c[1], c[2], 0.0, c[3]); end; c[3][1]),
-            (c, m) -> (for _ in 1:m; PureBLAS.gemv!(c[3], c[1], c[2]; alpha = 1.0, beta = 0.0); end; c[3][1]),
-            _RECTREP))
-        _meas!(l2, "L2", "gemvTrect", () -> sweep(rT, _sizes(RECTSZ),
-            (c, m) -> (for _ in 1:m; B.gemv!(TT, 1.0, c[1], c[2], 0.0, c[3]); end; c[3][1]),
-            (c, m) -> (for _ in 1:m; PureBLAS.gemv!(c[3], c[1], c[2]; alpha = 1.0, beta = 0.0, trans = TT); end; c[3][1]),
-            _RECTREP))
+        _meas!(
+            l2, "L2", "gemvNrect", () -> sweep(
+                rN, _sizes(RECTSZ),
+                (c, m) -> (
+                    for _ in 1:m
+                        B.gemv!(TN, 1.0, c[1], c[2], 0.0, c[3])
+                    end; c[3][1]
+                ),
+                (c, m) -> (
+                    for _ in 1:m
+                        PureBLAS.gemv!(c[3], c[1], c[2]; alpha = 1.0, beta = 0.0)
+                    end; c[3][1]
+                ),
+                _RECTREP
+            )
+        )
+        _meas!(
+            l2, "L2", "gemvTrect", () -> sweep(
+                rT, _sizes(RECTSZ),
+                (c, m) -> (
+                    for _ in 1:m
+                        B.gemv!(TT, 1.0, c[1], c[2], 0.0, c[3])
+                    end; c[3][1]
+                ),
+                (c, m) -> (
+                    for _ in 1:m
+                        PureBLAS.gemv!(c[3], c[1], c[2]; alpha = 1.0, beta = 0.0, trans = TT)
+                    end; c[3][1]
+                ),
+                _RECTREP
+            )
+        )
         add(
             "ger", sq, (c, m) -> (
                 for _ in 1:m
@@ -1568,7 +1667,7 @@ function run_benchmarks()
                 A[i, i] = 1 + abs(A[i, i])
             end; A
         )
-        addh(nm, mk, ob, pb) = _meas!(l3, "L3", nm, () -> sweep_heavy(mk, ob, pb, _sizes(L3SZ)))
+        addh(nm, mk, ob, pb) = _meas!(l3, "L3", nm, () -> sweep_heavy(mk, ob, pb, _sizes(L3SZ); faer1 = _faer_op("L3", nm)))
         addh(
             "gemm", s -> (randn(s, s), randn(s, s), zeros(s, s)),
             c -> (B.gemm!(NN, NN, 1.0, c[1], c[2], 0.0, c[3]); c[3][1]),
@@ -1623,19 +1722,27 @@ function run_benchmarks()
         # is the LARGE dimension — the OPPOSITE orientation from `gemvTrect`, which is why the two
         # cannot share an operand builder. Columns are fixed at the triangular order and `s` is the row
         # count, so the ladder sweeps rows/cols 1.0 to 5.70. Largest B is 2880x505x8 = 11.6 MB.
-        _meas!(l3, "L3", "trsmRrect", () -> sweep_heavy(s -> (tri(_RECT_ROWS), randn(s, _RECT_ROWS)),
-            c -> (B.trsm!('R', 'U', 'N', 'N', 1.0, c[1], c[2]); c[2][1]),
-            c -> (PureBLAS.trsm!(c[2], c[1]; side = 'R', uplo = 'U', transA = 'N'); c[2][1]),
-            _sizes(RECT3SZ)))
+        _meas!(
+            l3, "L3", "trsmRrect", () -> sweep_heavy(
+                s -> (tri(_RECT_ROWS), randn(s, _RECT_ROWS)),
+                c -> (B.trsm!('R', 'U', 'N', 'N', 1.0, c[1], c[2]); c[2][1]),
+                c -> (PureBLAS.trsm!(c[2], c[1]; side = 'R', uplo = 'U', transA = 'N'); c[2][1]),
+                _sizes(RECT3SZ)
+            )
+        )
         # Side-R trsm with B SHORT: few rows against a fixed triangular order, the shape a threaded
         # side-R solve splits into when it hands each worker a band of rows. `_trsmr_sme_nw` caps the
         # worker count on exactly this shape so every band still reaches the coprocessor's tile width.
         # No square or tall cell reaches that cap, so without this row the admission rule it guards is
         # unmeasured. Largest B is 512x512x8 = 2.1 MB.
-        _meas!(l3, "L3", "trsmRband", () -> sweep_heavy(s -> (tri(_RBAND_K), randn(s, _RBAND_K)),
-            c -> (B.trsm!('R', 'L', 'T', 'N', 1.0, c[1], c[2]); c[2][1]),
-            c -> (PureBLAS.trsm!(c[2], c[1]; side = 'R', uplo = 'L', transA = 'T'); c[2][1]),
-            _sizes(RBANDSZ); repsof = _reps_rband))
+        _meas!(
+            l3, "L3", "trsmRband", () -> sweep_heavy(
+                s -> (tri(_RBAND_K), randn(s, _RBAND_K)),
+                c -> (B.trsm!('R', 'L', 'T', 'N', 1.0, c[1], c[2]); c[2][1]),
+                c -> (PureBLAS.trsm!(c[2], c[1]; side = 'R', uplo = 'L', transA = 'T'); c[2][1]),
+                _sizes(RBANDSZ); repsof = _reps_rband
+            )
+        )
     end
 
     # ── LAPACK (O(n³) factorizations; all destructive → fresh input per round) ─────────────────────────
@@ -1643,7 +1750,7 @@ function run_benchmarks()
     let
         LP = Char(76); UP = Char(85)
         addh(nm, mk, ob, pb; sizes = LPSZ, repsof = _reps_cubic) =
-            _meas!(lp, "LP", nm, () -> sweep_heavy(mk, ob, pb, _sizes(sizes); samples = 40, repsof = repsof))
+            _meas!(lp, "LP", nm, () -> sweep_heavy(mk, ob, pb, _sizes(sizes); samples = 40, repsof = repsof, faer1 = _faer_op("LP", nm)))
         addh(
             "potrf", s -> _hpd(Float64, s),
             c -> (LinearAlgebra.LAPACK.potrf!(LP, c); c[1, 1]),
@@ -1879,6 +1986,12 @@ function run_benchmarks()
             "gesvd", s -> randn(s, s),
             c -> (LinearAlgebra.LAPACK.gesdd!(Char(65), c); c[1, 1]),
             c -> (PureBLAS.gesvd!(c; want_vectors = true); 0.0); sizes = _cap(LPSZ, 2048)
+        )
+        # Singular values only. Measured in a faer comparison run only; the gated row is the one above.
+        _FAER_RUN && addh(
+            "gesvdN", s -> randn(s, s),
+            c -> (LinearAlgebra.LAPACK.gesdd!(Char(78), c); c[1, 1]),
+            c -> (PureBLAS.gesvd!(c; want_vectors = false); 0.0); sizes = _cap(LPSZ, 2048)
         )
         # Symmetric eigensolver, blocked sytrd + D&C stedc + blocked ormtr. Baseline = OB `dsyevd` (D&C — the
         # faster of Julia's two default drivers; syevr is ~15% slower), the conservative gate target. Two rows:
@@ -2136,21 +2249,73 @@ function run_cmplx_benchmarks()
     dl1 = OpData[]
     let
         D = ForwardDiff.Dual{Nothing, Float64, 1}
-        mkd(s) = (D[ForwardDiff.Dual{Nothing}(randn(), randn()) for _ in 1:s],
-                  D[ForwardDiff.Dual{Nothing}(randn(), randn()) for _ in 1:s])
+        mkd(s) = (
+            D[ForwardDiff.Dual{Nothing}(randn(), randn()) for _ in 1:s],
+            D[ForwardDiff.Dual{Nothing}(randn(), randn()) for _ in 1:s],
+        )
         ad = ForwardDiff.Dual{Nothing}(1.7, 0.3)      # a DUAL alpha: exercises the tagged kernel, not
         #                                               the real-alpha bypass (docs/src/dual.md)
         for (nm, ob, pb) in (
-                ("daxpy1", (c, m) -> (for _ in 1:m; LinearAlgebra.axpy!(ad, c[1], c[2]); end; c[2][1].value),
-                    (c, m) -> (for _ in 1:m; PureBLAS.axpy!(c[2], ad, c[1]); end; c[2][1].value)),
-                ("dscal1", (c, m) -> (for _ in 1:m; LinearAlgebra.rmul!(c[1], ad); end; c[1][1].value),
-                    (c, m) -> (for _ in 1:m; PureBLAS.scal!(ad, c[1]); end; c[1][1].value)),
-                ("ddot1", (c, m) -> (s = zero(D); for _ in 1:m; s += LinearAlgebra.dot(c[1], c[2]); end; s.value),
-                    (c, m) -> (s = zero(D); for _ in 1:m; s += PureBLAS.dot(c[1], c[2]); end; s.value)),
-                ("dnrm21", (c, m) -> (s = zero(D); for _ in 1:m; s += LinearAlgebra.norm(c[1]); end; s.value),
-                    (c, m) -> (s = zero(D); for _ in 1:m; s += PureBLAS.nrm2(c[1]); end; s.value)),
-                ("dasum1", (c, m) -> (s = zero(D); for _ in 1:m; s += sum(abs, c[1]); end; s.value),
-                    (c, m) -> (s = zero(D); for _ in 1:m; s += PureBLAS.asum(c[1]); end; s.value)),
+                (
+                    "daxpy1", (c, m) -> (
+                        for _ in 1:m
+                            LinearAlgebra.axpy!(ad, c[1], c[2])
+                        end; c[2][1].value
+                    ),
+                    (c, m) -> (
+                        for _ in 1:m
+                            PureBLAS.axpy!(c[2], ad, c[1])
+                        end; c[2][1].value
+                    ),
+                ),
+                (
+                    "dscal1", (c, m) -> (
+                        for _ in 1:m
+                            LinearAlgebra.rmul!(c[1], ad)
+                        end; c[1][1].value
+                    ),
+                    (c, m) -> (
+                        for _ in 1:m
+                            PureBLAS.scal!(ad, c[1])
+                        end; c[1][1].value
+                    ),
+                ),
+                (
+                    "ddot1", (c, m) -> (
+                        s = zero(D); for _ in 1:m
+                            s += LinearAlgebra.dot(c[1], c[2])
+                        end; s.value
+                    ),
+                    (c, m) -> (
+                        s = zero(D); for _ in 1:m
+                            s += PureBLAS.dot(c[1], c[2])
+                        end; s.value
+                    ),
+                ),
+                (
+                    "dnrm21", (c, m) -> (
+                        s = zero(D); for _ in 1:m
+                            s += LinearAlgebra.norm(c[1])
+                        end; s.value
+                    ),
+                    (c, m) -> (
+                        s = zero(D); for _ in 1:m
+                            s += PureBLAS.nrm2(c[1])
+                        end; s.value
+                    ),
+                ),
+                (
+                    "dasum1", (c, m) -> (
+                        s = zero(D); for _ in 1:m
+                            s += sum(abs, c[1])
+                        end; s.value
+                    ),
+                    (c, m) -> (
+                        s = zero(D); for _ in 1:m
+                            s += PureBLAS.asum(c[1])
+                        end; s.value
+                    ),
+                ),
                 # `findmax(abs, x)[2]`, NOT `argmax(abs.(x))`. The dotted form builds a full n-element
                 # temporary before it searches — measured 160072 B at n=10000, against 0 B for this one,
                 # and both return the same index (6059, which is also what `PureBLAS.iamax` returns).
@@ -2158,8 +2323,18 @@ function run_cmplx_benchmarks()
                 # this row and nothing else: its sibling `dasum1` already uses the 2-arg `sum(abs, x)`.
                 # A reference arm has to be the fastest honest way to write the operation, or the ratio
                 # measures our kernel against a strawman.
-                ("diamax1", (c, m) -> (s = 0; for _ in 1:m; s += findmax(abs, c[1])[2]; end; s),
-                    (c, m) -> (s = 0; for _ in 1:m; s += PureBLAS.iamax(c[1]); end; s)),
+                (
+                    "diamax1", (c, m) -> (
+                        s = 0; for _ in 1:m
+                            s += findmax(abs, c[1])[2]
+                        end; s
+                    ),
+                    (c, m) -> (
+                        s = 0; for _ in 1:m
+                            s += PureBLAS.iamax(c[1])
+                        end; s
+                    ),
+                ),
             )
             _meas!(dl1, "DL1", nm, () -> sweep(mkd, _sizes(L1SZ), ob, pb, _L1REP; refs = ["generic"]))
         end
@@ -2187,43 +2362,105 @@ function run_cmplx_benchmarks()
         dvec(n) = D[rd() for _ in 1:n]
         dmat(m, n) = D[rd() for _ in 1:m, _ in 1:n]
         # unit-ish diagonal so trsv/trsm are well conditioned, mirroring `tri`/`ctri`
-        dtri(s) = (A = dmat(s, s) ./ (2s); for i in 1:s
+        dtri(s) = (
+            A = dmat(s, s) ./ (2s); for i in 1:s
                 A[i, i] = ForwardDiff.Dual{Nothing}(1 + abs(ForwardDiff.value(A[i, i])), randn())
-            end; A)
+            end; A
+        )
         dsq(s) = (dmat(s, s), dvec(s), dvec(s))
         dtriv(s) = (dtri(s), dvec(s), dvec(s))
 
         add2(nm, mk, ob, pb) = _meas!(dl2, "DL2", nm, () -> sweep(mk, _sizes(L2SZ), ob, pb, _L2REP; refs = ["generic"]))
-        add2("dgemvN1", dsq,
-            (c, m) -> (for _ in 1:m; LinearAlgebra.mul!(c[3], c[1], c[2]); end; c[3][1].value),
-            (c, m) -> (for _ in 1:m; PureBLAS.gemv!(c[3], c[1], c[2]); end; c[3][1].value))
-        add2("dgemvT1", dsq,
-            (c, m) -> (for _ in 1:m; LinearAlgebra.mul!(c[3], transpose(c[1]), c[2]); end; c[3][1].value),
-            (c, m) -> (for _ in 1:m; PureBLAS.gemv!(c[3], c[1], c[2]; trans = TT); end; c[3][1].value))
-        add2("dger1", dsq,
-            (c, m) -> (for _ in 1:m; LinearAlgebra.mul!(c[1], c[2], transpose(c[3]), true, true); end; c[1][1].value),
-            (c, m) -> (for _ in 1:m; PureBLAS.ger!(one(D), c[2], c[3], c[1]); end; c[1][1].value))
-        add2("dtrmv1", dtriv,
-            (c, m) -> (for _ in 1:m; copyto!(c[3], c[2]); LinearAlgebra.lmul!(UpperTriangular(c[1]), c[3]); end; c[3][1].value),
-            (c, m) -> (for _ in 1:m; copyto!(c[3], c[2]); PureBLAS.trmv!(c[1], c[3]; uplo = U); end; c[3][1].value))
-        add2("dtrsv1", dtriv,
-            (c, m) -> (for _ in 1:m; copyto!(c[3], c[2]); LinearAlgebra.ldiv!(UpperTriangular(c[1]), c[3]); end; c[3][1].value),
-            (c, m) -> (for _ in 1:m; copyto!(c[3], c[2]); PureBLAS.trsv!(c[1], c[3]; uplo = U); end; c[3][1].value))
+        add2(
+            "dgemvN1", dsq,
+            (c, m) -> (
+                for _ in 1:m
+                    LinearAlgebra.mul!(c[3], c[1], c[2])
+                end; c[3][1].value
+            ),
+            (c, m) -> (
+                for _ in 1:m
+                    PureBLAS.gemv!(c[3], c[1], c[2])
+                end; c[3][1].value
+            )
+        )
+        add2(
+            "dgemvT1", dsq,
+            (c, m) -> (
+                for _ in 1:m
+                    LinearAlgebra.mul!(c[3], transpose(c[1]), c[2])
+                end; c[3][1].value
+            ),
+            (c, m) -> (
+                for _ in 1:m
+                    PureBLAS.gemv!(c[3], c[1], c[2]; trans = TT)
+                end; c[3][1].value
+            )
+        )
+        add2(
+            "dger1", dsq,
+            (c, m) -> (
+                for _ in 1:m
+                    LinearAlgebra.mul!(c[1], c[2], transpose(c[3]), true, true)
+                end; c[1][1].value
+            ),
+            (c, m) -> (
+                for _ in 1:m
+                    PureBLAS.ger!(one(D), c[2], c[3], c[1])
+                end; c[1][1].value
+            )
+        )
+        add2(
+            "dtrmv1", dtriv,
+            (c, m) -> (
+                for _ in 1:m
+                    copyto!(c[3], c[2]); LinearAlgebra.lmul!(UpperTriangular(c[1]), c[3])
+                end; c[3][1].value
+            ),
+            (c, m) -> (
+                for _ in 1:m
+                    copyto!(c[3], c[2]); PureBLAS.trmv!(c[1], c[3]; uplo = U)
+                end; c[3][1].value
+            )
+        )
+        add2(
+            "dtrsv1", dtriv,
+            (c, m) -> (
+                for _ in 1:m
+                    copyto!(c[3], c[2]); LinearAlgebra.ldiv!(UpperTriangular(c[1]), c[3])
+                end; c[3][1].value
+            ),
+            (c, m) -> (
+                for _ in 1:m
+                    copyto!(c[3], c[2]); PureBLAS.trsv!(c[1], c[3]; uplo = U)
+                end; c[3][1].value
+            )
+        )
 
-        add3(nm, mk, ob, pb) = _meas!(dl3, "DL3", nm,
-            () -> sweep_heavy(mk, ob, pb, _sizes(_cap(L3SZ, 2048)); refs = ["generic"]))
-        add3("dgemm1", s -> (dmat(s, s), dmat(s, s), zeros(D, s, s)),
+        add3(nm, mk, ob, pb) = _meas!(
+            dl3, "DL3", nm,
+            () -> sweep_heavy(mk, ob, pb, _sizes(_cap(L3SZ, 2048)); refs = ["generic"])
+        )
+        add3(
+            "dgemm1", s -> (dmat(s, s), dmat(s, s), zeros(D, s, s)),
             c -> (LinearAlgebra.mul!(c[3], c[1], c[2]); c[3][1].value),
-            c -> (PureBLAS.gemm!(c[3], c[1], c[2]); c[3][1].value))
-        add3("dsyrk1", s -> (dmat(s, s), zeros(D, s, s)),
+            c -> (PureBLAS.gemm!(c[3], c[1], c[2]); c[3][1].value)
+        )
+        add3(
+            "dsyrk1", s -> (dmat(s, s), zeros(D, s, s)),
             c -> (LinearAlgebra.mul!(c[2], c[1], transpose(c[1])); c[2][1].value),
-            c -> (PureBLAS.syrk!(c[2], c[1]; uplo = U, trans = TN, alpha = one(D), beta = zero(D)); c[2][1].value))
-        add3("dtrmm1", s -> (dtri(s), dmat(s, s)),
+            c -> (PureBLAS.syrk!(c[2], c[1]; uplo = U, trans = TN, alpha = one(D), beta = zero(D)); c[2][1].value)
+        )
+        add3(
+            "dtrmm1", s -> (dtri(s), dmat(s, s)),
             c -> (LinearAlgebra.lmul!(UpperTriangular(c[1]), c[2]); c[2][1].value),
-            c -> (PureBLAS.trmm!(c[2], c[1]; side = Char(76), uplo = U); c[2][1].value))
-        add3("dtrsm1", s -> (dtri(s), dmat(s, s)),
+            c -> (PureBLAS.trmm!(c[2], c[1]; side = Char(76), uplo = U); c[2][1].value)
+        )
+        add3(
+            "dtrsm1", s -> (dtri(s), dmat(s, s)),
             c -> (LinearAlgebra.ldiv!(UpperTriangular(c[1]), c[2]); c[2][1].value),
-            c -> (PureBLAS.trsm!(c[2], c[1]; side = Char(76), uplo = U); c[2][1].value))
+            c -> (PureBLAS.trsm!(c[2], c[1]; side = Char(76), uplo = U); c[2][1].value)
+        )
     end
 
     # ── DLP: LAPACK over Dual ────────────────────────────────────────────────────────────────────────
@@ -2249,12 +2486,16 @@ function run_cmplx_benchmarks()
         rdd() = ForwardDiff.Dual{Nothing}(randn(), randn())
         dm(m, n) = Dd[rdd() for _ in 1:m, _ in 1:n]
         dv(n) = Dd[rdd() for _ in 1:n]
-        dspd(s) = (A = dm(s, s); A = A * transpose(A); for i in 1:s
+        dspd(s) = (
+            A = dm(s, s); A = A * transpose(A); for i in 1:s
                 A[i, i] += s
-            end; A)
-        dgen(s) = (A = dm(s, s); for i in 1:s
+            end; A
+        )
+        dgen(s) = (
+            A = dm(s, s); for i in 1:s
                 A[i, i] += s
-            end; A)
+            end; A
+        )
         # SIZES AND WINDOW BUDGET, both measured rather than copied from LP.
         #
         # LPSZ runs to 4096. DLP cannot: its REFERENCE is LinearAlgebra's generic factorization on a
@@ -2274,27 +2515,41 @@ function run_cmplx_benchmarks()
         # in 1.5 s keeps far more resolution than the gate needs (`gate_pass` rounds to two significant
         # digits) at a fraction of the wall clock.
         DLPSZ = (32, 50, 100, 128, 256)
-        addp(nm, mk, ob, pb) = _meas!(dlp, "DLP", nm,
-            () -> sweep_heavy(mk, ob, pb, _sizes(DLPSZ); samples = 10, seconds = 1.5, refs = ["generic"]))
+        addp(nm, mk, ob, pb) = _meas!(
+            dlp, "DLP", nm,
+            () -> sweep_heavy(mk, ob, pb, _sizes(DLPSZ); samples = 10, seconds = 1.5, refs = ["generic"])
+        )
 
-        addp("dpotrf1", dspd,
+        addp(
+            "dpotrf1", dspd,
             c -> (cholesky(Symmetric(c, :L)); c[1, 1].value),
-            c -> (PureBLAS.potrf!(c; uplo = 'L'); c[1, 1].value))
-        addp("dgetrf1", dgen,
+            c -> (PureBLAS.potrf!(c; uplo = 'L'); c[1, 1].value)
+        )
+        addp(
+            "dgetrf1", dgen,
             c -> (lu(c); c[1, 1].value),
-            c -> (PureBLAS.getrf!(c, zeros(Int, size(c, 1))); c[1, 1].value))
-        addp("dgeqrf1", s -> dm(s, s),
+            c -> (PureBLAS.getrf!(c, zeros(Int, size(c, 1))); c[1, 1].value)
+        )
+        addp(
+            "dgeqrf1", s -> dm(s, s),
             c -> (qr(c); c[1, 1].value),
-            c -> (PureBLAS.geqrf!(c, dv(size(c, 1))); c[1, 1].value))
-        addp("dtrtri1", dgen,
+            c -> (PureBLAS.geqrf!(c, dv(size(c, 1))); c[1, 1].value)
+        )
+        addp(
+            "dtrtri1", dgen,
             c -> (inv(UpperTriangular(c)); c[1, 1].value),
-            c -> (PureBLAS.trtri!(c; uplo = 'U', diag = 'N'); c[1, 1].value))
-        addp("dpotri1", dspd,
+            c -> (PureBLAS.trtri!(c; uplo = 'U', diag = 'N'); c[1, 1].value)
+        )
+        addp(
+            "dpotri1", dspd,
             c -> (inv(Symmetric(c, :L)); c[1, 1].value),
-            c -> (PureBLAS.potrf!(c; uplo = 'L'); PureBLAS.potri!(c; uplo = 'L'); c[1, 1].value))
-        addp("dsyev1", dspd,
+            c -> (PureBLAS.potrf!(c; uplo = 'L'); PureBLAS.potri!(c; uplo = 'L'); c[1, 1].value)
+        )
+        addp(
+            "dsyev1", dspd,
             c -> (eigvals(Symmetric(c, :L)); c[1, 1].value),
-            c -> (PureBLAS._syev!('N', 'L', c); c[1, 1].value))
+            c -> (PureBLAS._syev!('N', 'L', c); c[1, 1].value)
+        )
     end
     cl2 = OpData[]
     let
@@ -2447,7 +2702,7 @@ function run_cmplx_benchmarks()
                 A[i, i] = real(A[i, i])
             end; A
         )
-        addh(nm, mk, ob, pb) = _meas!(cl3, "CL3", nm, () -> sweep_heavy(mk, ob, pb, _sizes(_cap(L3SZ, 2048))))  # complex 4096 is a ~10min sink for little signal → cap at 2048 (real L3 keeps 4096)
+        addh(nm, mk, ob, pb) = _meas!(cl3, "CL3", nm, () -> sweep_heavy(mk, ob, pb, _sizes(_cap(L3SZ, 2048)); faer1 = _faer_op("CL3", nm)))  # complex 4096 is a ~10min sink for little signal → cap at 2048 (real L3 keeps 4096)
         addh(
             "zgemm", s -> (randn(T, s, s), randn(T, s, s), zeros(T, s, s)),
             c -> (B.gemm!(NN, NN, ca, c[1], c[2], cb, c[3]); real(c[3][1])),
@@ -2510,7 +2765,7 @@ function run_cmplx_benchmarks()
     clp = OpData[]
     let
         LP = Char(76); UP = Char(85)  # 'L' / 'U'
-        addh(nm, mk, ob, pb; sizes = LPSZ) = _meas!(clp, "CLP", nm, () -> sweep_heavy(mk, ob, pb, _sizes(_cap(sizes, 2048)); samples = 40))  # cap complex LAPACK at 2048 (zgesvd's 1024 cap survives via nested _cap)
+        addh(nm, mk, ob, pb; sizes = LPSZ) = _meas!(clp, "CLP", nm, () -> sweep_heavy(mk, ob, pb, _sizes(_cap(sizes, 2048)); samples = 40, faer1 = _faer_op("CLP", nm)))  # cap complex LAPACK at 2048 (zgesvd's 1024 cap survives via nested _cap)
         addh(
             "zpotrf", s -> _hpd(T, s),
             c -> (LinearAlgebra.LAPACK.potrf!(LP, c); real(c[1, 1])),
@@ -2578,9 +2833,13 @@ end
 #
 # Derived from `_DO_PB_MT` rather than taken as a `cache=` path: a path argument can be typo'd into the
 # gate cache, and the one thing this must guarantee is that asking for pb_mt can never overwrite the gate.
-const CACHE = joinpath(@__DIR__, _ANY_MT ?
-    "mt_data_$(SLUG)_$(gethostname())$(_LITE ? "_lite" : "").txt" :
-    "plots_data_$(SLUG)_$(gethostname())$(_LITE ? "_lite" : "").txt")
+# A faer run gets its own file for the same reason, and by the same derivation: it re-measures `pb`
+# for every op it compares, and merging that into the gate cache would change published gate cells as
+# a side effect of a comparison. `faer_data_*` is outside the `plots_data_*` glob too.
+const CACHE = joinpath(
+    @__DIR__, (_ANY_MT ? "mt_data_" : _FAER_RUN ? "faer_data_" : "plots_data_") *
+        "$(SLUG)_$(gethostname())$(_LITE ? "_lite" : "").txt"
+)
 # ── MACHINE-STATE PROVENANCE: `anchor=` and `freq=` ────────────────────────────────────────────────
 # WHY. A cached reference is compared against a PB arm measured in a DIFFERENT process, possibly days
 # later. Same-run ratios cancel machine state — thermal drift, clock, page placement — because both arms
@@ -3403,7 +3662,8 @@ else
     # pb/pb_mt arms already in it — the exact 2026-08-06 shape the refusal below was written for, just
     # aimed at the other cache. The comment there said "the mt cache has none by design"; that was true
     # when only pb/pb_mt existed and is not true any more.
-    subset = !isnothing(_SELOP) || !isnothing(_SELGRP) || (_ANY_MT && isfile(CACHE))
+    subset = !isnothing(_SELOP) || !isnothing(_SELGRP) || !isnothing(_SELCELLS) ||
+        ((_ANY_MT || _FAER_RUN) && isfile(CACHE))   # the faer cache accumulates the same way
     # A scoped run (op=/group=) against a SLUG that has never been cached at all is not a merge — there is
     # nothing to merge into and nothing previously-measured to lose. Fall through to the full-run branch
     # below, which just writes `measured` as-is; `_want` already restricted it to the requested op/group,
@@ -3460,7 +3720,7 @@ else
         # `_ANY_MT` is exempt, and ONLY reaches here when the mt cache does NOT yet exist — once it
         # does, the merge branch above takes the run instead, so nothing can be destroyed. A first mt
         # sweep writing a fresh file has nothing to lose, which is the case this exemption covers.
-        if !_ANY_MT && !issubset(_REF_ALL, _ACTIVE_ARMS) && !("force-arms" in ARGS)
+        if !_ANY_MT && !_FAER_RUN && !issubset(_REF_ALL, _ACTIVE_ARMS) && !("force-arms" in ARGS)
             error(
                 """
                 REFUSING to overwrite $CACHE with a partial arm set.
@@ -3570,23 +3830,31 @@ if "mtdraw" in ARGS
         # the `_movers` filter exists to keep out, which is why it was absent rather than forgotten.
         # The COMPLEX groups still have none: `_gemm_threaded!` is bounded `T <: BlasReal`, so every
         # complex arm is the serial kernel and `pb_mt == pb` to within noise.
-        for (gk, base, ttl) in (("L1", "l1", "BLAS-1"), ("L2", "l2", "BLAS-2"),
-                ("L3", "l3", "BLAS-3"), ("LP", "lapack", "LAPACK"))
+        for (gk, base, ttl) in (
+                ("L1", "l1", "BLAS-1"), ("L2", "l2", "BLAS-2"),
+                ("L3", "l3", "BLAS-3"), ("LP", "lapack", "LAPACK"),
+            )
             p = joinpath(adir0, "perf_mt_$(base).svg")
-            svg_panels(p, "$ttl — PureBLAS 6 threads / 1 thread", mtfleet, gk, _ARM_PB_MT;
-                only = _movers(mtfleet, gk))
+            svg_panels(
+                p, "$ttl — PureBLAS 6 threads / 1 thread", mtfleet, gk, _ARM_PB_MT;
+                only = _movers(mtfleet, gk)
+            )
             println("  ", relpath(p))
         end
         # THE GATE PANELS — every group, no `_movers` filter. Scaling is only interesting where
         # something splits, but the gate is the criterion everywhere: a group that does not thread
         # still has to be measured against a vendor that does, and that gap IS the finding for L2 and
         # the complex groups. Above 1.00 is a pass, as on every other gate plot in this file.
-        for (gk, base, ttl) in (("L1", "l1", "BLAS-1"), ("L2", "l2", "BLAS-2"), ("L3", "l3", "BLAS-3"),
-            ("LP", "lapack", "LAPACK"), ("CL1", "cl1", "complex BLAS-1"), ("CL2", "cl2", "complex BLAS-2"),
-            ("CL3", "cl3", "complex BLAS-3"), ("CLP", "clapack", "complex LAPACK"))
+        for (gk, base, ttl) in (
+                ("L1", "l1", "BLAS-1"), ("L2", "l2", "BLAS-2"), ("L3", "l3", "BLAS-3"),
+                ("LP", "lapack", "LAPACK"), ("CL1", "cl1", "complex BLAS-1"), ("CL2", "cl2", "complex BLAS-2"),
+                ("CL3", "cl3", "complex BLAS-3"), ("CLP", "clapack", "complex LAPACK"),
+            )
             p = joinpath(adir0, "perf_mtgate_$(base).svg")
-            svg_panels(p, "$ttl — PureBLAS $_MT_NT threads / $(_refname(_MT_GATE_VIEW))",
-                mtfleet, gk, _MT_GATE_VIEW)
+            svg_panels(
+                p, "$ttl — PureBLAS $_MT_NT threads / $(_refname(_MT_GATE_VIEW))",
+                mtfleet, gk, _MT_GATE_VIEW
+            )
             println("  ", relpath(p))
         end
         println("mt panels written — scaling curves for the routines that thread, and the threaded gate.")
@@ -3641,8 +3909,10 @@ else
                 ("CL2", "cl2", "Complex BLAS-2"), ("CL3", "cl3", "Complex BLAS-3"),
                 ("CLP", "clapack", "Complex LAPACK"),
             )
-            svg_panels(joinpath(adir, "perf_$(base)$(_refsuf(_GATE_VIEW))$L.svg"),
-                "$ttl — PB / $(_refname(_GATE_VIEW)) (the gate)", fleet, gk, _GATE_VIEW)
+            svg_panels(
+                joinpath(adir, "perf_$(base)$(_refsuf(_GATE_VIEW))$L.svg"),
+                "$ttl — PB / $(_refname(_GATE_VIEW)) (the gate)", fleet, gk, _GATE_VIEW
+            )
         end
     end
     # DL1 IS RENDERED ONCE, OUTSIDE THE VIEW LOOP, AND THAT IS THE WHOLE POINT. `_VIEWS` is the two

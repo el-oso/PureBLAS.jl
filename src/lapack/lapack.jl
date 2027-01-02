@@ -1,22 +1,20 @@
 using LinearAlgebra: PosDefException, SingularException, LAPACKException
 
-# Throw SingularException(i) for the first i ≤ r with A[i,i] exactly zero — the info>0 contract of
-# dtrtrs/dtrtri/dgels. "Zero" is judged on the value (`_l1v`): a ForwardDiff Dual with value 0 and
-# nonzero partials is not `iszero`, yet dividing by it is the same division by zero. The scan has no early exit, so a nonsingular A (the common case) pays one
-# compare per diagonal element and no per-element branch; `checkbounds` once makes the `@inbounds`
-# provable for every i in 1:r.
-function _throw_if_zero_diag(A::AbstractMatrix, r::Int)
-    r <= 0 && return nothing
-    checkbounds(A, r, r)
+# The first i ≤ r with A[i,i] exactly zero, or 0 — the info>0 of dtrtrs/dtrtri/dgels. The caller has
+# checked that A holds r rows and columns. "Zero" is judged on the value (`_l1v`): a ForwardDiff Dual with
+# value 0 and nonzero partials is not `iszero`, yet dividing by it is the same division by zero. The scan
+# has no early exit, so a nonsingular A (the common case) pays one compare per diagonal element and no
+# per-element branch.
+function _zero_diag(A::AbstractMatrix, r::Int)
     bad = false
     @inbounds for i in 1:r
         bad |= iszero(_l1v(A[i, i]))
     end
-    bad || return nothing
-    for i in 1:r
-        iszero(_l1v(A[i, i])) && throw(SingularException(i))
+    bad || return 0
+    @inbounds for i in 1:r
+        iszero(_l1v(A[i, i])) && return i
     end
-    return nothing
+    return 0
 end
 
 # LAPACK-level routines built on the gated Level-3 BLAS. First: Cholesky (potrf).
@@ -82,7 +80,7 @@ const _CPOTRF_BASE = @load_preference("cpotrf_base", _at_cpotrf_base(_HW))::Int 
 function _potf2_lower!(A, n::Int)
     @inbounds for j in 1:n
         d = real(A[j, j])
-        d > 0 || return j                       # failing column, LOCAL to this block; 0 = success
+        _pospiv(d) || return j                       # failing column, LOCAL to this block; 0 = success
         ajj = sqrt(d); A[j, j] = ajj; invd = inv(ajj)
         for i in (j + 1):n
             A[i, j] *= invd
@@ -100,7 +98,7 @@ end
 function _potf2_upper!(A, n::Int)
     @inbounds for j in 1:n
         d = real(A[j, j])
-        d > 0 || return j                       # failing column, LOCAL to this block; 0 = success
+        _pospiv(d) || return j                       # failing column, LOCAL to this block; 0 = success
         ajj = sqrt(d); A[j, j] = ajj; invd = inv(ajj)
         for i in (j + 1):n
             A[j, i] *= invd
@@ -128,12 +126,13 @@ const _CPOTF2_MR = @load_preference("cpotf2_mr", _at_cpotf2_mr(_HW))::Int   # re
 # A[i,j] -= Σ_{k<j} L[i,k]·conj(L[j,k]) (i=j..n), then real diagonal d=A[j,j], scale below-diag by 1/√d.
 # Reads only the lower triangle. Throws PosDefException at the first non-positive pivot (LAPACK zpotf2).
 # The scalar `_potf2_lower!` above stays for Float32/Dual/other T (this method is BlasComplex-only).
-function _cpotf2_lower!(A::AbstractMatrix{Tc}, n::Int) where {Tc <: BlasComplex}
+# Columns before `j0` are taken as already factored.
+function _cpotf2_lower!(A::AbstractMatrix{Tc}, n::Int, j0::Int = 1) where {Tc <: BlasComplex}
     Tr = real(Tc); W = _vwidth(Tr); V = Vec{W, Tr}; V2 = Vec{2W, Tr}; sz = sizeof(Tr); ld = stride(A, 2)
     GC.@preserve A begin
         p = Ptr{Tr}(pointer(A))
         cx(i, k) = p + ((k - 1) * ld + (i - 1)) * 2 * sz                 # byte Ptr to the re-part of A[i,k]
-        @inbounds for j in 1:n
+        @inbounds for j in j0:n
             i = j
             if _CPOTF2_MR >= 2                                           # MR=2 (double-pump/AVX2): 2 W-blocks / step
                 while i + 2W - 1 <= n
@@ -211,8 +210,13 @@ end
 # req#8 DERIVE, and no new knob: reuse `_potrf_needs_pad`'s byte-scaled way-stride test. `n` here is a base
 # block (≤ `_CPOTRF_BASE`), hence always L2-resident, so that predicate's residency clause is trivially
 # true and only the way-stride term survives.
-@inline _potf2_needs_buf(A, n) = A isa SubArray && stride(A, 2) > n &&
-    (stride(A, 2) * sizeof(eltype(A))) % (_L1_WAY_BYTES >> 2) == 0
+# A sub-block is a `SubArray` of an array and a `PtrMatrix` of a `PtrMatrix` (its `view` is one).
+# The copy pays only when more of the block's columns share an L1 set than the cache has ways
+# (`_clu_flat_aliased`, lu.jl): 32 columns at a leading dimension of 64 ComplexF64 lie in 4 positions
+# of a 4096-byte way, 8 to a set, and an 8-way L1 holds them.
+@inline _potf2_needs_buf(A, n) = (A isa SubArray || A isa PtrMatrix) && stride(A, 2) > n &&
+    iszero((stride(A, 2) * sizeof(eltype(A))) % (_L1_WAY_BYTES >> 2)) &&
+    _clu_flat_aliased(stride(A, 2), n, eltype(A))
 #
 # ARENA ESCAPE AUDIT for the three `buf` borrows below (the hazard `@scope` cannot see — a handle stored
 # into a field/global or captured by a closure that outlives the block). `buf` reaches exactly two
@@ -235,7 +239,14 @@ end
 # this leaf returns, so the enclosing recursion never holds more than ONE of these at a time — the
 # depth-summed footprint is one n×n block, not one per level.
 @inline function _potf2b_lower!(A, n::Int)
-    if eltype(A) <: BlasComplex                                         # SIMD Hermitian base (via contig buf if aliased)
+    # SIMD Hermitian base (via contig buf if aliased). `_cpotf2_lower!` addresses rows through a raw
+    # pointer at unit row stride, so any other complex layout takes the indexed `_potf2_lower!` below.
+    if eltype(A) <: BlasComplex && _strided1(A)
+        Tr = real(eltype(A))
+        if 1 <= n <= _cchol_tiny_max(Tr)
+            f = GC.@preserve A _cchol_tiny!(Ptr{Tr}(pointer(A)), n, stride(A, 2), Val(_vwidth(Tr)), Val(_cchol_tiny_max(Tr)))
+            return f >= 0 ? f : _cpotf2_lower!(A, n, -f)
+        end
         if n >= 8 && _potf2_needs_buf(A, n)
             @scope arn begin
                 buf = borrow!(arn, eltype(A), n, n)                     # exact: ld = n, genuinely contiguous
@@ -329,8 +340,10 @@ function _tricopy_mt!(dst::Ptr{T}, ldd::Int, src::Ptr{T}, lds::Int, n::Int, up::
     nw = _lu_move_workers((n + 1) ÷ 2, n, T)
     nw > 1 || return _tricopy!(dst, ldd, src, lds, n, up, 0, n)
     S = PtrMatrix{T}(src, n, n, lds)
-    _gemm_threaded!(PtrMatrix{T}(dst, n, n, ldd), S, S, one(T), zero(T), false, false, false, false,
-        nw, _MT_KIND_COPY2D, up, false, true)
+    _gemm_threaded!(
+        PtrMatrix{T}(dst, n, n, ldd), S, S, one(T), zero(T), false, false, false, false,
+        nw, _MT_KIND_COPY2D, up, false, true
+    )
     return nothing
 end
 
@@ -507,22 +520,9 @@ function _chol_hyb_upper_f64!(M, n::Int, base::Int, pad)
         # back to the transpose lever HERE, where it is cheap — the block is `base`-sized, so the
         # round-trip is O(base²) per leaf, i.e. O(n·base) total rather than O(n²) once.
         #
-        # THE CATCH IS LOAD-BEARING, not defensive. The lever's inner `_potrf_f64_lower!` THROWS
-        # PosDefException on a non-positive-definite block, and its `info` is the failing index within
-        # THIS LEAF. Letting that propagate skips the recursion's `h + f` lifting below, so the index
-        # the caller finally sees is leaf-local rather than global. Measured: at n=257, uplo='U', PB
-        # reported info=128 and 129 where LAPACK reports 256 and 257 — exactly one missing `h = n÷2`.
-        # Returning it instead lets the lifting run. This was latent until `_potrf_unative_min` was
-        # re-derived to the base (aaf2bd1): before that these n took the lever directly and never
-        # entered this recursion, so CI had never exercised the path.
-        f = 0
-        try
-            _potrf_upper_lever_real!(view(M, 1:n, 1:n), n, pad)
-        catch e
-            e isa PosDefException || rethrow()
-            f = e.info
-        end
-        return f
+        # The lever returns the failing column within THIS LEAF; the `h + f` below lifts it to the
+        # column of the whole matrix (n=257, uplo='U': LAPACK reports 256 and 257, the leaf 128 and 129).
+        return _potrf_upper_lever_real!(view(M, 1:n, 1:n), n, pad)
     end
     h = n ÷ 2
     f = _chol_hyb_upper_f64!(view(M, 1:h, 1:h), h, base, pad)
@@ -545,9 +545,10 @@ end
 @inline function _potrf_upper_lever_real!(A::AbstractMatrix{T}, n::Int, M) where {T}
     ldM = stride(M, 2); lda = stride(A, 2)
     GC.@preserve A M _tri_upper_to_lowerT!(pointer(M), ldM, pointer(A), lda, n)
-    _potrf_f64_lower!(view(M, 1:n, 1:n))            # M lower ← L (throws ⇒ A upper unchanged)
+    f = _potrf_f64_lower!(view(M, 1:n, 1:n))        # M lower ← L
+    iszero(f) || return f                           # A upper unchanged
     GC.@preserve A M _tri_lowerT_to_upper!(pointer(A), lda, pointer(M), ldM, n)
-    return nothing
+    return 0
 end
 # Lever C (complex Hermitian): U = Lᴴ, so the transpose CONJUGATES (Val(true)) and column j of U is
 # column j of L — the index carries across unchanged. RETURNS the failing column (0 = success); the
@@ -664,15 +665,7 @@ function _potrf_gen!(A, n::Int, base::Int, up::Bool)
     # the gate does not sample (LAPACK sizes are 8, 32, 128, …).
     # PDM: MEASURE tier, pinned conservatively. Not derived — see the cost model above for why it
     # cannot be. Re-measure with that probe before tightening it.
-    #
-    # NOTE `_potrf_upper!` RETURNS the failing column; every caller of `_potrf_gen!` ignores its return
-    # value and relies on a thrown PosDefException, so the throw has to happen here or a non-positive-
-    # definite matrix would report success.
-    if up && n <= _potrf_udirect(T)
-        f = _potrf_upper!(A, n, base)
-        f == 0 || throw(PosDefException(f))
-        return A
-    end
+    up && n <= _potrf_udirect(T) && return _potrf_upper!(A, n, base)
     # Lever A: real (F64/F32) UPPER factored via the gating faer LOWER kernels. U = Lᵀ exactly (UᵀU = LLᵀ = A).
     # faer gates at ALL sizes (incl. small-n, where the generic recursion's trsm!/syrk! overhead loses) and self-
     # pads po2 strides — so this closes real-upper's small-n + AVX2 mid-n gaps by reuse, portably. Transpose A's
@@ -702,26 +695,18 @@ function _potrf_gen!(A, n::Int, base::Int, up::Bool)
             lb = min(n, fb)
             @scope arn begin
                 pad = borrow!(arn, T, lb, lb, _offway_ld(lb, T))
-                f = _chol_hyb_upper_f64!(A, n, fb, pad)
-                f == 0 || throw(PosDefException(f))
+                return _chol_hyb_upper_f64!(A, n, fb, pad)
             end
-            return A
         end
         @scope arn begin
-            _potrf_upper_lever_real!(A, n, borrow!(arn, T, n, n, _offway_ld(n, T)))
+            return _potrf_upper_lever_real!(A, n, borrow!(arn, T, n, n, _offway_ld(n, T)))
         end
-        return A
     end
     # Lever C: complex Hermitian UPPER via the gating _cpotrf_lower!. U = Lᴴ exactly (UᴴU = LLᴴ = A), so the
     # transpose CONJUGATES (Val(true)). Mirrors Lever A — closes zpotrf-upper's small/mid-n gap (the generic
     # _potrf_upper! recursion's trsm!/herk! overhead loses there; _cpotrf_lower! gates). Conj-transpose A's
     # upper into the scratch lower, factor, conj-transpose Lᴴ back into A's upper.
-    if up && T <: BlasComplex && _strided1(A)
-        let f = _potrf_upper_lever_cmplx!(A, n)
-            f == 0 || throw(PosDefException(f))     # throw before transposing back ⇒ A upper unchanged
-        end
-        return A
-    end
+    up && T <: BlasComplex && _strided1(A) && return _potrf_upper_lever_cmplx!(A, n)
     # THE THIRD padf CLAIM, and it is legal alongside the two levers above for the reason
     # test/workspace_lint_baseline.txt records: Lever A (`T === Float64 || T === Float32`) and Lever C
     # (`T <: BlasComplex`) are early RETURNS on DISJOINT element types, so this line is reached only when
@@ -747,21 +732,17 @@ function _potrf_gen!(A, n::Int, base::Int, up::Bool)
                     up ? unsafe_copyto!(pb + (j * ldb) * sz, pa + (j * lda) * sz, j + 1) :
                         unsafe_copyto!(pb + (j * ldb + j) * sz, pa + (j * lda + j) * sz, n - j)
                 end
-                let f = up ? _potrf_upper!(b, n, base) : _potrf_lower!(b, n, base)
-                    f == 0 || throw(PosDefException(f))    # throw before copy-back ⇒ A unchanged
-                end
-                @inbounds for j in 0:(n - 1)          # factored triangle back; the opposite triangle of A is untouched (throws skip copy-back)
+                f = up ? _potrf_upper!(b, n, base) : _potrf_lower!(b, n, base)
+                iszero(f) || return f                 # no copy-back ⇒ A unchanged
+                @inbounds for j in 0:(n - 1)          # factored triangle back; the opposite triangle of A is untouched
                     up ? unsafe_copyto!(pa + (j * lda) * sz, pb + (j * ldb) * sz, j + 1) :
                         unsafe_copyto!(pa + (j * lda + j) * sz, pb + (j * ldb + j) * sz, n - j)
                 end
             end
         end
-        return A
+        return 0
     end
-    let f = up ? _potrf_upper!(A, n, base) : _potrf_lower!(A, n, base)
-        f == 0 || throw(PosDefException(f))
-    end
-    return A
+    return up ? _potrf_upper!(A, n, base) : _potrf_lower!(A, n, base)
 end
 
 # ─────────────────────────────────────────────────────────────────────────────────────────────────
@@ -827,9 +808,10 @@ const _CHOL_BASE_SPLIT = @load_preference("chol_base_split", _INTEL_AVX2)::Bool
 @inline _cvptr(p::Ptr{T}, i, k, ld) where {T} = p + (((k - 1) * ld + (i - 1)) * sizeof(T))   # byte Ptr to [i,k]
 
 # base case (n ≤ threshold): left-looking SIMD panel Cholesky, ascending-k FMA, scale by 1/√diag.
-function _chol_base_f64!(p::Ptr{T}, n::Int, ld::Int) where {T}
+# Columns before `j0` are taken as already factored.
+function _chol_base_f64!(p::Ptr{T}, n::Int, ld::Int, j0::Int = 1) where {T}
     W = _vwidth(T); V = Vec{W, T}
-    @inbounds for j in 1:n
+    @inbounds for j in j0:n
         i = j
         while i + 3W - 1 <= n                              # MR=3 row-vectors
             b0 = _cvptr(p, i, j, ld); b1 = _cvptr(p, i + W, j, ld); b2 = _cvptr(p, i + 2W, j, ld)
@@ -894,6 +876,152 @@ function _chol_base_f64!(p::Ptr{T}, n::Int, ld::Int) where {T}
         end
     end
     return 0
+end
+
+# Cholesky of a matrix whose columns fit ONE vector (n ≤ `_chol_tiny_max`), with the whole lower
+# triangle held in registers; lane l of every vector is row l. Left-looking like `_chol_base_f64!`, in
+# the form A = L·D·Lᵀ: column j is kept unscaled as x_j with pivot d_j, and later columns subtract
+# x_k[j]·(x_k / d_k). The pivots run on a scalar chain, d_{j+1} = t − x_j[j+1]²/d_j with t the earlier
+# terms, so consecutive pivots are linked by one division and one multiply-add. The square root and the
+# scaling L[:,j] = x_j / √d_j depend on d_j but nothing depends on them, which is why this form is used:
+# scaling each column before it is reused puts the square root between every pair of pivots as well.
+# Every column is loaded before the first store and stored once, when it is final: a masked store
+# followed by a load that overlaps its window waits for the store, which would put the scaling back
+# between the pivots.
+# Failure is reported like the base kernel: the first j with a pivot that is not positive (NaN
+# included), with columns < j factored, column j downdated but not scaled, and the rest untouched.
+# The pivot chain needs 1/d_j and x_j[j+1]² as normal numbers. Where one of them is not, although L is
+# representable, the remaining columns go to the base kernel, which scales by √d_j before it squares.
+# x_j/d_j may be subnormal in some lanes. With d_j ≤ 1/floatmin the absolute error this puts on entry
+# (i, l) is at most eps·floatmin·√(d_j·a_ll) ≤ eps·√(a_ii·a_ll), the usual bound of Cholesky.
+# PDM: Derived — one vector of `_vwidth(T)` rows per column, and two live vectors (x_k, x_k/d_k) per
+# column plus the accumulator and a broadcast within `_NVREG`. | tune: n/a
+@inline _chol_tiny_max(::Type{T}) where {T} = min(_vwidth(T), (_NVREG - 2) ÷ 2)
+@generated function _chol_tiny_f64!(p::Ptr{T}, n::Int, ld::Int, ::Val{W}, ::Val{N}) where {T, W, N}
+    V = Vec{W, T}
+    a = [Symbol(:a, j) for j in 1:N]; x = [Symbol(:x, j) for j in 1:N]
+    y = [Symbol(:y, j) for j in 1:N]; r = [Symbol(:r, j) for j in 1:N]
+    row(k, j) = :(shufflevector($(x[k]), Val($(ntuple(_ -> j - 1, W)))))       # x_k[j] in every lane
+    b = Expr(:block)
+    push!(b.args, :(iota = Vec{$W, Int}($(ntuple(identity, W)))), :(mn = iota <= n), :(cs = ld * $(sizeof(T))))
+    for j in 1:N
+        # rows j:n of column j; other lanes load as zero, and a column past n loads nothing
+        push!(b.args, :($(a[j]) = vload($V, p + $(j - 1) * cs, mn & (iota >= $j))))
+    end
+    for j in 1:N
+        push!(b.args, :(acc = $(a[j])))
+        for k in 1:(j - 2)
+            push!(b.args, :(acc = muladd(-$(row(k, j)), $(y[k]), acc)))
+        end
+        if j == 1
+            push!(b.args, :(d = acc[1]))
+        else
+            push!(
+                b.args, quote
+                    g = $(x[j - 1])[$j]; gg = g * g
+                    (floatmin($T) <= gg <= floatmax($T)) || iszero(g) || return _chol_base_f64!(p, n, ld, $j)
+                    d = muladd(-gg, $(r[j - 1]), acc[$j])
+                    acc = muladd(-$(row(j - 1, j)), $(y[j - 1]), acc)
+                    acc = vifelse(iota == $j, $V(d), acc)                    # the pivot the chain decided on
+                end
+            )
+        end
+        push!(
+            b.args, quote
+                mk = mn & (iota >= $j); pj = p + $(j - 1) * cs
+                if !(d > 0)
+                    vstore(acc, pj, mk)
+                    return $j
+                end
+                if n == $j
+                    vstore(acc * inv(sqrt(d)), pj, mk)
+                    return 0
+                end
+                $(floatmin(T)) <= d <= $(inv(floatmin(T))) || return _chol_base_f64!(p, n, ld, $j)
+                $(r[j]) = inv(d)
+                $(x[j]) = acc
+                $(y[j]) = acc * $(r[j])
+                vstore(acc * inv(sqrt(d)), pj, mk)
+            end
+        )
+    end
+    push!(b.args, :(return 0))
+    return b
+end
+# Hermitian Cholesky of a matrix whose columns fit one vector of real parts and one of imaginary parts
+# (n ≤ `_cchol_tiny_max`), with the whole lower triangle held in registers: the complex form of
+# `_chol_tiny_f64!`, and the same A = L·D·Lᴴ arrangement. Column j is kept unscaled as x_j with the real
+# pivot d_j, later columns subtract x_k·conj(x_k[j])/d_k, and the pivots run on a scalar chain
+# d_{j+1} = t − |x_j[j+1]|²/d_j, so consecutive pivots are linked by one division and one multiply-add.
+# Every column is loaded before the first store and stored once, when it is final.
+# Returns 0, or the first j whose pivot is not positive (NaN included) with columns < j factored and
+# column j downdated but not scaled, or −j when 1/d_j or |x_j[j+1]|² is not a normal number: columns < j
+# are then factored, the others are untouched, and the caller continues at column j with
+# `_cpotf2_lower!`, which scales by √d_j before it squares.
+# PDM: Derived — one vector pair of `_vwidth(T)` rows per column; x_k (two vectors) and 1/d_k for every
+# column but the last, plus the accumulator pair and a broadcast, within `_NVREG`. | tune: n/a
+@inline _cchol_tiny_max(::Type{T}) where {T} = min(_vwidth(T), (_NVREG - 3) ÷ 3)
+@generated function _cchol_tiny!(p::Ptr{T}, n::Int, ld::Int, ::Val{W}, ::Val{N}) where {T, W, N}
+    V = Vec{W, T}; V2 = Vec{2W, T}
+    ar = [Symbol(:ar, j) for j in 1:N]; ai = [Symbol(:ai, j) for j in 1:N]
+    xr = [Symbol(:xr, j) for j in 1:N]; xi = [Symbol(:xi, j) for j in 1:N]; r = [Symbol(:r, j) for j in 1:N]
+    row(v, j) = :(shufflevector($v, Val($(ntuple(_ -> j - 1, W)))))            # v[j] in every lane
+    b = Expr(:block)
+    push!(
+        b.args, :(iota = Vec{$W, Int}($(ntuple(identity, W)))),
+        :(iota2 = Vec{$(2W), Int}($(ntuple(l -> (l + 1) >> 1, 2W)))),         # row of each interleaved lane
+        :(mn2 = iota2 <= n), :(cs = ld * $(2 * sizeof(T)))
+    )
+    for j in 1:N
+        # rows j:n of column j; other lanes load as zero, and a column past n loads nothing
+        push!(b.args, :(($(ar[j]), $(ai[j])) = _deint_cmplx(vload($V2, p + $(j - 1) * cs, mn2 & (iota2 >= $j)))))
+    end
+    # acc -= x_k · conj(x_k[j]) / d_k
+    upd(k, j) = quote
+        sr = $(row(xr[k], j)) * $(r[k]); si = $(row(xi[k], j)) * $(r[k])
+        accr = muladd(-$(xr[k]), sr, accr); accr = muladd(-$(xi[k]), si, accr)
+        acci = muladd(-$(xi[k]), sr, acci); acci = muladd($(xr[k]), si, acci)
+    end
+    for j in 1:N
+        push!(b.args, :(accr = $(ar[j])), :(acci = $(ai[j])))
+        for k in 1:(j - 2)
+            push!(b.args, upd(k, j))
+        end
+        if j == 1
+            push!(b.args, :(d = accr[1]))
+        else
+            push!(
+                b.args, quote
+                    gr = $(xr[j - 1])[$j]; gi = $(xi[j - 1])[$j]; gg = muladd(gr, gr, gi * gi)
+                    ($(floatmin(T)) <= gg <= $(floatmax(T))) || (iszero(gr) & iszero(gi)) || return $(-j)
+                    d = muladd(-gg, $(r[j - 1])[1], accr[$j])
+                    $(upd(j - 1, j))
+                end
+            )
+        end
+        push!(
+            b.args, quote
+                dj = iota == $j
+                accr = vifelse(dj, $V(d), accr); acci = vifelse(dj, zero($V), acci)   # the diagonal is real
+                mk = mn2 & (iota2 >= $j); pj = p + $(j - 1) * cs
+                if !(d > 0)
+                    vstore(_intlv_cmplx(accr, acci), pj, mk)
+                    return $j
+                end
+                sq = sqrt(d); isq = $V(inv(sq))
+                if n == $j
+                    vstore(_intlv_cmplx(vifelse(dj, $V(sq), accr * isq), acci * isq), pj, mk)
+                    return 0
+                end
+                $(floatmin(T)) <= d <= $(inv(floatmin(T))) || return $(-j)
+                $(r[j]) = $V(inv(d))
+                $(xr[j]) = accr; $(xi[j]) = acci
+                vstore(_intlv_cmplx(vifelse(dj, $V(sq), accr * isq), acci * isq), pj, mk)
+            end
+        )
+    end
+    push!(b.args, :(return 0))
+    return b
 end
 
 # panel solve: L10 (m×bs) from L10·L00ᵀ = A10, in place on A10. FUSED — each NB=4 column panel downdates
@@ -1014,9 +1142,24 @@ function _trsm_right_lower_f64!(p00::Ptr{T}, p10::Ptr{T}, bs::Int, m::Int, ld::I
     return nothing
 end
 
+# The panel solve of `_chol_rl_f64!` as the one-pass solve of the matrix coprocessor, when that
+# route owns the shape; false when it does not. The diagonal block is inverted on the core, which
+# has just written it (`_SME_TRSM_INV_CORE`). Out of line: the driver's own body carries only the
+# two comparisons of its call. Measured on an Apple part with SME, time of
+# `_trsm_right_lower_f64!` over time of this, whole potrf at order 100, 128, 256, 512: 1.01, 1.13,
+# 1.09, 1.04; with the block inverted in streaming mode 0.84, 0.91, 0.98, 0.99.
+@noinline function _chol_panel_sme!(p::Ptr{T}, j::Int, bs::Int, m::Int, ld::Int) where {T}
+    L11 = PtrMatrix{T}(_cvptr(p, j + 1, j + 1, ld), bs, bs, ld)
+    L21 = PtrMatrix{T}(_cvptr(p, j + bs + 1, j + 1, ld), m, bs, ld)
+    _sme_trsm_owns(false, bs, m, L11, L21) || return false
+    _sme_trsm!(false, false, true, false, L11, L21, true)
+    return true
+end
+
 # right-looking recursive driver (faer cholesky_recursion_right_looking).
 function _chol_rl_f64!(p::Ptr{T}, n::Int, ld::Int, block_size::Int, threshold::Int) where {T}
     W = _vwidth(T); V = Vec{W, T}
+    1 <= n <= _chol_tiny_max(T) && return _chol_tiny_f64!(p, n, ld, Val(W), Val(_chol_tiny_max(T)))
     n <= threshold && return _chol_base_f64!(p, n, ld)
     bs_outer = min(nextpow(2, n) ÷ 2, block_size)
     j = 0
@@ -1027,7 +1170,9 @@ function _chol_rl_f64!(p::Ptr{T}, n::Int, ld::Int, block_size::Int, threshold::I
         m = n - j - bs
         if m > 0
             p10 = _cvptr(p, j + bs + 1, j + 1, ld); p11 = _cvptr(p, j + bs + 1, j + bs + 1, ld)
-            _trsm_right_lower_f64!(_cvptr(p, j + 1, j + 1, ld), p10, bs, m, ld)
+            if !(bs >= _SME_TRSM_MIN && m >= _SME_TRSM_MIN && _chol_panel_sme!(p, j, bs, m, ld))
+                _trsm_right_lower_f64!(_cvptr(p, j + 1, j + 1, ld), p10, bs, m, ld)
+            end
             # THE TRAILING UPDATE GOES THROUGH THE PUBLIC `syrk!`, WHICH THREADS. This driver owns
             # every size at or below `_chol_rl_max`, so a private kernel here means potrf does not
             # thread at all there — 1.00x at n=1024 on AVX-512, against 2.73x on AVX2, whose smaller
@@ -1042,8 +1187,10 @@ function _chol_rl_f64!(p::Ptr{T}, n::Int, ld::Int, block_size::Int, threshold::I
             # The trsm above KEEPS its private kernel: that one measures 1.14-1.25x of the public
             # `trsm!` on Zen4, and it is 11-20% of the work here against syrk's 80-89%, so routing it
             # too would spend ~2.4% of the serial budget to thread a fifth of the work.
-            syrk!(PtrMatrix{T}(p11, m, m, ld), PtrMatrix{T}(p10, m, bs, ld);
-                uplo = 'L', trans = 'N', alpha = -one(T), beta = one(T))
+            syrk!(
+                PtrMatrix{T}(p11, m, m, ld), PtrMatrix{T}(p10, m, bs, ld);
+                uplo = 'L', trans = 'N', alpha = -one(T), beta = one(T)
+            )
         end
         j += bs
     end
@@ -1292,7 +1439,7 @@ end
 function _potrf_f64_lower!(A, base::Int = _chol_rl_max(eltype(A)))
     T = eltype(A)
     n = size(A, 1)
-    n == 0 && return A
+    iszero(n) && return 0
     # EVERY ISA REACHES THIS HYBRID AT EVERY n. A second driver — a fused panel factorization —
     # used to take AVX2 above `_chol_rl_max`, on a measurement that did not survive its toolchain:
     # under 1.12/LLVM 18 it beat the hybrid at every size, and under 1.13/LLVM 20 it lost to it by
@@ -1311,8 +1458,7 @@ function _potrf_f64_lower!(A, base::Int = _chol_rl_max(eltype(A)))
     # are `_chol_rl_f64!` (raw
     # pointer + ld), `trsm!` and `syrk!` over `view`s that stay `PtrMatrix`. None of them stores an
     # operand — the L3 paths pack into their own buffers — and none captures it in a closure. Nothing
-    # escapes: the copy-back is inside the block, and the PosDefException throw exits through the
-    # scope's `finally`, which only rewinds the bump pointer.
+    # escapes: the copy-back is inside the block.
     #
     # ld = n+8, the field's exact rule ("faer potrf po2-ld whole-matrix pad, ld=n+8"), and now EXACT: the
     # old `ldb = size(b, 1)` read the GROWN field, so a call following a larger one factored at that
@@ -1337,15 +1483,13 @@ function _potrf_f64_lower!(A, base::Int = _chol_rl_max(eltype(A)))
                 # (~16 MB at n=1024), so this lifts the po2-input gate directly (2n²→n² moved).
                 _tricopy_mt!(pb, ldb, pa, lda, n, false)
                 f = _chol_hyb_f64!(Mw, n, base)
-                f == 0 || throw(PosDefException(f))        # throw BEFORE copy-back: A stays untouched
+                iszero(f) || return f                      # no copy-back: A stays untouched
                 _tricopy_mt!(pa, lda, pb, ldb, n, false)
             end
         end
-    else
-        f = _chol_hyb_f64!(A, n, base)
-        f == 0 || throw(PosDefException(f))
+        return 0
     end
-    return A
+    return _chol_hyb_f64!(A, n, base)
 end
 
 # Recursive right-looking blocked complex Hermitian Cholesky (lower). Panel width nb ∝ n/4 (OpenBLAS's own
@@ -1377,23 +1521,35 @@ function _cpotrf_lower!(A, n::Int)
 end
 
 # Public: Cholesky factor A in place into its `uplo` triangle. Returns A. Throws PosDefException if A is
-# not positive definite. Float64 lower → faer fast path; complex lower → right-looking blocked; else the
-# generic AD-traceable recursion.
-function potrf!(A::AbstractMatrix; uplo::Char = 'L')
+# not positive definite.
+@gated ptr function potrf!(A::AbstractMatrix; uplo::Char = 'L')
     Base.require_one_based_indexing(A)
+    uplo = _upper_ascii(uplo)
+    size(A, 2) == size(A, 1) || throw(DimensionMismatch("potrf!: A must be square"))
+    (uplo == 'L' || uplo == 'U') || throw(ArgumentError("potrf!: uplo must be 'L' or 'U'"))
+    f = _potrf_info!(A, uplo != 'L')
+    iszero(f) || throw(PosDefException(f))
+    return A
+end
+# THE RULE FOR EVERY LAPACK ROUTINE WITH A C ENTRY: one core does the numerical work on arguments that
+# are already checked. It is named `_<routine>_info!` and RETURNS LAPACK's `info` where the routine can
+# fail numerically (not positive definite, zero pivot, no convergence), and `_<routine>!` where it
+# cannot. A core throws for no numerical outcome and checks no argument. The native entry checks its
+# arguments, calls the core and throws the documented exception for a nonzero `info`; the C entry
+# (src/cabi) checks its arguments as LAPACK does, calls the same core and stores `info`. A core that
+# needs another routine calls that routine's core. src/cabi has one `catch`, in `@_cabi_lapack`.
+#
+# The factorization of a square A, `up` for the upper triangle. Returns 0, or the order of the first
+# leading minor that is not positive definite. Float64 lower → faer fast path; complex lower →
+# right-looking blocked; else the generic AD-traceable recursion.
+@inline function _potrf_info!(A::AbstractMatrix, up::Bool)
     n = size(A, 1)
-    size(A, 2) == n || throw(DimensionMismatch("potrf!: A must be square"))
-    if uplo == 'L' && _strided1(A)
+    if !up && _strided1(A)
         (eltype(A) === Float64 || eltype(A) === Float32) && return _potrf_f64_lower!(A)
         # n≤base: one vectorized base call (fast ≤64, single contiguous factor). n>base: right-looking
         # blocked (small-nb panels → big amortizing trailing herks). Splitting n≤64 into panels regressed it.
-        if eltype(A) <: BlasComplex                                    # recursive nb=n/4 (base handled inside)
-            f = _cpotrf_lower!(A, n)
-            f == 0 || throw(PosDefException(f))
-            return A
-        end
+        eltype(A) <: BlasComplex && return _cpotrf_lower!(A, n)        # recursive nb=n/4 (base handled inside)
     end
     base = eltype(A) <: Complex ? _CPOTRF_BASE : _potrf_base(eltype(A))   # complex→_CPOTRF_BASE; F32→halved (Lever B); F64/Dual→_POTRF_BASE
-    _potrf_gen!(A, n, base, uplo != 'L')                       # pads po2-aliased strides (see _potrf_needs_pad)
-    return A
+    return _potrf_gen!(A, n, base, up)                         # pads po2-aliased strides (see _potrf_needs_pad)
 end

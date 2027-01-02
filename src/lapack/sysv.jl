@@ -16,9 +16,9 @@
 # complex square must NOT be an abs). herm=true (zhetri) forces the real diagonal (real(A[k,k]), real of
 # the diagonal-correcting dot) and the conjugated (Hermitian) dot/symv/swap.
 #
-# `syconv!` (dsyconv, the LDLᵀ-packed ⇄ separated-D storage converter) is NOT implemented: neither the
-# classic dsytri nor the dsytrs/sysv solve path needs it — they read D straight out of A's stored
-# triangle + ipiv. syconv only feeds the Aasen (dsytrf_aa) / rook variants, which PureBLAS does not use.
+# `syconv!` (dsyconv, the LDLᵀ-packed ⇄ separated-D storage converter) lives in syconv.jl. Nothing here
+# calls it: the classic dsytri and the dsytrs/sysv solve path read D straight out of A's stored
+# triangle + ipiv.
 #
 # ponytail: scalar-generic driver reusing the gated L2 symv/hemv; correctness-first, matching
 # bunchkaufman.jl. The symv/dot per column are the hot spots (already the gated kernels).
@@ -64,11 +64,12 @@
 # conflicts with the next read. But it INVERTS off the pathology — 111.9 us vs 56.3 at lda = n+8, 2x
 # WORSE — so it is gated on `_alias_ld` (level3.jl), the same full-L1-way-period predicate the trsm and
 # hessenberg po2 paths use. `work` is the sytri arena borrow, dead at swap time (its symv and dots are
-# done for this k), so staging costs no extra memory.
+# done for this k), so staging costs no extra memory. `_strided1` comes first: `stride` has no method for
+# a matrix without strided storage (an index-vector view, say), and that one takes the plain loop.
 @inline function _strip_swap!(A, work, jlo::Int, jhi::Int, kc::Int, kr::Int, herm::Bool)
     ns = jhi - jlo + 1
     ns <= 0 && return nothing
-    @inbounds if _alias_ld(stride(A, 2))
+    @inbounds if _strided1(A) && _alias_ld(stride(A, 2))
         for t in 1:ns                                     # gather the strided row side
             work[t] = A[kr, jlo + t - 1]
         end
@@ -105,14 +106,53 @@ end
 #   Zen3 (W=4):  best 12 = 3W; 2W within 1%
 @inline _sytri_inline_max(::Type{T}) where {T} = 2 * _vwidth(real(T))
 
-@inline function _sytri_col!(A::AbstractMatrix{T}, c::Int, lo::Int, hi::Int, work, herm::Bool,
-                             up::Bool) where {T}
+# y := -S·w for the trailing block S = A[lo:hi, lo:hi] of a lower factor, real SIMD operands.
+#
+# The block starts `lo - 1` rows into A, so its columns start at a vector boundary of A only when
+# `lo - 1` is a multiple of the vector width. Elsewhere every full-width load of S and every load and
+# store of y (a column of A) would cross a cache line. The first p columns therefore go one at a
+# time, and symv takes the block that starts at the next multiple of the vector width.
+# Derive tier: p = rows up to the next multiple of `_vwidth(T)`. It follows from `lo` alone, so the
+# result does not depend on an address or on the thread count.
+# Zen4, sytri 'L', time with one symv on the whole block over time with this form: 1.06 at n = 100,
+# 1.15 at 128, 1.12 at 256, 1.16 at 512, 1.10 at 1000, 1.16 at 1024.
+function _sytri_symv_lower!(S, w, y, lo::Int)
+    T = eltype(S); m = length(w); sz = sizeof(T)
+    p = min(m, mod(1 - lo, _vwidth(T)))
+    fill!(y, zero(T))
+    GC.@preserve S w y begin
+        Sp = pointer(S); wp = pointer(w); yp = pointer(y); lds = stride(S, 2)
+        for j in 0:(p - 1)
+            axj = -unsafe_load(wp, j + 1); colp = Sp + j * (lds + 1) * sz      # S[j, j], zero-based
+            s = _symv_col!(m - 1 - j, axj, colp + sz, wp + (j + 1) * sz, yp + (j + 1) * sz)
+            unsafe_store!(yp, unsafe_load(yp, j + 1) + axj * unsafe_load(colp) - s, j + 1)
+        end
+    end
+    p < m || return nothing
+    # Where symv has no block grid and no other route, it is this one kernel call on columns p+1:m.
+    if _symv_nblk(m - p, T) == 1 && m - p < _SYMV_SME_MIN
+        _symv_simd_cols!(false, m, -one(T), S, w, y, p, m)
+    else
+        r = (p + 1):m
+        _symv!(false, m - p, -one(T), view(S, r, r), view(w, r), 1, one(T), view(y, r), 1)
+    end
+    return nothing
+end
+
+@inline function _sytri_col!(
+        A::AbstractMatrix{T}, c::Int, lo::Int, hi::Int, work, herm::Bool,
+        up::Bool
+    ) where {T}
     m = hi - lo + 1
     if m > _sytri_inline_max(T)
         wv = view(work, 1:m); yv = view(A, lo:hi, c); S = view(A, lo:hi, lo:hi)
         copyto!(wv, yv)
-        herm ? _hemv!(up, m, -one(T), S, wv, 1, zero(T), yv, 1) :
-            _symv!(up, m, -one(T), S, wv, 1, zero(T), yv, 1)
+        if !up && !herm && _l2_simd_ok(S, wv, yv, 1, 1)
+            _sytri_symv_lower!(S, wv, yv, lo)
+        else
+            herm ? _hemv!(up, m, -one(T), S, wv, 1, zero(T), yv, 1) :
+                _symv!(up, m, -one(T), S, wv, 1, zero(T), yv, 1)
+        end
         return herm ? _dotc(m, wv, 1, yv, 1) : _dotu(m, wv, 1, yv, 1)
     end
     @inbounds begin
@@ -263,15 +303,21 @@ function _sytri_upper!(
     return A
 end
 
-# dsytri/zhetri: a 1×1 pivot block (ipiv[k] > 0) whose D(k,k) is exactly zero makes A singular, and is
-# reported as SingularException(k) before A is touched. LAPACK scans upward from n for 'U' and downward
-# from 1 for 'L', so with several such blocks 'U' reports the last and 'L' the first.
-function _sytri_check_singular(A::AbstractMatrix, ipiv::AbstractVector{<:Integer}, lower::Bool)
+# Returns the `info` of dsytri/zhetri (`herm`): k > 0 if a 1×1 pivot block (ipiv[k] > 0) has D(k,k)
+# exactly zero, found before A is touched. LAPACK scans upward from n for 'U' and downward from 1 for
+# 'L', so with several such blocks 'U' reports the last and 'L' the first.
+function _sytri_info!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer}, lower::Bool, herm::Bool)
     n = size(A, 1)
     for k in (lower ? (1:1:n) : (n:-1:1))
-        ipiv[k] > 0 && iszero(_l1v(A[k, k])) && throw(SingularException(k))   # on the value, as _throw_if_zero_diag
+        ipiv[k] > 0 && iszero(_l1v(A[k, k])) && return k   # on the value, as _zero_diag
     end
-    return nothing
+    # One arena borrow of length n, passed down as an explicit argument (both engines take `work`),
+    # so the only handle that leaves this scope is `A`, the matrix the caller owns.
+    @scope arn begin
+        work = borrow!(arn, eltype(A), n)
+        lower ? _sytri_lower!(A, ipiv, herm, work) : _sytri_upper!(A, ipiv, herm, work)
+    end
+    return 0
 end
 
 """
@@ -282,19 +328,16 @@ Overwrite A with the inverse of the symmetric (or complex-symmetric) matrix whos
 A⁻¹ is written (the inverse is symmetric). Generic over T<:Number. Mirrors LAPACK `dsytri`/`zsytri`.
 Throws `SingularException(k)`, with A untouched, if a 1×1 block D(k,k) is exactly zero.
 """
-function sytri!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer}; uplo::Char = 'L')
+@gated function sytri!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer}; uplo::Char = 'L')
     Base.require_one_based_indexing(A, ipiv)
     n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("sytri!: A must be square"))
     length(ipiv) == n || throw(DimensionMismatch("sytri!: length(ipiv) must equal size(A,1)"))
     (uplo == 'L' || uplo == 'U') || throw(ArgumentError("sytri!: uplo must be 'L' or 'U'"))
-    _sytri_check_singular(A, ipiv, uplo == 'L')
-    # One arena borrow of length n, threaded down as an explicit argument (both engines take `work`),
-    # so the only handle that leaves this scope is `A` — the matrix the caller owns.
-    @scope arn begin
-        work = borrow!(arn, eltype(A), n)
-        return uplo == 'L' ? _sytri_lower!(A, ipiv, false, work) : _sytri_upper!(A, ipiv, false, work)
-    end
+    _check_ipiv_bk(:sytri!, ipiv, n)
+    info = _sytri_info!(A, ipiv, uplo == 'L', false)
+    iszero(info) || throw(SingularException(info))
+    return A
 end
 
 """
@@ -305,18 +348,16 @@ the `uplo` triangle with pivots `ipiv`. For real `eltype(A)` this is identical t
 `uplo` triangle of A⁻¹ is written. Mirrors LAPACK `zhetri` (real diagonal, conjugated off-diagonals).
 Throws `SingularException(k)`, with A untouched, if a 1×1 block D(k,k) is exactly zero.
 """
-function hetri!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer}; uplo::Char = 'L')
+@gated function hetri!(A::AbstractMatrix, ipiv::AbstractVector{<:Integer}; uplo::Char = 'L')
     Base.require_one_based_indexing(A, ipiv)
     n = size(A, 1)
     size(A, 2) == n || throw(DimensionMismatch("hetri!: A must be square"))
     length(ipiv) == n || throw(DimensionMismatch("hetri!: length(ipiv) must equal size(A,1)"))
     (uplo == 'L' || uplo == 'U') || throw(ArgumentError("hetri!: uplo must be 'L' or 'U'"))
-    _sytri_check_singular(A, ipiv, uplo == 'L')
-    herm = eltype(A) <: Complex
-    @scope arn begin                       # same single borrow as sytri! — one field, one role, two entries
-        work = borrow!(arn, eltype(A), n)
-        return uplo == 'L' ? _sytri_lower!(A, ipiv, herm, work) : _sytri_upper!(A, ipiv, herm, work)
-    end
+    _check_ipiv_bk(:hetri!, ipiv, n)
+    info = _sytri_info!(A, ipiv, uplo == 'L', eltype(A) <: Complex)
+    iszero(info) || throw(SingularException(info))
+    return A
 end
 
 # ── one-shot solve  A·X = B  (factor + solve) ───────────────────────────────────────────────────────
@@ -341,14 +382,17 @@ The 4-argument form writes the pivots into the caller's `ipiv` (length `size(A,1
 and allocates nothing. Throws `SingularException(k)` if D(k,k) is exactly zero; A then holds the factors
 and B is untouched.
 """
-function sysv!(uplo::Char, A::AbstractMatrix, B::AbstractVecOrMat, ipiv::AbstractVector{<:Integer})
+@gated function sysv!(uplo::Char, A::AbstractMatrix, B::AbstractVecOrMat, ipiv::AbstractVector{<:Integer})
     Base.require_one_based_indexing(A, B, ipiv)
+    # Checked before the factorization overwrites A.
+    size(B, 1) == size(A, 1) ||
+        throw(DimensionMismatch(lazy"sysv!: size(B,1) = $(size(B, 1)) must equal size(A,1) = $(size(A, 1))"))
     info = sytrf!(A, ipiv; uplo = uplo)
     info > 0 && throw(SingularException(info))      # dsysv: A holds the factors, B is untouched
     sytrs!(A, ipiv, B; uplo = uplo)
     return A, ipiv, B
 end
-sysv!(uplo::Char, A::AbstractMatrix, B::AbstractVecOrMat) =
+@gated sysv!(uplo::Char, A::AbstractMatrix, B::AbstractVecOrMat) =
     sysv!(uplo, A, B, Vector{Int}(undef, size(A, 1)))
 
 """
@@ -360,12 +404,15 @@ Solve the Hermitian system A·X = B in place via the Hermitian Bunch-Kaufman fac
 caller's `ipiv` and allocates nothing. Throws `SingularException(k)` if D(k,k) is exactly zero; A then
 holds the factors and B is untouched.
 """
-function hesv!(uplo::Char, A::AbstractMatrix, B::AbstractVecOrMat, ipiv::AbstractVector{<:Integer})
+@gated function hesv!(uplo::Char, A::AbstractMatrix, B::AbstractVecOrMat, ipiv::AbstractVector{<:Integer})
     Base.require_one_based_indexing(A, B, ipiv)
+    # Checked before the factorization overwrites A.
+    size(B, 1) == size(A, 1) ||
+        throw(DimensionMismatch(lazy"hesv!: size(B,1) = $(size(B, 1)) must equal size(A,1) = $(size(A, 1))"))
     info = hetrf!(A, ipiv; uplo = uplo)
     info > 0 && throw(SingularException(info))      # zhesv: A holds the factors, B is untouched
     hetrs!(A, ipiv, B; uplo = uplo)
     return A, ipiv, B
 end
-hesv!(uplo::Char, A::AbstractMatrix, B::AbstractVecOrMat) =
+@gated hesv!(uplo::Char, A::AbstractMatrix, B::AbstractVecOrMat) =
     hesv!(uplo, A, B, Vector{Int}(undef, size(A, 1)))

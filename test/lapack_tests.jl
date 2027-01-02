@@ -32,9 +32,13 @@ end
     function dense_from_band(AB, n, kd, uplo)
         A = zeros(eltype(AB), n, n)
         if uplo == 'L'
-            for j in 1:n, i in j:min(n, j + kd); A[i, j] = AB[1 + i - j, j]; end
+            for j in 1:n, i in j:min(n, j + kd)
+                A[i, j] = AB[1 + i - j, j]
+            end
         else
-            for j in 1:n, i in max(1, j - kd):j; A[i, j] = AB[kd + 1 + i - j, j]; end
+            for j in 1:n, i in max(1, j - kd):j
+                A[i, j] = AB[kd + 1 + i - j, j]
+            end
         end
         A
     end
@@ -55,10 +59,14 @@ end
         for j in 1:n
             if uplo == 'L'
                 AB[1, j] = T(2kd + 4) + abs(randn(R))
-                for i in 1:min(kd, n - j); AB[1 + i, j] = randn(T) * R(0.3); end
+                for i in 1:min(kd, n - j)
+                    AB[1 + i, j] = randn(T) * R(0.3)
+                end
             else
                 AB[kd + 1, j] = T(2kd + 4) + abs(randn(R))
-                for i in 1:min(kd, j - 1); AB[kd + 1 - i, j] = randn(T) * R(0.3); end
+                for i in 1:min(kd, j - 1)
+                    AB[kd + 1 - i, j] = randn(T) * R(0.3)
+                end
             end
         end
         Aband = dense_from_band(AB, n, kd, uplo)
@@ -83,7 +91,8 @@ end
         # only for 1 < NB ≤ KD, and nb = min(nb_tuned, kd) here).
         if uplo == 'U' && T <: PureBLAS.BlasFloat && kd >= 4
             for k! in (PureBLAS._pbtrf_repack_U!, PureBLAS._pbtrf_blocked_U!)
-                Fk = k!(copy(AB), n, kd)
+                Fk = copy(AB)
+                @test iszero(k!(Fk, n, kd))
                 Fkd = dense_from_band(Fk, n, kd, 'U')
                 @test maximum(abs, Fkd' * Fkd - Afull) < sqrt(eps(R)) * 50 * (norm(Afull) + 1)
             end
@@ -162,6 +171,32 @@ end
     end
 end
 
+@testitem "trtrs, one real right side: the screened solve returns the bits of trsv" begin
+    using PureBLAS, LinearAlgebra, Random
+    # Sizes straddle the register kernel's bound, the panel width and the reciprocal buffer.
+    r = PureBLAS._TRSV_REG_MAX; m = PureBLAS._TRSV_RRCP_N
+    bits(x) = reinterpret(Base.uinttype(eltype(x)), x)
+    @testset "$T n=$n $u$tr$dg" for T in (Float64, Float32), n in unique([0, 1, 8, r, r + 1, 24, 50, 100, m, m + 1]),
+            u in ('U', 'L'), tr in ('N', 'T'), dg in ('N', 'U')
+
+        Random.seed!("trtrs screened $T $n $u $tr $dg")
+        A = randn(T, n, n) + n * I
+        A = u == 'U' ? triu(A) : tril(A)
+        b = randn(T, n)
+        ref(M) = PureBLAS.trsv!(M, copy(b); uplo = u, trans = tr, diag = dg)
+        @test bits(PureBLAS.trtrs!(A, copy(b); uplo = u, trans = tr, diag = dg)) == bits(ref(A))
+        (iszero(n) || dg == 'U') && continue
+        for k in unique([1, (n + 1) ÷ 2, n])
+            Z = copy(A); Z[k, k] = 0; x = copy(b)
+            @test_throws SingularException(k) PureBLAS.trtrs!(Z, x; uplo = u, trans = tr)
+            @test x == b                                # rejected before any store
+            # Nonzero, and its reciprocal overflows: the screen rejects it and the solve divides.
+            Z[k, k] = nextfloat(zero(T), 4)
+            @test isequal(bits(PureBLAS.trtrs!(Z, copy(b); uplo = u, trans = tr)), bits(ref(Z)))
+        end
+    end
+end
+
 @testitem "potri vs LAPACK across the lauum leaf size" begin
     using PureBLAS, LinearAlgebra, Random
     # Sizes straddle `_trtri_base()`, where `_lauum!` switches from its in-place leaf to the recursion.
@@ -227,8 +262,10 @@ end
             @test info[1] == k && S == S0
         end
         # sysv/hesv: a zero first row/column makes D(1,1) exactly zero; info must equal LAPACK's sytrf info.
-        for (fn, nm, fac) in ((PureBLAS.sysv!, "sysv", LinearAlgebra.LAPACK.sytrf!),
-                              (PureBLAS.hesv!, "hesv", LinearAlgebra.LAPACK.hetrf!))
+        for (fn, nm, fac) in (
+                (PureBLAS.sysv!, "sysv", LinearAlgebra.LAPACK.sytrf!),
+                (PureBLAS.hesv!, "hesv", LinearAlgebra.LAPACK.hetrf!),
+            )
             T <: Real && nm == "hesv" && continue
             S = randn(T, n, n); S = nm == "sysv" ? S + transpose(S) : S + S'
             S[1, :] .= 0; S[:, 1] .= 0
@@ -238,8 +275,10 @@ end
             @test_throws SingularException(kref) fn('L', copy(S), B, zeros(Int64, n))
             @test B == B0
             info = r(Int64(-1))
-            call(T, nm, r(UInt8('L')), r(Int64(n)), r(Int64(2)), copy(S), r(Int64(n)), zeros(Int64, n), B,
-                r(Int64(n)), work, r(Int64(n)), info, 1)
+            call(
+                T, nm, r(UInt8('L')), r(Int64(n)), r(Int64(2)), copy(S), r(Int64(n)), zeros(Int64, n), B,
+                r(Int64(n)), work, r(Int64(n)), info, 1
+            )
             @test info[1] == kref && B == B0
         end
         # gels: a zero column (overdetermined) or zero row (underdetermined) gives R(2,2) exactly zero.
@@ -250,8 +289,10 @@ end
             @test_throws SingularException(2) PureBLAS.gels!('N', A, B)
             @test B == B0
             info = r(Int64(-1))
-            call(T, "gels", r(UInt8('N')), r(Int64(m)), r(Int64(k)), r(Int64(2)), copy(A), r(Int64(m)), B,
-                r(Int64(max(m, k))), work, r(Int64(1)), info, 1)
+            call(
+                T, "gels", r(UInt8('N')), r(Int64(m)), r(Int64(k)), r(Int64(2)), copy(A), r(Int64(m)), B,
+                r(Int64(max(m, k))), work, r(Int64(1)), info, 1
+            )
             @test info[1] == 2 && B == B0
         end
     end
@@ -267,15 +308,29 @@ end
         return GC.@preserve args f(map(a -> a isa AbstractArray ? pointer(a) : a, args)...)
     end
     # Reference info from LinearAlgebra.LAPACK, which raises LAPACKException(info) for these three.
-    refinfo(f) = try f(); 0 catch e; e isa LAPACKException ? e.info : rethrow() end
+    refinfo(f) = try
+        f(); 0
+    catch e
+        e isa LAPACKException ? e.info : rethrow()
+    end
     n = 6
     @testset "$T" for T in (Float64, Float32, ComplexF64, ComplexF32)
         Random.seed!("singular2 $T"); Tr = real(T)
         # gesvx: a zero column 3 makes U(3,3) exactly zero (info = 3); a 1e-30 pivot makes rcond < eps/2
         # with no zero pivot (info = n+1, X still computed).
         Bv = randn(T, n, 2)
-        for (A, want) in ((begin G = randn(T, n, n) + n * I; G[:, 3] .= 0; G end, 3),
-                          (begin H = Matrix{T}(I, n, n); H[n, n] = T(1.0e-30); H end, n + 1))
+        for (A, want) in (
+                (
+                    begin
+                        G = randn(T, n, n) + n * I; G[:, 3] .= 0; G
+                    end, 3,
+                ),
+                (
+                    begin
+                        H = Matrix{T}(I, n, n); H[n, n] = T(1.0e-30); H
+                    end, n + 1,
+                ),
+            )
             mk() = (copy(A), similar(A), zeros(Int64, n), 'N', zeros(Tr, n), zeros(Tr, n), copy(Bv))
             @test refinfo(() -> LA.gesvx!('N', 'N', mk()...)) == want
             if want <= n
@@ -287,8 +342,10 @@ end
             Ac, AF, ip, _, Rv, Cv, Bc = mk()
             X = zeros(T, n, 2); rc = zeros(Tr, 1); fe = zeros(Tr, 2); be = zeros(Tr, 2); eq = r(UInt8('N'))
             info = r(Int64(-1)); wk = zeros(T, 4n); iw = zeros(Int64, n); rw = zeros(Tr, 2n)
-            common = (r(UInt8('N')), r(UInt8('N')), r(Int64(n)), r(Int64(2)), Ac, r(Int64(n)), AF, r(Int64(n)),
-                ip, eq, Rv, Cv, Bc, r(Int64(n)), X, r(Int64(n)), rc, fe, be)
+            common = (
+                r(UInt8('N')), r(UInt8('N')), r(Int64(n)), r(Int64(2)), Ac, r(Int64(n)), AF, r(Int64(n)),
+                ip, eq, Rv, Cv, Bc, r(Int64(n)), X, r(Int64(n)), rc, fe, be,
+            )
             T <: Real ? call(T, "gesvx", common..., wk, iw, info, 1, 1, 1) :
                 call(T, "gesvx", common..., wk, rw, info, 1, 1, 1)
             @test info[1] == want
@@ -301,8 +358,10 @@ end
             @test refinfo(() -> LA.gglse!(copy(Aa), copy(c), copy(B), copy(d))) == want
             @test_throws LAPACKException(want) PureBLAS.gglse!(copy(Aa), copy(c), copy(B), copy(d))
             info = r(Int64(-1))
-            call(T, "gglse", r(Int64(5)), r(Int64(4)), r(Int64(2)), copy(Aa), r(Int64(5)), copy(B), r(Int64(2)),
-                copy(c), copy(d), zeros(T, 4), zeros(T, 64), r(Int64(64)), info)
+            call(
+                T, "gglse", r(Int64(5)), r(Int64(4)), r(Int64(2)), copy(Aa), r(Int64(5)), copy(B), r(Int64(2)),
+                copy(c), copy(d), zeros(T, 4), zeros(T, 64), r(Int64(64)), info
+            )
             @test info[1] == want
         end
         # trsyl: A and B share the eigenvalue 1 with isgn = -1, so dtrsyl perturbs and reports info = 1.
@@ -310,8 +369,10 @@ end
         C, sc = PureBLAS.trsyl!('N', 'N', -1, T[1;;], T[1;;], T[2;;])  # returns a solution, no throw
         @test all(isfinite, C)
         info = r(Int64(-1)); sco = zeros(Tr, 1)
-        call(T, "trsyl", r(UInt8('N')), r(UInt8('N')), r(Int64(-1)), r(Int64(1)), r(Int64(1)), T[1;;], r(Int64(1)),
-            T[1;;], r(Int64(1)), T[2;;], r(Int64(1)), sco, info, 1, 1)
+        call(
+            T, "trsyl", r(UInt8('N')), r(UInt8('N')), r(Int64(-1)), r(Int64(1)), r(Int64(1)), T[1;;], r(Int64(1)),
+            T[1;;], r(Int64(1)), T[2;;], r(Int64(1)), sco, info, 1, 1
+        )
         @test info[1] == 1
     end
     # A Dual pivot with value 0 and nonzero partial is not `iszero`, but it is a zero pivot.
@@ -332,9 +393,13 @@ end
     function unpack(AP, n, uplo)
         M = zeros(eltype(AP), n, n); k = 1
         if uplo == 'L'
-            for j in 1:n, i in j:n; M[i, j] = AP[k]; k += 1; end
+            for j in 1:n, i in j:n
+                M[i, j] = AP[k]; k += 1
+            end
         else
-            for j in 1:n, i in 1:j; M[i, j] = AP[k]; k += 1; end
+            for j in 1:n, i in 1:j
+                M[i, j] = AP[k]; k += 1
+            end
         end
         M
     end
@@ -415,59 +480,143 @@ end
     @test_throws DimensionMismatch PureBLAS.geqrf!(randn(5, 5), zeros(2))
 end
 
+@testitem "geqrf delayed trailing update — shapes, widths, chunks, lda > m, thread counts, no allocation" begin
+    using PureBLAS, LinearAlgebra
+    import LinearAlgebra.LAPACK
+    # Qᵀ·A0 = R and QᵀQ = I, with Q applied by LAPACK from the reflectors geqrf! stored.
+    function resid(F, tau, A0)
+        m = size(F, 1)
+        tl = PureBLAS.geqrf_tau_lapack!(copy(tau))
+        Fm = Matrix(F)
+        QtA = LAPACK.ormqr!('L', 'T', Fm, tl, copy(A0))
+        Q = LAPACK.ormqr!('L', 'N', Fm, tl, Matrix{Float64}(I, m, m))
+        return maximum(abs, QtA - triu(Fm)) / maximum(abs, A0), maximum(abs, Q'Q - I)
+    end
+    # Outer widths that are, and are not, multiples of the inner one; nbo == nb; a last outer panel
+    # that is full, partial, and narrower than the inner width.
+    @testset "$m×$n nb=$nb nbo=$nbo ld+$pad" for (m, n) in ((96, 96), (97, 64), (64, 97), (200, 130), (130, 200), (257, 257)),
+            (nb, nbo) in ((8, 8), (8, 16), (8, 20), (8, 64), (16, 48), (32, 128)), pad in (0, 5)
+        P = randn(m + pad, n); A = view(P, 1:m, :); A0 = Matrix(A); keep = P[(m + 1):end, :]
+        k = min(m, n); tau = zeros(k)
+        PureBLAS.geqrf!(A, tau; nb, nbo)
+        rec, orth = resid(A, tau, A0)
+        @test rec < 1.0e-12
+        @test orth < 1.0e-12
+        @test P[(m + 1):end, :] == keep                      # rows of the parent below the view are not written
+        F1 = copy(A0); t1 = zeros(k); PureBLAS.geqrf!(F1, t1; nb, nbo = 0)   # the plain loop
+        @test maximum(abs.(abs.(diag(F1)) .- abs.(diag(A))[1:k]) ./ abs.(diag(F1))) < 1.0e-10
+    end
+    # Chunk widths below, at and above the number of trailing columns, through the loop itself.
+    @testset "$m×$n nb=$nb nbo=$nbo cw=$cw" for (m, n) in ((150, 150), (200, 90), (90, 200)),
+            (nb, nbo, cw) in ((8, 24, 8), (8, 32, 20), (16, 16, 16), (8, 20, 7), (8, 24, 126), (8, 24, 1000))
+        A0 = randn(m, n); A = copy(A0); k = min(m, n); tau = zeros(k)
+        V = zeros(m + 8, nbo); Tm = zeros(nb, nbo); G = zeros(nb, nb); Wb = zeros(nb, max(nbo, min(cw, n)))
+        PureBLAS._geqrf_wyd!(A, tau, m, n, k, nbo, nb, min(cw, n), V, Tm, G, Wb)
+        rec, orth = resid(A, tau, A0)
+        @test rec < 1.0e-12
+        @test orth < 1.0e-12
+    end
+    # A zero column gives τ = Inf (identity reflector) in both loops.
+    let A0 = randn(80, 60)
+        A0[:, 13] .= 0; A0[:, 40] .= 0
+        F = copy(A0); tau = zeros(60); PureBLAS.geqrf!(F, tau; nb = 8, nbo = 24)
+        F1 = copy(A0); t1 = zeros(60); PureBLAS.geqrf!(F1, t1; nb = 8, nbo = 0)
+        @test isinf(tau[13]) && isinf(t1[13])
+        @test maximum(abs, abs.(triu(F)[1:60, :]) - abs.(triu(F1)[1:60, :])) < 1.0e-11
+    end
+    # The derived settings: the plain loop up to `_QR_DELAY_BYTES`, an outer width that is a
+    # positive multiple of the inner one beyond it, a chunk of at least one inner width, and nothing
+    # but the plain loop for an element type without the SIMD panel.
+    let n0 = isqrt(PureBLAS._L3_BYTES ÷ sizeof(Float64))
+        nbf(m, n) = PureBLAS._qr_nbo(Float64, m, n, PureBLAS._qr_nb(m, n))
+        @test nbf(64, 64) == 0
+        @test nbf(n0 ÷ 2, n0 ÷ 2) == 0
+        @test nbf(n0 - 1, n0 - 1) == 0
+        for (m, n) in ((2n0, 2n0), (4n0, 4n0), (16n0, n0), (n0, 16n0), (64n0, 64n0))
+            nb = PureBLAS._qr_nb(m, n); nbo = nbf(m, n)
+            @test nbo == 0 || (nbo >= nb && nbo % nb == 0)
+            nbo > 0 && @test PureBLAS._qr_cw(Float64, m, nbo, nb) >= nb
+        end
+        @test nbf(2n0, 2n0) > 0
+        @test PureBLAS._qr_nbo(Float32, 2n0, 2n0, 32) == 0
+        if n0 <= 2048                                       # larger L3: these sizes are too big for a unit test
+            n1 = isqrt(PureBLAS._QR_DELAY_BYTES ÷ sizeof(Float64))     # the delayed update starts here
+            for n in (n1 - 1, n1 + 2, n1 + 130)
+                A0 = randn(n, n); F = copy(A0); tau = zeros(n); PureBLAS.geqrf!(F, tau)
+                rec, orth = resid(F, tau, A0)
+                @test rec < 1.0e-11
+                @test orth < 1.0e-11
+            end
+        end
+    end
+    # Bitwise identical at every thread count (req#11), and no allocation at steady state (req#10).
+    let A0 = randn(700, 700), tau = zeros(700), nt0 = PureBLAS.get_num_threads()
+        ref = copy(A0); PureBLAS.set_num_threads(1); PureBLAS.geqrf!(ref, tau; nb = 16, nbo = 96)
+        for nt in 2:min(Threads.nthreads(), 6)
+            PureBLAS.set_num_threads(nt)
+            F = copy(A0); PureBLAS.geqrf!(F, tau; nb = 16, nbo = 96)
+            @test reinterpret(UInt64, F) == reinterpret(UInt64, ref)
+        end
+        PureBLAS.set_num_threads(nt0)
+        f!(F, tau) = (PureBLAS.geqrf!(F, tau; nb = 16, nbo = 96); nothing)
+        F = copy(A0); f!(F, tau); copyto!(F, A0)
+        @test (@allocated f!(F, tau)) == 0
+    end
+end
+
 @testmodule WYHelpers begin
-using PureBLAS, LinearAlgebra
-export explicit_v_panel, lapack_tau, wy_qtc!, wy_qc!
+    using PureBLAS, LinearAlgebra
+    export explicit_v_panel, lapack_tau, wy_qtc!, wy_qc!
 
-# Build the EXPLICIT unit-diagonal panel wy_t!/wy_apply! require (see src/wy.jl's header:
-# `Apanel` must NOT be a raw post-factorization view — its diagonal/above-diagonal entries
-# hold R values, not the implicit 0/1 structure VᵀV needs).
-function explicit_v_panel(Af::AbstractMatrix{Float64}, k::Int)
-    m = size(Af, 1)
-    V = zeros(m, k)
-    for c in 1:k, i in 1:m
-        V[i, c] = i == c ? 1.0 : (i > c ? Af[i, c] : 0.0)
+    # Build the EXPLICIT unit-diagonal panel wy_t!/wy_apply! require (see src/wy.jl's header:
+    # `Apanel` must NOT be a raw post-factorization view — its diagonal/above-diagonal entries
+    # hold R values, not the implicit 0/1 structure VᵀV needs).
+    function explicit_v_panel(Af::AbstractMatrix{Float64}, k::Int)
+        m = size(Af, 1)
+        V = zeros(m, k)
+        for c in 1:k, i in 1:m
+            V[i, c] = i == c ? 1.0 : (i > c ? Af[i, c] : 0.0)
+        end
+        return V
     end
-    return V
-end
 
-# qr_unblocked! stores tau in the inverted "faer" convention (H = I - vvᵀ/tau); wy_t!/wy_apply!
-# take standard LAPACK convention (H = I - tau·vvᵀ) — the one-documented-convention P1 requirement.
-lapack_tau(tau_stored) = [isfinite(t) ? 1.0 / t : 0.0 for t in tau_stored]
+    # qr_unblocked! stores tau in the inverted "faer" convention (H = I - vvᵀ/tau); wy_t!/wy_apply!
+    # take standard LAPACK convention (H = I - tau·vvᵀ) — the one-documented-convention P1 requirement.
+    lapack_tau(tau_stored) = [isfinite(t) ? 1.0 / t : 0.0 for t in tau_stored]
 
-# Multi-block Qᵀ·C / Q·C sweeps — caller-side looping is wy_apply!'s documented contract
-# (single-block kernel; forward order for 'T', reverse for 'N').
-function wy_qtc!(C::AbstractMatrix{Float64}, V::AbstractMatrix{Float64}, tau::AbstractVector{Float64}, nb::Int)
-    m, k = size(V)
-    nblk = cld(k, nb)
-    for b in 1:nblk
-        pc = (b - 1) * nb + 1
-        pb = min(nb, k - pc + 1)
-        Vv = view(V, pc:m, pc:(pc + pb - 1))
-        Tv = zeros(pb, pb); G = zeros(pb, pb)
-        PureBLAS.wy_t!(Tv, Vv, view(tau, pc:(pc + pb - 1)), G)
-        Cb = view(C, pc:m, :)
-        ws = PureBLAS.WYApplyWorkspace{Float64}(size(Cb, 1), pb, size(Cb, 2))
-        PureBLAS.wy_apply!('T', Cb, Vv, Tv, ws)
+    # Multi-block Qᵀ·C / Q·C sweeps — caller-side looping is wy_apply!'s documented contract
+    # (single-block kernel; forward order for 'T', reverse for 'N').
+    function wy_qtc!(C::AbstractMatrix{Float64}, V::AbstractMatrix{Float64}, tau::AbstractVector{Float64}, nb::Int)
+        m, k = size(V)
+        nblk = cld(k, nb)
+        for b in 1:nblk
+            pc = (b - 1) * nb + 1
+            pb = min(nb, k - pc + 1)
+            Vv = view(V, pc:m, pc:(pc + pb - 1))
+            Tv = zeros(pb, pb); G = zeros(pb, pb)
+            PureBLAS.wy_t!(Tv, Vv, view(tau, pc:(pc + pb - 1)), G)
+            Cb = view(C, pc:m, :)
+            ws = PureBLAS.WYApplyWorkspace{Float64}(size(Cb, 1), pb, size(Cb, 2))
+            PureBLAS.wy_apply!('T', Cb, Vv, Tv, ws)
+        end
+        return C
     end
-    return C
-end
 
-function wy_qc!(C::AbstractMatrix{Float64}, V::AbstractMatrix{Float64}, tau::AbstractVector{Float64}, nb::Int)
-    m, k = size(V)
-    nblk = cld(k, nb)
-    for b in nblk:-1:1
-        pc = (b - 1) * nb + 1
-        pb = min(nb, k - pc + 1)
-        Vv = view(V, pc:m, pc:(pc + pb - 1))
-        Tv = zeros(pb, pb); G = zeros(pb, pb)
-        PureBLAS.wy_t!(Tv, Vv, view(tau, pc:(pc + pb - 1)), G)
-        Cb = view(C, pc:m, :)
-        ws = PureBLAS.WYApplyWorkspace{Float64}(size(Cb, 1), pb, size(Cb, 2))
-        PureBLAS.wy_apply!('N', Cb, Vv, Tv, ws)
+    function wy_qc!(C::AbstractMatrix{Float64}, V::AbstractMatrix{Float64}, tau::AbstractVector{Float64}, nb::Int)
+        m, k = size(V)
+        nblk = cld(k, nb)
+        for b in nblk:-1:1
+            pc = (b - 1) * nb + 1
+            pb = min(nb, k - pc + 1)
+            Vv = view(V, pc:m, pc:(pc + pb - 1))
+            Tv = zeros(pb, pb); G = zeros(pb, pb)
+            PureBLAS.wy_t!(Tv, Vv, view(tau, pc:(pc + pb - 1)), G)
+            Cb = view(C, pc:m, :)
+            ws = PureBLAS.WYApplyWorkspace{Float64}(size(Cb, 1), pb, size(Cb, 2))
+            PureBLAS.wy_apply!('N', Cb, Vv, Tv, ws)
+        end
+        return C
     end
-    return C
-end
 end
 
 @testitem "wy_t!/wy_apply! — Qᵀ·A reconstructs R, Q·(Qᵀ·A) reconstructs A, single+multi block" setup = [WYHelpers] begin
@@ -536,7 +685,10 @@ end
         A[1, 1] *= -1                                       # the pivot is the last row, |2 tiny|
         F = copy(A); ip = zeros(Int, n); PureBLAS.getrf!(F, ip)
         @test ip[1] == n
-        col = A[:, 1]; col[1], col[n] = col[n], col[1]
+        col = A[:, 1]
+        for i in 1:n                                        # every row exchange, later pivots included
+            col[i], col[ip[i]] = col[ip[i]], col[i]
+        end
         @test all(isfinite, F)
         @test F[2:n, 1] ≈ col[2:n] ./ col[1] rtol = 4eps(R)
     end
@@ -601,9 +753,11 @@ end
         R = L * U
         for p in k:-1:1
             q = ipiv[p]
-            p == q || (for j in 1:n
-                R[p, j], R[q, j] = R[q, j], R[p, j]
-            end)
+            p == q || (
+                for j in 1:n
+                    R[p, j], R[q, j] = R[q, j], R[p, j]
+                end
+            )
         end
         return maximum(abs, R .- A0) / max(one(real(T)), maximum(abs, A0)), info
     end
@@ -844,6 +998,29 @@ end
     end
 end
 
+@testitem "_unmtr!: Q·C and Qᴴ·C agree with the reflectors applied one by one, at every block width" begin
+    using PureBLAS, LinearAlgebra, Random
+    P = PureBLAS
+    Random.seed!(77)
+    @test all(nc -> P._unmtr_nb(nc) >= 8 && P._unmtr_nb(nc) % 8 == 0, 1:5000)
+    @test issorted(P._unmtr_nb.(1:5000))
+    @testset "$T n=$n nc=$nc" for T in (ComplexF64, ComplexF32), (n, nc) in ((2, 3), (9, 1), (23, 70), (70, 70), (150, 40), (150, 300))
+        R = real(T)
+        G = randn(T, n, n); A = G + G'
+        d = zeros(R, n); e = zeros(R, n - 1); tau = zeros(T, n - 1)
+        P._hetrd!(A, d, e, tau)
+        Q = Matrix{T}(I, n, n)
+        for i in (n - 1):-1:1                       # Q = H_1·…·H_{n-1}, H_i = I − τ_i·v·vᴴ
+            v = zeros(T, n); v[i + 1] = 1; v[(i + 2):n] .= A[(i + 2):n, i]
+            Q .-= tau[i] .* v .* (v' * Q)
+        end
+        @test opnorm(Q' * Q - I) <= 50 * n * eps(R)
+        C = randn(T, n, nc)
+        @test opnorm(P._unmtr!(A, tau, copy(C); side = 'L', trans = 'N') - Q * C) <= 50 * n * eps(R) * opnorm(C)
+        @test opnorm(P._unmtr!(A, tau, copy(C); side = 'L', trans = 'C') - Q' * C) <= 50 * n * eps(R) * opnorm(C)
+    end
+end
+
 @testitem "heev (Hermitian eigen) vs LAPACK — ComplexF64/F32, residual + orthonormality, both uplo" begin
     using PureBLAS, LinearAlgebra, Random
     Random.seed!(32)
@@ -988,10 +1165,14 @@ end
             k = 1
             while k <= n
                 if ipiv[k] > 0                          # 1×1: column k below the diagonal is all L
-                    for i in (k + 1):n; m = max(m, abs(LD[i, k])); end
+                    for i in (k + 1):n
+                        m = max(m, abs(LD[i, k]))
+                    end
                     k += 1
                 else                                    # 2×2 at (k,k+1): LD[k+1,k] is D, not L
-                    for i in (k + 2):n; m = max(m, abs(LD[i, k]), abs(LD[i, k + 1])); end
+                    for i in (k + 2):n
+                        m = max(m, abs(LD[i, k]), abs(LD[i, k + 1]))
+                    end
                     k += 2
                 end
             end
@@ -999,10 +1180,14 @@ end
             k = n
             while k >= 1
                 if ipiv[k] > 0
-                    for i in 1:(k - 1); m = max(m, abs(LD[i, k])); end
+                    for i in 1:(k - 1)
+                        m = max(m, abs(LD[i, k]))
+                    end
                     k -= 1
                 else                                    # 2×2 at (k-1,k): LD[k-1,k] is D, not L
-                    for i in 1:(k - 2); m = max(m, abs(LD[i, k - 1]), abs(LD[i, k])); end
+                    for i in 1:(k - 2)
+                        m = max(m, abs(LD[i, k - 1]), abs(LD[i, k]))
+                    end
                     k -= 2
                 end
             end
@@ -1041,7 +1226,7 @@ end
 
         ipiv = zeros(Int, n); LD = copy(A)
         info = herm ? PureBLAS.hetrf!(LD, ipiv; uplo = uplo) :
-                      PureBLAS.sytrf!(LD, ipiv; uplo = uplo)
+            PureBLAS.sytrf!(LD, ipiv; uplo = uplo)
         LDr = copy(A); ipr = zeros(Int, n)               # LAPACK's factor of the SAME matrix
         herm ? LAPACK.hetrf!(uplo, LDr, ipr) : LAPACK.sytrf!(uplo, LDr, ipr)
 
@@ -1049,7 +1234,7 @@ end
         # Multiplier bound, calibrated against LAPACK's own pivot sequence on this exact input
         # (measured ratio 1.00 everywhere; 4× is slack, not a fitted threshold).
         @test maxmult(LD, ipiv, uplo, n) <=
-              4 * maxmult(LDr, ipr, uplo, n) + sqrt(eps(real(T)))
+            4 * maxmult(LDr, ipr, uplo, n) + sqrt(eps(real(T)))
         # zhetrf's D must stay real; a missing real() site shows up here exactly, no tolerance.
         herm && @test all(isreal, diag(LD))
 
@@ -1062,7 +1247,7 @@ end
             # (2) LAPACK factor → PureBLAS solve. Pins the READING side of the ipiv convention.
             Xr = copy(B)
             herm ? PureBLAS.hetrs!(LDr, ipr, Xr; uplo = uplo) :
-                   PureBLAS.sytrs!(LDr, ipr, Xr; uplo = uplo)
+                PureBLAS.sytrs!(LDr, ipr, Xr; uplo = uplo)
             @test norm(A * Xr - B) <= tol(T, n) * (norm(A) * norm(Xr) + norm(B))
         end
     end
@@ -1074,7 +1259,7 @@ end
     # hollow class matters most here: a zero diagonal forces every pivot to 2×2 with a search that
     # reaches an arbitrary row, which is exactly what a panel boundary can get wrong.
     @testset "blocked $T n=$n nb=$nb cls=$cls uplo=$uplo herm=$hm" for
-            T in (Float64, Float32, ComplexF64, ComplexF32),
+        T in (Float64, Float32, ComplexF64, ComplexF32),
             n in (7, 13, 40, 100, 129), nb in 2:12, cls in (:generic, :hollow, :rankdef),
             uplo in ('L', 'U'), hm in (false, true)
 
@@ -1090,7 +1275,7 @@ end
 
         ip = zeros(Int, n); LD = copy(A)
         info = uplo == 'L' ? PureBLAS._sytrf_blocked_lower!(LD, ip, nb, hm) :
-                             PureBLAS._sytrf_blocked_upper!(LD, ip, nb, hm)
+            PureBLAS._sytrf_blocked_upper!(LD, ip, nb, hm)
         @test ipiv_wellformed(ip, uplo, n)
         @test all(isfinite, LD)
         # zhetrf's D must be EXACTLY real. Measured 0.0 against LAPACK on every cell, so no
@@ -1508,7 +1693,7 @@ end
     import LinearAlgebra.LAPACK as LA
     Random.seed!(0x5aa5)
     @testset "$T itype=$it uplo=$ul n=$n" for T in (Float64, ComplexF64), it in (1, 2, 3),
-            ul in ('L', 'U'), n in (4, 13, 40)
+            ul in ('L', 'U'), n in (1, 4, 13, 40)
 
         M = randn(T, n, n); A = M + M'                     # Hermitian
         N = randn(T, n, n); B = N * N' + n * I             # Hermitian positive definite
@@ -1568,8 +1753,10 @@ end
         # different matrix on CI (1.12) than locally (1.13): the case was unreproducible by
         # construction, and that is why master's red CI read as an AVX2-only kernel bug for two days
         # when it was neither AVX2-specific nor a kernel bug.
-        Random.seed!(1000 * findfirst(==(T), (Float32, Float64, ComplexF32, ComplexF64)) +
-                     10 * n + (tag == "pivot" ? 1 : 2))
+        Random.seed!(
+            1000 * findfirst(==(T), (Float32, Float64, ComplexF32, ComplexF64)) +
+                10 * n + (tag == "pivot" ? 1 : 2)
+        )
         dl = randn(T, n - 1); du = randn(T, n - 1)
         d = tag == "pivot" ? randn(T, n) .* real(T)(1.0e-3) :
             [i <= n ÷ 2 ? randn(T) + T(4) : randn(T) * real(T)(1.0e-3) for i in 1:n]
@@ -1668,6 +1855,45 @@ end
     @test twobytwo[] > 0
 end
 
+@testitem "sytri 'L': trailing blocks at every row offset, storage and thread count" tags = [:checks] begin
+    using PureBLAS, LinearAlgebra, Random
+    using Base.Threads: nthreads
+    const P = PureBLAS
+    bitsame(X, Y) = reinterpret(UInt8, vec(X)) == reinterpret(UInt8, vec(Y))
+    # The column update of the lower inverse takes single columns up to the next multiple of the
+    # vector width and symv on the rest. All row offsets occur within one call; the parent offsets
+    # below move the block against the cache lines, which must not change a bit.
+    @testset "$T n=$n" for T in (Float64, Float32), n in (19, 67, 130, 257)
+        Random.seed!("sytri lower $T $n")
+        X = randn(T, n, n); H = X + transpose(X)
+        F, ipiv = LinearAlgebra.LAPACK.sytrf!('L', copy(H))
+        ref = LinearAlgebra.LAPACK.sytri!('L', copy(F), copy(ipiv))
+        got = P.sytri!(copy(F), copy(ipiv); uplo = 'L')
+        @test isapprox(tril(got), tril(ref); rtol = sqrt(eps(T)) * n)
+        for off in 1:3                                     # the same matrix `off` rows into a parent
+            Q = fill(T(NaN), n + 5, n); V = view(Q, (off + 1):(off + n), :); copyto!(V, F)
+            P.sytri!(V, copy(ipiv); uplo = 'L')
+            @test bitsame(tril(V), tril(got))
+            @test all(isnan, view(Q, 1:off, :)) && all(isnan, view(Q, (off + n + 1):(n + 5), :))
+        end
+    end
+    if nthreads() < 2
+        @test_skip "needs >= 2 julia threads"
+    else
+        n = 1500; Random.seed!(1500)
+        X = randn(n, n); H = X + transpose(X) + 4n * I
+        F = copy(H); ipiv = Vector{Int}(undef, n); P.sytrf!(F, ipiv; uplo = 'L')
+        P.set_num_threads(1); r = P.sytri!(copy(F), ipiv; uplo = 'L')
+        for nw in (2, nthreads())
+            P.set_num_threads(nw)
+            @test bitsame(P.sytri!(copy(F), ipiv; uplo = 'L'), r)
+        end
+        P.set_num_threads(1)
+        g(A, ip) = (P.sytri!(A, ip; uplo = 'L'); @allocated P.sytri!(A, ip; uplo = 'L'))
+        @test iszero(g(Matrix{Float64}(I, 300, 300), collect(1:300)))
+    end
+end
+
 @testitem "sysv/hesv (symmetric-indefinite/Hermitian solve) + sytri/hetri (inverse) vs LAPACK" begin
     using PureBLAS, LinearAlgebra
     tol(::Type{T}) where {T} = sqrt(eps(real(T))) * 200
@@ -1724,8 +1950,10 @@ end
     end
 
     @testset "$T $m×$n kl=$kl ku=$ku gen=$gen pad=$pad" for T in (Float32, Float64, ComplexF32, ComplexF64),
-            (m, n, kl, ku) in ((8, 8, 1, 1), (20, 20, 2, 3), (35, 35, 3, 1),
-                               (48, 48, 12, 6), (50, 32, 10, 6), (32, 50, 10, 6)),
+            (m, n, kl, ku) in (
+                (8, 8, 1, 1), (20, 20, 2, 3), (35, 35, 3, 1),
+                (48, 48, 12, 6), (50, 32, 10, 6), (32, 50, 10, 6),
+            ),
             gen in (:dominant, :pivot, :deep), pad in (0, 3)
 
         Random.seed!("gbtrf-vs-lapack T=$T m=$m n=$n kl=$kl ku=$ku gen=$gen pad=$pad")
@@ -1740,7 +1968,9 @@ end
         # nothing to do with gbtrf. Raising the subdiagonal forces jp = km+1 while the matrix stays
         # generically conditioned.
         if gen === :dominant
-            for j in 1:min(m, n); A[j, j] += T(4 * (kl + ku + 1)); end
+            for j in 1:min(m, n)
+                A[j, j] += T(4 * (kl + ku + 1))
+            end
         elseif gen === :deep && kl > 0
             for j in 1:n
                 i = min(m, j + kl)
@@ -1786,7 +2016,7 @@ end
                 # Without it (the old bound) an ill-conditioned cell fails for reasons unrelated to
                 # gbtrf, because the residual scales with ‖X‖ but the bound did not.
                 @test norm(Aop * Bp - Bv) <=
-                      200 * n * eps(real(T)) * (norm(A) * norm(Bp) + norm(Bv))
+                    200 * n * eps(real(T)) * (norm(A) * norm(Bp) + norm(Bv))
             end
         end
     end
@@ -1807,9 +2037,11 @@ end
     # shape, where the reference LAPACK sequence sides with the blocked path). It holds here because
     # the seed is fixed; a flip after an RNG change is a redraw, not a regression.
     @testset "blocked $T $m×$n kl=$kl ku=$ku nb=$nb gen=$gen pad=$pad" for
-            T in (Float32, Float64, ComplexF32, ComplexF64),
-            (m, n, kl, ku) in ((24, 24, 8, 4), (64, 64, 16, 16), (40, 40, 8, 8),
-                               (40, 40, 12, 0), (50, 32, 10, 6), (32, 50, 10, 6)),
+        T in (Float32, Float64, ComplexF32, ComplexF64),
+            (m, n, kl, ku) in (
+                (24, 24, 8, 4), (64, 64, 16, 16), (40, 40, 8, 8),
+                (40, 40, 12, 0), (50, 32, 10, 6), (32, 50, 10, 6),
+            ),
             nb in (1, 2, 3, 5, 8), gen in (:dominant, :pivot, :deep), pad in (0, 3)
 
         nb > kl && continue                                  # structural precondition of dgbtrf
@@ -1825,11 +2057,17 @@ end
         resolvable = !(ku == 0 && gen !== :dominant)
         Random.seed!("gbtrf-blocked T=$T m=$m n=$n kl=$kl ku=$ku gen=$gen pad=$pad")
         A = zeros(T, m, n)
-        for j in 1:n, i in max(1, j - ku):min(m, j + kl); A[i, j] = randn(T); end
+        for j in 1:n, i in max(1, j - ku):min(m, j + kl)
+            A[i, j] = randn(T)
+        end
         if gen === :dominant
-            for j in 1:min(m, n); A[j, j] += T(4 * (kl + ku + 1)); end
+            for j in 1:min(m, n)
+                A[j, j] += T(4 * (kl + ku + 1))
+            end
         elseif gen === :deep && kl > 0
-            for j in 1:n; i = min(m, j + kl); i > j && (A[i, j] = T(100)); end
+            for j in 1:n
+                i = min(m, j + kl); i > j && (A[i, j] = T(100))
+            end
         end
 
         ldab = 2kl + ku + 1 + pad
@@ -1865,8 +2103,10 @@ end
 
     # nb > kl is outside the algorithm's domain (i2 = kl-jb goes negative) — must throw, not
     # silently return a wrong factor. Verified: those cells diverge from _gbtf2! by O(1).
-    @test_throws ArgumentError PureBLAS._gbtrf_blocked!(4, 2, 20, zeros(Float64, 11, 20),
-        zeros(Int, 20), 8)
+    @test_throws ArgumentError PureBLAS._gbtrf_blocked!(
+        4, 2, 20, zeros(Float64, 11, 20),
+        zeros(Int, 20), 8
+    )
 
     # Singular: an exactly-zero band column ⇒ info names it. Note LA.gbtrf! runs chklapackerror and
     # THROWS on info>0, so it cannot be used as an oracle here — assert against PureBLAS directly.
@@ -1875,10 +2115,16 @@ end
 
         Random.seed!("gbtrf-singular T=$T n=$n kl=$kl ku=$ku")
         A = zeros(T, n, n)
-        for j in 1:n, i in max(1, j - ku):min(n, j + kl); A[i, j] = randn(T); end
-        for j in 1:n; A[j, j] += T(4 * (kl + ku + 1)); end
+        for j in 1:n, i in max(1, j - ku):min(n, j + kl)
+            A[i, j] = randn(T)
+        end
+        for j in 1:n
+            A[j, j] += T(4 * (kl + ku + 1))
+        end
         c = n ÷ 2
-        for i in max(1, c - ku):min(n, c + kl); A[i, c] = zero(T); end
+        for i in max(1, c - ku):min(n, c + kl)
+            A[i, c] = zero(T)
+        end
         AB = zeros(T, 2kl + ku + 1, n)
         for j in 1:n, i in max(1, j - ku):min(n, j + kl)
             AB[kl + ku + 1 + i - j, j] = A[i, j]
@@ -2333,8 +2579,10 @@ end
 # was that BOTH arms printed exactly 0.000e+00.
 @testitem "orgtr!/ungtr! reject an aliased output Q (netlib overwrites A; this form does not)" begin
     using PureBLAS, LinearAlgebra
-    for (T, R, red, fn) in ((Float64, Float64, PureBLAS._sytrd_lower!, PureBLAS.orgtr!),
-                            (ComplexF64, Float64, PureBLAS._hetrd!, PureBLAS.ungtr!))
+    for (T, R, red, fn) in (
+            (Float64, Float64, PureBLAS._sytrd_lower!, PureBLAS.orgtr!),
+            (ComplexF64, Float64, PureBLAS._hetrd!, PureBLAS.ungtr!),
+        )
         n = 32
         S = randn(T, n, n); S = (S + S') / 2
         A = copy(S); d = zeros(R, n); e = zeros(R, n - 1); tau = zeros(T, n)
@@ -2342,7 +2590,7 @@ end
         @test count(!iszero, tau) > n ÷ 2            # guards against a vacuous zero-tau test
         Q = zeros(T, n, n)
         fn('L', copy(A), tau, Q)
-        @test isapprox(Q' * Q, Matrix{T}(I, n, n); atol = 1e-12)   # the good call still works
+        @test isapprox(Q' * Q, Matrix{T}(I, n, n); atol = 1.0e-12)   # the good call still works
         @test_throws ArgumentError fn('L', A, tau, A)              # the aliased one must THROW
     end
 end
@@ -2407,19 +2655,208 @@ end
         for s in (2.0^-1018, 2.0^1000)
             As = A1 .* s
             λ = ev(As ./ s)
-            @test rel(ev(As) ./ s, λ) < 1e-12
+            @test rel(ev(As) ./ s, λ) < 1.0e-12
             w, S, Z = sv(As)
-            @test rel(w ./ s, λ) < 1e-12
-            @test norm(Z * S * Z' - As) / (norm(A1) * s) < 1e-12              # Schur form at the input's scale
+            @test rel(w ./ s, λ) < 1.0e-12
+            @test norm(Z * S * Z' - As) / (norm(A1) * s) < 1.0e-12              # Schur form at the input's scale
             for t in (1.0, s)                                                # A and B scaled independently
                 Bt = B1 .* t
                 μ = gv(As ./ s, Bt ./ t)
-                @test rel(gv(As, Bt) .* (t / s), μ) < 1e-12
+                @test rel(gv(As, Bt) .* (t / s), μ) < 1.0e-12
                 ν, Sg, Pg, Q, Zg = gs(As, Bt)
-                @test rel(ν .* (t / s), μ) < 1e-12
-                @test norm(Q * Sg * Zg' - As) / (norm(A1) * s) < 1e-12
-                @test norm(Q * Pg * Zg' - Bt) / (norm(B1) * t) < 1e-12
+                @test rel(ν .* (t / s), μ) < 1.0e-12
+                @test norm(Q * Sg * Zg' - As) / (norm(A1) * s) < 1.0e-12
+                @test norm(Q * Pg * Zg' - Bt) / (norm(B1) * t) < 1.0e-12
             end
+        end
+    end
+end
+
+@testitem "small-n register kernels (potrf, getri, complex geqrf) agree with the general-size paths" begin
+    using PureBLAS, LinearAlgebra, Random
+    P = PureBLAS
+    Random.seed!(2912)
+    # Cholesky: every n the one-vector kernel accepts, against the vector base kernel — factor, failing
+    # column, and the state left behind on failure (columns < j factored, the rest of the triangle
+    # as the base kernel leaves it, the upper triangle never written).
+    for T in (Float64, Float32)
+        N = P._chol_tiny_max(T); W = P._vwidth(T)
+        for n in 1:N, bad in 0:n
+            G = randn(T, n, n); A0 = G * G' + n * I
+            bad > 0 && (A0[bad, bad] = isodd(bad) ? -one(T) : T(NaN))
+            ld = n + 3; Pa = randn(T, ld, n); Pb = copy(Pa)
+            Pa[1:n, :] .= A0; Pb[1:n, :] .= A0
+            fa = GC.@preserve Pa P._chol_tiny_f64!(pointer(Pa), n, ld, Val(W), Val(N))
+            fb = GC.@preserve Pb P._chol_base_f64!(pointer(Pb), n, ld)
+            @test fa == fb == bad
+            @test triu(Pa[1:n, :], 1) == triu(A0, 1) && Pa[(n + 1):ld, :] == Pb[(n + 1):ld, :]
+            La = tril(Pa[1:n, :]); Lb = tril(Pb[1:n, :])
+            @test isequal(isnan.(La), isnan.(Lb))
+            if bad == 0
+                @test norm(La - Lb) <= 100 * eps(T) * norm(Lb)
+                @test norm(La * La' - A0) <= 100 * eps(T) * norm(A0)
+                @test tril(P.potrf!(copy(A0))) == La                  # the entry reaches this kernel
+            end
+        end
+    end
+    # Hermitian Cholesky: every n the register kernel accepts, against the vector base kernel, with the
+    # same three checks. A column past the failing one keeps its input.
+    for T in (Float64, Float32)
+        Tc = Complex{T}; N = P._cchol_tiny_max(T)
+        for n in 1:N, bad in 0:n
+            G = randn(Tc, n, n); A0 = G * G' + n * I
+            bad > 0 && (A0[bad, bad] = isodd(bad) ? -one(T) : T(NaN))
+            ld = n + 3; Pa = randn(Tc, ld, n); Pb = copy(Pa)
+            Pa[1:n, :] .= A0; Pb[1:n, :] .= A0
+            fa = P._potf2b_lower!(view(Pa, 1:n, :), n); fb = P._cpotf2_lower!(view(Pb, 1:n, :), n)
+            @test fa == fb == bad
+            @test triu(Pa[1:n, :], 1) == triu(A0, 1) && Pa[(n + 1):ld, :] == Pb[(n + 1):ld, :]
+            c = bad == 0 ? n : bad - 1
+            La = tril(Pa[1:n, :])[:, 1:c]; Lb = tril(Pb[1:n, :])[:, 1:c]
+            @test norm(La - Lb) <= 100 * eps(T) * norm(Lb)
+            @test Pa[1:n, (bad + 1):n] == A0[:, (bad + 1):n] || bad == 0
+            if bad == 0
+                @test all(isreal, diag(La))
+                @test norm(La * La' - A0) <= 100 * eps(T) * norm(A0)
+                @test tril(P.potrf!(copy(A0))) == La                  # the entry reaches this kernel
+            end
+        end
+    end
+    # getri: the two-vector kernel against the blocked form (explicit width), plus a strided view.
+    for T in (Float64, Float32)
+        for n in 1:(P._getri_small_max(T) + 2), piv in (false, true)
+            A = piv ? randn(T, n, n) : Matrix{T}(randn(T, n, n) + n * I)
+            F = copy(A); ip = zeros(Int, n); P.getrf!(F, ip)
+            X = P.getri!(copy(F), ip); B = copy(F)
+            @test iszero(P._getri_info!(B, ip, n))
+            @test norm(X - B) <= 2000 * eps(T) * cond(A) * norm(B)
+            Pv = randn(T, n + 2, n + 1); P0 = copy(Pv); V = view(Pv, 2:(n + 1), 1:n); V .= F
+            @test P.getri!(V, ip) == X
+            Pv[2:(n + 1), 1:n] .= P0[2:(n + 1), 1:n]
+            @test Pv == P0
+        end
+        F = Matrix{T}(randn(T, 6, 6) + 6I); ip = zeros(Int, 6); P.getrf!(F, ip)
+        Z = copy(F); Z[4, 4] = 0
+        @test_throws SingularException(4) P.getri!(Z, ip)
+        ip[2] = 7; G = copy(F)
+        @test_throws "outside 1:6" P.getri!(G, ip)
+        @test G == F                                                  # rejected before A is touched
+    end
+    # complex QR: the one-vector column kernel against the pair-wise panel, including columns outside
+    # the range the unscaled form accepts, trivial reflectors, and wide/tall shapes.
+    for T in (ComplexF64, ComplexF32)
+        R = real(T); W = P._vwidth(R)
+        P._zqr_tiny_ok(R, 1) || continue
+        for m in 1:W, n in (1, m, m + 3), kind in 1:6
+            A = randn(T, m, n)
+            kind == 2 && (A[:, 1] .= 0)
+            kind == 3 && m > 1 && (A[2:end, 1] .= 0)
+            kind == 4 && m > 1 && (A[2:end, 1] .= 0; A[1, 1] = real(A[1, 1]))
+            kind == 5 && (A .*= sqrt(floatmin(R)))
+            kind == 6 && (A .*= sqrt(floatmax(R)) / 4)
+            k = min(m, n)
+            X = copy(A); tx = zeros(T, k); P.qr_unblocked!(X, tx)
+            Y = copy(A); ty = zeros(T, k); P._zqr_pairs!(Y, ty, m, n, m, sizeof(T), k)
+            @test norm(X - Y) <= 200 * eps(R) * norm(Y)
+            @test norm(tx - ty) <= 200 * eps(R) * max(norm(ty), one(R))
+        end
+    end
+end
+
+@testitem "trsm side L at the orders of the register kernel: it agrees with the dense base" begin
+    using PureBLAS, LinearAlgebra, Random
+    P = PureBLAS
+    Random.seed!(3112)
+    for T in (Float64, Float32)
+        W = P._vwidth(T)
+        for k in 1:(W * P._trsm_tiny_hmax(T)), n in (2, 3, W - 1, W, W + 1, 2W + 3), up in (true, false), tr in (true, false), unit in (true, false)
+            n >= 2 || continue
+            k <= P._trsm_tiny_kmax(T, tr) || continue
+            # the fused leaf takes these; its columns are not independent of their position
+            (up && T === Float64 && k >= P._TRSM_FUSED_MIN && P._trsm_fused_small(k, n, tr)) && continue
+            A = Matrix{T}(randn(T, k, k) / 2k + I); B0 = randn(T, k, n)
+            kw = (; side = 'L', uplo = up ? 'U' : 'L', transA = tr ? 'T' : 'N', diag = unit ? 'U' : 'N')
+            X = copy(B0); P.trsm!(X, A; kw...)
+            R = copy(B0); P._trsm_dense_L!(up, tr, unit, A, R)
+            @test norm(X - R) <= 100 * k * eps(T) * norm(R)
+            # one column's result does not depend on n or on where the column sits
+            Y = hcat(B0[:, n], B0[:, n]); P.trsm!(Y, A; kw...)
+            @test Y[:, 1] == Y[:, 2] == X[:, n]
+            # views with larger leading dimensions: same bits, nothing outside written
+            P0 = randn(T, k + 3, n + 2); Pv = copy(P0); Bv = view(Pv, 2:(k + 1), 2:(n + 1)); Bv .= B0
+            Ap = randn(T, k + 2, k + 1); Av = view(Ap, 2:(k + 1), 1:k); Av .= A
+            P.trsm!(Bv, Av; kw...)
+            @test Bv == X
+            Pv[2:(k + 1), 2:(n + 1)] .= P0[2:(k + 1), 2:(n + 1)]
+            @test Pv == P0
+        end
+        A = Matrix{T}(randn(T, W, W) + W * I); A[2, 2] = 0; B0 = randn(T, W, W)
+        X = copy(B0); P.trsm!(X, A); R = copy(B0); P._trsm_dense_L!(true, false, false, A, R)
+        @test isequal(isfinite.(X), isfinite.(R))
+        C = randn(T, W, W); A[2, 2] = W; P.trsm!(C, A)
+        @test (@allocated P.trsm!(C, A)) == 0
+    end
+end
+
+@testitem "small-n register kernels: extreme and unequal scales" begin
+    using PureBLAS, LinearAlgebra, Random
+    const P = PureBLAS
+    Random.seed!(0x7e11)
+    # Cholesky: the square of an entry leaves the number range although the factor is representable.
+    @testset "potrf $T" for T in (Float32, Float64)
+        fmin = floatmin(T); fmax = floatmax(T)
+        for s in (T(1.0e20), T(1.0e-25), sqrt(fmin), sqrt(fmin) / 8, sqrt(fmax) / 4, sqrt(fmax) * 4, fmin * 64, fmax / 64)
+            A = s .* T[1 0.5; 0.5 1]
+            L = tril(P.potrf!(copy(A); uplo = 'L'))
+            @test L ≈ sqrt(s) .* T[1 0; 0.5 sqrt(T(0.75))] rtol = 8 * eps(T)
+            @test_throws PosDefException P.potrf!(s .* T[1 2; 2 1]; uplo = 'L')
+            for n in (3, 4, 5, 7, 8, 9, 15, 16, 18)
+                G = randn(T, n, n); M = G * G' + n * I; M ./= maximum(M)
+                L1 = tril(P.potrf!(copy(M); uplo = 'L')); Ls = tril(P.potrf!(s .* M; uplo = 'L'))
+                @test Ls ./ sqrt(s) ≈ L1 rtol = 64 * n * eps(T)
+            end
+        end
+    end
+    @test P.potrf!([1.0e-300 1.0e-170; 1.0e-170 1.5e-40]; uplo = 'L')[2, 2] ≈ sqrt(0.5e-40) rtol = 1.0e-14
+    @testset "potrf $T" for T in (ComplexF32, ComplexF64)
+        R = real(T); fmin = floatmin(R); fmax = floatmax(R)
+        for s in (R(1.0e20), R(1.0e-25), sqrt(fmin), sqrt(fmin) / 8, sqrt(fmax) / 4, sqrt(fmax) * 4, fmin * 64, fmax / 64)
+            @test_throws PosDefException P.potrf!(s .* T[1 2im; -2im 1]; uplo = 'L')
+            for n in (2, 3, 4, 5, 7, 8, 9, 10)
+                G = randn(T, n, n); M = G * G' + n * I; M ./= maximum(abs, M)
+                L1 = tril(P.potrf!(copy(M); uplo = 'L')); Ls = tril(P.potrf!(s .* M; uplo = 'L'))
+                @test Ls ./ sqrt(s) ≈ L1 rtol = 64 * n * eps(R)
+            end
+        end
+    end
+    # Complex QR: each column has its own scale. R[:, j] and Q do not depend on the scale of column j
+    # beyond the factor itself, so the scaled matrix is compared with the unscaled one.
+    @testset "geqrf $T" for T in (ComplexF32, ComplexF64)
+        R = real(T)
+        exps = R === Float32 ? (-33, -24, -12, 0, 12, 24, 31) : (-300, -170, -80, 0, 80, 170, 300)
+        for m in 1:P._vwidth(R), n in (1, 2, m), rep in 1:6, realdata in (false, true)
+            A0 = realdata ? T.(randn(R, m, n)) : randn(T, m, n)
+            s = [R(10)^exps[rand(1:length(exps))] for _ in 1:n]
+            F0 = copy(A0); t0 = zeros(T, min(m, n)); P.geqrf!(F0, t0)
+            F = A0 .* transpose(s); t = zeros(T, min(m, n)); P.geqrf!(F, t)
+            tol = 200 * m * n * eps(R) * cond(A0[:, 1:min(m, n)])
+            @test all(j -> norm(F[1:min(j, m), j] ./ s[j] - F0[1:min(j, m), j]) <= tol * (1 + norm(A0[:, j])), 1:n)
+            @test norm(t - t0) <= tol * (1 + norm(t0))
+        end
+        F = T[3; 4;;] .* floatmin(R) .* 256; t = zeros(T, 1); a = copy(F); P.geqrf!(F, t)
+        P._vwidth(R) >= 2 && @test abs(F[1]) ≈ norm(a ./ floatmin(R)) * floatmin(R) rtol = 1.0e-3
+    end
+    # Triangular solve: the answer does not depend on the number of right-hand sides.
+    @testset "trsm $T" for T in (Float32, Float64)
+        sub = nextfloat(zero(T), 8); huge = floatmax(T) / 2
+        for k in 1:P._vwidth(T), d in (sub, huge), up in ('U', 'L'), tr in ('N', 'T')
+            A = Matrix{T}(I, k, k); A[1, 1] = d
+            X0 = T.(rand(1:4, k, 3)); B = d === sub ? copy(X0) : ones(T, k, 3); d === sub && (B[1, :] .*= d)
+            X = P.trsm!(copy(B), A; side = 'L', uplo = up, transA = tr)
+            for j in 1:3
+                @test X[:, j] == P.trsv!(A, B[:, j]; uplo = up, trans = tr)
+            end
+            d === sub && @test X == X0
         end
     end
 end

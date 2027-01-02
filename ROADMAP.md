@@ -539,6 +539,29 @@ The ecosystem's current answer is "call AppleAccelerate.jl" — i.e. shell out t
 Also still unresolved whenever a kernel does land: streaming mode changes vector register state, so a ZA
 region must not allocate, yield, or hit a GC safepoint.
 
+## Future work
+
+- Ready-made libraries for several processor types plus a small C starter that picks one; only when
+  there is demand.
+
+## Unfinished branches
+
+Every branch on GitHub that holds work not on master. Each one ends in one of two ways: its work is
+merged into master, or it is dropped with the reason written here. Then the branch and its row are
+deleted. A new unfinished branch gets a row in the same change that creates it.
+
+| Branch | What it holds | What is left | Release |
+|---|---|---|---|
+| `release-0.1.0` | everything finished for 0.1.0 so far; draft pull request #176 | CI, final speed run on every machine, the faer cells timed before the release code, approval | 0.1.0 |
+| `wip/overlap-memory-api` | error when an output overlaps an input; `scratch_bytes`, `reserve!`, `release!` | rebase, tests, speed | open |
+| `wip/strict-coverage` | proof of every registered StrictMode signature, more memory-safety checks | split the tests, x86-only names | open |
+| `dot-neon`, `dot-neon-apple`, `dot-neon-rb` | chain count of `dot` on arm64 (#131) | resolve conflicts, time on Apple, keep one branch | open |
+| `gemvt-half-width-misaligned` | `pbtrf!` crossover at 128 and figures (#172) | the gemv part is in `release-0.1.0`; take the crossover, close #172 | open |
+| `gemvn-rb-tuner` | on-host choice of the aligned-stride cap for gemv-N | needs a pin, which is the maintainer's decision | open |
+| `mt-pin-restricted` | pin workers to cores on a restricted CPU set | #102 was closed; decide whether to keep it | open |
+| `arena-malloc-slabs` | arena memory from `malloc` instead of the GC heap | compare with today's arena, then merge or drop | open |
+| `strict-cov-alloc`, `strict-cov-package`, `strict-cov-safety`, `strict-cov-types` | StrictMode tests by topic | compare with `wip/strict-coverage`, take what it lacks | open |
+
 ## Release — 0.1.0, not yet tagged or registered
 
 The first registered release is `0.1.0`. Release criteria: every gate cell below 0.90 is fixed, and
@@ -658,7 +681,7 @@ range rounds back onto 16. The design is the template for the remaining eight:
   loses no gate shape — a constrained maximum, not an arm-versus-arm duel.
 - **Do not decide inside one process.** The in-place arm's cost is DRAWN PER PROCESS and held for that
   process's life, so one process measures precisely but conditionally, and two disagree in sign.
-  `tune!()` already runs `repeats = 3` fresh processes and pins only unanimous agreement, which is the
+  `tune!(:full)` already runs three fresh processes and pins only unanimous agreement, which is the
   guard; the calibrator returns its own process's verdict and nothing more.
 - **Round to a coarse grid** — {8, 16, 24, 32} — or three continuous estimates never match and the knob
   can never pin.
@@ -2193,9 +2216,14 @@ send the result back, so that we see CPUs we do not own. The function:
 - writes one file the user can inspect before sending.
 
 The file holds no personal data and nothing outside that list, and sending it is the user's choice.
-Still to decide:
-- the submission channel (for example a GitHub issue template the file is attached to);
-- how submitted results feed the gate and the tuning.
+
+`diagnostics/report.jl` writes the file, users attach it to the "Performance report" issue form, and
+`diagnostics/read_reports.jl` summarizes a folder of them. The results inform Derive formulas and
+Measure candidates; they never write a pin and do not decide the gate (`docs/src/tuning.md`, section 7).
+The clock rule below applies to each round: a round whose arms ran at different clocks is discarded, and
+a cell with fewer than 6 clean rounds is unusable. Still to check on real unlocked machines: how many
+cells stay usable. Two runs on one machine can differ by 6–10 % in a cell whose spread within each run
+is under 2 %, so one report alone does not establish a small loss.
 
 **It must give usable numbers on an unlocked CPU,** because users cannot lock their clocks (no root,
 laptops, boost, thermal limits). The repo already measures this way in `tune!(unlocked = true)`; the

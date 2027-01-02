@@ -111,8 +111,10 @@ end
     # that produce `_SIMD_BYTES`, `_NVREG` and the gemm tile.
     tile(target) = let simd = P._target_simd_bytes(64, P._target_simd_cap(target))
         hw = (simd = simd, nvreg = P._nvreg(simd))
-        (simd = simd, W = P._lanes(hw, Float64), nvreg = hw.nvreg,
-         mr = P._at_gemm_mr(hw), nr = P._at_gemm_nr(hw))
+        (
+            simd = simd, W = P._lanes(hw, Float64), nvreg = hw.nvreg,
+            mr = P._at_gemm_mr(hw), nr = P._at_gemm_nr(hw),
+        )
     end
 
     @test tile("x86-64-v4").W == 8

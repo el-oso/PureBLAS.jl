@@ -173,7 +173,8 @@ Answered in §2.4: rides the tagged gemv/axpy/dot; the diagonal is one scalar pa
 2. Infinite-partial hygiene (the `0·Inf` case above) on gemvN.
 3. `ForwardDiff.jacobian` of `A*x`, `x*y'`, `A\x` against the generic path at awkward `m,n`.
 
-The trsv reciprocal buffer (`_TRSV_RCP64`, `:3960`) is a global, the same as in the complex driver.
+The trsv reciprocal buffer (`_TRSV_RCP64` in `src/blas2/level2.jl`) is owned per thread, the same as in
+the complex driver.
 
 ## Implemented ops
 

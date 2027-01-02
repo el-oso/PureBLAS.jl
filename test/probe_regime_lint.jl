@@ -53,8 +53,10 @@ function probe_regime_scan()
         occursin(_REGIME, src) && continue
         # accept a header that names BOTH axes explicitly
         (occursin(_RESIDENCY, src) && occursin(_CALLSHAPE, src)) && continue
-        push!(bad, "bench/probes/$f  declares no regime (need a `# REGIME:` line naming residency AND " *
-                   "call structure, or `# regime-ok: <reason>`)")
+        push!(
+            bad, "bench/probes/$f  declares no regime (need a `# REGIME:` line naming residency AND " *
+                "call structure, or `# regime-ok: <reason>`)"
+        )
     end
     return bad
 end

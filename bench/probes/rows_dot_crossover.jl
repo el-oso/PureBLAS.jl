@@ -37,8 +37,10 @@ ladder(::Type{T}) where {T} = T === Float64 ?
     [8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512]
 
 function main()
-    println("# host: W64=", P._vwidth(Float64), " lanes64=", P._at_tail_vw(P._HW, Float64), " NR=", P._NR, " MR=", P._MR,
-        " NVREG=", P._NVREG, " L1=", P._L1_BYTES, " MR1_MAX=", P._GEMM_MR1_MAX)
+    println(
+        "# host: W64=", P._vwidth(Float64), " lanes64=", P._at_tail_vw(P._HW, Float64), " NR=", P._NR, " MR=", P._MR,
+        " NVREG=", P._NVREG, " L1=", P._L1_BYTES, " MR1_MAX=", P._GEMM_MR1_MAX
+    )
     println("T\tW\tr\tk\tn\tdot_ns\tvec_ns\tvec/dot\trule\treachable"); flush(stdout)
     worst = 1.0; bad = 0; tot = 0
     for T in (Float64, Float32)
@@ -48,8 +50,10 @@ function main()
             # The shipped rule's pick, and whether `gemm!` can reach the split for this T on this host.
             pick = P._rows_dot_tail_ok(T, r) && k >= P._rows_dot_kmin(T, r)
             reach = W + r <= P._GEMM_MR1_MAX
-            println(T, '\t', W, '\t', r, '\t', k, '\t', n, '\t', round(d; digits = 1), '\t', round(v; digits = 1),
-                '\t', round(v / d; digits = 3), '\t', pick ? "dot" : "vec", '\t', reach); flush(stdout)
+            println(
+                T, '\t', W, '\t', r, '\t', k, '\t', n, '\t', round(d; digits = 1), '\t', round(v; digits = 1),
+                '\t', round(v / d; digits = 3), '\t', pick ? "dot" : "vec", '\t', reach
+            ); flush(stdout)
             # The summary covers the ladder the rule was fitted on (n <= 384) and the reachable cells.
             if reach && n <= 384
                 ratio = pick ? v / d : d / v     # chosen arm's speed against the other
@@ -57,8 +61,10 @@ function main()
             end
         end
     end
-    println("# reachable cells: $tot; rule's pick >3% slower than the other arm: $bad; worst chosen/other ",
-        round(worst; digits = 3)); flush(stdout)
+    println(
+        "# reachable cells: $tot; rule's pick >3% slower than the other arm: $bad; worst chosen/other ",
+        round(worst; digits = 3)
+    ); flush(stdout)
     return nothing
 end
 main()

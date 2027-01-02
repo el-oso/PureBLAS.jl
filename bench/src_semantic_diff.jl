@@ -44,8 +44,10 @@
 strip_lines(x) = x
 strip_lines(q::QuoteNode) = QuoteNode(strip_lines(q.value))
 function strip_lines(e::Expr)
-    args = Any[strip_lines(a) for a in e.args
-               if !(a isa LineNumberNode) && !(a isa Expr && a.head === :line)]
+    args = Any[
+        strip_lines(a) for a in e.args
+            if !(a isa LineNumberNode) && !(a isa Expr && a.head === :line)
+    ]
     return Expr(e.head, args...)
 end
 

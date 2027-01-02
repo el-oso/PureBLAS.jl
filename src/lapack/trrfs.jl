@@ -20,7 +20,7 @@ Componentwise backward error (`Berr`) and a forward-error bound (`Ferr`) for the
 returned. Mirrors `LinearAlgebra.LAPACK.trrfs!`. Generic over `T<:Number` (s/d/c/z); `A`, `B`, `X`
 are not modified.
 """
-function trrfs!(
+@gated function trrfs!(
         uplo::AbstractChar, trans::AbstractChar, diag::AbstractChar,
         A::AbstractMatrix{T}, B::AbstractVecOrMat{T}, X::AbstractVecOrMat{T},
         Ferr::AbstractVector{<:Real} = Vector{real(T)}(undef, size(B, 2)),
@@ -32,11 +32,26 @@ function trrfs!(
     size(A, 1) == n || throw(DimensionMismatch("trrfs!: A must be square"))
     nrhs = size(B, 2)
     size(X, 2) == nrhs || throw(DimensionMismatch("trrfs!: second dimensions of B and X must match"))
+    size(B, 1) == n || throw(DimensionMismatch("trrfs!: size(B,1) must equal n"))
+    size(X, 1) == n || throw(DimensionMismatch("trrfs!: size(X,1) must equal n"))
+    length(Ferr) >= nrhs || throw(DimensionMismatch("trrfs!: length(Ferr) < size(B,2)"))
+    length(Berr) >= nrhs || throw(DimensionMismatch("trrfs!: length(Berr) < size(B,2)"))
     (uplo == 'U' || uplo == 'L') || throw(ArgumentError("trrfs!: uplo must be 'U' or 'L'"))
     (trans == 'N' || trans == 'T' || trans == 'C') ||
         throw(ArgumentError("trrfs!: trans must be 'N', 'T' or 'C'"))
     (diag == 'N' || diag == 'U') || throw(ArgumentError("trrfs!: diag must be 'N' or 'U'"))
-    if n == 0 || nrhs == 0
+    return _trrfs!(uplo, trans, diag, A, B, X, Ferr, Berr)
+end
+# trrfs! on checked arguments.
+function _trrfs!(
+        uplo::AbstractChar, trans::AbstractChar, diag::AbstractChar,
+        A::AbstractMatrix{T}, B::AbstractVecOrMat{T}, X::AbstractVecOrMat{T},
+        Ferr::AbstractVector{<:Real}, Berr::AbstractVector{<:Real}
+    ) where {T}
+    R = real(T)
+    n = size(A, 2)
+    nrhs = size(B, 2)
+    if iszero(n) || iszero(nrhs)
         fill!(Ferr, zero(R)); fill!(Berr, zero(R))
         return Ferr, Berr
     end
@@ -50,7 +65,7 @@ function trrfs!(
     transt = notran ? op : 'N'
     transn = notran ? 'N' : op
     nz = n + 1
-    eps_p = eps(R)
+    eps_p = eps(R) / 2                               # dlamch('Epsilon'): half the spacing of 1
     safmin = _syl_safmin(R)
     safe1 = R(nz) * safmin
     safe2 = safe1 / eps_p

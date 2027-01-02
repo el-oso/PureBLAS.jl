@@ -1,8 +1,8 @@
 @testmodule GemmOracle begin
-using LinearAlgebra
-export gerr, gtol
-gerr(a, b) = norm(a .- b) / max(norm(b), eps(Float64))
-gtol(::Type{T}) where {T} = T <: Union{Float32, ComplexF32} ? 1.0e-3 : 1.0e-11
+    using LinearAlgebra
+    export gerr, gtol
+    gerr(a, b) = norm(a .- b) / max(norm(b), eps(Float64))
+    gtol(::Type{T}) where {T} = T <: Union{Float32, ComplexF32} ? 1.0e-3 : 1.0e-11
 end
 
 @testitem "GEMM real (blocked) vs OpenBLAS" setup = [GemmOracle] begin
@@ -39,6 +39,22 @@ end
             Cp = copy(C0); PureBLAS.gemm!(Cp, A, Bm; alpha = al, beta = be, transA = tA, transB = tB)
             @test gerr(Cp, Cref) < gtol(T)
         end
+    end
+end
+
+# The direct-B edge kernel runs one loop per live column count, so every remainder of n modulo the tile
+# width needs a case, each with ragged rows. Direct B means op(B) = B, so only transB = 'N' reaches it.
+@testitem "GEMM direct-B edge tile: every column remainder" setup = [GemmOracle] begin
+    using PureBLAS, LinearAlgebra
+    import LinearAlgebra.BLAS as B
+    nr = PureBLAS._NR
+    @testset "$T $tA n=$n" for T in (Float32, Float64), tA in ('N', 'T'), n in (4nr + 1):(5nr)
+        m, k = 4 * PureBLAS._MR * PureBLAS._vwidth(T) + 3, PureBLAS._GEMM_UNPACK_MAX + 13
+        A = tA == 'N' ? randn(T, m, k) : randn(T, k, m)
+        Bm = randn(T, k, n); C0 = randn(T, m, n)
+        Cref = copy(C0); B.gemm!(tA, 'N', T(0.7), A, Bm, T(1.3), Cref)
+        Cp = copy(C0); PureBLAS.gemm!(Cp, A, Bm; alpha = T(0.7), beta = T(1.3), transA = tA)
+        @test gerr(Cp, Cref) < gtol(T)
     end
 end
 
@@ -111,7 +127,8 @@ end
     const P = PureBLAS
     for T in (Float32, Float64), tA in ('N', 'T'), β in (zero(T), T(0.5))
         mmax = P._rows_dot_max(T)
-        @test mmax >= 2
+        # The route serves 2 to lanes - 1 rows, so a datapath of two lanes has no such row count.
+        @test mmax >= 2 || P._at_tail_vw(P._HW, T) == 2
         n = 301
         for m in 2:mmax
             k = P._rows_dot_kmin(T, m) + 5
@@ -162,8 +179,13 @@ end
     # Witnesses: each route takes a shape of the sweep below.
     Cw = zeros(4, 9)
     @test P._gemm_rank1!(Cw, randn(4, 1), randn(1, 9), 1.0, 0.0, false, false, 4, 9, 1)
-    @test P._gemm_rows_bt!(Cw, randn(2, 8), randn(9, 8), 1.0, 0.0, false, true, 2, 9, 8)
-    @test P._gemm_rows_tail!(Cw, randn(4, 8), randn(8, 9), 1.0, 0.0, false, false, 4, 9, 8)
+    # The transposed-B route serves 2 to W - 1 rows: none with a two-lane register, where Float32
+    # (at least four lanes on every supported register) is the witness.
+    @test P._gemm_rows_bt!(Cw, randn(2, 8), randn(9, 8), 1.0, 0.0, false, true, 2, 9, 8) == (P._vwidth(Float64) > 2)
+    @test P._gemm_rows_bt!(zeros(Float32, 2, 9), randn(Float32, 2, 8), randn(Float32, 9, 8), 1.0f0, 0.0f0, false, true, 2, 9, 8)
+    # The row-tail route serves up to one datapath vector of rows.
+    mt = P._at_tail_vw(P._HW, Float64)
+    @test P._gemm_rows_tail!(zeros(mt, 9), randn(mt, 8), randn(8, 9), 1.0, 0.0, false, false, mt, 9, 8)
     nbad = Ref(0)
     for T in (Float32, Float64), tA in ('N', 'T'), tB in ('N', 'T'), m in 2:(P._GEMM_MR1_MAX + 1),
             k in (1, 2, 3, 8, 50, 100), n in (5, 9, 17, 33, 70), β in (zero(T), T(0.7))
@@ -630,8 +652,10 @@ end
             @test P._MT_SKIPPED[] == s0
             Ct = copy(C0)
             on_thread(() -> P.gemm!(Ct, A, B; alpha = al, beta = be, transB = 'T'), tid)
-            @test P._MT_SKIPPED[] > s0           # the skip path ran
-            @test P._mt_gen_nw(@atomic pool.gen) == nthreads()   # every worker in range, one sitting out
+            # The skip path ran, unless the matrix unit owns the product: such a call asks for no pool.
+            pooled = !P._sme_owns(Float64, n, n, k, false, true, false, false, C0, A, B)
+            @test (P._MT_SKIPPED[] > s0) == pooled
+            @test !pooled || P._mt_gen_nw(@atomic pool.gen) == nthreads()   # every worker in range, one sitting out
             @test bitsame(Ct, Cs)
             s1 = P._MT_SKIPPED[]
             Lt = copy(L0); pt = Vector{Int}(undef, n)
@@ -640,7 +664,8 @@ end
             @test bitsame(Lt, Ls) && pt == ps
             s2 = P._MT_SKIPPED[]
             dt = on_thread(() -> P.dot(x, y), tid)
-            @test P._MT_SKIPPED[] > s2           # the reduction, folded by block index by the driver
+            # The reduction, folded by block index by the driver; the matrix unit's dot asks for no pool.
+            @test (P._MT_SKIPPED[] > s2) == !P._sme_dot_ok(Float64, nx, x, y)
             @test reinterpret(UInt64, dt) === reinterpret(UInt64, ds)
             # req#10 on this path, with the same minimum-over-windows statistic the threaded gemm item
             # uses and for the same reason: `@allocated` sums every thread in the process.
@@ -1156,8 +1181,10 @@ end
         P.set_num_threads(nthreads())
         saved = P._MT_G0[]
         try
-            for (m, n, lda) in ((1024, 1024, 1024), (1024, 1024, 1032), (1000, 1000, 1000),
-                    (2048, 2048, 2048), (1500, 1100, 1500), (1100, 1500, 1100))
+            for (m, n, lda) in (
+                    (1024, 1024, 1024), (1024, 1024, 1032), (1000, 1000, 1000),
+                    (2048, 2048, 2048), (1500, 1100, 1500), (1100, 1500, 1100),
+                )
                 Random.seed!(777 + m + n + lda)
                 B0 = randn(lda, n); k = min(m, n)
                 P.set_num_threads(1)
@@ -1320,7 +1347,13 @@ end
             P.set_num_threads(nthreads())
             lost0 = P._MT_LOST[]
             # Each task owns its operand (`let`), so no variable is shared across the spawned closures.
-            tasks = [@spawn (let w = copy(S); P.potrf!(w; uplo = 'L'); w end) for _ in 1:(nthreads() + 1)]
+            tasks = [
+                @spawn (
+                    let w = copy(S)
+                        P.potrf!(w; uplo = 'L'); w
+                    end
+                ) for _ in 1:(nthreads() + 1)
+            ]
             got = fetch.(tasks)
             @test allunique(objectid.(got))
             for g in got
@@ -1449,29 +1482,51 @@ end
     else
         P.set_num_threads(nt)
         p = P._gemm_pool(Float64)
-        ran(f) = (g0 = @atomic p.gen; s0 = P._SME_CALLS[]; f();
-            (@atomic p.gen) != g0 || P._SME_CALLS[] != s0)
+        ran(f) = (
+            g0 = @atomic p.gen; s0 = P._SME_CALLS[]; f();
+            (@atomic p.gen) != g0 || P._SME_CALLS[] != s0
+        )
         bitsame(X, Y) = all(i -> reinterpret(UInt64, X[i]) === reinterpret(UInt64, Y[i]), eachindex(X))
         LADDER = (16, 24, 32, 40, 48, 56, 64, 72, 80, 96, 112, 128, 160, 192)
         tri(s) = tril(randn(s, s)) + s * I
         # Each entry: name, build the operands at size n, run the op on them in place.
         OPS = (
-            ("gemm", n -> (randn(n, n), randn(n, n), zeros(n, n)),
-                c -> P.gemm!(c[3], c[1], c[2]; alpha = 1.0, beta = 0.0), 3),
-            ("symm", n -> (let S = randn(n, n); (S + S', randn(n, n), zeros(n, n)) end),
-                c -> P.symm!(c[3], c[1], c[2]; side = 'L', uplo = 'L', alpha = 1.0, beta = 0.0), 3),
-            ("syrk", n -> (randn(n, n), zeros(n, n)),
-                c -> P.syrk!(c[2], c[1]; uplo = 'L', trans = 'N', alpha = 1.0, beta = 0.0), 2),
-            ("syr2k", n -> (randn(n, n), randn(n, n), zeros(n, n)),
-                c -> P.syr2k!(c[3], c[1], c[2]; uplo = 'L', trans = 'N', alpha = 1.0, beta = 0.0), 3),
-            ("trsmL", n -> (tri(n), randn(n, n)),
-                c -> P.trsm!(c[2], c[1]; side = 'L', uplo = 'L', transA = 'N', diag = 'N'), 2),
-            ("trsmR", n -> (tri(n), randn(n, n)),
-                c -> P.trsm!(c[2], c[1]; side = 'R', uplo = 'L', transA = 'N', diag = 'N'), 2),
-            ("trmmL", n -> (tri(n), randn(n, n)),
-                c -> P.trmm!(c[2], c[1]; side = 'L', uplo = 'L', transA = 'N', diag = 'N'), 2),
-            ("trmmR", n -> (tri(n), randn(n, n)),
-                c -> P.trmm!(c[2], c[1]; side = 'R', uplo = 'L', transA = 'N', diag = 'N'), 2),
+            (
+                "gemm", n -> (randn(n, n), randn(n, n), zeros(n, n)),
+                c -> P.gemm!(c[3], c[1], c[2]; alpha = 1.0, beta = 0.0), 3,
+            ),
+            (
+                "symm", n -> (
+                    let S = randn(n, n)
+                        (S + S', randn(n, n), zeros(n, n))
+                    end
+                ),
+                c -> P.symm!(c[3], c[1], c[2]; side = 'L', uplo = 'L', alpha = 1.0, beta = 0.0), 3,
+            ),
+            (
+                "syrk", n -> (randn(n, n), zeros(n, n)),
+                c -> P.syrk!(c[2], c[1]; uplo = 'L', trans = 'N', alpha = 1.0, beta = 0.0), 2,
+            ),
+            (
+                "syr2k", n -> (randn(n, n), randn(n, n), zeros(n, n)),
+                c -> P.syr2k!(c[3], c[1], c[2]; uplo = 'L', trans = 'N', alpha = 1.0, beta = 0.0), 3,
+            ),
+            (
+                "trsmL", n -> (tri(n), randn(n, n)),
+                c -> P.trsm!(c[2], c[1]; side = 'L', uplo = 'L', transA = 'N', diag = 'N'), 2,
+            ),
+            (
+                "trsmR", n -> (tri(n), randn(n, n)),
+                c -> P.trsm!(c[2], c[1]; side = 'R', uplo = 'L', transA = 'N', diag = 'N'), 2,
+            ),
+            (
+                "trmmL", n -> (tri(n), randn(n, n)),
+                c -> P.trmm!(c[2], c[1]; side = 'L', uplo = 'L', transA = 'N', diag = 'N'), 2,
+            ),
+            (
+                "trmmR", n -> (tri(n), randn(n, n)),
+                c -> P.trmm!(c[2], c[1]; side = 'R', uplo = 'L', transA = 'N', diag = 'N'), 2,
+            ),
         )
         # A `Ref`, not a plain binding: a testitem body is top-level scope, so `found += 1` inside the
         # loop below would create a new local and the vacuity guard would always read 0.

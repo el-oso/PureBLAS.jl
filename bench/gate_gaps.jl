@@ -122,8 +122,10 @@ end
 
 sort!(rows; by = first)
 fails = [r for r in rows if !gate_pass(r[1])]
-println("cells=", length(rows), "  below gate (round2sig < 1.00)=", length(fails),
-    isempty(OFFLOCK) ? "" : "  EXCLUDED(off-lock)=$(length(OFFLOCK))")
+println(
+    "cells=", length(rows), "  below gate (round2sig < 1.00)=", length(fails),
+    isempty(OFFLOCK) ? "" : "  EXCLUDED(off-lock)=$(length(OFFLOCK))"
+)
 # FREQUENCY PROVENANCE, printed unconditionally — a report that says nothing about the clock reads as
 # "the clock was fine", which is precisely the claim a backfilled cache cannot support.
 for (f, ref, bf) in FREQMETA
@@ -141,12 +143,16 @@ for (f, ref, bf) in FREQMETA
     # mismatched this way, worst 45.9%, and the error FLATTERS PureBLAS. `bench/check_arm_clocks.sh`
     # is the cross-arm check that finds them and `bench/audit_mt.sh` runs it; read that before
     # treating any number here as a verdict.
-    println("  freq ref ", rpad(replace(f, "plots_data_" => "", "mt_data_" => "", ".txt" => ""), 22),
+    println(
+        "  freq ref ", rpad(replace(f, "plots_data_" => "", "mt_data_" => "", ".txt" => ""), 22),
         is_mt_cache(f) ? "THREADED — no in-window check (idle main thread); run bench/audit_mt.sh for " *
             "the cross-arm clock check, which DOES fire on these caches" :
-        ref == 0 ? "(none in header — no cell can be judged off-lock)" :
-        string(ref, "kHz", bf ? "  BACKFILLED from the run header: per-cell clocks are NOT measured " *
-            "samples, so no cell in this cache can be flagged" : "  (header achieved clock; cells >1% above it are excluded)"))
+            ref == 0 ? "(none in header — no cell can be judged off-lock)" :
+            string(
+                ref, "kHz", bf ? "  BACKFILLED from the run header: per-cell clocks are NOT measured " *
+                "samples, so no cell in this cache can be flagged" : "  (header achieved clock; cells >1% above it are excluded)"
+            )
+    )
 end
 
 # BOTH REFERENCES ARE PRINTED, not just the binding one. The `ratio`/`vs` columns are the gate (worst
@@ -168,17 +174,23 @@ for (ratio, spread, lvl, op, sz, ref, f, per, pbc) in fails
     tag = (1.0 - ratio) <= spread ? "  <- within spread" : ""
     srcmoved(pbc) && (tag *= "  <- STALE($pbc)")
     # One column per vendor, serial or threaded — a cell carries one tier or the other, never both.
-    col(rs...) = (i = findfirst(r -> haskey(per, r), rs);
-        isnothing(i) ? rpad("—", 8) : rpad(round(per[rs[i]]; digits = 3), 8))
-    println(rpad(string(round(100 * (1 - ratio); digits = 1), "%"), 7),
+    col(rs...) = (
+        i = findfirst(r -> haskey(per, r), rs);
+        isnothing(i) ? rpad("—", 8) : rpad(round(per[rs[i]]; digits = 3), 8)
+    )
+    println(
+        rpad(string(round(100 * (1 - ratio); digits = 1), "%"), 7),
         rpad(round(ratio; digits = 3), 7), rpad(round(spread; digits = 3), 8),
         rpad("$lvl $op@$sz", 30), rpad(ref, 13),
         col("openblas", "openblas_mt"), col("aocl", "aocl_mt"), col("accelerate", "accelerate_mt"),
-        replace(f, "plots_data_" => "", "mt_data_" => "", ".txt" => ""), tag)
+        replace(f, "plots_data_" => "", "mt_data_" => "", ".txt" => ""), tag
+    )
 end
 nnoise = count(r -> (1.0 - r[1]) <= r[2], fails)
-println("\n$(length(fails) - nnoise) of $(length(fails)) misses exceed their own round spread; ",
-    "$nnoise are within it (lower bound on noise — process-level variation is larger).")
+println(
+    "\n$(length(fails) - nnoise) of $(length(fails)) misses exceed their own round spread; ",
+    "$nnoise are within it (lower bound on noise — process-level variation is larger)."
+)
 
 if !isempty(OFFLOCK)
     println("\nOFF-LOCK — $(length(OFFLOCK)) cell(s) EXCLUDED from every number above. The clock stamped on \
@@ -186,8 +198,10 @@ if !isempty(OFFLOCK)
     frequency lock\nwas floating and are NOT ADJUDICABLE. Re-measure them (`op=`/`group=`) and merge; the \
     rest of the\nsweep stands.")
     for (f, lvl, op, sz, drift) in OFFLOCK
-        println("  ", rpad("$lvl $op@$sz", 30), rpad(replace(f, "plots_data_" => "", "mt_data_" => "", ".txt" => ""), 22),
-            join(("$a=$(k)kHz" for (a, k) in drift), " "))
+        println(
+            "  ", rpad("$lvl $op@$sz", 30), rpad(replace(f, "plots_data_" => "", "mt_data_" => "", ".txt" => ""), 22),
+            join(("$a=$(k)kHz" for (a, k) in drift), " ")
+        )
     end
 end
 

@@ -18,15 +18,20 @@
 # (`_dtgex2_big!`: generalized Sylvester solve (dtgsy2 single-block, complete-pivot LU with
 # dgesc2 scaling), Householder QR/RQ of the ≤4×4 swap factors, LAPACK's weak+strong stability
 # tests, and `dlagv2` re-standardization of the new 2×2 blocks). A swap either succeeds or is
-# rejected with info=1 exactly when LAPACK would reject it (ill-conditioned swap), and `tgsen!`
-# then throws — matching the LAPACKException(1) Julia's wrapper raises. The COMPLEX path has no
+# rejected with info=1 exactly when LAPACK would reject it (ill-conditioned swap); `_tgsen_info!`
+# returns that status and `tgsen!` throws LAPACKException(1), as Julia's wrapper does. The COMPLEX path has no
 # 2×2 blocks at all (S,T both strictly triangular) so ztgex2 only ever needs case (1).
 
 # Givens pair-update matching LAPACK's DROT/ZROT: (x,y) ↦ (c·x+s·y, c·y−conj(s)·x). Generic (conj
 # is the identity on Real), used identically by the real and complex ports below.
 @inline _tgs_rot2(c, s, x, y) = (c * x + s * y, c * y - conj(s) * x)
-# Frobenius norm of a 2×2 block given its 4 entries (generic real/complex via abs2).
-@inline _tgs_f2norm(a, b, c, d) = sqrt(abs2(a) + abs2(b) + abs2(c) + abs2(d))
+# Frobenius norm of a 2×2 block given its 4 entries (generic real/complex), scaled by the largest one
+# so the squares neither overflow nor underflow (the DLASSQ role in dtgex2/ztgex2).
+@inline function _tgs_f2norm(a, b, c, d)
+    amax = max(abs(a), abs(b), abs(c), abs(d))
+    (_valzero(amax) || !isfinite(amax)) && return amax
+    return amax * sqrt(abs2(a / amax) + abs2(b / amax) + abs2(c / amax) + abs2(d / amax))
+end
 
 # ═══════════════════════════════════════════════════════════════════════════════════════════════
 # DTGEX2 (real, 1×1↔1×1 case) — swap adjacent 1×1 diagonal blocks of (A,B) at (j1,j1+1).
@@ -1018,8 +1023,11 @@ end
 # ═══════════════════════════════════════════════════════════════════════════════════════════════
 # DTGSEN (IJOB=0 path only — reorder + eigenvalues, no PL/PR/DIF; see file header)
 # ═══════════════════════════════════════════════════════════════════════════════════════════════
-# `sel` is the CALLER's select vector, tested elementwise here — the entry no longer materialises a
-# `Bool[...]` comprehension. `alpha` (complex) and `beta` (real) are caller-provided outputs.
+# `sel` is the CALLER's select vector, tested elementwise. `alpha` (complex) and `beta` (real) are
+# caller-provided outputs. Returns `(info, m)` as dtgsen: `m` is the dimension of the selected cluster
+# (a 2×2 block counts 2 when either of its rows is selected), and `info = 1` means a swap was rejected
+# as too ill-conditioned — the reordering stops there, (A,B) is left in a valid, partly reordered Schur
+# form and `alpha`/`beta` are its eigenvalues.
 function _dtgsen!(
         sel::AbstractVector, A::AbstractMatrix{R}, B::AbstractMatrix{R},
         Q::AbstractMatrix{R}, Z::AbstractMatrix{R}, alpha::AbstractVector{<:Complex},
@@ -1027,27 +1035,24 @@ function _dtgsen!(
     ) where {R <: Real}
     n = size(A, 1)
     ZERO = zero(R)
-    # Collect the selected blocks at the top-left corner of (A,B).
-    ks = 0; pair = false
+    # Collect the selected blocks at the top-left corner of (A,B). A move only disturbs rows at or
+    # above the block being moved, so every block the walk meets is still the input's and `m` is the
+    # reference count. After a rejected swap nothing moves; the remaining blocks are only counted.
+    ks = 0; m = 0; info = 0; pair = false
     for k in 1:n
         if pair
             pair = false
         else
-            swap = sel[k] != 0
+            swap = !iszero(sel[k])
             if k < n && A[k + 1, k] != ZERO
                 pair = true
-                swap = swap || sel[k + 1] != 0
+                swap = swap || !iszero(sel[k + 1])
             end
             if swap
                 ks += 1
-                kk = k
-                if kk != ks
-                    info, _ = _dtgexc!(true, true, A, B, Q, Z, kk, ks)
-                    info != 0 && throw(
-                        ErrorException(
-                            "tgsen!: swap rejected (reordering too ill-conditioned; LAPACK info=1)"
-                        )
-                    )
+                m += pair ? 2 : 1
+                if k != ks && iszero(info)
+                    info, _ = _dtgexc!(true, true, A, B, Q, Z, k, ks)
                 end
                 pair && (ks += 1)
             end
@@ -1058,9 +1063,8 @@ function _dtgsen!(
     # the eigenvalue walk (a `while`, so a borrow inside it would be rejected anyway) and the scope spans
     # the walk plus the combine loop that folds them into the caller's complex `alpha` — the last read.
     # No fill!: the walk assigns alphar[k], alphai[k] and beta[k] at every k on both the 2×2 and the 1×1
-    # branch (the old `zeros` was never load-bearing). NOTHING ESCAPES: neither handle is passed to any
-    # callee (`_tgs_dlag2` takes scalars), stored, or captured; the returned tuple carries the caller's
-    # own `alpha`/`beta`/`A`/`B`/`Q`/`Z`, never the borrows.
+    # branch. NOTHING ESCAPES: neither handle is passed to any callee (`_tgs_dlag2` takes scalars),
+    # stored, or captured; the returned tuple is two `Int`s.
     @scope arn begin
         alphar = borrow!(arn, R, n)
         alphai = borrow!(arn, R, n)
@@ -1088,7 +1092,7 @@ function _dtgsen!(
         @inbounds for i in 1:n
             alpha[i] = Complex(alphar[i], alphai[i])
         end
-        return A, B, alpha, beta, Q, Z
+        return info, m
     end
 end
 
@@ -1173,13 +1177,14 @@ function _ztgsen!(
     ) where {C <: Complex}
     R = real(C)
     n = size(A, 1)
-    ks = 0
+    # `ks` ends as m, the number of selected eigenvalues. After a rejected swap (info = 1) nothing
+    # moves any more; the pair stays in a valid, partly reordered Schur form.
+    ks = 0; info = 0
     for k in 1:n
-        if sel[k] != 0
+        if !iszero(sel[k])
             ks += 1
-            if k != ks
+            if k != ks && iszero(info)
                 info = _ztgexc!(true, true, A, B, Q, Z, k, ks)
-                info != 0 && throw(ErrorException("tgsen!: swap rejected (ill-conditioned reorder)"))
             end
         end
     end
@@ -1204,12 +1209,23 @@ function _ztgsen!(
         end
         alpha[k] = A[k, k]; beta[k] = B[k, k]
     end
-    return A, B, alpha, beta, Q, Z
+    return info, ks
 end
 
 # ═══════════════════════════════════════════════════════════════════════════════════════════════
 # Public API — mirrors `LinearAlgebra.LAPACK.tgsen!(select, S, T, Q, Z)`
 # ═══════════════════════════════════════════════════════════════════════════════════════════════
+@inline function _tgsen_dims(select, S, T, Q, Z)
+    n = size(S, 1)
+    (
+        n == size(S, 2) == size(T, 1) == size(T, 2) == size(Q, 1) == size(Q, 2) ==
+            size(Z, 1) == size(Z, 2)
+    ) ||
+        throw(DimensionMismatch("tgsen!: S, T, Q, Z must be square of matching size"))
+    length(select) == n || throw(DimensionMismatch("tgsen!: select must have length n"))
+    return n
+end
+
 """
     tgsen!(select, S, T, Q, Z) -> (S, T, alpha, beta, Q, Z)
     tgsen!(select, S, T, Q, Z, alpha, beta) -> (S, T, alpha, beta, Q, Z)   [in-place]
@@ -1222,24 +1238,16 @@ eigenvalues `alpha[i]/beta[i]`. Mirrors LAPACK `dtgsen`/`ztgsen` at `ijob=0` (re
 condition-number estimates), matching `LinearAlgebra.LAPACK.tgsen!`'s contract exactly.
 
 Both paths are complete. The REAL path handles every adjacent-block swap combination (1×1↔1×1,
-1×1↔2×2, 2×2↔1×1, 2×2↔2×2 — complex-conjugate eigenvalue pairs reorder like LAPACK's dtgex2);
-a swap LAPACK would reject as too ill-conditioned (info=1) throws, matching the LAPACKException
-Julia's wrapper raises. The COMPLEX path has no 2×2 blocks (complex Schur form is triangular).
+1×1↔2×2, 2×2↔1×1, 2×2↔2×2 — complex-conjugate eigenvalue pairs reorder like LAPACK's dtgex2).
+The COMPLEX path has no 2×2 blocks (complex Schur form is triangular).
+
+Throws `LAPACKException(1)`, as `LinearAlgebra.LAPACK.tgsen!` does, when a swap is rejected as too
+ill-conditioned (LAPACK `info = 1`). `(S,T)` is then a valid generalized Schur form, reordered only
+up to the rejected swap, `Q`/`Z` match it, and `alpha`/`beta` hold its eigenvalues.
 
 The trailing-buffer form writes the eigenvalues into the caller's `alpha`/`beta` and allocates
 nothing. `select` is read elementwise (`select[i] != 0`), so any integer/Bool vector works.
 """
-@inline function _tgsen_dims(select, S, T, Q, Z)
-    n = size(S, 1)
-    (
-        n == size(S, 2) == size(T, 1) == size(T, 2) == size(Q, 1) == size(Q, 2) ==
-            size(Z, 1) == size(Z, 2)
-    ) ||
-        throw(DimensionMismatch("tgsen!: S, T, Q, Z must be square of matching size"))
-    length(select) == n || throw(DimensionMismatch("tgsen!: select must have length n"))
-    return n
-end
-
 function tgsen!(
         select::AbstractVector, S::AbstractMatrix{R}, T::AbstractMatrix{R},
         Q::AbstractMatrix{R}, Z::AbstractMatrix{R}
@@ -1247,7 +1255,9 @@ function tgsen!(
     Base.require_one_based_indexing(select, S, T, Q, Z)
     n = _tgsen_dims(select, S, T, Q, Z)
     alpha = Vector{Complex{R}}(undef, n); beta = zeros(R, n)
-    return _dtgsen!(select, S, T, Q, Z, alpha, beta)
+    info, _ = _dtgsen!(select, S, T, Q, Z, alpha, beta)
+    iszero(info) || throw(LAPACKException(info))
+    return S, T, alpha, beta, Q, Z
 end
 
 function tgsen!(
@@ -1257,12 +1267,14 @@ function tgsen!(
     Base.require_one_based_indexing(select, S, T, Q, Z)
     n = _tgsen_dims(select, S, T, Q, Z)
     alpha = Vector{C}(undef, n); beta = Vector{C}(undef, n)
-    return _ztgsen!(select, S, T, Q, Z, alpha, beta)
+    info, _ = _ztgsen!(select, S, T, Q, Z, alpha, beta)
+    iszero(info) || throw(LAPACKException(info))
+    return S, T, alpha, beta, Q, Z
 end
 
-# Lesson 9 — alpha and beta are pure outputs, written only in the final normalisation loop after every
-# swap, so an unrelated buffer is safe; `alpha === beta` is not (the complex path writes both at the
-# same index in one pass, so the second store would clobber the first).
+# alpha and beta are pure outputs, written only in the final normalisation loop after every swap, so
+# an unrelated buffer is safe; `alpha === beta` is not (the complex path writes both at the same index
+# in one pass, so the second store would clobber the first).
 function tgsen!(
         select::AbstractVector, S::AbstractMatrix{R}, T::AbstractMatrix{R},
         Q::AbstractMatrix{R}, Z::AbstractMatrix{R}, alpha::AbstractVector{<:Complex},
@@ -1272,7 +1284,9 @@ function tgsen!(
     n = _tgsen_dims(select, S, T, Q, Z)
     (length(alpha) == n && length(beta) == n) ||
         throw(DimensionMismatch("tgsen!: alpha and beta must have length n"))
-    return _dtgsen!(select, S, T, Q, Z, alpha, beta)
+    info, _ = _dtgsen!(select, S, T, Q, Z, alpha, beta)
+    iszero(info) || throw(LAPACKException(info))
+    return S, T, alpha, beta, Q, Z
 end
 
 function tgsen!(
@@ -1285,5 +1299,23 @@ function tgsen!(
     (length(alpha) == n && length(beta) == n) ||
         throw(DimensionMismatch("tgsen!: alpha and beta must have length n"))
     Base.mightalias(alpha, beta) && throw(ArgumentError("tgsen!: alpha and beta must be distinct"))
-    return _ztgsen!(select, S, T, Q, Z, alpha, beta)
+    info, _ = _ztgsen!(select, S, T, Q, Z, alpha, beta)
+    iszero(info) || throw(LAPACKException(info))
+    return S, T, alpha, beta, Q, Z
 end
+
+"""
+    _tgsen_info!(select, S, T, Q, Z, alpha, beta) -> (info, m)
+
+`tgsen!` with LAPACK's status instead of an exception, and without argument checks: `info` is 0 or 1
+(a swap was rejected; see `tgsen!` for the state left behind) and `m` is dtgsen/ztgsen's `M`, the
+dimension of the selected cluster (for real `S`, a 2×2 block counts 2 when either row is selected).
+"""
+_tgsen_info!(
+    select::AbstractVector, S::AbstractMatrix{R}, T::AbstractMatrix{R}, Q::AbstractMatrix{R},
+    Z::AbstractMatrix{R}, alpha::AbstractVector{<:Complex}, beta::AbstractVector{R}
+) where {R <: Real} = _dtgsen!(select, S, T, Q, Z, alpha, beta)
+_tgsen_info!(
+    select::AbstractVector, S::AbstractMatrix{C}, T::AbstractMatrix{C}, Q::AbstractMatrix{C},
+    Z::AbstractMatrix{C}, alpha::AbstractVector{C}, beta::AbstractVector{C}
+) where {C <: Complex} = _ztgsen!(select, S, T, Q, Z, alpha, beta)

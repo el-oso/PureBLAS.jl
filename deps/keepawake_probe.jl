@@ -94,8 +94,10 @@ function onset()
     ref = vcat(ts[1], last_ref)
     cls = [classify(t, ref) for t in ts]
     rq1, rq2, rq3 = quantile(ref, [0.25, 0.5, 0.75])
-    println(stderr, "reference, both blocks: median $(round(rq2 * 1.0e6; digits = 1)) us [$(round(rq1 * 1.0e6; digits = 1)), $(round(rq3 * 1.0e6; digits = 1))]; ",
-            "second block alone $(round(median(last_ref) * 1.0e6; digits = 1)) us")
+    println(
+        stderr, "reference, both blocks: median $(round(rq2 * 1.0e6; digits = 1)) us [$(round(rq1 * 1.0e6; digits = 1)), $(round(rq3 * 1.0e6; digits = 1))]; ",
+        "second block alone $(round(median(last_ref) * 1.0e6; digits = 1)) us"
+    )
     println(stderr, "threads $NT, buffer $(LEN * sizeof(Float64)) B per thread, sleep threshold $SLEEP_NS ns")
     for (g, t, c) in zip(gs, ts, cls)
         q1, q2, q3 = quantile(t, [0.25, 0.5, 0.75])

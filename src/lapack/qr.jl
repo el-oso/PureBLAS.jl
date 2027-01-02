@@ -140,6 +140,12 @@ end
 # GFlops), bit-identical to rank-1. Odd tail column / trivial reflectors fall back to rank-1.
 function qr_unblocked!(A::AbstractMatrix{Float64}, tau::AbstractVector{Float64})
     Base.require_one_based_indexing(A, tau)
+    # The pointer panel addresses each column as contiguous memory. Any other layout (a view with a row
+    # step, a non-strided wrapper) takes the indexed panel.
+    if !_strided1(A)
+        _qr_unblocked_generic!(A, tau)
+        return true
+    end
     m, n = size(A); ld = stride(A, 2); k = min(m, n)
     GC.@preserve A begin
         p = pointer(A); col = 1
@@ -247,6 +253,105 @@ end
     @inbounds unsafe_store!(p, unsafe_load(p, _clidx(col, j, ld)) - twc, _clidx(col, j, ld))
     return mt > 0 && _axpy_cmplx_simd!(mt, -real(twc), -imag(twc), vp, cjp)
 end
+# Complex unblocked QR of a matrix whose columns fit ONE `Vec{2W}` (m ≤ W complex rows, W = the real
+# vector width): zgeqr2 with each column processed as a whole vector, lane pair e holding row e.
+# At this size the routine is bound by the dependency between consecutive columns — reflector j+1 needs
+# column j+1 after reflector j has been applied to it — so that path is kept short:
+#   * β = −sign(re α)·√(|α|² + ‖x‖²) from one fused sum of squares and one square root;
+#   * Hᴴ is applied in the unscaled form Hᴴ·c = c + u·(uᴴ·c)/(β·(α−β)), u = (α−β; x), which needs β but
+#     neither τ nor the scaled vector x/(α−β); those two are computed for storage only;
+#   * the next column stays in a register between its update and its own reflector.
+# Stores the same τ, β and essential vectors as `_zqr_reflect!` up to rounding. A column whose
+# |α|² + ‖x‖² is outside [√floatmin, √floatmax/16], or is NaN, takes `_zqr_reflect!`/`_zqr_apply1!`,
+# which scale; inside that range β, 1/(β·(α−β)) and v are normal numbers. The range is tested before the
+# sum is compared with zero, because the squares of a small nonzero tail underflow to zero. The products
+# uᴴ·c and g·u depend on the scale of the trailing column too. `_zqr_tiny_range` admits a matrix only
+# when the largest entry of every column lies where neither can leave the normal numbers; reflectors keep
+# the norm of a column, so one look at the input is enough.
+# PDM: Derived — rows: one `Vec{2W}` per column; registers: eight live `Vec{2W}` (two registers each)
+# need `_NVREG` ≥ 32. | tune: n/a
+@inline _zqr_tiny_ok(::Type{R}, m::Int) where {R} = _NVREG >= 32 && m <= _vwidth(R)
+@inline _zq_ld(::Type{V}, q::Ptr, full::Bool, msk) where {V} = full ? vload(V, q) : vload(V, q, msk)
+@inline _zq_st!(v, q::Ptr, full::Bool, msk) = full ? vstore(v, q) : vstore(v, q, msk)
+# |u| lies in [floatmin^¼, floatmax^¼/2] for a reflector `_zqr_tiny!` forms itself, and |g| ~ |c|/|u|. So
+# with every |cᵢ| ≤ floatmax·floatmin^¼/64 no product overflows, and with one |cᵢ| ≥ floatmin^¾/eps in
+# each column none that matters underflows. False for a zero column and for NaN or Inf.
+@inline function _zqr_tiny_range(p::Ptr{Complex{R}}, m::Int, n::Int, ld::Int, ::Val{W}) where {R, W}
+    V2 = Vec{2W, R}; q = sqrt(sqrt(floatmin(R)))
+    lo = V2(floatmin(R) / q / eps(R)); hi = V2(floatmax(R) * q / 64)
+    mrow = Vec{2W, Int}(ntuple(identity, Val(2W))) <= 2m
+    pr = Ptr{R}(p); ok = true
+    for j in 0:(n - 1)
+        c = abs(vload(V2, pr + j * ld * 2 * sizeof(R), mrow))
+        ok &= any(c >= lo) & all(c <= hi)
+    end
+    return ok
+end
+@generated function _zqr_tiny!(p::Ptr{Complex{R}}, m::Int, n::Int, ld::Int, tau::AbstractVector{Complex{R}}, ::Val{W}) where {R, W}
+    L = 2W; V2 = Vec{L, R}
+    swp = Expr(:tuple, (isodd(l) ? l - 1 : l + 1 for l in 0:(L - 1))...)
+    clane_t = Expr(:tuple, ((l + 1) >> 1 for l in 1:L)...)        # row held by real lane l
+    re_t = Expr(:tuple, (isodd(l) for l in 1:L)...)               # the real slot of each pair
+    sg_t = Expr(:tuple, (isodd(l) ? -one(R) : one(R) for l in 1:L)...)
+    lo = sqrt(floatmin(R)); hi = sqrt(floatmax(R)) / 16
+    return quote
+        k = min(m, n)
+        k == 0 && return nothing
+        pr = Ptr{$R}(p); cb = ld * $(2 * sizeof(R)); csz = $(2 * sizeof(R))
+        clane = Vec{$L, Int}($clane_t); isre = Vec{$L, Bool}($re_t); sg = $V2($sg_t); z = zero($V2)
+        full = m == $W; mrow = clane <= m
+        cur = _zq_ld($V2, pr, full, mrow)                          # column `col`, rows 1:m
+        for col in 1:k
+            pc = pr + (col - 1) * cb
+            mt = (clane > col) & mrow                              # rows col+1:m
+            x = vifelse(mt, cur, z)
+            ar = cur[2col - 1]; ai = cur[2col]
+            f = _fold2_cmplx(x * x); ss = f[1] + f[2]
+            tot = muladd(ar, ar, muladd(ai, ai, ss))
+            nxt = col < n ? _zq_ld($V2, pc + cb, full, mrow) : z   # column col+1
+            if !($lo <= tot <= $hi)
+                t0 = _zqr_reflect!(p, m, col, ld, csz); tau[col] = t0
+                if t0 != zero(Complex{$R})
+                    for j in (col + 1):n
+                        _zqr_apply1!(p, m, col, j, ld, csz, conj(t0))
+                    end
+                end
+                cur = col < n ? _zq_ld($V2, pc + cb, full, mrow) : z
+                continue
+            end
+            if ss == 0 && ai == 0                                  # H = I, as zlarfg
+                tau[col] = zero(Complex{$R}); cur = nxt
+                continue
+            end
+            beta = -copysign(sqrt(tot), ar)
+            dr = ar - beta; di = ai                                # α − β; no cancellation in dr
+            r = inv(muladd(dr, dr, di * di)); rb = inv(beta)
+            xs = shufflevector(x, Val($swp))
+            v = muladd(x, $V2(dr * r), xs * ($V2(-di * r) * sg))   # x/(α−β)
+            dg = vifelse(isre, $V2(beta), z)
+            _zq_st!(vifelse(mt, v, vifelse(clane == col, dg, cur)), pc, full, mrow)   # rows < col keep R
+            tau[col] = complex((beta - ar) * rb, -ai * rb)
+            q = r * rb; cfr = dr * q; cfi = -di * q                # 1/(β·(α−β))
+            u = vifelse(clane == col, vifelse(isre, $V2(dr), $V2(di)), x)
+            us = shufflevector(u, Val($swp))
+            mh = (clane >= col) & mrow                             # rows col:m
+            for j in (col + 1):n
+                pj = pr + (j - 1) * cb
+                c = j == col + 1 ? nxt : _zq_ld($V2, pj, full, mrow)
+                ch = vifelse(mh, c, z)
+                pf = _fold2_cmplx(u * ch); qf = _fold2_cmplx(u * shufflevector(ch, Val($swp)))
+                wr = pf[1] + pf[2]; wi = qf[1] - qf[2]             # uᴴ·c
+                gr = wr * cfr - wi * cfi; gi = wr * cfi + wi * cfr
+                cn = muladd(us, $V2(gi) * sg, muladd(u, $V2(gr), ch))
+                cn = vifelse(mh, cn, c)
+                _zq_st!(cn, pj, full, mrow)
+                j == col + 1 && (nxt = cn)
+            end
+            cur = nxt
+        end
+        return nothing
+    end
+end
 # Complex unblocked QR panel — LAPACK zgeqr2 + zlarfg. RANK-2 (mirror of the real path): factor columns in
 # PAIRS. The two reflectors + the H0→col+1 cross-apply are rank-1; the BULK trailing columns (j≥col+2) get a
 # FUSED rank-2 apply (one c-read pass for both dotc's + one read/write pass for the rank-2 axpy) instead of
@@ -255,7 +360,22 @@ end
 # trivial reflectors fall back to rank-1. Matches LinearAlgebra.qr reconstruction.
 function qr_unblocked!(A::AbstractMatrix{T}, tau::AbstractVector{T}) where {T <: BlasComplex}
     Base.require_one_based_indexing(A, tau)
+    # The pointer panel addresses each column as contiguous memory. Any other layout takes the indexed
+    # zgeqr2 (`_geqr2!`, gels.jl), which stores the same LAPACK τ.
+    if !_strided1(A)
+        _geqr2!(A, tau)
+        return true
+    end
     m, n = size(A); R = real(T); ld = stride(A, 2); csz = sizeof(T); k = min(m, n)
+    if _zqr_tiny_ok(R, m) && GC.@preserve A _zqr_tiny_range(pointer(A), m, n, ld, Val(_vwidth(R)))
+        GC.@preserve A _zqr_tiny!(pointer(A), m, n, ld, tau, Val(_vwidth(R)))
+        return true
+    end
+    return _zqr_pairs!(A, tau, m, n, ld, csz, k)
+end
+# The pair-wise panel described above `qr_unblocked!`, for a matrix with contiguous columns.
+function _zqr_pairs!(A::AbstractMatrix{T}, tau::AbstractVector{T}, m::Int, n::Int, ld::Int, csz::Int, k::Int) where {T <: BlasComplex}
+    R = real(T)
     GC.@preserve A begin
         p = pointer(A); col = 1                                   # Ptr{Complex{R}}; SIMD helpers take complex Ptr
         @inbounds while col <= k
@@ -337,6 +457,62 @@ end
     clamp(fl * cld(m * n * sizeof(T), _L2_BYTES), fl, 32)
 )
 @inline _qr_nb(m::Int, n::Int) = _qr_nb(Float64, m, n)
+# Panel width of the real `geqrf!`. With the matrix coprocessor the trailing update is a product with
+# `nb` rows, and a product runs there only from two register tiles in each extent (`_sme_tile_ok`).
+# So the ramp of `_qr_nb` starts at `2·_SME_MR` and doubles once when the matrix leaves L2. Under
+# `8·_SME_MR` rows or columns too few trailing updates reach the coprocessor, and the `_qr_nb` width stays.
+# Without the coprocessor this is `_qr_nb`.
+#
+# Measured on an Apple M-series part with SME (`_SME_MR` = 16, 20 MiB L2), one thread, time at the
+# `_qr_nb` width over time at nb, square n and two rectangles (median of 5 rounds; a second process
+# start agrees within 0.05):
+#     n       96   100   128   200   256   512  1000  1024  1536  2048  2000x200  200x2000
+#     nb=32  1.06  0.98  1.18  1.33  1.63  2.26  2.70  2.82  3.02  2.48    1.17      2.56
+#     nb=48  0.92  0.77  0.93  1.05  1.30  1.94  2.43  2.61  2.97  2.60    0.95      2.25
+#     nb=64  0.67  0.74  0.83  0.85  1.12  1.70  2.20  2.41  2.87  2.77    0.77      2.29
+# 1536² is the largest of these inside L2 and the last where nb = 32 is the fastest.
+@inline _geqrf_nb(::Type{T}, m::Int, n::Int) where {T} =
+    (_SME_F64 && T === Float64 && min(m, n) >= 8 * _SME_MR) ?
+    clamp(2 * _SME_MR * cld(m * n * sizeof(T), _L2_BYTES), 2 * _SME_MR, 4 * _SME_MR) :
+    _qr_nb(T, m, n)
+# Delayed trailing update (`_geqrf_wyd!`): outer panel width `nbo` and chunk width `cw`.
+# PDM: Derived — L3 residency. `_L3_BYTES ÷ (m·sizeof(T))` columns of full height fit L3. The V of
+# an outer panel takes a quarter of them and a chunk of the trailing matrix the rest, so a chunk and
+# V are in L3 together while every block of the panel is applied to the chunk, and the trailing
+# matrix comes from memory once per outer panel.
+#
+# `_qr_nbo` returns 0, which selects the plain loop,
+#   - when the matrix is not larger than `_QR_DELAY_BYTES`, below: little comes from memory then, and the
+#     plain loop makes fewer calls;
+#   - when the quarter is narrower than three inner widths: every block packs its V twice per chunk,
+#     and a chunk under nine inner widths does not pay that back;
+#   - for every element type but Float64, the only one measured.
+#
+# Measured on Zen5 (256-bit datapath, 16 MiB L3, clock locked at 1.99 GHz), one thread, speed of
+# `_geqrf_wyd!` relative to the plain loop at nb = 32, as nbo:cw (bench/probes/qr_large_ab.jl):
+#     4096²  (quarter = 128 columns)   64:192 1.033 | 128:128 1.025 | 128:256 1.035 | 128:384 1.039
+#                                      192:384 1.039 | 256:512 1.035 | 128:512 1.032 | 128:1024 1.004
+#     2100²  (249)   64:192 1.005 | 128:384 1.014 | 192:384 1.019 | 128:512 1.019 | 128:1024 1.013
+#     3000²  (174)   160:539 1.020         5000²  (104)   96:323 1.009
+#     4096×1024 128:384 1.018 | 4096×2048 128:384 1.030 | 2048×8192 256:768 1.059
+#     8192×1024  (64)  32:96 0.994 | 64:192 0.994      16384×1024  (32)  32:96 0.966 | 64:192 0.980
+#     1000² (fits L3) 128:512 0.997
+# The gain goes when panel and chunk together exceed L3 (128:1024 at 4096² is 36 MiB) and is flat in
+# the split between the two. The factor three in the second condition is the one number here that
+# comes from this table (96 columns gain at 5000², 64 lose at 8192×1024) and not from a cache size.
+#
+# The start is L3. Where no L3 size is reported, `_L3_BYTES` is the size of L2 and a larger system cache sits
+# behind it (Apple silicon, see cpuinfo.jl); the start is twice that value there. Delayed against plain:
+#     Zen4 (16 MiB L3)      1500² 1.012 | 1700² 1.020 | 1900² 1.030 | 2048² 1.048 | 2100² 1.035
+#     Apple (L2 of 20 MiB)  1700² 0.985 | 2048² 0.994, on six threads 0.956 | 0.963; 3000² 1.42
+# PDM: Derived — L3 residency of the matrix. | tune: n/a
+const _QR_DELAY_BYTES = _L3_BYTES > _L2_BYTES ? _L3_BYTES : 2 * _L3_BYTES
+@inline function _qr_nbo(::Type{T}, m::Int, n::Int, nb::Int) where {T}
+    (T === Float64 && m * n * sizeof(T) > _QR_DELAY_BYTES) || return 0
+    nbo = ((_L3_BYTES ÷ (m * sizeof(T))) ÷ (4 * nb)) * nb   # req8-ok: the quarter; flat in the table above
+    return nbo >= 3 * nb ? nbo : 0                          # req8-ok: measured crossover, table above
+end
+@inline _qr_cw(::Type{T}, m::Int, nbo::Int, nb::Int) where {T} = max(nb, _L3_BYTES ÷ (m * sizeof(T)) - nbo)
 # Unblocked→blocked crossover (real): the SIMD rank-2 unblocked panel beats the blocked WY path only while
 # the matrix is TINY (measured n≤32 on Zen4) — blocked-nb is efficient enough to win from n≈48 up. Pinned
 # at 32 = the old flat _QR_NB, PRESERVING master's n≤32 unblocked crossover on every µarch (decoupled from
@@ -369,44 +545,73 @@ const _NARROW_SIMD = _W64 == 4      # AVX2-class complex path — NOT "3M is ena
 @inline _zqr_unblk_max(::Type{T}) where {T} = _NARROW_SIMD ? 2 * _L2_BYTES : _L3_BYTES ÷ 2
 # Blocked panel width (COMPLEX), derived: the trailing gemm C−=V·W contracts over pb=nb, and once the matrix
 # spills cache each panel re-streams the trailing matrix from DRAM (total sweep traffic ∝ k/nb). Grow nb with
-# how many times the matrix exceeds ¼L3 so DRAM-sweep bytes stay bounded, capped at 4× where the BLAS-2 panel
+# how many times the matrix exceeds ¼L3 so DRAM-sweep bytes stay bounded, capped where the BLAS-2 panel
 # share (≈0.75·nb/n) starts to bite. Measured Zen3: 32 (n≤512) → 64 (768) → 96 (1024) → 128 (≥1280), gating
 # the whole range (nb=32 dips at n≥896, nb=64 dips at n≈320). Overridable base "qr_nb_c".
+# With 8 lanes the cap is 2×: time at nb = 128 over time at nb = 64, one thread, on Zen4 1.06 (n = 1000 and
+# 1024) and 1.02 (2048), on Zen5 1.05, 1.05 and 1.03.
+# PDM: Literal — the cap is measured per lane count; 2 lanes (Apple) are unmeasured and keep 4×. | tune: candidate
+const _QR_NB_C_CAP = _W64 == 8 ? 2 : 4 # req8-ok: measured, see the table above
 @inline _zqr_nb(::Type{T}, m::Int, n::Int) where {T} =
-    clamp(_fh_qr_nb_c() * cld(m * n * sizeof(T), _L3_BYTES ÷ 4), _fh_qr_nb_c(), 4 * _fh_qr_nb_c())
-# Complex blocked-QR workspace (GKH: a second owned Ref for ComplexF64, mirroring _QR_WS).
-const _QR_WS_C = Base.OncePerTask{Base.RefValue{NTuple{5, Matrix{ComplexF64}}}}(
-    () -> Ref{NTuple{5, Matrix{ComplexF64}}}(ntuple(_ -> Matrix{ComplexF64}(undef, 0, 0), 5))
+    clamp(_fh_qr_nb_c() * cld(m * n * sizeof(T), _L3_BYTES ÷ 4), _fh_qr_nb_c(), _QR_NB_C_CAP * _fh_qr_nb_c())
+# Complex blocked-QR workspace: an owned per-task pool (V m×nb, Tm/G nb×nb, Wb nb×n) for ComplexF64 ONLY.
+# The pool's element type is fixed, so every other complex type borrows from the arena in `geqrf!`.
+const _QR_WS_C = Base.OncePerTask{Base.RefValue{NTuple{4, Matrix{ComplexF64}}}}(
+    () -> Ref{NTuple{4, Matrix{ComplexF64}}}(ntuple(_ -> Matrix{ComplexF64}(undef, 0, 0), 4))
 )
-@noinline function _qr_ws_c_grow!(r::Base.RefValue{NTuple{5, Matrix{ComplexF64}}}, ::Type{T}, m::Int, n::Int, nb::Int) where {T}
-    V = Matrix{T}(undef, m, nb); Tm = Matrix{T}(undef, nb, nb)
-    G = Matrix{T}(undef, nb, nb); Wb = Matrix{T}(undef, nb, n); Yb = Matrix{T}(undef, nb, n)
-    r[] = (V, Tm, G, Wb, Yb)
-    return V, Tm, G, Wb, Yb
+# Grow-only in each of m, n and nb: the new set keeps the largest extent seen in every dimension, so
+# calls that alternate between a tall and a wide matrix stop reallocating after one of each. The loop
+# takes `view`s of these buffers and does not read their sizes.
+@noinline function _qr_ws_c_grow!(r::Base.RefValue{NTuple{4, Matrix{ComplexF64}}}, m::Int, n::Int, nb::Int)
+    V0, _, _, Wb0 = r[]
+    m = max(m, size(V0, 1)); nb = max(nb, size(V0, 2)); n = max(n, size(Wb0, 2))
+    V = Matrix{ComplexF64}(undef, m, nb); Tm = Matrix{ComplexF64}(undef, nb, nb)
+    G = Matrix{ComplexF64}(undef, nb, nb); Wb = Matrix{ComplexF64}(undef, nb, n)
+    r[] = (V, Tm, G, Wb)
+    return V, Tm, G, Wb
 end
-@inline function _qr_ws_c(::Type{T}, m::Int, n::Int, nb::Int) where {T}
+@inline function _qr_ws_c(m::Int, n::Int, nb::Int)
     r = _opt(_QR_WS_C)
-    V, Tm, G, Wb, Yb = r[]
+    V, Tm, G, Wb = r[]
     if size(V, 1) < m || size(V, 2) < nb || size(Tm, 1) < nb || size(Wb, 2) < n
-        return _qr_ws_c_grow!(r, T, m, n, nb)
+        return _qr_ws_c_grow!(r, m, n, nb)
     end
-    return V, Tm, G, Wb, Yb
+    return V, Tm, G, Wb
 end
 # Complex blocked QR (zgeqrf): per nb-panel qr_unblocked! (complex zlarfg), build V + the LAPACK compact-WY
 # T (zlarft: T[c,c]=τ, T[1:c-1,c] = T[1:c-1,1:c-1]·(−τ·G[1:c-1,c]), G=VᴴV), then apply the block Qᴴ to the
 # trailing: C −= V·(Tᴴ·(Vᴴ·C)) — the two big products via complex gemm ('C' = compile-time conj signs).
-function geqrf!(A::AbstractMatrix{T}, tau::AbstractVector{T}; nb::Int = 0) where {T <: BlasComplex}
+@gated ptr function geqrf!(A::AbstractMatrix{T}, tau::AbstractVector{T}; nb::Int = 0) where {T <: BlasComplex}
     Base.require_one_based_indexing(A, tau)
     m, n = size(A); k = min(m, n)
     k == 0 && return A
     length(tau) >= k || throw(DimensionMismatch("geqrf!: length(tau) < min(size(A))"))
     # Single unblocked panel while the matrix is cache-resident (BLAS-2 rank-2 panel beats the blocked WY path
     # there); blocked only once re-streaming would spill to DRAM. Subsumes the tiny k≤nb case (no workspace).
-    if m * n * sizeof(T) <= _zqr_unblk_max(T)
+    # A layout the pointer panel cannot address is factored unblocked as a whole.
+    # ponytail: unblocked for such views; stage through the arena if a row-stepped view is ever perf-gated.
+    if m * n * sizeof(T) <= _zqr_unblk_max(T) || !_strided1(A)
         qr_unblocked!(view(A, 1:m, 1:n), view(tau, 1:k)); return A
     end
     nb = clamp(nb > 0 ? nb : _zqr_nb(T, m, n), 1, k)
-    V, Tm, G, Wb, Yb = _qr_ws_c(T, m, n, nb)
+    if T === ComplexF64
+        V, Tm, G, Wb = _qr_ws_c(m, n, nb)
+        _zgeqrf_wy!(A, tau, m, n, k, nb, V, Tm, G, Wb)
+    else
+        @scope arn begin
+            V = borrow!(arn, T, m, nb); Tm = borrow!(arn, T, nb, nb); G = borrow!(arn, T, nb, nb)
+            Wb = borrow!(arn, T, nb, n)
+            _zgeqrf_wy!(A, tau, m, n, k, nb, V, Tm, G, Wb)
+        end
+    end
+    return A
+end
+
+# The complex blocked compact-WY loop over a supplied workspace: `V` m×nb, `Tm`/`G` nb×nb, `Wb` nb×n,
+# all with element type `T`.
+@inline function _zgeqrf_wy!(
+        A::AbstractMatrix{T}, tau::AbstractVector{T}, m::Int, n::Int, k::Int, nb::Int, V, Tm, G, Wb
+    ) where {T <: BlasComplex}
     pc = 1
     @inbounds while pc <= k
         pb = min(nb, k - pc + 1)
@@ -458,9 +663,9 @@ function geqrf!(A::AbstractMatrix{T}, tau::AbstractVector{T}; nb::Int = 0) where
         end
         pc += pb
     end
-    return A
+    return nothing
 end
-function geqrf!(A::StridedMatrix{T}) where {T <: BlasComplex}
+@gated function geqrf!(A::StridedMatrix{T}) where {T <: BlasComplex}
     Base.require_one_based_indexing(A)
     tau = Vector{T}(undef, min(size(A)...))
     geqrf!(A, tau)
@@ -475,7 +680,12 @@ end
 const _QR_WS = Base.OncePerTask{Base.RefValue{NTuple{4, Matrix{Float64}}}}(
     () -> Ref{NTuple{4, Matrix{Float64}}}(ntuple(_ -> Matrix{Float64}(undef, 0, 0), 4))
 )
+# Grow-only in each of m, n and nb: the new set keeps the largest extent seen in every dimension, so
+# calls that alternate between a tall and a wide matrix stop reallocating after one of each. The loop
+# takes `view`s of these buffers and does not read their sizes.
 @noinline function _qr_ws_grow!(r::Base.RefValue{NTuple{4, Matrix{Float64}}}, m::Int, n::Int, nb::Int)
+    V0, _, _, Wb0 = r[]
+    m = max(m, size(V0, 1)); nb = max(nb, size(V0, 2)); n = max(n, size(Wb0, 2))
     V = Matrix{Float64}(undef, m, nb); Tm = Matrix{Float64}(undef, nb, nb)
     G = Matrix{Float64}(undef, nb, nb); Wb = Matrix{Float64}(undef, nb, n)
     r[] = (V, Tm, G, Wb)
@@ -500,7 +710,7 @@ end
 # kernel with no generic path, so this is a separate implementation rather than a widened signature —
 # but it is assembly, not invention: both primitives it needs are ALREADY generic over `T<:Real`.
 #   * `_larfg!` (svd.jl) returns `(β, τ)`, leaves `x[1]` at α and writes the essential `v` into `x[2:]`.
-#   * `_house_left!` (qlrq.jl) applies `H = I − τ·v·vᵀ` from the left and treats `v[1] ≡ 1` IMPLICITLY,
+#   * `_house_left!` (svd.jl) applies `H = I − τ·v·vᵀ` from the left and treats `v[1] ≡ 1` IMPLICITLY,
 #     so the column view is passed whole and `x[1]`'s actual value is ignored. Its own comment records
 #     that its scalar arm exists for "non-BlasReal T (Dual/AD, req: the scalar path stays
 #     differentiable)" — this is the caller that makes that arm reachable for QR.
@@ -520,11 +730,16 @@ end
 # in this repo reads).
 function qr_unblocked!(A::AbstractMatrix{T}, tau::AbstractVector{T}) where {T <: Real}
     Base.require_one_based_indexing(A, tau)
+    return _qr_unblocked_generic!(A, tau)
+end
+# The indexed panel. Also the Float64 panel for a layout the pointer kernel cannot address.
+function _qr_unblocked_generic!(A::AbstractMatrix{T}, tau::AbstractVector{T}) where {T <: Real}
     m, n = size(A); k = min(m, n)
     @inbounds for i in 1:k
         β, τL = _larfg!(view(A, i:m, i))
+        _larfg_chk(:geqrf!, :column, i, τL, view(A, i:m, i))    # R[i,i] = ±‖column‖ has no derivative at 0
         i < n && _house_left!(view(A, i:m, (i + 1):n), view(A, i:m, i), τL)
-        tau[i] = iszero(τL) ? convert(T, Inf) : one(T) / τL     # faer τ; Inf ⇒ identity reflector
+        tau[i] = _valzero(τL) ? convert(T, Inf) : one(T) / τL   # faer τ; Inf ⇒ identity reflector
         A[i, i] = β
     end
     return A
@@ -534,29 +749,46 @@ end
 # any other real gets the generic panel above and a per-call workspace, and its
 # trailing update goes through `syrk!`/`trmm!`/`gemm!` — which on a `Dual` are the planar real-kernel
 # compositions of dual_l3.md, so a dual QR rides the same BLAS-3 amortisation as potrf/getrf.
-function geqrf!(A::AbstractMatrix{T}, tau::AbstractVector{T}; nb::Int = 0) where {T <: Real}
+@gated ptr function geqrf!(A::AbstractMatrix{T}, tau::AbstractVector{T}; nb::Int = 0, nbo::Int = -1) where {T <: Real}
     Base.require_one_based_indexing(A, tau)
     m, n = size(A); k = min(m, n)
     k == 0 && return A
     length(tau) >= k || throw(DimensionMismatch("geqrf!: length(tau) < min(size(A))"))
     # Tiny matrix → single unblocked panel (BLAS-2 rank-2 beats the blocked WY path there; no workspace).
-    if k <= _QR_UNBLK_MAX && n <= _QR_UNBLK_MAX
+    # A layout without contiguous columns is also factored unblocked, by the indexed panel.
+    # ponytail: unblocked for such views; stage through the arena if a row-stepped view is ever perf-gated.
+    if (k <= _QR_UNBLK_MAX && n <= _QR_UNBLK_MAX) || !_strided1(A)
         qr_unblocked!(view(A, 1:m, 1:n), view(tau, 1:k))
         return A
     end
-    nb = clamp(nb > 0 ? nb : _qr_nb(T, m, n), 1, k)  # nb>0 = caller override (tuning); else derive
-    if T === Float64                                  # the owned GKH pool — the shipped route, untouched
+    nb = clamp(nb > 0 ? nb : _geqrf_nb(T, m, n), 1, k)  # nb>0 = caller override (tuning); else derive
+    # Outer panel width of the delayed update; 0 selects the plain loop. nbo ≥ 0 = caller override.
+    nbo = nbo >= 0 ? nbo : _qr_nbo(T, m, n, nb)
+    nbo > 0 && return _geqrf_delayed!(A, tau, m, n, k, nb, clamp(nbo, nb, k))
+    if T === Float64                                  # the owned GKH pool
         V, Tm, G, Wb = _qr_ws(m, n, nb)
         _geqrf_wy!(A, tau, m, n, k, nb, V, Tm, G, Wb)
     else
-        # Every other T BORROWS from the arena (arena.jl): a `!` routine must not allocate, and the per-call
-        # `Matrix{T}` workspace this used to build measured 18 736 B per dual `geqrf!` at n=64
-        # (bench/probes/lapack_entry_alloc.jl) — the one LAPACK bang entry that was not clean.
+        # Every other T borrows from the arena (arena.jl): a `!` routine must not allocate.
         @scope arn begin
             V = borrow!(arn, T, m, nb); Tm = borrow!(arn, T, nb, nb); G = borrow!(arn, T, nb, nb)
             Wb = borrow!(arn, T, nb, n)
             _geqrf_wy!(A, tau, m, n, k, nb, V, Tm, G, Wb)
         end
+    end
+    return A
+end
+
+# Workspace and call of the delayed update. `@noinline`: with this arena scope inside `geqrf!` the
+# plain loop measured 1 % slower at n ≤ 128 (bench/probes/qr_small_ab.jl).
+@noinline function _geqrf_delayed!(
+        A::AbstractMatrix{T}, tau::AbstractVector{T}, m::Int, n::Int, k::Int, nb::Int, nbo::Int
+    ) where {T <: Real}
+    cw = _qr_cw(T, m, nbo, nb)
+    @scope arn begin
+        V = borrow!(arn, T, m, nbo, _offway_ld(m, T)); Tm = borrow!(arn, T, nb, nbo)
+        G = borrow!(arn, T, nb, nb); Wb = borrow!(arn, T, nb, max(nbo, cw))
+        _geqrf_wyd!(A, tau, m, n, k, nbo, nb, cw, V, Tm, G, Wb)
     end
     return A
 end
@@ -622,8 +854,116 @@ end
     return nothing
 end
 
+# Blocked loop with a delayed trailing update, for a matrix that does not fit the cache.
+#
+# The columns are taken in outer panels of `nbo`. Inside a panel every `nb`-block is factored and
+# applied to the rest of the panel at once, and its V and T are kept. The columns
+# right of the panel are then updated in chunks of `cw` columns: each chunk receives all blocks of
+# the panel, one after the other, before the next chunk is touched. A chunk and the panel's V fit
+# the cache together, so the trailing matrix comes from memory once per `nbo` columns; applied block
+# by block over its whole width it would come three times per `nb` columns.
+#
+# Every element still receives the same block reflectors in the same order. `cw` and `nbo` are
+# functions of the shape alone, so the result does not depend on the thread count.
+#
+# Workspace: `V` m×nbo (block `i` of a panel occupies its own columns, from its first row down),
+# `Tm` nb×nbo (one T per block, side by side), `G` nb×nb, `Wb` nb×max(nbo, cw).
+#
+# Factoring a wide panel by narrow blocks before one sweep of the trailing matrix follows faer
+# 0.24.4's `qr_in_place_blocked`, which does it by recursion. The update here is this file's own
+# compact-WY step, applied chunk by chunk.
+function _geqrf_wyd!(
+        A::AbstractMatrix{T}, tau::AbstractVector{T}, m::Int, n::Int, k::Int, nbo::Int, nb::Int,
+        cw::Int, V, Tm, G, Wb
+    ) where {T <: Real}
+    pc = 1
+    while pc <= k
+        je = pc + min(nbo, k - pc + 1) - 1                 # last column of this outer panel
+        q = pc
+        while q <= je
+            pb = min(nb, je - q + 1); o = q - pc
+            qr_unblocked!(view(A, q:m, q:(q + pb - 1)), view(tau, q:(q + pb - 1)))
+            if q + pb <= n
+                Vv = view(V, (o + 1):(m - pc + 1), (o + 1):(o + pb)); Tv = view(Tm, 1:pb, (o + 1):(o + pb))
+                _qr_wy_vt!(A, tau, m, q, pb, Vv, Tv, view(G, 1:pb, 1:pb))
+                q + pb <= je && _qr_wy_apply!(A, m, q, q + pb, je, Vv, Tv, Wb)
+            end
+            q += pb
+        end
+        j = je + 1
+        while j <= n
+            j2 = min(n, j + cw - 1)
+            q = pc
+            while q <= je
+                pb = min(nb, je - q + 1); o = q - pc
+                _qr_wy_apply!(
+                    A, m, q, j, j2, view(V, (o + 1):(m - pc + 1), (o + 1):(o + pb)),
+                    view(Tm, 1:pb, (o + 1):(o + pb)), Wb
+                )
+                q += pb
+            end
+            j = j2 + 1
+        end
+        pc = je + 1
+    end
+    return nothing
+end
+
+# V and T of the factored panel A[pc:m, pc:pc+pb-1]: `Vv` (m-pc+1 × pb) becomes the unit lower
+# trapezoid copy of the panel, `Tv` (pb×pb) the compact-WY T (dlarft, λ = 1/τ). `Gv` is pb×pb scratch.
+@inline function _qr_wy_vt!(
+        A::AbstractMatrix{T}, tau::AbstractVector{T}, m::Int, pc::Int, pb::Int, Vv, Tv, Gv
+    ) where {T <: Real}
+    mp = m - pc + 1
+    @inbounds for c in 1:pb
+        for i in 1:(c - 1)
+            Vv[i, c] = zero(T)
+        end
+        Vv[c, c] = one(T)
+        for i in (c + 1):mp
+            Vv[i, c] = A[pc + i - 1, pc + c - 1]
+        end
+    end
+    syrk!(Gv, Vv; uplo = 'U', trans = 'T', alpha = true, beta = false)  # G = Vᵀ V; only the upper triangle is read
+    # T[1:c-1, c] = −λ_c · T[1:c-1, 1:c-1] · G[1:c-1, c], accumulated one column of T at a time so the
+    # inner loop runs down contiguous memory.
+    @inbounds for c in 1:pb
+        tc = tau[pc + c - 1]; λ = isfinite(tc) ? one(T) / tc : zero(T)
+        for r in 1:(c - 1)
+            Tv[r, c] = zero(T)
+        end
+        for kk in 1:(c - 1)
+            g = Gv[kk, c]
+            @simd for r in 1:kk
+                Tv[r, c] = muladd(Tv[r, kk], g, Tv[r, c])
+            end
+        end
+        for r in 1:(c - 1)
+            Tv[r, c] *= -λ
+        end
+        Tv[c, c] = λ
+    end
+    return nothing
+end
+
+# C −= V·(Tᵀ·(Vᵀ·C)) for C = A[pc:m, j1:j2], with `Vv` and `Tv` from `_qr_wy_vt!` for the panel that
+# starts at (pc, pc). `Wb` is scratch with at least size(Tv, 1) rows and j2-j1+1 columns.
+@inline function _qr_wy_apply!(
+        A::AbstractMatrix{T}, m::Int, pc::Int, j1::Int, j2::Int, Vv, Tv, Wb
+    ) where {T <: Real}
+    C = view(A, pc:m, j1:j2)
+    Wv = view(Wb, 1:size(Tv, 1), 1:(j2 - j1 + 1))
+    # W = Vᵀ·C goes through `gemm!` for every shape and thread count: a route chosen by thread count
+    # would make a one-thread call and a six-thread call take different kernels, which do not agree
+    # bit for bit.
+    gemm!(Wv, Vv, C; transA = 'T', alpha = true, beta = false)
+    trmm!(Wv, Tv; side = 'L', uplo = 'U', transA = 'T')            # W := Tᵀ W
+    gemm!(C, Vv, Wv; alpha = -1, beta = true)                     # C −= V·(Tᵀ W)
+    return nothing
+end
+
 # Convenience: allocate tau, return (A overwritten with R + reflectors, tau).
-function geqrf!(A::AbstractMatrix{T}) where {T <: Real}
+@gated ptr function geqrf!(A::AbstractMatrix{T}) where {T <: Real}
     Base.require_one_based_indexing(A)
     tau = Vector{T}(undef, min(size(A)...))
     geqrf!(A, tau)
@@ -650,6 +990,23 @@ function geqrf_tau_lapack!(tau::AbstractVector{<:Complex})
     return tau
 end
 
+# ── Argument checks shared by the apply-Q routines (ormqr/ormlq/ormql/ormrq/ormrz and the unm* names) ──
+# Their loops index under `@inbounds`, so every size they rely on is checked here, before the first write.
+@noinline _throw_orm_dim(op::Symbol, what::String, got::Int, bound::String, lim::Int) =
+    throw(DimensionMismatch(lazy"$op: $what = $got exceeds $bound = $lim"))
+@noinline _throw_orm_eq(op::Symbol, what::String, got::Int, nq::Int) =
+    throw(DimensionMismatch(lazy"$op: $what = $got must equal the order of Q, $nq (rows of C for side='L', columns for 'R')"))
+@noinline _throw_orm_ctrans(op::Symbol) =
+    throw(ArgumentError(lazy"$op: trans='T' is not valid for a complex element type; use 'C'"))
+# `side` is 'L' or 'R'. `trans` is 'N', 'T' or 'C'; on a real type 'T' and 'C' are the same operation, on a
+# complex type only 'N' and 'C' exist. The public entries uppercase the letters before this check.
+@inline function _orm_chars(op::Symbol, side::Char, trans::Char, ::Type{T}) where {T}
+    (side == 'L' || side == 'R') || _throw_side_lr(op, side)
+    (trans == 'N' || trans == 'T' || trans == 'C') || _throw_trans_ntc(op, trans)
+    (T <: Complex && trans == 'T') && _throw_orm_ctrans(op)
+    return nothing
+end
+
 # ── orgqr / ungqr — form Q from geqrf reflectors (LAPACK dorg2r/zung2r, unblocked) ─────────────────────
 # A (m×n, m≥n on entry) holds the geqrf reflectors (standard LAPACK τ — the C-ABI dgeqrf_64_ shim already
 # converts faer's stored 1/τ back to this convention). `k` reflectors H(1)…H(k) are used (k≤n≤m); on exit
@@ -669,12 +1026,21 @@ function orgqr!(A::AbstractMatrix{T}, tau::AbstractVector{T}, k::Int = length(ta
     Base.require_one_based_indexing(A, tau)
     m, n = size(A)
     (0 <= k <= n <= m) || throw(DimensionMismatch("orgqr!: requires k ≤ n ≤ m"))
+    k <= length(tau) || _throw_orm_dim(:orgqr!, "k", k, "length(tau)", length(tau))
     # Fail fast on faer's τ rather than returning a NaN Q: LAPACK τ is always finite (0 ⇒ identity),
     # while faer marks an identity reflector with Inf.
-    all(isfinite, tau) || throw(ArgumentError(
+    all(isfinite, tau) || _throw_orgqr_tau(:orgqr!, k)
+    return _orgqr!(A, tau, k)
+end
+@noinline _throw_orgqr_tau(::Symbol, ::Int) = throw(
+    ArgumentError(
         "orgqr!: τ contains a non-finite entry. Real `geqrf!` stores faer τ (1/τ_LAPACK, Inf ⇒ " *
-        "identity); convert it with `geqrf_tau_lapack!(tau)` before calling."
-    ))
+            "identity); convert it with `geqrf_tau_lapack!(tau)` before calling."
+    )
+)
+# Q on checked arguments: 0 ≤ k ≤ n ≤ m, k ≤ length(tau), tau finite.
+function _orgqr!(A::AbstractMatrix{T}, tau::AbstractVector{T}, k::Int) where {T}
+    m, n = size(A)
     @inbounds begin
         for j in (k + 1):n
             for l in 1:m
@@ -701,8 +1067,7 @@ const ungqr! = orgqr!
 # ── ormqr / unmqr — apply Q (or Qᴴ) from geqrf reflectors (LAPACK dorm2r/zunm2r, unblocked) ────────────
 # Q's order (nq) is ALWAYS A's row count (mA), for both side='L' and side='R' (matches LinearAlgebra's own
 # ormqr! dimension check: `side=='L' ? m==mA : n==mA`). Reflector i has essential v=A[i:mA,i] (length
-# mA-i+1), applied via `_house_left!` (side='L') / `_larf_right!` (side='R', generic T<:Number — the
-# hessenberg.jl mirror of svd.jl's Float64-only `_house_right!`).
+# mA-i+1), applied via `_house_left!` (side='L') / `_larf_right!` (side='R', hessenberg.jl).
 """
     ormqr!(side, trans, A, tau, C) -> C    (real: trans ∈ {'N','T'})
     unmqr!(side, trans, A, tau, C) -> C    (complex: trans ∈ {'N','C'})
@@ -710,13 +1075,19 @@ const ungqr! = orgqr!
 Apply `Q` (geqrf reflectors in `A`, standard τ) to `C`: side='L' → `C := op(Q)·C`, side='R' → `C :=
 C·op(Q)`. `op` = `Q` (trans='N') or `Qᴴ`/`Qᵀ` (trans='C'/'T'). LAPACK dorm2r/zunm2r.
 """
-function ormqr!(
+@gated function ormqr!(
         side::Char, trans::Char, A::AbstractMatrix{T}, tau::AbstractVector{T},
         C::AbstractMatrix{T}
     ) where {T}
     Base.require_one_based_indexing(A, tau, C)
     mA = size(A, 1); k = length(tau)
+    side = _upper_ascii(side); trans = _upper_ascii(trans)
+    _orm_chars(:ormqr!, side, trans, T)
     left = side == 'L'; notran = trans == 'N'
+    nq = left ? size(C, 1) : size(C, 2)
+    nq == mA || _throw_orm_eq(:ormqr!, "size(A, 1)", mA, nq)
+    k <= size(A, 2) || _throw_orm_dim(:ormqr!, "length(tau)", k, "size(A, 2)", size(A, 2))
+    k <= nq || _throw_orm_dim(:ormqr!, "length(tau)", k, "the order of Q", nq)
     if (left && !notran) || (!left && notran)
         i1, i2, i3 = 1, k, 1
     else

@@ -139,18 +139,14 @@ function _pptrf_lower_blocked!(AP::AbstractVector{T}, n::Int, nb::Int, W, V) whe
         kb = min(nb, n - k + 1); m = n - k + 1
         _pp_unpack_bcol!(W, AP, n, k, kb)
         d = view(W, 1:kb, 1:kb)
-        # NOTE: a PosDefException from the diagonal block carries a LOCAL index; it is rethrown with the
-        # global column so callers see the same info value the unblocked path reports.
-        try
-            potrf!(d; uplo = 'L')
-        catch e
-            e isa PosDefException ? throw(PosDefException(e.info + k - 1)) : rethrow()
-        end
+        # The diagonal block reports a LOCAL column; the unblocked path reports the column of A.
+        f = _potrf_info!(d, false)
+        iszero(f) || return f + k - 1
         # COMPLEX IS HERMITIAN, NOT SYMMETRIC: A = L·Lᴴ, so the panel solve is against L11ᴴ ('C') and the
         # trailing update is A21·A21ᴴ (conjugated B), not the transposes the real case uses. Gating on
         # `T <: BlasFloat` admits ComplexF32/ComplexF64, so getting this wrong is a WRONG ANSWER, not a
         # slowdown — it broke zpptrf at n=64/129 when this path first shipped with 'T'/no-conjugate.
-        m > kb && trsm!(
+        m > kb && _trsm_fresh!(
             view(W, (kb + 1):m, 1:kb), d;
             side = 'R', uplo = 'L', transA = (T <: Complex ? 'C' : 'T'), diag = 'N'
         )
@@ -169,7 +165,7 @@ function _pptrf_lower_blocked!(AP::AbstractVector{T}, n::Int, nb::Int, W, V) whe
         end
         k += nb
     end
-    return AP
+    return 0
 end
 
 # ── Blocked UPPER packed Cholesky ────────────────────────────────────────────────────────────────
@@ -247,13 +243,10 @@ function _pptrf_upper_blocked!(AP::AbstractVector{T}, n::Int, nb::Int, R, V) whe
         kb = min(nb, n - k + 1); ncols = n - k + 1
         _pp_unpack_brow!(R, AP, k, kb, k, n)
         d = view(R, 1:kb, 1:kb)
-        try
-            potrf!(d; uplo = 'U')
-        catch e
-            e isa PosDefException ? throw(PosDefException(e.info + k - 1)) : rethrow()
-        end
+        f = _potrf_info!(d, true)
+        iszero(f) || return f + k - 1
         # U11ᴴ · U12 = A12  (complex is HERMITIAN: 'C', not 'T' — the lower path shipped that bug once)
-        ncols > kb && trsm!(
+        ncols > kb && _trsm_fresh!(
             view(R, 1:kb, (kb + 1):ncols), d;
             side = 'L', uplo = 'U', transA = (T <: Complex ? 'C' : 'T'), diag = 'N'
         )
@@ -273,20 +266,28 @@ function _pptrf_upper_blocked!(AP::AbstractVector{T}, n::Int, nb::Int, R, V) whe
         end
         k += nb
     end
-    return AP
+    return 0
 end
 
-function pptrf!(AP::AbstractVector; uplo::AbstractChar = 'L')
+@gated function pptrf!(AP::AbstractVector; uplo::AbstractChar = 'L')
     Base.require_one_based_indexing(AP)
     n = _pp_order(length(AP))
-    if uplo == 'U'
+    (uplo == 'L' || uplo == 'U') || throw(ArgumentError("pptrf!: uplo must be 'L' or 'U'"))
+    info = _pptrf_info!(AP, n, uplo == 'U')
+    iszero(info) || throw(PosDefException(info))
+    return AP
+end
+# Returns dpptrf's `info`: 0, or the order of the first leading minor that is not positive definite. So
+# do the kernels above and `_pptrf_lower!`.
+@inline function _pptrf_info!(AP::AbstractVector, n::Int, up::Bool)
+    if up
         Tu = eltype(AP)
         nbu = _pptrf_nb(n)
         # `_dense1(AP)`, not the inline `AP isa StridedVector && stride(AP,1)==1`: `{s,d,c,z}pptrf_64_`
         # builds a `PtrVector` over the caller's packed buffer (cabi_lapack.jl), and `PtrVector` is not in
         # the closed `StridedVector` union — so every C-ABI `pptrf` skipped this whole BLOCKED arm and took
         # the unblocked per-column `tpsv!` path instead. kb `strided-gates-drop-pointer-operands-to-scalar`.
-        if Tu <: BlasFloat && _dense1(AP) && n >= _PPTRF_BLK_MIN
+        if _blas_or_pair(Tu) && _dense1(AP) && n >= _PPTRF_BLK_MIN
             # Arena borrows, EXACT shapes: the packed-row block R is nb×n (`ld == nbu`) and the
             # trailing-update block V is n×nb (`ld == n`). The two used to SHARE the `pptrfv` field
             # across uplo; separate borrows are strictly safer and cost nothing, since only one uplo
@@ -327,21 +328,22 @@ function pptrf!(AP::AbstractVector; uplo::AbstractChar = 'L')
                     ajj -= abs2(AP[jc + i])
                 end
             end
-            ajj > 0 || throw(PosDefException(j))
+            _pospiv(ajj) || return j
             AP[jc + j] = sqrt(ajj)
         end
-    elseif uplo == 'L'
+        return 0
+    else
         # Right-looking, as dpptrf.f does it: scale the column, then ONE packed rank-1 downdate of the
         # trailing triangle (dspr/zhpr). In lower-packed storage columns j+1..n follow column j directly,
         # so the trailing triangle of order n-j is exactly the contiguous tail AP[_pp_l(j+1,j+1,n):end]
         # and the multiplier column is the contiguous run AP[_pp_l(j+1,j,n) .. _pp_l(n,j,n)] — spr!/hpr!
         # can take both as views with no packing or copy.
         # Unpacked path for n ≥ _PPTRF_BLK_MIN; by default ONE panel (see `_PPTRF_BLK_NB`), i.e. exactly
-        # unpack→dense potrf!→repack. Everything else (AD eltypes, strided/offset vectors, small n) keeps
+        # unpack→dense potrf!→repack. Everything else (other eltypes, strided/offset vectors, small n) keeps
         # the unblocked kernel unchanged.
         T = eltype(AP)
         nb = _pptrf_nb(n)
-        if T <: BlasFloat && _dense1(AP) && n >= _PPTRF_BLK_MIN   # `_dense1`: see the uplo='U' arm above
+        if _blas_or_pair(T) && _dense1(AP) && n >= _PPTRF_BLK_MIN   # `_dense1`: see the uplo='U' arm above
             @scope arn begin                       # n×nb borrows, exact ld — see the uplo='U' arm
                 # ld = `_offway_ld(n)`, NOT n. At power-of-two n an ld of n aliases L1 sets, so dense `potrf!`
                 # copied the whole panel into a second, padded n×n borrow and back (lapack.jl, `Mw`): at
@@ -350,16 +352,12 @@ function pptrf!(AP::AbstractVector; uplo::AbstractChar = 'L')
                 # control 1.003 (bench/probes/pptrf_offway_ld.jl).
                 W = borrow!(arn, T, n, nb, _offway_ld(n, T))
                 # one panel (nb == n): no trailing update, V is never read — see the uplo='U' arm
-                nb == n ? _pptrf_lower_blocked!(AP, n, nb, W, W) :
+                return nb == n ? _pptrf_lower_blocked!(AP, n, nb, W, W) :
                     _pptrf_lower_blocked!(AP, n, nb, W, borrow!(arn, T, n, nb))
             end
-        else
-            _pptrf_lower!(AP, n, _pptrf_spr_min(T))
         end
-    else
-        throw(ArgumentError("pptrf!: uplo must be 'L' or 'U'"))
+        return _pptrf_lower!(AP, n, _pptrf_spr_min(T))
     end
-    return AP
 end
 
 # Lower packed Cholesky, right-looking (dpptrf.f): scale the column, then ONE packed rank-1 downdate
@@ -371,7 +369,7 @@ function _pptrf_lower!(AP::AbstractVector, n::Int, cut::Int)
     cplx = eltype(AP) <: Complex
     @inbounds for j in 1:n
         ajj = real(AP[_pp_l(j, j, n)])
-        ajj > 0 || throw(PosDefException(j))
+        _pospiv(ajj) || return j
         ajj = sqrt(ajj); AP[_pp_l(j, j, n)] = ajj; invd = inv(ajj)
         m = n - j
         m == 0 && continue
@@ -410,16 +408,22 @@ function _pptrf_lower!(AP::AbstractVector, n::Int, cut::Int)
             end
         end
     end
-    return AP
+    return 0
 end
 
 # ── pptrs!: solve A·X = B with the pptrf! factor (dpptrs.f) ────────────────────────────────────────
 function pptrs!(AP::AbstractVector, B::AbstractVecOrMat; uplo::AbstractChar = 'L')
     Base.require_one_based_indexing(AP, B)
     n = _pp_order(length(AP))
-    Bm = _gt_asmat(B); size(Bm, 1) == n || throw(DimensionMismatch("pptrs!: size(B,1) must equal n"))
+    size(B, 1) == n || throw(DimensionMismatch("pptrs!: size(B,1) must equal n"))
+    (uplo == 'L' || uplo == 'U') || throw(ArgumentError("pptrs!: uplo must be 'L' or 'U'"))
+    return _pptrs!(AP, B, n, uplo == 'U')
+end
+# The solve on checked arguments.
+function _pptrs!(AP::AbstractVector, B::AbstractVecOrMat, n::Int, up::Bool)
+    Bm = B                                                # a vector is indexed as Bm[i, 1], not reshaped
     nrhs = size(Bm, 2)
-    if uplo == 'U'
+    if up
         @inbounds for j in 1:nrhs
             for k in 1:n                                  # Uᴴ·y = b (forward)
                 s = Bm[k, j]
@@ -436,7 +440,7 @@ function pptrs!(AP::AbstractVector, B::AbstractVecOrMat; uplo::AbstractChar = 'L
                 Bm[k, j] = s / AP[_pp_u(k, k)]
             end
         end
-    elseif uplo == 'L'
+    else
         @inbounds for j in 1:nrhs
             for k in 1:n                                  # L·y = b (forward)
                 s = Bm[k, j]
@@ -453,8 +457,6 @@ function pptrs!(AP::AbstractVector, B::AbstractVecOrMat; uplo::AbstractChar = 'L
                 Bm[k, j] = s / AP[_pp_l(k, k, n)]
             end
         end
-    else
-        throw(ArgumentError("pptrs!: uplo must be 'L' or 'U'"))
     end
     return B
 end

@@ -14,37 +14,73 @@ concurrency:
 # emitted on 2 or more threads, and near 10 GB on one (Zen4, --check-bounds=yes), against the hosted
 # runner's 16 GB. One image thread and one precompile task keep every job under that.
 env:
-  PUREBLAS_SKIP_BUILD_TUNE: '1'
+  PUREBLAS_BUILD_TUNE: skip
   JULIA_IMAGE_THREADS: '1'
   JULIA_NUM_PRECOMPILE_TASKS: '1'
 jobs:
+  # Builds the package and its test dependencies once; every test shard starts from this depot. The runners
+  # have different processors, and a package image runs only where all its instruction sets exist, so the
+  # build targets x86-64-v3 (AVX2 and FMA), which all of them have. The AVX-512 kernels are not
+  # exercised by these jobs.
+  build:
+    name: Julia 1.13 - build for the test shards
+    runs-on: ubuntu-latest
+    env:
+      JULIA_CPU_TARGET: x86-64-v3
+    steps:
+      - uses: actions/checkout@v4
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: '1.13'
+      - uses: julia-actions/cache@v2
+        with:
+          cache-name: julia-cache;workflow=${{ github.workflow }};job=${{ github.job }};cpu=x86-64-v3
+      # The flags and the environment of the shards, with a name filter that selects no test item.
+      - uses: julia-actions/julia-runtest@v1
+        with:
+          coverage: false
+          check_bounds: 'yes'
+          test_args: '^no.such.test.item$'
+        env:
+          JULIA_NUM_THREADS: '4'
+      - name: Pack the depot
+        run: tar -c --exclude=./logs --exclude=./scratchspaces -C ~/.julia . | zstd -T0 -3 -o "$RUNNER_TEMP/depot.tar.zst"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: depot
+          path: ${{ runner.temp }}/depot.tar.zst
+          compression-level: 0
+          retention-days: 1
+
   # Parallel jobs run DISJOINT slices of the suite (PUREBLAS_TEST_GROUP/SHARD, read by test/runtests.jl):
-  # `test` shards the correctness suite across 2 runners (with coverage → Coveralls parallel build);
+  # `test` shards the correctness suite across 8 runners (with coverage → Coveralls parallel build);
   # `checks` runs only the inference-heavy dogfood (StrictMode strict contracts, TrimCheck trim-safety,
   # Aqua) tagged `:checks`. Every testitem still runs — the split is scheduling only (wall-clock ≈ the
   # slowest slice). Local `Pkg.test()` (no env) runs the FULL suite unchanged.
   test:
-    name: Julia ${{ matrix.version }} - main (shard ${{ matrix.shard }}/2)
+    name: Julia ${{ matrix.version }} - main (shard ${{ matrix.shard }}/8)
+    needs: build
     runs-on: ubuntu-latest
+    env:
+      JULIA_CPU_TARGET: x86-64-v3
     # The suite uses TrimCheck (the `Compiler` stdlib), JET, StrictMode, ForwardDiff — pinned to the
     # single supported release (nightly dropped: compiler-internals churn broke it and it added no signal).
     strategy:
       fail-fast: false
       matrix:
         version: ['1.13']
-        shard: [1, 2]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@v4
       - uses: julia-actions/setup-julia@v2
         with:
           version: ${{ matrix.version }}
-      - name: Record CPU model for the cache key
-        run: |
-          echo "CPU_MODEL=$(lscpu | awk -F': *' '/^Model name/{print $2; exit}' | tr -c 'A-Za-z0-9\n' '-')" >> "$GITHUB_ENV"
-      - uses: julia-actions/cache@v2
+      - uses: actions/download-artifact@v4
         with:
-          cache-name: julia-cache;workflow=${{ github.workflow }};job=${{ github.job }};cpu_model=${{ env.CPU_MODEL }}
-      - uses: julia-actions/julia-buildpkg@v1
+          name: depot
+          path: ${{ runner.temp }}
+      - name: Unpack the depot of the build job
+        run: mkdir -p ~/.julia && tar -x --zstd -C ~/.julia -f "$RUNNER_TEMP/depot.tar.zst"
       # `-t 4`: any item that reaches a threaded kernel needs workers to reach it at all, and below two
       # threads the pool never forms. The bit-identity and threaded-correctness items are NOT here —
       # they are tagged `:checks` and this group's filter excludes them — so the same setting is
@@ -52,10 +88,14 @@ jobs:
       # `_gemm_workers` needs enough workers to split, and the hosted runners are small enough that
       # oversubscribing slows the suite without covering more.
       - uses: julia-actions/julia-runtest@v1
+        with:
+          # Stated, not left to the action's default: with it every `@inbounds` is neutralized and an
+          # index out of range raises a BoundsError.
+          check_bounds: 'yes'
         env:
           PUREBLAS_TEST_GROUP: main
           PUREBLAS_SHARD: ${{ matrix.shard }}
-          PUREBLAS_NSHARDS: '2'
+          PUREBLAS_NSHARDS: '8'
           JULIA_NUM_THREADS: '4'
       - uses: julia-actions/julia-processcoverage@v1
       - name: Upload coverage to Coveralls (parallel)
@@ -94,6 +134,7 @@ jobs:
           # The action pastes this into a shell command unquoted: words split into separate ARGS, which
           # test/runtests.jl joins as alternatives, and `.` stands in for the spaces inside a name.
           test_args: 'same.answer.as.the.serial.path keeps.its.speedup pool.is.actually.used pinned.on.a.restricted L1.way.is.one.memory.page'
+          check_bounds: 'yes'
         env:
           JULIA_NUM_THREADS: '4'
 
@@ -108,24 +149,30 @@ jobs:
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           parallel-finished: true
-          carryforward: "main-1,main-2"
+          carryforward: "main-1,main-2,main-3,main-4,main-5,main-6,main-7,main-8"
           fail-on-error: false
 
   checks:
-    name: Julia 1.13 - trim/strict/aqua checks
+    name: Julia 1.13 - trim/strict/aqua checks (shard ${{ matrix.shard }}/3)
+    needs: build
     runs-on: ubuntu-latest
+    env:
+      JULIA_CPU_TARGET: x86-64-v3
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
       - uses: julia-actions/setup-julia@v2
         with:
           version: '1.13'
-      - name: Record CPU model for the cache key
-        run: |
-          echo "CPU_MODEL=$(lscpu | awk -F': *' '/^Model name/{print $2; exit}' | tr -c 'A-Za-z0-9\n' '-')" >> "$GITHUB_ENV"
-      - uses: julia-actions/cache@v2
+      - uses: actions/download-artifact@v4
         with:
-          cache-name: julia-cache;workflow=${{ github.workflow }};job=${{ github.job }};cpu_model=${{ env.CPU_MODEL }}
-      - uses: julia-actions/julia-buildpkg@v1
+          name: depot
+          path: ${{ runner.temp }}
+      - name: Unpack the depot of the build job
+        run: mkdir -p ~/.julia && tar -x --zstd -C ~/.julia -f "$RUNNER_TEMP/depot.tar.zst"
       # Inference/trim-safety dogfood — no line coverage (these exercise the SAME kernels the `test` job
       # already covers functionally; they assert type-stability/no-alloc/trim-safety, not new surface).
       #
@@ -139,8 +186,36 @@ jobs:
       - uses: julia-actions/julia-runtest@v1
         with:
           coverage: false
+          check_bounds: 'yes'
         env:
           PUREBLAS_TEST_GROUP: checks
+          PUREBLAS_SHARD: ${{ matrix.shard }}
+          PUREBLAS_NSHARDS: '3'
+          JULIA_NUM_THREADS: '4'
+
+  # The kernel items read machine code (spills, scalar loops, vectorization). It depends on the exact
+  # processor, not only on its instruction set, and the lists of known findings are from real ones, so
+  # this job builds on the runner that inspects instead of taking the x86-64-v3 build of the shards.
+  kernels:
+    name: Julia 1.13 - kernel machine code (native build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: '1.13'
+      - name: Record CPU model for the cache key
+        run: |
+          echo "CPU_MODEL=$(lscpu | awk -F': *' '/^Model name/{print $2; exit}' | tr -c 'A-Za-z0-9\n' '-')" >> "$GITHUB_ENV"
+      - uses: julia-actions/cache@v2
+        with:
+          cache-name: julia-cache;workflow=${{ github.workflow }};job=${{ github.job }};cpu_model=${{ env.CPU_MODEL }}
+      - uses: julia-actions/julia-runtest@v1
+        with:
+          coverage: false
+          check_bounds: 'yes'
+        env:
+          PUREBLAS_TEST_GROUP: kernels
           JULIA_NUM_THREADS: '4'
 
   # Guard-page sweep for out-of-bounds reads and writes (StrictMode `memsafe_report`). It runs outside
@@ -163,7 +238,9 @@ jobs:
           cache-name: julia-cache;workflow=${{ github.workflow }};job=${{ github.job }};cpu_model=${{ env.CPU_MODEL }}
       - uses: julia-actions/julia-buildpkg@v1
       - name: memsafe_verify.jl
-        run: julia --project=. test/memsafe_verify.jl
+        # `--check-bounds=auto`, as a user runs the package: the probes look for what an `@inbounds`
+        # access does past the end of an argument, which `yes` would turn into a BoundsError first.
+        run: julia --project=. --check-bounds=auto test/memsafe_verify.jl
 
   # AUTHORITATIVE trim gate: actually build libpureblas.so via juliac --trim=safe. The `checks` job's
   # StrictModeTest @test_trim_compatible + TrimCheck @validate are dev-time HEURISTICS that miss the

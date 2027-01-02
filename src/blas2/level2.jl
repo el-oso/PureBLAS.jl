@@ -1,18 +1,24 @@
-# BLAS Level-2: matrix-vector. gemv (y = α·op(A)·x + β·y) and ger (A += α·x·yᵀ). Both reduce to the
-# Level-1 column kernels: gemv-N and ger are column axpys (`_axpy_simd!`), gemv-T/C are column dots
-# (`_dot_simd`). Real dense unit-stride takes the SIMD path; complex / Dual / strided take a generic
-# scalar loop (AD-traceable), except that a gemv over BLAS floats with strided x or y packs the vectors
-# and runs the unit-stride kernels (`_gemv_packed!`). A is column-major; for the SIMD path A[:,j] is a
-# contiguous segment.
+# BLAS Level-2: matrix-vector. gemv (y = α·op(A)·x + β·y), ger (A += α·x·yᵀ), symv/hemv, trmv, trsv.
+# A is column-major, so a column A[:,j] is a contiguous segment. Dense unit-stride operands that all
+# share one element type take SIMD kernels: real (Float32/Float64), complex, and pair types such as a
+# one-partial `ForwardDiff.Dual` (`_pairT`), the last two through the kernels tagged with `_palg`.
+# gemv-N has its own row-block and column-panel kernels; ger, trmv and trsv are built on the Level-1
+# column kernels (`_axpy_simd!`, `_dot_simd` and their pair forms) plus fused panel kernels.
+# Everything else (any other `T <: Number`, mixed element types, strided operands) takes a generic
+# scalar loop, which is what AD traces, except that a gemv over BLAS floats with strided x or y packs
+# the vectors and runs the unit-stride kernels (`_gemv_packed!`).
+#
+# Shortcut tests on α, β and vector entries use `_exactzero`/`_exactone` (core.jl), never `iszero`/
+# `isone`: a dual number with value 0 and a nonzero partial must not be skipped.
 
 # y .*= β, with β==0 → 0 (overwrite, ignoring NaN/Inf per BLAS) and β==1 → no-op.
 @inline function _scale_y!(n::Int, β::Number, y, incy::Integer)
-    if iszero(β)
+    if _exactzero(β)
         iy = _start(n, incy)
         @inbounds for _ in 1:n
             _st!(y, iy, zero(_et(y))); iy += incy
         end
-    elseif !isone(β)
+    elseif !_exactone(β)
         _scal!(n, β, y, incy)
     end
     return
@@ -248,8 +254,8 @@ const _GEMVN_MINNER_MAXA = @load_preference("gemvn_minner_maxa", 4 * _L3_BYTES):
 # The row-block route is taken when any of these holds:
 #   (a) A is L1-resident, `m·n·sz ≤ _L1_BYTES`: nothing streams, and keeping y in registers beats any
 #       y re-stream.
-#   (b) one row block spans the column, `m ≤ MRmax·W`: the "chunks" are whole columns, so the
-#       row-block reads A as one contiguous stream with no y traffic.
+#   (b) one row block spans the column, `m ≤ _GEMVN_ONEBLOCK·W`: the "chunks" are whole columns, so
+#       the row-block reads A as one contiguous stream with no y traffic.
 #   (c) `n` is at most the panel route's own width — `2·_GEMVN_NP_WIDE` for m-inner, whose column
 #       remainder runs as single-column panels that each re-stream y, and `_GEMV_NP` for the old panel
 #       driver, which below one panel IS a row-block that keeps y in memory instead of registers — and
@@ -279,7 +285,7 @@ const _GEMVN_RB = @load_preference("gemvn_rb", _vwidth(Float64) == 4 ? 64 : 448)
     f >= 0 && return n <= f                      # forced: the plain n cut, for A/B probes
     sz = sizeof(T)
     m * n * sz <= _L1_BYTES && return true                                   # (a)
-    m <= last(_GEMVN_ROWBLOCK_MRS) * _vwidth(T) && return true               # (b)
+    m <= _GEMVN_ONEBLOCK * _vwidth(T) && return true                         # (b)
     aliased = (lda * sz) % _L1_WAY_BYTES == 0
     !aliased && n <= (_gemvn_minner() ? 2 * _GEMVN_NP_WIDE : _GEMV_NP) && return true   # (c)
     # (d): every column start `abase + j·lda·sz` on a line, i.e. the base AND the stride
@@ -378,6 +384,73 @@ end
     end
     push!(body.args, :(return nothing))
     return body
+end
+
+# One row block for the whole column: NV vectors, only the last one masked (`mrows` rows in all), so
+# A is read once, as one contiguous stream when `lda == m`, and no row waits in a remainder block whose
+# single accumulator is one fma chain n long. `y[i]` is the same fma chain over j as in the other
+# row-block kernels.
+#
+# MEASURED, Zen4, time of the 8-vector row blocks (and the panel route where rule (b) of
+# `_gemvn_rowblock_route` does not hold without this kernel) over this kernel, same bits, fresh
+# operands per sample:
+#   Float64  m x n   65x65  72x72  100x100  104x104  127x127  128x128  100x1000  100x4096  128x1000
+#                    1.28   1.07   1.12     1.08     1.19     1.00     1.11      1.27      1.03
+#   Float32  130x130 1.34, 200x200 1.17, 256x256 1.00, 200x1000 1.16
+# With every vector masked instead (`_gemv_n_block_masked!`) a column costs two instructions per
+# vector, and the gain at 100x40 is lost.
+@generated function _gemv_n_block_tail!(
+        yb::Ptr{T}, Ab::Ptr{T}, lda::Int, xp::Ptr{T}, n::Int,
+        α::T, β::T, mrows::Int, ::Val{NV}, ::Val{B0}
+    ) where {T, NV, B0}
+    W = _vwidth(T); V = Vec{W, T}; sz = sizeof(T)
+    c = [Symbol(:c, v) for v in 1:NV]
+    off(v) = (v - 1) * W * sz
+    ld(p, v) = v == NV ? :(vload($V, $p + $(off(v)), k)) : :(vload($V, $p + $(off(v))))
+    return quote
+        k = (Vec{$W, Int}($(Expr(:tuple, (0:(W - 1))...))) + $((NV - 1) * W)) < mrows
+        $(B0 ? :(nothing) : :(bv = $V(β)))
+        $((B0 ? :($(c[v]) = zero($V)) : :($(c[v]) = bv * $(ld(:yb, v))) for v in 1:NV)...)
+        av = $V(α)
+        for j in 0:(n - 1)
+            xj = av * $V(unsafe_load(xp, j + 1)); pj = Ab + j * lda * $sz
+            $((:($(c[v]) = muladd($(ld(:pj, v)), xj, $(c[v]))) for v in 1:NV)...)
+        end
+        $((v == NV ? :(vstore($(c[v]), yb + $(off(v)), k)) : :(vstore($(c[v]), yb + $(off(v)))) for v in 1:NV)...)
+        return nothing
+    end
+end
+
+# The tallest single block: one accumulator per vector of the column. Half of the register file, which
+# is the range measured on AVX-512 (9 to 16 vectors); with 16 registers it equals the tallest height of
+# `_GEMVN_ROWBLOCK_MRS` and `_gemv_n_oneblock!` is never called. Every host with 32 vector registers
+# takes this kernel; it is measured on Zen4 only.
+# PDM: Derived — formula over `_NVREG`
+const _GEMVN_ONEBLOCK = clamp(_NVREG ÷ 2, last(_GEMVN_ROWBLOCK_MRS), 16)   # 16: the last arm below
+@inline function _gemv_n_oneblock!(m::Int, n::Int, α::T, A, x, y, β::T, b0::Val) where {T <: BlasReal}
+    nv = cld(m, _vwidth(T))                                   # 9 to 16
+    GC.@preserve A x y begin
+        ap = pointer(A); lda = stride(A, 2); xp = _ptr(x); yp = _ptr(y)
+        # Each arm is the value of `nv` as a type: the number of vectors of this column, not a tuned one.
+        if nv <= 9
+            _gemv_n_block_tail!(yp, ap, lda, xp, n, α, β, m, Val(9), b0)    # req8-ok: nv as a type
+        elseif nv == 10
+            _gemv_n_block_tail!(yp, ap, lda, xp, n, α, β, m, Val(10), b0)   # req8-ok: nv as a type
+        elseif nv == 11
+            _gemv_n_block_tail!(yp, ap, lda, xp, n, α, β, m, Val(11), b0)   # req8-ok: nv as a type
+        elseif nv == 12
+            _gemv_n_block_tail!(yp, ap, lda, xp, n, α, β, m, Val(12), b0)   # req8-ok: nv as a type
+        elseif nv == 13
+            _gemv_n_block_tail!(yp, ap, lda, xp, n, α, β, m, Val(13), b0)   # req8-ok: nv as a type
+        elseif nv == 14
+            _gemv_n_block_tail!(yp, ap, lda, xp, n, α, β, m, Val(14), b0)   # req8-ok: nv as a type
+        elseif nv == 15
+            _gemv_n_block_tail!(yp, ap, lda, xp, n, α, β, m, Val(15), b0)   # req8-ok: nv as a type
+        else
+            _gemv_n_block_tail!(yp, ap, lda, xp, n, α, β, m, Val(16), b0)   # req8-ok: nv as a type
+        end
+    end
+    return y
 end
 
 # `MR` is a PARAMETER for the same reason `_gemv_n_paneldrv!` takes one: so a calibrator or probe can
@@ -689,7 +762,9 @@ end
         # out, so on a tuned box the row-block height was whatever the panel wanted, and the law's
         # own correctness went unmeasured on exactly the hosts that decide the gate.
         mr = _gemvn_rowblock_mr(m, n, _vwidth(T), T)
-        if mr == 8
+        if last(_GEMVN_ROWBLOCK_MRS) * _vwidth(T) < m <= _GEMVN_ONEBLOCK * _vwidth(T)
+            _gemv_n_oneblock!(m, n, α, A, x, y, β, Val(B0))
+        elseif mr == 8
             _gemv_n_rowblock!(m, n, α, A, x, y, β, Val(B0), Val(8))
         elseif mr == 6
             _gemv_n_rowblock!(m, n, α, A, x, y, β, Val(B0), Val(6))
@@ -698,9 +773,9 @@ end
         else
             _gemv_n_rowblock!(m, n, α, A, x, y, β, Val(B0), Val(2))
         end
-    # `mroute`, NOT `m`: this predicate selects between two drivers whose n-chunking differs — minner
-    # uses `_gemvn_minner_np` columns per panel, the old path a flat `_GEMV_NP` — so a row band that
-    # flipped it would accumulate `y[i]` in a different order. req#11, not tuning.
+        # `mroute`, NOT `m`: this predicate selects between two drivers whose n-chunking differs — minner
+        # uses `_gemvn_minner_np` columns per panel, the old path a flat `_GEMV_NP` — so a row band that
+        # flipped it would accumulate `y[i]` in a different order. req#11, not tuning.
     elseif _gemvn_minner() && mroute * n * sizeof(T) <= _GEMVN_MINNER_MAXA   # mid-n/L3 regime; large-n DRAM → old path (already gates)
         _gemv_n_paneldrv_minner!(m, n, α, A, x, y, β, Val(B0), mroute)
     else
@@ -725,8 +800,8 @@ end
 
 @noinline @generated function _gemv_t_block!(
         yp::Ptr{T}, ps::NTuple{NC, Ptr{T}}, xp::Ptr{T}, m::Int,
-        α::T, β::T, ::Val{NC}, ::Val{B0}, ::Val{U}, ::Val{PFB}
-    ) where {T, NC, B0, U, PFB}
+        α::T, β::T, ::Val{NC}, ::Val{B0}, ::Val{U}, ::Val{PFB}, ::Val{HALF}
+    ) where {T, NC, B0, U, PFB, HALF}
     # PFB = software-prefetch distance in BYTES ahead of each A column stream; 0 = no prefetch.
     # WHY IT EXISTS (measured, not guessed — see the bandwidth decomposition in `_measure_gemvt_pf`):
     # on Zen5 this loop reads A out of L2 at a FLAT 32 B/cycle at both n=128 and n=256 while AOCL
@@ -743,7 +818,8 @@ end
     # this differs from AOCL: shared accumulators would make each iteration a U-deep dependent chain per
     # column, trading loop overhead for latency. Independent accumulators cost NC·U registers and give
     # NC·U independent chains; the caller's `_gemvt_u_max` keeps that inside `_NVREG`.
-    W = _vwidth(T); V = Vec{W, T}; sz = sizeof(T)
+    # HALF: vectors of half the register width — see `_gemvt_half` for when the caller asks for it.
+    W = HALF ? _vwidth(T) ÷ 2 : _vwidth(T); V = Vec{W, T}; sz = sizeof(T)
     # ACCUMULATOR FOLDING, derived — no knob. Independent (column, chunk) accumulators cost NC·U
     # registers and give NC·U independent chains; that is the right trade while it FITS. Past `_NVREG`
     # the spill costs more than the extra chains buy, so fold the U chunks of a column onto ONE
@@ -1221,6 +1297,19 @@ const _GEMVT_DEEP_PREF = @load_preference("gemvt_deep", nothing)
 else
     @inline _gemvt_deep_on() = _GEMVT_DEEP_PREF::Bool
 end
+# Half-width vectors for the deep shape, Derive tier. On a part that runs 512-bit operations as two
+# 256-bit halves (`_double_pumped`), halving the width costs no arithmetic throughput. What it changes
+# is line splits: when `lda·sizeof(T)` is not a multiple of the cache line, most columns start
+# mid-line, so every full-width load (one whole line) straddles two lines, where only one of each
+# pair of half-width loads does. That matters while A is cache-resident (load-port bound) and not
+# once it streams from memory (bandwidth bound), hence `A ≤ L3`.
+# Measured on Zen4, gemv 'T', ps per element: m = 480 / 496 (aligned) 80.9 / 81.6 full vs 80.6 / 81.1
+# half; m = 505 (misaligned) 99.7 full vs 86.6 half. Gate rows with 505-row A at n = 131…2880 all
+# gain; n = 2100 square (35 MB, misaligned, from memory) loses with half width, which `A ≤ L3`
+# excludes. `nroute`, not the band's own n, so every band of a column split makes the same choice.
+@inline _gemvt_half(::Type{T}, m::Int, n::Int, lda::Int) where {T} =
+    _double_pumped(_HW) && !iszero((lda * sizeof(T)) % _CACHELINE) && m * n * sizeof(T) <= _L3_BYTES
+
 @inline function _gemvt_deep(::Type{T}, m::Int, n::Int, lda::Int) where {T}
     (_GEMVT_NC_DEEP + _GEMVT_U_DEEP + 2) <= _NVREG || return false
     _gemvt_deep_on() || return false
@@ -1268,6 +1357,21 @@ end
     return m * sizeof(T) <= _L1_BYTES &&
         (lda * sizeof(T)) % _L1_WAY_BYTES != 0
 end
+# Columns per pass of the deep shape: `_GEMVT_NC_DEEP` (true) or half of it.
+# A pass over NC columns reads NC·m elements of A and the m of x, and the next pass reads x again. x
+# is still in L1 then only if a pass fits L1 with one way to spare. Where 8 columns do not fit and 4
+# do, 4 columns save the reload of x from L2 in every pass; where neither fits, 8 columns reload it
+# half as often. With A past L2 the columns come from L3 and 8 of them per pass are the faster shape.
+# PDM: Derived — (NC + 1)·m·sizeof(T) against `_L1_BYTES - _L1_WAY_BYTES`, and A against `_L2_BYTES`.
+# `n` is the column count of the whole problem, so every band of a column split makes one choice.
+# Zen4 (32 KiB, 8 ways: 8 columns up to m = 398, 4 up to 716), A of 0.5 MiB, time with 8 columns /
+# time with 4: m = 128 1.01, 256 1.01, 448 1.01, 480 1.04, 505 1.07, 640 1.06, 800 1.00, 1000 0.92,
+# 1400 0.91; m = 505 with A of 1 MiB 1.04, of 1.5 MiB 0.98, of 1.8 MiB 0.97.
+@inline function _gemvt_deep_wide(::Type{T}, m::Int, n::Int) where {T}
+    room = _L1_BYTES - _L1_WAY_BYTES
+    return (_GEMVT_NC_DEEP + 1) * m * sizeof(T) <= room || (_GEMVT_NC_DEEP ÷ 2 + 1) * m * sizeof(T) > room ||
+        m * n * sizeof(T) > _L2_BYTES
+end
 # PDM: Literal — one x-load per 8 FMAs, the load:FMA ratio clearing the MLP plateau; _NVREG-guarded.
 const _GEMVT_NC_DEEP = 8      # one x-load per 8 FMAs: the load:FMA ratio that clears the plateau
 # PDM: Literal — 4 lines per stream, so NC*U = 32 lines named — enough to cover L2.
@@ -1281,27 +1385,29 @@ const _GEMVT_U_DEEP = 4       # 4 lines per stream per body ⇒ NC·U = 32 lines
 # clean standalone probe ranks per-column ahead there (probe-regime-must-match-live).
 # The NC-column sweep of `_gemv_t_simd!`, lifted out so NC is a `Val` the caller picks at runtime.
 # Returns the first column index NOT covered (the caller's remainder loop starts there).
+# `half` selects half-width vectors for the U=4 arm only, the one the deep shape runs.
 @inline function _gemvt_cols!(
-        ::Val{NC}, ::Val{B0}, u::Int, pf::Int, yptr, Aptr, xptr, lda::Int, m::Int, n::Int,
+        ::Val{NC}, ::Val{B0}, u::Int, pf::Int, half::Bool, yptr, Aptr, xptr, lda::Int, m::Int, n::Int,
         α::T, β::T, sz::Int
     ) where {NC, B0, T <: BlasReal}
     j = 0
     while j + NC <= n
         p = yptr + j * sz; qs = _colbases(Aptr + j * lda * sz, lda, sz, Val(NC))
         if pf >= 8 * _CACHELINE                                                # req8-ok: candidate arm
-            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(1), Val(8 * _CACHELINE))
+            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(1), Val(8 * _CACHELINE), Val(false))
         elseif pf >= 4 * _CACHELINE                                            # req8-ok: candidate arm
-            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(1), Val(4 * _CACHELINE))
+            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(1), Val(4 * _CACHELINE), Val(false))
         elseif pf >= 2 * _CACHELINE                                            # req8-ok: candidate arm
-            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(1), Val(2 * _CACHELINE))
+            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(1), Val(2 * _CACHELINE), Val(false))
         elseif u == -1
-            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(-1), Val(0))  # req8-ok: candidate arm
+            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(-1), Val(0), Val(false))  # req8-ok: candidate arm
         elseif u >= 4
-            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(4), Val(0))  # req8-ok: candidate arm
+            half ? _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(4), Val(0), Val(true)) :  # req8-ok: candidate arm
+                _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(4), Val(0), Val(false))
         elseif u >= 2
-            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(2), Val(0))  # req8-ok: candidate arm
+            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(2), Val(0), Val(false))  # req8-ok: candidate arm
         else
-            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(1), Val(0))
+            _gemv_t_block!(p, qs, xptr, m, α, β, Val(NC), Val(B0), Val(1), Val(0), Val(false))
         end
         j += NC
     end
@@ -1403,10 +1509,10 @@ end
         # to the non-deep kernel below (bench/probes: zen5_gemvt_pf.jl).
         # `nroute`, NOT `n`: the deep shape changes the accumulator count, hence the fold tree.
         if _gemvt_deep(T, m, nroute, lda) && nc0 == 4 && u0 == 1
-            jd = !blk ? 0 : _gemvt_cols!(
-                    Val(_GEMVT_NC_DEEP), Val(B0), _GEMVT_U_DEEP, 0,
-                    yptr, Aptr, xptr, lda, m, n, α, β, sz
-                )
+            half = _gemvt_half(T, m, nroute, lda)
+            jd = !blk ? 0 : _gemvt_deep_wide(T, m, nroute) ?
+                _gemvt_cols!(Val(_GEMVT_NC_DEEP), Val(B0), _GEMVT_U_DEEP, 0, half, yptr, Aptr, xptr, lda, m, n, α, β, sz) :
+                _gemvt_cols!(Val(_GEMVT_NC_DEEP ÷ 2), Val(B0), _GEMVT_U_DEEP, 0, half, yptr, Aptr, xptr, lda, m, n, α, β, sz)
             @inbounds while jd < n
                 sd = _dot_simd(m, Aptr + jd * lda * sz, xptr, T)
                 yjd = unsafe_load(yptr, jd + 1)
@@ -1417,9 +1523,9 @@ end
         end
         u = u0; pf = pf0; nc = nc0
         j = !blk ? 0 :
-            nc >= 16 ? _gemvt_cols!(Val(16), Val(B0), u, pf, yptr, Aptr, xptr, lda, m, n, α, β, sz) :  # req8-ok: candidate arm
-            nc >= 8 ? _gemvt_cols!(Val(8), Val(B0), u, pf, yptr, Aptr, xptr, lda, m, n, α, β, sz) :  # req8-ok: candidate arm
-            _gemvt_cols!(Val(4), Val(B0), u, pf, yptr, Aptr, xptr, lda, m, n, α, β, sz)
+            nc >= 16 ? _gemvt_cols!(Val(16), Val(B0), u, pf, false, yptr, Aptr, xptr, lda, m, n, α, β, sz) :  # req8-ok: candidate arm
+            nc >= 8 ? _gemvt_cols!(Val(8), Val(B0), u, pf, false, yptr, Aptr, xptr, lda, m, n, α, β, sz) :  # req8-ok: candidate arm
+            _gemvt_cols!(Val(4), Val(B0), u, pf, false, yptr, Aptr, xptr, lda, m, n, α, β, sz)
         @inbounds while j < n           # remainder columns: per-column dot
             s = _dot_simd(m, Aptr + j * lda * sz, xptr, T)
             yj = unsafe_load(yptr, j + 1)
@@ -1451,7 +1557,7 @@ end
 # 2 ymm each). gemvN is ILP-bound: more independent tiles hide Zen3's fma latency — but 2W-wide accs
 # eat the 16-ymm file fast, so MR=4 (4 chains, ~14 ymm) is the measured AVX2 optimum (MR=5 spills,
 # split-accumulators need MR too small to amortize A). AVX-512's 32 zmm has ample room. Swept per box.
-# PDM: Literal — panel height of `_gemv_n_cmplx!`, which hemv uses. | tune: candidate, hemv shapes
+# PDM: Literal — row-tile height of `_gemv_n_cmplx!`, which no BLAS entry calls, so no call reads it. | tune: n/a
 const _CGEMV_MR = @load_preference("cgemv_mr", 4)::Int
 # Complex gemv-T/C column-block width (cols/pass). NC=4 both ISAs: AVX2 via half-width Vec{W} accs (see
 # _CGEMVT_HALF below), AVX-512 via full-width Vec{2W}. Sharing xc + its swap across the block is the win
@@ -1677,12 +1783,10 @@ end
 # precisely req#8b's tell for Measure tier. Only the LARGE-A tier is common ground: both boxes put the
 # optimum at 3W/2 once A > L3/2, and both put it above the shipping value.
 #
-# SO ONLY THAT TIER MOVES. Below L3/2 the shipping `_CGEMVN_NC` is kept byte-for-byte — no size on
-# either box regresses (Zen4 n=256/512 measure 1.000/0.999 at NC=4). Above it, the value is measured
-# on-host over the DERIVED candidate set {W, 3W/2}. The boundary (L3 residency) is Derive tier; the
-# value inside it is Measure tier. The A ≤ L3/2 tiers are left as a known-unclaimed +7.6% on Zen4 at
-# n=512 rather than shipping a rule that regresses Zen3 — widening the harness to three measured tiers
-# is the follow-up, and it needs its own fleet validation.
+# Above L3/2 the value comes from the DERIVED candidate set {W, 3W/2}. Between 2·L2 and L3/2 the panel
+# is W columns wide where W exceeds `_CGEMVN_NC` (see `_gemv_n_ri_cmplx!`): that is NC = 8 on Zen4 and
+# leaves Zen3, where W equals `_CGEMVN_NC`, on the shipping panel. Up to 2·L2 every host keeps
+# `_CGEMVN_NC`.
 @inline function _cgemvn_abytes(::Type{T}, m::Int, n::Int) where {T}
     return 2 * m * n * sizeof(T)                    # A is complex: two reals per element
 end
@@ -1707,7 +1811,7 @@ function _gemv_n_ri_run!(
             @inbounds for i in 1:(2m)
                 unsafe_store!(yp, zero(T), i)
             end
-        elseif !isone(β)
+        elseif !_exactone(β)
             βr, βi = _parts(β)
             _scal_pair_simd!(_palg(P), m, βr, βi, _ptr(y))   # a Ptr: `_pairreal` has no view/PtrVector method
         end
@@ -1784,18 +1888,29 @@ end
 # consulting it there would be a probe-regime error even if it were free.
 function _gemv_n_ri_cmplx!(m::Int, n::Int, α::P, A, x, y, β::P, ::Val{B0}) where {P, B0}
     T = _pairvT(P)
-    # Below L3/2 keep the shipping panel byte-for-byte (no size on either box regresses there); above it,
-    # take the measured value. The BOUNDARY is Derive tier (L3 residency), the VALUE inside it is Measure.
+    # Three tiers by the size of A: up to 2·L2 the shipping panel, up to L3/2 a panel of W columns where W
+    # exceeds the shipping width, above L3/2 the measured value. Both boundaries are Derive tier.
     if _cgemvn_abytes(T, m, n) > _L3_BYTES ÷ 2
         nc = _cgemvn_nc_big()
         # `nc` is one of three compile-time-known values, so branch to a specialization rather than
-        # building `Val(nc)` — and note the branch must be exhaustive over what the tuner can return,
-        # since falling through silently applies `_CGEMVN_NC` instead (correct, just not what was tuned).
+        # building `Val(nc)`. Falling through applies `_CGEMVN_NC` (correct, just not the tier).
+        # THE TIER IS LIVE ONLY FOR A Float64 REAL TYPE: `_CGEMVN_NC_BIG` is a formula over
+        # `_vwidth(Float64)` and the arms below compare it with `_vwidth(T)`, which is twice that for
+        # Float32, so ComplexF32 and Float32 pairs match neither arm and keep the shipping panel at
+        # every size. The tier's measurements are Float64 ones.
         if nc == 3 * _vwidth(T) ÷ 2
             return _gemv_n_ri_run!(m, n, α, A, x, y, β, Val(B0), Val(3 * _vwidth(T) ÷ 2), Val(false))
         elseif nc == _vwidth(T)
             return _gemv_n_ri_run!(m, n, α, A, x, y, β, Val(B0), Val(_vwidth(T)), Val(false))
         end
+    elseif _cgemvn_abytes(T, m, n) > 2 * _L2_BYTES && _CGEMVN_NC < _vwidth(T) == _vwidth(Float64)
+        # A streams from L3: a panel of W columns keeps W column streams open, one per lane of the x
+        # vector. Only a host whose W exceeds `_CGEMVN_NC` takes this arm, and only for a Float64 real
+        # type, which is what is measured. Below 2·L2 the wider panel loses (0.96 at A = 1.5·L2).
+        # MEASURED, Zen4 (W = 8, L2 = 1 MB), ComplexF64 square, time at `_CGEMVN_NC` = 4 over time at W:
+        #   A (MB)  1.0   1.6   2.0   2.4   3.1   4.0   5.5   7.5   8.0
+        #           0.94  0.96  1.02  1.04  1.09  1.07  1.11  1.10  1.11
+        return _gemv_n_ri_run!(m, n, α, A, x, y, β, Val(B0), Val(_vwidth(T)), Val(false))
     end
     return _gemv_n_ri_ship!(m, n, α, A, x, y, β, Val(B0))
 end
@@ -1846,6 +1961,8 @@ end
 
 # Driver: pre-scale y by β once, then column-panels × row-tiles accumulate (RMW y). W-remainder blocks
 # (Val(1)) + scalar tail per panel handle m not a multiple of MR·W.
+# No BLAS entry calls this driver: complex gemv-N runs `_gemv_n_ri_cmplx!`, and hemv runs
+# `_hemv_rect_cmplx!` and `_hemv_col_cmplx!`.
 function _gemv_n_cmplx!(
         m::Int, n::Int, α::Complex{T}, A, x, y, β::Complex{T}, ::Val{B0},
         ::Val{MR} = Val(_CGEMV_MR)
@@ -1857,7 +1974,7 @@ function _gemv_n_cmplx!(
             @inbounds for i in 1:(2m)
                 unsafe_store!(yp, zero(T), i)
             end       # y := 0
-        elseif !isone(β)
+        elseif !_exactone(β)
             _scal_cmplx_simd!(m, real(β), imag(β), y)                           # y := β·y
         end
         np = m * n <= _CGEMV_RB ? n : _CGEMV_NP     # one wide panel if A fits cache, else stream
@@ -1996,7 +2113,7 @@ end
 function _gemv_tc_run!(
         m::Int, n::Int, α::P, A, x, β::P, y, ::Val{CJ}, ::Val{NC}, ::Val{HALF}
     ) where {P, CJ, NC, HALF}
-    z = iszero(β); csz = sizeof(P)
+    z = _exactzero(β); csz = sizeof(P)
     GC.@preserve A x y begin
         Ap = pointer(A); lda = stride(A, 2); xp = _ptr(x); yp = _ptr(y)
         j = 0
@@ -2081,7 +2198,7 @@ end
 @inline function _gemv_pack_ok(A, x, y, incx::Integer, incy::Integer)
     T = eltype(A)
     return T <: BlasFloat && eltype(x) === T && eltype(y) === T && _strided1(A) &&
-        !iszero(incx) && !iszero(incy) && !(incx == 1 && _dense1(x) && incy == 1 && _dense1(y))
+        !(incx == 1 && _dense1(x) && incy == 1 && _dense1(y)) && !iszero(incx) && !iszero(incy)
 end
 
 """
@@ -2102,16 +2219,16 @@ route and produces the same bits, including at every thread count.
     lx, ly = trans ? (m, n) : (n, m)
     xd = incx == 1 && _dense1(x)
     yd = incy == 1 && _dense1(y)
-    # NOTHING ESCAPES: the handles go down into `_copy!` and `_gemv!` and are dropped at block end.
+    # NOTHING ESCAPES: the handles go down into `_copy!` and `_gemv_unit!` and are dropped at block end.
     GC.@preserve x y begin
         @scope arn begin
             xb = borrow!(arn, T, xd ? 0 : lx)
             yb = borrow!(arn, T, yd ? 0 : ly)
             xd || _copy!(lx, x, incx, xb, 1)
-            (yd || iszero(β)) || _copy!(ly, y, incy, yb, 1)
+            (yd || _exactzero(β)) || _copy!(ly, y, incy, yb, 1)
             xv = xd ? PtrVector{T}(_ptr(x), lx) : xb
             yv = yd ? PtrVector{T}(_ptr(y), ly) : yb
-            _gemv!(trans, cj, m, n, α, A, xv, 1, β, yv, 1)
+            _gemv_unit!(trans, cj, m, n, α, A, xv, β, yv)
             yd || _copy!(ly, yb, 1, y, incy)
             nothing
         end
@@ -2119,56 +2236,48 @@ route and produces the same bits, including at every thread count.
     return y
 end
 
-function _gemv!(
+# The routes of gemv that need no copy of x or y: α == 0, and the kernels for increments 1 with x and y
+# dense. Returns whether one of them computed y.
+@inline function _gemv_kernels!(
         trans::Bool, cj::Bool, m::Integer, n::Integer, α::Number, A, x, incx::Integer,
         β::Number, y, incy::Integer
     )
     if !trans
-        if iszero(α)
-            _scale_y!(Int(m), β, y, incy); return y
+        if _exactzero(α)
+            _scale_y!(Int(m), β, y, incy); return true
         end
         # Apple SME, ahead of the SIMD path. `y` lives in ZA while the columns of A stream past, so
         # the matrix is traversed once rather than once per column: 1013 GB/s against the SIMD
         # path's 118 on an M6. The predicate declines every shape the kernel cannot read directly.
         if _sme_gemv_eligible(eltype(A), Int(m), Int(n), trans, cj, A, x, y, incx, incy, β)
-            return _sme_gemv!(Int(m), Int(n), Float64(α), A, x, Float64(β), y)
+            _sme_gemv!(Int(m), Int(n), Float64(α), A, x, Float64(β), y)
+            return true
         end
         if _l2_simd_ok(A, x, y, incx, incy)   # column-panel kernel handles all n; β folded in
             αT = convert(eltype(A), α); βT = convert(eltype(A), β)
-            return _gemv_n_simd!(Int(m), Int(n), αT, A, x, y, βT, iszero(β))
+            _gemv_n_simd!(Int(m), Int(n), αT, A, x, y, βT, _exactzero(β))
+            return true
         end
         if _l2c_ok(A, x, y, incx, incy)       # complex N → OB-structure ri kernel (column-streaming; measured
             αc = convert(eltype(A), α); βc = convert(eltype(A), β)   # ≥ the row-tile at every n on BOTH AVX2 and
             # AVX-512 — the row-tile's 8-col-panel restreaming of y is L3-hostile at mid-n, e.g. Zen4 n=1024
-            # 0.77→1.00, n=512 1.11→1.31. (Row-tile _gemv_n_cmplx! is kept: hemv still uses it internally.)
-            return iszero(β) ? _gemv_n_ri_cmplx!(Int(m), Int(n), αc, A, x, y, βc, Val(true)) :
+            # 0.77→1.00, n=512 1.11→1.31.
+            _exactzero(β) ? _gemv_n_ri_cmplx!(Int(m), Int(n), αc, A, x, y, βc, Val(true)) :
                 _gemv_n_ri_cmplx!(Int(m), Int(n), αc, A, x, y, βc, Val(false))
+            return true
         end
         if _l2p_ok(A, x, y, incx, incy)       # dual pairs → the SAME ri kernel, tagged (docs/src/dual_l2.md)
             αd = convert(eltype(A), α); βd = convert(eltype(A), β)
-            return iszero(βd) ? _gemv_n_ri_cmplx!(Int(m), Int(n), αd, A, x, y, βd, Val(true)) :
+            _exactzero(βd) ? _gemv_n_ri_cmplx!(Int(m), Int(n), αd, A, x, y, βd, Val(true)) :
                 _gemv_n_ri_cmplx!(Int(m), Int(n), αd, A, x, y, βd, Val(false))
-        end
-        if _gemv_pack_ok(A, x, y, incx, incy)
-            return _gemv_packed!(false, cj, Int(m), Int(n), α, A, x, incx, β, y, incy)
-        end
-        _scale_y!(Int(m), β, y, incy)
-        ix = _start(n, incx)
-        @inbounds for j in 1:n
-            axj = α * _ld(x, ix); ix += incx
-            if !iszero(axj)
-                iy = _start(m, incy)
-                for i in 1:m
-                    _st!(y, iy, _ld(y, iy) + axj * A[i, j]); iy += incy
-                end
-            end
+            return true
         end
     else
         # α==0 ⇒ y := βy with A and x NOT referenced (reference ?gemv). The !trans branch above has had
         # this since forever; the trans branch did not, so `gemv 'T'` with α=0 over an A holding Inf/NaN
         # produced NaN in y. Note the output length here is n, not m. Found 2026-08-01 by review.
-        if iszero(α)
-            _scale_y!(Int(n), β, y, incy); return y
+        if _exactzero(α)
+            _scale_y!(Int(n), β, y, incy); return true
         end
         # Apple SME, ahead of the SIMD path — the mirror of the untransposed branch above. The
         # columns of A stream past exactly as they do there; what differs is that each column
@@ -2178,7 +2287,8 @@ function _gemv!(
         # m=512 up, and the predicate declines the small m where the per-group fold does not
         # amortise.
         if _sme_gemvt_eligible(eltype(A), Int(m), Int(n), trans, cj, A, x, y, incx, incy)
-            return _sme_gemvt!(Int(m), Int(n), Float64(α), A, x, Float64(β), y)
+            _sme_gemvt!(Int(m), Int(n), Float64(α), A, x, Float64(β), y)
+            return true
         end
         if _l2_simd_ok(A, x, y, incx, incy)
             αT = convert(eltype(A), α); βT = convert(eltype(A), β)
@@ -2196,26 +2306,59 @@ function _gemv!(
                 # `blk` decided ONCE here and carried, so the chunks, a lost claim and the serial arm
                 # below cannot disagree. Same value this entry has always used.
                 GC.@preserve A x y _gemvt_threaded!(
-                    Int(m), Int(n), αT, pointer(A), stride(A, 2), _ptr(x), _ptr(y), βT, iszero(β), nw,
+                    Int(m), Int(n), αT, pointer(A), stride(A, 2), _ptr(x), _ptr(y), βT, _exactzero(β), nw,
                     !_gemvt_perscan(Int(m), Int(n), eltype(A))
                 )
-                return y
+                return true
             end
-            return iszero(β) ? _gemv_t_simd!(Int(m), Int(n), αT, A, x, βT, y, Val(true)) :
+            _exactzero(β) ? _gemv_t_simd!(Int(m), Int(n), αT, A, x, βT, y, Val(true)) :
                 _gemv_t_simd!(Int(m), Int(n), αT, A, x, βT, y, Val(false))
+            return true
         end
         if _l2c_ok(A, x, y, incx, incy)                          # complex T/C → per-column SIMD dot
             αc = convert(eltype(A), α); βc = convert(eltype(A), β)
-            return cj ? _gemv_tc_cmplx!(Int(m), Int(n), αc, A, x, βc, y, Val(true)) :
+            cj ? _gemv_tc_cmplx!(Int(m), Int(n), αc, A, x, βc, y, Val(true)) :
                 _gemv_tc_cmplx!(Int(m), Int(n), αc, A, x, βc, y, Val(false))
+            return true
         end
         if _l2p_ok(A, x, y, incx, incy)                          # dual pairs: 'C' == 'T' (conj is the identity)
             αd = convert(eltype(A), α); βd = convert(eltype(A), β)
-            return _gemv_tc_cmplx!(Int(m), Int(n), αd, A, x, βd, y, Val(false))
+            _gemv_tc_cmplx!(Int(m), Int(n), αd, A, x, βd, y, Val(false))
+            return true
         end
-        if _gemv_pack_ok(A, x, y, incx, incy)
-            return _gemv_packed!(true, cj, Int(m), Int(n), α, A, x, incx, β, y, incy)
+    end
+    return false
+end
+
+# gemv on x and y of increment 1, for `_gemv_packed!`. It calls the kernels and not `_gemv!`: `_gemv!` calls
+# `_gemv_packed!`, and through a call cycle inference gives up on the inner call, which `juliac --trim`
+# rejects.
+@noinline function _gemv_unit!(trans::Bool, cj::Bool, m::Int, n::Int, α::Number, A, x, β::Number, y)
+    _gemv_kernels!(trans, cj, m, n, α, A, x, 1, β, y, 1) || error("gemv: no kernel for packed operands")
+    return
+end
+
+function _gemv!(
+        trans::Bool, cj::Bool, m::Integer, n::Integer, α::Number, A, x, incx::Integer,
+        β::Number, y, incy::Integer
+    )
+    _gemv_kernels!(trans, cj, m, n, α, A, x, incx, β, y, incy) && return y
+    if _gemv_pack_ok(A, x, y, incx, incy)
+        return _gemv_packed!(trans, cj, Int(m), Int(n), α, A, x, incx, β, y, incy)
+    end
+    if !trans
+        _scale_y!(Int(m), β, y, incy)
+        ix = _start(n, incx)
+        @inbounds for j in 1:n
+            # No skip for a zero x[j]: the SIMD kernels accumulate every column, and a NaN or Inf in
+            # A[:,j] has to reach y the same way on every route.
+            axj = α * _ld(x, ix); ix += incx
+            iy = _start(m, incy)
+            for i in 1:m
+                _st!(y, iy, _ld(y, iy) + axj * A[i, j]); iy += incy
+            end
         end
+    else
         s0 = zero(_et(A)) * zero(_et(x))
         iy = _start(n, incy)
         @inbounds for i in 1:n
@@ -2226,7 +2369,7 @@ function _gemv!(
                 s += aij * _ld(x, ix); ix += incx
             end
             yi = _ld(y, iy)
-            _st!(y, iy, (iszero(β) ? zero(yi) : β * yi) + α * s); iy += incy
+            _st!(y, iy, (_exactzero(β) ? zero(yi) : β * yi) + α * s); iy += incy
         end
     end
     return y
@@ -2437,17 +2580,37 @@ end
         # `_ptr(a) = pointer(a)` const-folds either way, so the native path is unchanged.
         Aptr = pointer(A); xptr = _ptr(x); yptr = _ptr(y); lda = stride(A, 2); sz = sizeof(T)
         jc = 0
-        while jc + NP <= n
-            _ger_panel!(Aptr, lda, xptr, yptr, jc, m, α, 0, Val(NP), Val(_GER_PANEL_U))   # pf=0: NP is the lever
-            jc += NP
-        end
-        @inbounds while jc < n                                                            # remainder columns (< NP)
-            ayj = α * unsafe_load(yptr, jc + 1)
-            iszero(ayj) || _axpy_simd!(m, ayj, xptr, Aptr + jc * lda * sz, 0)
-            jc += 1
+        @inbounds while jc < n
+            if jc + NP <= n && !_ger_zero_coef(α, yptr, jc, NP, false)
+                _ger_panel!(Aptr, lda, xptr, yptr, jc, m, α, 0, Val(NP), Val(_GER_PANEL_U))   # pf=0: NP is the lever
+                jc += NP
+            else
+                # Column by column, skipping a zero coefficient: the remainder columns (< NP), and a
+                # full group that holds a zero coefficient (see `_ger_zero_coef`).
+                je = min(n, jc + NP)
+                while jc < je
+                    ayj = α * unsafe_load(yptr, jc + 1)
+                    _exactzero(ayj) || _axpy_simd!(m, ayj, xptr, Aptr + jc * lda * sz, 0)
+                    jc += 1
+                end
+            end
         end
     end
     return A
+end
+
+# Does any of the `np` columns after `jc` have the coefficient α·y[j] (α·conj(y[j]) for `cj`) exactly
+# zero? ger leaves such a column untouched, as reference `?ger` does (`IF (Y(JY).NE.ZERO)`): adding
+# 0·x would write NaN where x is Inf or NaN and turn a -0.0 into +0.0. A panel kernel updates all of
+# its columns, so a group with a zero coefficient goes column by column instead. One multiply and
+# compare per column, outside the row loop.
+@inline function _ger_zero_coef(α, yp::Ptr, jc::Int, np::Int, cj::Bool)
+    z = false
+    for c in 1:np
+        yj = unsafe_load(yp, jc + c)
+        z |= _exactzero(α * (cj ? conj(yj) : yj))
+    end
+    return z
 end
 
 # Static Val ladder: runtime NP (from _ger_np()) → a compile-time Val{NP} driver call. One branch, each arm
@@ -2495,7 +2658,7 @@ end
         Aptr = pointer(A); xptr = _ptr(x); yptr = _ptr(y); lda = stride(A, 2); sz = sizeof(T)
         @inbounds for j in 1:n
             ayj = α * unsafe_load(yptr, j)
-            iszero(ayj) || _axpy_simd!(m, ayj, xptr, Aptr + (j - 1) * lda * sz, pf)  # A[:,j] += ayj·x
+            _exactzero(ayj) || _axpy_simd!(m, ayj, xptr, Aptr + (j - 1) * lda * sz, pf)  # A[:,j] += ayj·x
         end
     end
     return A
@@ -2508,8 +2671,10 @@ end
 # native registers, so a column costs 4 registers here versus 1 there. That is why NP is capped by
 # `_NVREG` at the call site rather than inheriting the real path's value unexamined.
 # THE SAME BODY SERVES THE DUAL ger (docs/src/dual_l2.md §2.3): the inner update is the axpy form
-# `A += ay·x` with the hoisted pair scalar `ay = α·y[j]`, so the tag is exactly the axpy tag — `_pair_shuf`
-# (swap-adjacent / duplicate-even) and the sign vector (`[−ai,+ai,…]` / `[0,+ai,…]`). Of the four scalar
+# `A += ay·x` with the hoisted pair scalar `ay = α·y[j]`, so the tag is exactly the axpy tag — the cross
+# term `_pair_oddsel` (swap-adjacent / `[0, x_v, …]`) and the sign vector (`[−ai,+ai,…]` / `[−0,+ai,…]`).
+# The dual value lane therefore adds `0·(−0) = −0`, which changes no bit of it: an infinite `x_v` stays
+# infinite, as in the scalar tail. Of the four scalar
 # products in α·x_i·y_j only `x_p·y_p` is ε², and it never forms: `x_p` only ever meets `ay_v`. The scalar tail
 # is per-algebra. The complex instantiation is byte-identical (bench/probes/dual_l23_native.jl).
 @inline _ger_panel_cmplx!(Ap::Ptr{Complex{T}}, lda::Int, xp::Ptr{Complex{T}}, yp::Ptr{Complex{T}}, jc::Int, m::Int, α::Complex{T}, np::Val, cj::Val, u::Val, half::Val) where {T <: BlasReal} =
@@ -2525,9 +2690,8 @@ end
     # wide layout could only afford 4. Same trick `_CGEMVT_HALF` already plays for gemv-T/C.
     W = _vwidth(T); lanes = HALF ? W : 2W; cstep = lanes ÷ 2   # complex elements per vector
     V2 = Vec{lanes, T}; sz = sizeof(T); step = U * cstep
-    swp = _pair_shuf(ALG, lanes)
     body = quote
-        pxr = Ptr{$T}(xp)                                  # real-interleaved views for the vector loads
+        pxr = Ptr{$T}(xp)                                # real-interleaved views for the vector loads
         par = Ptr{$T}(Ap)
     end
     for c in 1:NP
@@ -2544,7 +2708,7 @@ end
                     $(
                         Expr(
                             :tuple, (
-                                iseven(l) ? (cplx ? :(-$im) : zero(T)) :
+                                iseven(l) ? (cplx ? :(-$im) : -zero(T)) :
                                     im for l in 0:(lanes - 1)
                             )...
                         )
@@ -2557,7 +2721,7 @@ end
     main = quote end
     for u in 1:U
         push!(main.args, :($(Symbol(:xv, u)) = vload($V2, pxr + (i + $((u - 1) * cstep)) * 2 * $sz)))
-        push!(main.args, :($(Symbol(:xs, u)) = shufflevector($(Symbol(:xv, u)), Val($swp))))
+        push!(main.args, :($(Symbol(:xs, u)) = $(_pair_oddsel(ALG, V2, lanes, Symbol(:xv, u)))))
     end
     for c in 1:NP, u in 1:U
         push!(main.args, :(p = $(Symbol(:ac, c)) + (i + $((u - 1) * cstep)) * 2 * $sz))
@@ -2622,79 +2786,58 @@ end
     GC.@preserve A x y begin
         Ap = pointer(A); xp = _ptr(x); yp = _ptr(y); lda = stride(A, 2); csz = sizeof(P)
         jc = 0
-        while jc + np <= n
-            if np == 2
-                _ger_pair_panel!(_palg(P), Ap, lda, xp, yp, jc, m, α, Val(2), Val(CJ), Val(_CGER_U), Val(HALF))  # req8-ok: candidate arm
-            elseif np == 4
-                _ger_pair_panel!(_palg(P), Ap, lda, xp, yp, jc, m, α, Val(4), Val(CJ), Val(_CGER_U), Val(HALF))  # req8-ok: candidate arm
+        @inbounds while jc < n
+            if jc + np <= n && !_ger_zero_coef(α, yp, jc, np, CJ)
+                if np == 2
+                    _ger_pair_panel!(_palg(P), Ap, lda, xp, yp, jc, m, α, Val(2), Val(CJ), Val(_CGER_U), Val(HALF))  # req8-ok: candidate arm
+                elseif np == 4
+                    _ger_pair_panel!(_palg(P), Ap, lda, xp, yp, jc, m, α, Val(4), Val(CJ), Val(_CGER_U), Val(HALF))  # req8-ok: candidate arm
+                else
+                    _ger_pair_panel!(_palg(P), Ap, lda, xp, yp, jc, m, α, Val(8), Val(CJ), Val(_CGER_U), Val(HALF))  # req8-ok: candidate arm
+                end
+                jc += np
             else
-                _ger_pair_panel!(_palg(P), Ap, lda, xp, yp, jc, m, α, Val(8), Val(CJ), Val(_CGER_U), Val(HALF))  # req8-ok: candidate arm
+                # Column by column, skipping a zero coefficient: the remainder columns (< np), and a
+                # full group that holds a zero coefficient (see `_ger_zero_coef`).
+                je = min(n, jc + np)
+                while jc < je
+                    yj = CJ ? conj(unsafe_load(yp, jc + 1)) : unsafe_load(yp, jc + 1)
+                    ayj = α * yj
+                    # `_cold!`, not `_simd!`: the driver only runs when A does not fit L3, so these columns are
+                    # just as non-resident as a panel one. Sizing residency from the column's own
+                    # bytes here would pick the cache-resident arm for a cold stream.
+                    _exactzero(ayj) ||
+                        _axpy_pair_cold!(_palg(P), m, _parts(ayj)..., xp, Ap + jc * lda * csz)
+                    jc += 1
+                end
             end
-            jc += np
-        end
-        @inbounds while jc < n                                              # remainder columns (< np)
-            yj = CJ ? conj(unsafe_load(yp, jc + 1)) : unsafe_load(yp, jc + 1)
-            ayj = α * yj
-            # `_cold!`, not `_simd!`: the driver only runs when A ≥ L3, so a remainder column is just
-            # as non-resident as a panel one. Sizing residency from the column's own bytes here would
-            # reintroduce the exact bug this path exists to fix.
-            iszero(ayj) ||
-                _axpy_pair_cold!(_palg(P), m, _parts(ayj)..., xp, Ap + jc * lda * csz)
-            jc += 1
         end
     end
     return A
 end
 
-# Complex rank-1: A[:,j] += (α·(cj ? conj(y[j]) : y[j]))·x — one complex axpy of x into each contiguous
-# column, reusing the L1 _axpy_cmplx_simd! kernel (like the real _ger_simd! reuses _axpy_simd!).
+# Complex rank-1: A[:,j] += (α·(cj ? conj(y[j]) : y[j]))·x, routed by the footprint of A.
+#
+# * A below `_L3_BYTES ÷ _cger_cold_den()`: one column per pass, the arm chosen by the column length.
+# * A from there on: every column misses the private caches however short it is, so one column per pass
+#   with the cold arm (`_axpy_pair_cold!`), which keeps the most lines of A in flight.
+# * A of at least L3: under cyclic reuse no line of A is left in L3, and several columns per pass keep
+#   more memory banks busy than one. The number of columns is `_cger_np()`, the measured stream count
+#   capped by the register budget of a complex column; 1 keeps the cold arm. Zen4 with a 16 MiB L3, 4
+#   columns against 1: 0.90 at A = 15.3 MiB, 1.04 at 16, 1.24 at 22, 1.35 at 64.
+#
+# The routes differ in speed only. The footprint is that of the call, not of a column.
 function _ger_cmplx!(m::Int, n::Int, α::P, x, y, A, cj::Bool) where {P}
-    csz = sizeof(P)
-    # ⚠ DRAM-BOUND A → PANEL, exactly as the real path does. This asymmetry was a measured gate failure:
-    # real `ger` has routed A ≥ L3 to `_ger_paneldrv_np` (NP concurrent write streams) since the stream
-    # count was calibrated per box, and the complex path never got it — it ran ONE read+write stream at
-    # every size. Measured 2026-08-07 on Zen4, freq-locked, ALL ARMS SAME-RUN (so this is not the
-    # cross-run drift that manufactured a phantom miss on Zen3 the same day), zgeru vs AOCL:
-    #     n=512  A=4.2 MB  < L3   1.056 PASS
-    #     n=1024 A=16.8 MB ≥ L3   0.885 MISS
-    #     n=2048 A=67 MB   ≥ L3   0.883 MISS
-    #     n=4096 A=268 MB  ≥ L3   0.915 MISS
-    # Every cell above L3 misses and every cell below it passes — the split is exactly the threshold the
-    # real path switches at. Once A is DRAM-resident the op is bound by memory-level parallelism, and one
-    # stream cannot keep enough misses in flight; that is the same physics `_ger_np`'s own comment
-    # records ("optimal number of concurrent wide-SIMD write-streams ... intrinsic per-core property").
-    #
-    # NP is the per-box Measure knob CAPPED BY A DERIVED REGISTER BUDGET, not inherited outright: a
-    # complex column holds two `Vec{2W}` coefficient vectors (the α·y broadcast and its sign-alternated
-    # partner) against the real kernel's one, and `Vec{2W,T}` is always exactly 2 native registers
-    # (2W·sizeof(T) = 2·_SIMD_BYTES by construction), so a column costs 4 registers here versus 1 there.
-    # Spending the real path's NP=8 would be 32 registers of coefficients alone and spill on every ISA.
-    # HEADROOM. A bare `A >= L3` calls A DRAM-resident only once it fills the WHOLE cache, but x, y and
-    # the write stream share L3 too, so an A that merely APPROACHES L3 is already non-resident — and the
-    # per-column warm arm it was routed to sizes residency from its own small argument. `_trmv_blk!` in
-    # this file makes the identical argument for L2 and takes the identical factor. The divisor and its
-    # fleet table live on `_CGER_COLD_DEN` above, including why 4 is measurably too aggressive.
-    cold = m * n * csz >= _L3_BYTES ÷ _cger_cold_den()   # the CALLER's footprint — see `_axpy_cmplx_cold!`
-    if cold
-        np = _cger_np()          # measured stream count, capped by the chosen layout's register budget
-        np >= 2 && return _ger_paneldrv_cmplx!(m, n, α, x, y, A, cj, np)
-        # np == 1 IS the per-column path below (one stream) — no separate arm needed.
-        # ⚠ This used to claim the np==1 arm was LIVE on Zen5 ("Zen5 resolves `_ger_np()` = 1"), making
-        # the cold-column fix below "that box's whole remedy". FALSE: that reading came from an
-        # untracked `bench/LocalPreferences.toml` on Zen5 pinning `ger_panel_np = 1`, which
-        # suppressed the auto-measure entirely. Unpinned it measures **8** (⇒ `_cger_np()` = 4), so the
-        # panel arm above is what actually runs there and this branch is currently dead on the fleet.
-    end
-    # Val, not Bool: `cold` is loop-invariant, so a runtime flag would put a branch inside the
-    # per-column hot loop and block specialization of the axpy arm it selects.
-    return cold ? _ger_cmplx_percol!(m, n, α, x, y, A, cj, Val(true)) :
-        _ger_cmplx_percol!(m, n, α, x, y, A, cj, Val(false))
+    bytes = m * n * sizeof(P)
+    # Val, not Bool: the arm is fixed for the whole sweep, so it must not be a branch in the column loop.
+    bytes >= _L3_BYTES ÷ _cger_cold_den() || return _ger_cmplx_percol!(m, n, α, x, y, A, cj, Val(false))
+    np = bytes >= _L3_BYTES ? _cger_np() : 1
+    return np >= 2 ? _ger_paneldrv_cmplx!(m, n, α, x, y, A, cj, np) :
+        _ger_cmplx_percol!(m, n, α, x, y, A, cj, Val(true))
 end
 
-# Per-column complex ger. `cold` says the CALLER is sweeping past L3, so each column is non-resident
-# however small the column itself is — without it the callee sizes residency from its own 16 KiB
-# argument and picks the L1-resident arm for a stone-cold stream (see `_axpy_cmplx_cold!` for the full
-# post-mortem and the AOCL disassembly that found it).
+# One column per pass. `COLD`: the caller sweeps a matrix that is not cache-resident, so every column
+# takes the cold arm, whatever its own length says.
 @inline function _ger_cmplx_percol!(
         m::Int, n::Int, α::P, x, y, A, cj::Bool, ::Val{COLD}
     ) where {P, COLD}
@@ -2704,7 +2847,7 @@ end
         @inbounds for j in 1:n
             yj = cj ? conj(unsafe_load(yptr, j)) : unsafe_load(yptr, j)
             ayj = α * yj
-            iszero(ayj) && continue
+            _exactzero(ayj) && continue
             p = Aptr + (j - 1) * lda * csz
             ar, ai = _parts(ayj)
             COLD ? _axpy_pair_cold!(_palg(P), m, ar, ai, xptr, p) :
@@ -2716,10 +2859,15 @@ end
 
 # A := α·x·yᵀ + A  (geru); cj=true gives α·x·yᴴ (gerc).
 function _ger!(cj::Bool, m::Integer, n::Integer, α::Number, x, incx::Integer, y, incy::Integer, A)
-    iszero(α) && return A
+    _exactzero(α) && return A
     if _l2_simd_ok(A, x, y, incx, incy)
-        _sme_ger_eligible(eltype(A), Int(m), Int(n), cj, A, x, y, incx, incy) &&
+        # The SME kernel updates every column, so it is declined when some coefficient α·y[j] is zero
+        # and that column has to stay untouched (`_ger_zero_coef`); one pass over y, made only where
+        # the SME route exists.
+        if _sme_ger_eligible(eltype(A), Int(m), Int(n), cj, A, x, y, incx, incy) &&
+                !(GC.@preserve y _ger_zero_coef(Float64(α), _ptr(y), 0, Int(n), false))
             return _sme_ger!(Int(m), Int(n), Float64(α), x, y, A)
+        end
         return _ger_simd!(Int(m), Int(n), convert(eltype(A), α), x, y, A)
     end
     if _l2c_ok(A, x, y, incx, incy)
@@ -2732,7 +2880,7 @@ function _ger!(cj::Bool, m::Integer, n::Integer, α::Number, x, incx::Integer, y
     @inbounds for j in 1:n
         yj = cj ? conj(_ld(y, iy)) : _ld(y, iy); iy += incy
         ayj = α * yj
-        if !iszero(ayj)
+        if !_exactzero(ayj)
             ix = _start(m, incx)
             for i in 1:m
                 A[i, j] += ayj * _ld(x, ix); ix += incx
@@ -2748,10 +2896,29 @@ end
 # axpy AND a dot per column, reading the column ONCE (symv is memory-bound: 2× A traffic would fail
 # the gate). Fused single-read column kernel below; scalar remainder (< W per column, cheap).
 
+# Two-lane vectors: the dot of `_symv_col!` runs in two accumulators. With one, the column runs at
+# the latency of a single multiply-add chain. Apple, ns per column at length 16 | 32 | 64 | 128, one
+# accumulator 4.12 | 7.93 | 15.3 | 29.6, two 3.93 | 5.17 | 8.42 | 16.3, four 3.82 | 4.74 | 8.13 |
+# 15.4; spmv at order 64 | 100 | 128 (all columns through this kernel) 389 | 938 | 1521 ns with
+# one, 304 | 677 | 1089 with two.
+const _SYMV_COL_TWO = _vwidth(Float64) == 2   # req8-ok: measured at two lanes only, table above
+
 # Over a column segment of length L: y[k] += axj·a[k]  AND  return Σ a[k]·x[k].  (a = A-segment.)
 @inline function _symv_col!(L::Int, axj::T, aptr::Ptr{T}, xptr::Ptr{T}, yptr::Ptr{T}) where {T <: BlasReal}
     W = _vwidth(T); V = Vec{W, T}; sz = sizeof(T)
     acc = zero(V); axv = V(axj); i = 0; nf = L - rem(L, W)
+    if _SYMV_COL_TWO && W == 2
+        acc2 = zero(V); n2 = L - rem(L, 2W)
+        while i < n2
+            av = vload(V, aptr + i * sz); av2 = vload(V, aptr + (i + W) * sz)
+            vstore(muladd(axv, av, vload(V, yptr + i * sz)), yptr + i * sz)
+            vstore(muladd(axv, av2, vload(V, yptr + (i + W) * sz)), yptr + (i + W) * sz)
+            acc = muladd(av, vload(V, xptr + i * sz), acc)
+            acc2 = muladd(av2, vload(V, xptr + (i + W) * sz), acc2)
+            i += 2W
+        end
+        acc += acc2
+    end
     while i < nf
         av = vload(V, aptr + i * sz)
         vstore(muladd(axv, av, vload(V, yptr + i * sz)), yptr + i * sz)   # y += axj·a
@@ -2770,6 +2937,13 @@ end
 
 # PDM: Literal — a cap; the consumer's `min(_SYMV_NB, _vwidth(T))` gives 8 on AVX-512 and 4 on AVX2.
 const _SYMV_NB = 8   # symv column-panel width (= # of gemv-T dot accumulators in the microkernel)
+# Columns per dense symv panel: one dot accumulator per column, and as many of them as keep
+# `_ILP_TARGET` lanes in flight, so 8 columns at two lanes, 4 at four and 8 at eight. A panel wider
+# than one vector takes its diagonal block in `cld(NB, W)` vectors. Apple, two lanes, ns per call
+# of the upper product with 2 | 4 | 8 columns per panel: order 64 315 | 248 | 228, 128 1099 |
+# 767 | 660, 256 4532 | 3258 | 2859, 1024 91306 | 52064 | 44024; gate cells, 2 against 8 columns:
+# order 50 1.38, 64 1.47, 100 1.43, 128 1.60, 256 1.56, 512 1.14, 1000 1.14, 2048 1.03.
+@inline _symv_nb(::Type{T}) where {T} = min(_SYMV_NB, max(_vwidth(T), _ILP_TARGET ÷ _vwidth(T)))
 # symv row-panel height in vectors — its OWN const, NOT _GEMV_MR: symv's off-block fuses NB axpy +
 # NB dot accumulators per column, so it is far more register-hungry than plain gemv-N. 4 fits AVX2's
 # 16 ymm; the gemv-N MR=8 bump spilled symv (Zen3 1.13→0.86). AVX-512 kept 4 before, keeps 4 here.
@@ -2842,6 +3016,32 @@ end
 # 0:NB-1, one masked vector) feeds the SAME d_c vector accumulators as the off-diagonal rectangle
 # (rows NB:M-1) → ONE reduction per column and a vectorized diagonal (the small-n win). The diagonal
 # entry is taken once via the axpy (mask r≥c); the dot (mask r>c) is strictly-lower. α in xj_c.
+# The NB x NB diagonal block of a symv panel wider than one vector, rows `r0` to `r0 + NB - 1` of the
+# panel: vector v holds rows (v-1)W to vW-1 of the block. Column c adds to y the rows on its stored
+# side of the diagonal (the diagonal included) and takes the rows strictly on that side into its dot.
+# The other rows of a vector are loaded (they lie inside A) and masked out.
+function _symv_diag_vectors!(body, W, V, sz, NB, up::Bool, r0)
+    K = cld(NB, W)
+    for v in 1:K
+        o = (v - 1) * W
+        push!(body.args, :($(Symbol(:mb, v)) = (lanes + $o) < $NB))
+        push!(body.args, :($(Symbol(:yb, v)) = vload($V, yp + ($r0 + $o) * $sz, $(Symbol(:mb, v)))))
+        push!(body.args, :($(Symbol(:xb, v)) = vload($V, xp + ($r0 + $o) * $sz, $(Symbol(:mb, v)))))
+    end
+    for c in 1:NB, v in (up ? (1:cld(c, W)) : ((fld(c - 1, W) + 1):K))
+        o = (v - 1) * W; yb = Symbol(:yb, v); d = Symbol(:d, c)
+        push!(body.args, :(acd = vload($V, Ap + ($r0 + $o + $(c - 1) * lda) * $sz, $(Symbol(:mb, v)))))
+        ymask = up ? :((lanes + $o) <= $(c - 1)) : :((lanes + $o) >= $(c - 1))
+        dmask = up ? :((lanes + $o) < $(c - 1)) : :((lanes + $o) > $(c - 1))
+        push!(body.args, :($yb = vifelse($ymask, muladd($(Symbol(:xj, c)), acd, $yb), $yb)))
+        push!(body.args, :($d = vifelse($dmask, muladd(acd, $(Symbol(:xb, v)), $d), $d)))
+    end
+    for v in 1:K
+        push!(body.args, :(vstore($(Symbol(:yb, v)), yp + ($r0 + $((v - 1) * W)) * $sz, $(Symbol(:mb, v)))))
+    end
+    return body
+end
+
 @generated function _symv_lowerpanel!(
         M::Int, α::T, Ap::Ptr{T}, lda::Int, xp::Ptr{T}, yp::Ptr{T},
         ::Val{MR}, ::Val{NB}
@@ -2849,20 +3049,23 @@ end
     W = _vwidth(T); V = Vec{W, T}; sz = sizeof(T); mr = MR * W
     body = quote end
     push!(body.args, :(lanes = Vec{$W, Int}($(Expr(:tuple, (0:(W - 1))...)))))
-    push!(body.args, :(zv = zero($V)))
     for c in 1:NB
         push!(body.args, :($(Symbol(:xj, c)) = $V(α * unsafe_load(xp, $c))))
         push!(body.args, :($(Symbol(:d, c)) = zero($V)))
     end
-    push!(body.args, :(mblk = lanes < $NB))
-    push!(body.args, :(yblk = vload($V, yp, mblk)))
-    push!(body.args, :(xblk = vload($V, xp, mblk)))
-    for c in 1:NB
-        push!(body.args, :(acd = vload($V, Ap + $(c - 1) * lda * $sz, mblk)))
-        push!(body.args, :(yblk = vifelse(lanes >= $(c - 1), muladd($(Symbol(:xj, c)), acd, yblk), yblk)))
-        push!(body.args, :($(Symbol(:d, c)) = muladd(vifelse(lanes > $(c - 1), acd, zv), xblk, $(Symbol(:d, c)))))
+    if NB <= W
+        push!(body.args, :(mblk = lanes < $NB))
+        push!(body.args, :(yblk = vload($V, yp, mblk)))
+        push!(body.args, :(xblk = vload($V, xp, mblk)))
+        for c in 1:NB
+            push!(body.args, :(acd = vload($V, Ap + $(c - 1) * lda * $sz, mblk)))
+            push!(body.args, :(yblk = vifelse(lanes >= $(c - 1), muladd($(Symbol(:xj, c)), acd, yblk), yblk)))
+            push!(body.args, :($(Symbol(:d, c)) = vifelse(lanes > $(c - 1), muladd(acd, xblk, $(Symbol(:d, c))), $(Symbol(:d, c)))))
+        end
+        push!(body.args, :(vstore(yblk, yp, mblk)))
+    else
+        _symv_diag_vectors!(body, W, V, sz, NB, false, :(0))
     end
-    push!(body.args, :(vstore(yblk, yp, mblk)))
     push!(
         body.args, :(
             i = $NB; nfull = M - rem(M - $NB, $mr); while i < nfull
@@ -2897,7 +3100,6 @@ end
     W = _vwidth(T); V = Vec{W, T}; sz = sizeof(T); mr = MR * W
     body = quote end
     push!(body.args, :(lanes = Vec{$W, Int}($(Expr(:tuple, (0:(W - 1))...)))))
-    push!(body.args, :(zv = zero($V)))
     push!(body.args, :(dboff = M - $NB))
     for c in 1:NB
         push!(body.args, :($(Symbol(:xj, c)) = $V(α * unsafe_load(xp, dboff + $c))))
@@ -2921,15 +3123,19 @@ end
             end
         )
     )
-    push!(body.args, :(mblk = lanes < $NB))
-    push!(body.args, :(yblk = vload($V, yp + dboff * $sz, mblk)))
-    push!(body.args, :(xblk = vload($V, xp + dboff * $sz, mblk)))
-    for c in 1:NB
-        push!(body.args, :(acd = vload($V, Ap + (dboff + $(c - 1) * lda) * $sz, mblk)))
-        push!(body.args, :(yblk = vifelse(lanes <= $(c - 1), muladd($(Symbol(:xj, c)), acd, yblk), yblk)))
-        push!(body.args, :($(Symbol(:d, c)) = muladd(vifelse(lanes < $(c - 1), acd, zv), xblk, $(Symbol(:d, c)))))
+    if NB <= W
+        push!(body.args, :(mblk = lanes < $NB))
+        push!(body.args, :(yblk = vload($V, yp + dboff * $sz, mblk)))
+        push!(body.args, :(xblk = vload($V, xp + dboff * $sz, mblk)))
+        for c in 1:NB
+            push!(body.args, :(acd = vload($V, Ap + (dboff + $(c - 1) * lda) * $sz, mblk)))
+            push!(body.args, :(yblk = vifelse(lanes <= $(c - 1), muladd($(Symbol(:xj, c)), acd, yblk), yblk)))
+            push!(body.args, :($(Symbol(:d, c)) = vifelse(lanes < $(c - 1), muladd(acd, xblk, $(Symbol(:d, c))), $(Symbol(:d, c)))))
+        end
+        push!(body.args, :(vstore(yblk, yp + dboff * $sz, mblk)))
+    else
+        _symv_diag_vectors!(body, W, V, sz, NB, true, :dboff)
     end
-    push!(body.args, :(vstore(yblk, yp + dboff * $sz, mblk)))
     for c in 1:NB
         push!(body.args, :(unsafe_store!(yp, muladd(α, sum($(Symbol(:d, c))), unsafe_load(yp, dboff + $c)), dboff + $c)))
     end
@@ -3054,7 +3260,7 @@ The fold order is `y`, then block 2, then block 3 … which is why the threaded 
 same block order rather than by worker.
 """
 function _symv_blocked!(up::Bool, n::Int, α::T, A, x, y, nblk::Int) where {T <: BlasReal}
-    NB = min(_SYMV_NB, _vwidth(T))
+    NB = _symv_nb(T)
     j0, j1 = _symv_cols(1, nblk, n, NB)
     j1 > j0 && _symv_simd_cols!(up, n, α, A, x, y, j0, j1)
     nblk <= 1 && return y
@@ -3106,7 +3312,7 @@ end
     # invisible in a DRAM roofline comparison and yet dominates here.
     # The Zen3-vs-Zen4 gap therefore remains UNEXPLAINED, and both NB and MR are at their
     # measured optima. Do not re-chase stream count.
-    NB = min(_SYMV_NB, _vwidth(T))
+    NB = _symv_nb(T)
     GC.@preserve A x y begin
         base = pointer(A); xp = _ptr(x); yp = _ptr(y); lda = stride(A, 2); sz = sizeof(T)
         jb = j0
@@ -3196,7 +3402,7 @@ const _SYMV_SME_MIN = @load_preference("symv_sme_min", _SME_F64 ? 384 : typemax(
 
 function _symv!(up::Bool, n::Integer, α::Number, A, x, incx::Integer, β::Number, y, incy::Integer)
     _scale_y!(Int(n), β, y, incy)
-    iszero(α) && return y
+    _exactzero(α) && return y
     if _l2_simd_ok(A, x, y, incx, incy)
         if eltype(A) === Float64 && Int(n) >= _SYMV_SME_MIN
             return _symv_split!(up, Int(n), Float64(α), A, x, y)
@@ -3233,7 +3439,8 @@ function _symv!(up::Bool, n::Integer, α::Number, A, x, incx::Integer, β::Numbe
 end
 
 # y := α·A·x + β·y, A Hermitian (`up` ⇒ upper stored; A[j,i]=conj(A[i,j]); diagonal taken real).
-# Complex → generic path (complex SIMD deferred, per project convention); correct for real too.
+# Dense unit-stride complex operands take `_hemv_cmplx!` below; every other input takes the generic
+# loop in `_hemv!`, which is correct for real element types too.
 # Fused hemv column-segment kernel: over L complex of A-column ap (with x-segment xp, y-segment yp),
 # does y += tmp·a (complex axpy, swap-pairs) AND accumulates s += conj(a)·x (interleaved products),
 # reading a ONCE. Returns (sr, si) = the conj-dot. tmp = α·x[j] (complex scalar).
@@ -3293,6 +3500,9 @@ const _ZHEMV_PF_TILES = @load_preference("zhemv_pf_tiles", 8)::Int
     W = _vwidth(T); V2 = Vec{2W, T}; sz = sizeof(T)
     swp = Expr(:tuple, (isodd(l) ? l - 1 : l + 1 for l in 0:(2W - 1))...)
     body = quote end
+    # The prefetch distance is read when the kernel RUNS, once per call: the generator must not read
+    # the force-knob Ref, whose value depends on whether `__init__` has run yet.
+    _ZHEMV_PF && push!(body.args, :(pfo = _fh_zhemv_pf_tiles() * $(2W * sz)))
     for c in 1:NB                                              # tmp_c = α·x[col_c]; conj-dot accumulators
         push!(
             body.args, quote
@@ -3316,9 +3526,9 @@ const _ZHEMV_PF_TILES = @load_preference("zhemv_pf_tiles", 8)::Int
                 $(Symbol(:pac, c)) = muladd(av, xv, $(Symbol(:pac, c))); $(Symbol(:qac, c)) = muladd(av, xsw, $(Symbol(:qac, c)))
             end
         )
-        # A-stream prefetch, +3 complex-tiles (192 B @ W=4) ahead per column, like the gemvN panel's
-        # _CGEMVN_PF: hides the DRAM latency of the large-n A read (the residual vs AOCL at n≥2048).
-        _ZHEMV_PF && push!(loop.args, :(_prefetch(arp + o + $((c - 1)) * ldc * 2 * $sz + $(_fh_zhemv_pf_tiles() * 2W * sz))))
+        # A-stream prefetch, `_fh_zhemv_pf_tiles()` row-tiles ahead per column (`pfo` bytes), like the
+        # gemvN panel's _CGEMVN_PF: hides the DRAM latency of the large-n A read.
+        _ZHEMV_PF && push!(loop.args, :(_prefetch(arp + o + $((c - 1)) * ldc * 2 * $sz + pfo)))
     end
     push!(loop.args, :(vstore(yv, yrp + o)))
     push!(
@@ -3370,7 +3580,7 @@ const _ZHEMV_NB = clamp((_NVREG ÷ 2) ÷ 4, 1, 4)
 # NB×NB diagonal triangle + real-diagonal term are finished per column (mirrors the reference recurrence).
 function _hemv_cmplx!(up::Bool, n::Int, α::Complex{T}, A, x, β::Complex{T}, y) where {T <: BlasReal}
     _scale_y!(n, β, y, 1)                                       # β·y (complex scal via _scal_cmplx_simd!)
-    iszero(α) && return y
+    _exactzero(α) && return y
     NB = _ZHEMV_NB; sz = sizeof(T); αr = real(α); αi = imag(α)
     GC.@preserve A x y begin
         Ap = Ptr{T}(pointer(A)); xp = Ptr{T}(_ptr(x)); yp = Ptr{T}(_ptr(y))
@@ -3430,7 +3640,7 @@ function _hemv!(up::Bool, n::Integer, α::Number, A, x, incx::Integer, β::Numbe
         return _hemv_cmplx!(up, Int(n), convert(eltype(A), α), A, x, convert(eltype(A), β), y)
     end
     _scale_y!(Int(n), β, y, incy)
-    iszero(α) && return y
+    _exactzero(α) && return y
     sx = _start(Int(n), incx); sy = _start(Int(n), incy)
     s0 = zero(_et(A)) * zero(_et(x))
     @inbounds for j in 1:n
@@ -3497,22 +3707,49 @@ end
     return x
 end
 
+# May `r = inv(d)` stand in for a division by `d`? Only when `r` is a normal number: a subnormal `d`
+# has an infinite reciprocal and a huge `d` a subnormal one, and `x * r` is then Inf, NaN or short of
+# bits where `x / d` is exact to one rounding. False for `d == 0` and for NaN as well, so those keep
+# the division's result.
+@inline _rcp_ok(r::T) where {T <: AbstractFloat} = (a = abs(r); (a >= floatmin(T)) & (a <= floatmax(T)))
+
+# The same question for a whole set of real diagonal entries `d`, answered from their exponent bits
+# with integer operations only, so the test takes nothing from the floating-point ports the solve
+# runs on and has no compare per entry. `acc` starts as all ones; each entry costs one add and one
+# and; one bit of `acc` is read at the end. The add maps the top two exponent bits 01 and 10 to a
+# set upper bit and 00 and 11 to a clear one, so the result is true exactly when every |d| lies in
+# [2^-511, 2^513) for Float64 and [2^-63, 2^65) for Float32. Every reciprocal is then a normal
+# number. A zero, subnormal, infinite or NaN entry fails, and so does a normal entry outside that
+# range: such a diagonal divides, which costs speed there and no accuracy.
+@inline _rcp_screen(acc::U, d::T) where {U <: Unsigned, T <: BlasReal} =
+    acc & (reinterpret(U, d) + (one(U) << (8 * sizeof(T) - 3)))
+@inline _rcp_screen_ok(acc::U) where {U <: Unsigned} = !iszero(acc & (one(U) << (8 * sizeof(U) - 2)))
+
+# rcp[j] = 1/A[j,j] for j in 1:n; true when the reciprocals may be used (`_rcp_screen_ok`).
+@inline function _trsv_rcp_fill!(rcp::Vector{T}, Ap::Ptr{T}, lda::Int, n::Int) where {T}
+    sz = sizeof(T); acc = typemax(Base.uinttype(T))
+    @inbounds @simd ivdep for j in 1:n
+        d = unsafe_load(Ap + (j - 1) * (lda + 1) * sz)
+        rcp[j] = inv(d)
+        acc = _rcp_screen(acc, d)
+    end
+    return _rcp_screen_ok(acc)
+end
+
+@inline _rcp_at(::Nothing, ::Int) = nothing
+@inline _rcp_at(rcp::Vector, j::Int) = pointer(rcp, j)
+
 @inline function _trsv_simd!(up::Bool, tr::Bool, unit::Bool, n::Int, A, x)
     T = eltype(A)
     rcp = _trsv_rrcpbuf(T)
-    # Take the divide OFF the sequential substitution critical path (see _TRSV_RRCP64 above). `userc` is
-    # loop-invariant, so the in-loop ternary predicts perfectly / unswitches — same shape the complex
-    # `_trsv_cmplx!` already uses, which is why this needs no duplicate branch bodies.
-    userc = !unit && n <= length(rcp)
     GC.@preserve A x begin
         Ap = pointer(A); xp = _ptr(x); lda = stride(A, 2); sz = sizeof(T)
-        dp(j) = Ap + ((j - 1) * lda + (j - 1)) * sz          # &A[j,j]
-        if userc                                 # r[j] = 1/A[j,j]: all independent ⇒ pipelined
-            @inbounds @simd ivdep for j in 1:n
-                rcp[j] = inv(unsafe_load(dp(j)))
-            end
-        end
-        if !tr                                   # solve A·x = b  (column axpy, subtract)
+        # Take the divide OFF the sequential substitution critical path (see _TRSV_RRCP64 above): the
+        # reciprocals are independent of each other, so they pipeline. `userc` is decided once per
+        # call and is loop-invariant, so the in-loop ternary predicts perfectly / unswitches. It is
+        # false, and every column divides, when `_rcp_screen_ok` rejects the diagonal.
+        userc = !unit && n <= length(rcp) && _trsv_rcp_fill!(rcp, Ap, lda, n)
+        if !tr                                  # solve A·x = b  (column axpy, subtract)
             if up                                # U,N: back-substitution, j descending
                 @inbounds for j in n:-1:1
                     cp = Ap + (j - 1) * lda * sz
@@ -3575,6 +3812,15 @@ const _TRI_NB = @load_preference("tri_nb", clamp(_round_dn(isqrt(_L1_BYTES ÷ 8)
 # PDM: Literal — unblocked/blocked crossover for the transpose path; blocking fixes a measured regression above it. | tune: candidate
 const _TRI_T_UNB = @load_preference("tri_t_unb", 512)::Int
 @inline _fh_tri_t_unb() = (f = _FKR_tri_t_unb[]; f >= 0 ? f : _TRI_T_UNB)
+# The order from which a transposed solve takes the blocked path on a machine whose matrix unit
+# runs that path's off-diagonal product (`_tri_scatT!`); below it, and on every other machine, the
+# fused panel sweep runs. Measured on an Apple part with SME, one thread, Float64, non-unit
+# diagonal, time of the fused sweep over the blocked path, upper | lower:
+#     n       513    640    768   1000   1024   1500   2048   2100   4096
+#     upper  1.04   1.25   1.41   1.65   1.72   1.89   1.73   1.78   1.49
+#     lower  0.82   1.05   1.21   1.41   1.55   1.73   1.50   1.33   1.45
+# At n <= 512 the blocked path is the per-column kernel and the sweep wins: 0.39 to 0.82.
+const _TRSVT_SME_MIN = max(640, _TRI_T_UNB + 1)
 #                          trmv-T blocks at _TRI_NB (its unblocked L-form dips mid-n); N forms at _TRI_NB.
 
 # Reciprocal-of-diagonal scratch for REAL trsv (per type; single-thread — no MT here). Same mechanism the
@@ -3584,11 +3830,13 @@ const _TRI_T_UNB = @load_preference("tri_t_unb", 512)::Int
 # independent ⇒ pipelined, throughput-bound), then MULTIPLY in the loop. The complex finding that motivates
 # this reads: "ztrsv n≤256 was 0.65-0.96 vs OB; ztrmv, SAME axpy but NO divide, gates" — and the real
 # Zen4/AOCL split has the same shape (trmv 0.95 worst, trsv 0.88, identical blocking and identical axpy).
-# Naive reciprocal, no overflow guard: reference `dtrsm` itself does `temp = one/a(k,k)` then multiplies, so
-# the one extra rounding is BLAS-conformant practice, not a liberty.
+# Multiplying by a reciprocal costs one rounding more than the division reference `dtrsv` performs.
+# That is accepted for a diagonal whose reciprocals are all normal numbers; a call or diagonal block
+# with any other reciprocal divides instead (`_rcp_screen_ok`, tested once per call in `_trsv_rcp_fill!`).
 # Size DERIVED, not a literal: `_trsv_blk!` hands the per-column kernel at most max(_TRI_NB, _TRI_T_UNB)
-# columns (unblocked dispatch at :1695, diagonal blocks ≤ _TRI_NB elsewhere), and it is the only caller.
-# The `n <= length` guard below keeps a pinned-larger `tri_t_unb` correct rather than out-of-bounds.
+# columns (its unblocked dispatch; diagonal blocks ≤ _TRI_NB elsewhere), and `_trsv!` at most _TRI_NB.
+# The `n <= length` guard in `_trsv_simd!` keeps a pinned-larger `tri_t_unb` correct rather than
+# out-of-bounds.
 const _TRSV_RRCP_N = max(_TRI_NB, _TRI_T_UNB)
 # One buffer per thread: trsv writes the diagonal reciprocals into it on every call — see `_l3ws`.
 const _TRSV_RRCP64 = Base.OncePerThread{Vector{Float64}}(() -> Vector{Float64}(undef, _TRSV_RRCP_N))
@@ -3613,13 +3861,28 @@ const _TRMV_ACC32 = Base.OncePerThread{Vector{Float32}}(() -> Float32[])
 # against staircase 1.17x. The crossover sits between, at twice L2.
 # PDM: Derived — formula over detected consts: `2 * _L2_BYTES`
 const _TRMV_SPLIT_RECMAX = @load_preference("trmv_split_recmax", 2 * _L2_BYTES)::Int
-# COMPLEX tri unblocked threshold. The blocked off-diagonal scatter goes through the complex gemv; on
-# AVX-512 its per-call/shuffle overhead made per-column faster ≤1024. On AVX2 the scatter now uses the
-# fast OB-structure ri gemv (see _tri_scat_cmplx!), so blocking wins earlier — the unblocked column-axpy
-# re-streams x and dips at n=1024–2048 (0.83–0.86); route those to blocked+ri. n≤512 stays unblocked
-# (gates 0.96–1.53). Sweep the crossover per box via the knob.
-# PDM: Derived — formula over detected consts: `_vwidth(Float64) == 4 ? 256 : 1024`
-const _TRI_C_BLK_MIN = @load_preference("tri_c_blk_min", _vwidth(Float64) == 4 ? 256 : 1024)::Int
+# COMPLEX trmv/trsv: the n up to which the unblocked per-column kernel runs; above it the blocked form
+# (diagonal blocks of edge `_TRI_NB`, off-diagonal through the complex gemv). The per-column kernel
+# re-reads x once per column; the blocked form pays one gemv call per block. N forms: blocked from
+# more than two diagonal blocks; T/C forms of trmv: from more than four (trsv T/C has its own
+# `_TRI_C_T_UNB`). Time of blocked over unblocked, one thread, same process, U / L triangle:
+#              n     96         128        160        256        512        1000
+#   trsv N  Zen4  1.00/1.01  0.98/1.09  0.96/0.91  0.94/0.85  0.94/0.84  0.86/0.78
+#           Zen3  1.02/1.07  0.95/0.99  0.94/0.93  0.89/0.88      -          -
+#   trmv N  Zen4  1.04/1.03  0.99/0.96  0.98/0.94  0.94/0.84  0.92/0.81  0.90/0.80
+#           Zen3  1.05/1.08  1.03/0.98  1.00/0.92  0.91/0.89      -          -
+#   trmv T  Zen4      -      1.06/0.97      -      1.02/0.89  1.03/0.86  0.95/0.83
+#           Zen3      -      1.07/1.08      -      0.98/1.03  0.96/0.96  0.86/0.82
+#   trmv C  Zen4      -      1.07/0.98      -      1.01/0.89  1.01/0.93  0.78/0.81
+#           Zen3      -      0.99/0.99      -      1.00/1.10  0.99/0.98  0.92/0.91
+# An Apple part with two-lane vectors, range over both triangles and two processes: trsv N 0.92-0.99
+# (128), 0.89-0.96 (160), 0.84-0.92 (256); trmv N 0.89-0.95 (128), 0.84-0.88 (256); trmv T 0.86-0.93
+# (256), 0.82-0.86 (512), 0.80-0.84 (1000); trmv C 0.89-0.92 (256), 0.80-0.83 (1000); at n = 64 and
+# 96 the N forms are 1.00-1.08 there as well.
+# PDM: Derived — formula over detected consts: `4 * _TRI_NB`, a measured multiple of the L1-resident block edge
+const _TRI_C_BLK_MIN = @load_preference("tri_c_blk_min", 4 * _TRI_NB)::Int
+# PDM: Derived — formula over detected consts: `2 * _TRI_NB`, a measured multiple of the L1-resident block edge
+const _TRI_C_BLK_MIN_N = @load_preference("tri_c_blk_min_n", 2 * _TRI_NB)::Int
 # COMPLEX trsv-T unblocked threshold — SEPARATE from real `_TRI_T_UNB` (which the real-only fleet A/B retuned
 # to 512). Kept at 1024 (the pre-retune value) so the complex path is byte-unchanged: complex ztrsv-T stays
 # unblocked ≤1024 as before. A complex-specific crossover sweep (the AVX2 n=1024–2048 dip noted above) is
@@ -3851,7 +4114,7 @@ function _trmv_split!(up::Bool, unit::Bool, n::Int, A, x)
     while ib < n
         m = min(nb, n - ib); J = (ib + 1):(ib + m)
         # NARROW panel, not the `_trmv_fused8!` default. That default picks the wide panel because it
-        # touches x fewer times, and switches to `_TRMV_F_DRAM` past 2*L3 where the stream count binds
+        # touches x fewer times, and switches to `_TRMV_F_DRAM` past 2*L3 at an aliased leading dimension
         # instead. A diagonal block of edge `_TRI_NB` is the OTHER case with no x-traffic advantage to
         # win: its x slice is `_TRI_NB` elements and L1-resident whatever the panel width, so only the
         # ragged-block overhead is left, and the narrow panel carries less of it. Measured on this
@@ -3979,6 +4242,12 @@ const _TRMV_SME_MIN = @load_preference("trmv_sme_min", _SME_F64 ? 4 * _TRI_NB : 
     # Two routines, one shape, different crossovers — do not unify them.
     # Same predicate, hoisted into `_trmv_fused_min` so it is forceable — see the note above it.
     n < _trmv_fused_min(eltype(A)) && return _trmv_simd!(up, tr, unit, n, A, x)
+    # Upper, not transposed, on the matrix unit: one kernel for the whole triangle. It multiplies
+    # the zeros below the diagonal by x as well, so an Inf or a NaN in x[j] gives NaN in the rows
+    # below j, which the triangular product leaves finite.
+    if !tr && up && _sme_trmvu_eligible(eltype(A), n, A, x)
+        return _sme_trmvu!(n, unit, A, x, _ws_grow!(_trmv_accbuf(Float64), n))
+    end
     # N forms: the fused F=8 panel sweep (see `_trmv_fused8!`) replaces the blocked
     # diagonal + tall-scatter structure. Requires unit-stride columns for the vector loads.
     #
@@ -4226,7 +4495,20 @@ end
     # A majority criterion over a derived quantity, not a tuned multiplier: the 2 comes from the 1/2
     # and the fraction comes from cache capacity. Zen3 n=4096 sits exactly AT 2·L3 and keeps F=8,
     # where it measured 0.973 either way — indifferent, so the boundary costs nothing there.
-    return tri > _TRMV_F_SWITCH * _L3_BYTES ? _trmv_fusedF!(Val(_TRMV_F_DRAM), up, unit, n, A, x, x0, r0, r1) :
+    #
+    # AND ONLY AT AN ALIASED LEADING DIMENSION. When `lda * sizeof(T)` is a multiple of the L1 way size,
+    # the F column streams of a panel map to one L1 set, and 8 of them plus the x stream exceed its
+    # `_L1D_ASSOC` ways; 4 fit. At any other leading dimension the columns spread over the sets and the
+    # wide panel keeps its x-traffic advantage in the DRAM regime too. Time of F=4 over F=8, same
+    # process, U and L triangles, two runs each (above 1 the wide panel is faster):
+    #                n=2896      n=4096      n=5000      n=5792      n=7000
+    #     Zen4     1.18-1.27   0.94-1.10   1.08-1.11   1.05-1.10       -
+    #     Zen3     1.06-1.14   0.99-1.04   1.02-1.06   0.88-1.19   0.98-1.01
+    # Of these only n=4096 is aliased (4096 * 8 bytes is 8 ways of a 32 KiB 8-way L1), and it is the
+    # only size where the narrow panel is not behind. Zen5 is not measured at the other sizes; its
+    # n=4096 result in the table above is the case this condition keeps.
+    narrow = tri > _TRMV_F_SWITCH * _L3_BYTES && (stride(A, 2) * sizeof(T)) % _L1_WAY_BYTES == 0
+    return narrow ? _trmv_fusedF!(Val(_TRMV_F_DRAM), up, unit, n, A, x, x0, r0, r1) :
         _trmv_fusedF!(Val(8), up, unit, n, A, x, x0, r0, r1)
 end
 # Largest power of two on the measured plateau (2-6). 4 rather than 6 because the panel arithmetic
@@ -4268,6 +4550,32 @@ const _TRMV_F_SWITCH = @load_preference("trmv_f_switch", 2)::Int      # req8-ok:
         (:(s = muladd(unsafe_load(x0p, lo + $k), unsafe_load($(cs[k + 1]) + i * sz), s)) for k in 0:(F - 1))...,
         :(unsafe_store!(xp, s, i + 1); i += 1)
     )
+    # Rows [a, b) of one panel. A row count above W that is not a multiple of W ends in one vector over
+    # the last W rows: its inputs are loaded before the sweep stores anything and it is stored after the
+    # sweep. A lane of it is the chain of `fused`, so a row it shares with the last full step receives
+    # the same bits twice. The scalar remainder runs W - 1 dependent chains of F multiply-adds per panel
+    # instead; Zen4, upper/N, n = 100: 0.674 cycles per element of the triangle with it, 0.611 without.
+    over = Expr(
+        :block, :(ot = (b - W) * sz; acct = vload(V, xp + ot)),
+        (:(acct = muladd($(bs[k + 1]), vload(V, $(cs[k + 1]) + ot), acct)) for k in 0:(F - 1))...
+    )
+    sweep = quote
+        i = a
+        if b - a > W && !iszero((b - a) % W)
+            $over
+            while i + W <= b
+                $fused
+            end
+            vstore(acct, xp + ot)
+        else
+            while i + W <= b
+                $fused
+            end
+            while i < b
+                $tail
+            end
+        end
+    end
     return quote
         T = eltype(A); W = _vwidth(T); V = Vec{W, T}; sz = sizeof(T)
         GC.@preserve A x x0 begin
@@ -4281,13 +4589,7 @@ const _TRMV_F_SWITCH = @load_preference("trmv_f_switch", 2)::Int      # req8-ok:
                     if a < b
                         $mkc
                         $mkb
-                        i = a
-                        while i + W <= b
-                            $fused
-                        end
-                        while i < b
-                            $tail
-                        end
+                        $sweep
                     end
                     # F×F triangle, in registers; only the columns that reach a row of the range
                     for j in max(lo, r0 + 1):(lo <= r1 ? hi : 0)
@@ -4309,13 +4611,7 @@ const _TRMV_F_SWITCH = @load_preference("trmv_f_switch", 2)::Int      # req8-ok:
                     if a < b
                         $mkc
                         $mkb
-                        i = a
-                        while i + W <= b
-                            $fused
-                        end
-                        while i < b
-                            $tail
-                        end
+                        $sweep
                     end
                     for j in (hi > r0 ? min(hi, r1) : lo - 1):-1:lo
                         cp = Ap + (j - 1) * lda * sz; t = unsafe_load(x0p, j)
@@ -4398,10 +4694,17 @@ end
 #
 # The reciprocals are computed UP FRONT and mutually independent, so the divides pipeline instead of
 # sitting on the substitution chain — the same fix that turned fused8's U/non-unit shape from 0.69 to
-# 1.10. `Expr(:meta, :inline)` is emitted into the body because `@inline` does NOT propagate into a
+# 1.10. The kernel returns `true` when it solved the system. For a diagonal that `_rcp_screen_ok`
+# rejects it returns `false` before its first store, and the caller solves by division. The kernel
+# holds no dividing loop of its own: with one in the body, the panel kernels it is inlined into
+# measured up to 22% slower on Zen4 for diagonals that pass (trsv U,N at n=24: 119 ns against 98).
+# `Expr(:meta, :inline)` is emitted into the body because `@inline` does NOT propagate into a
 # `@generated` CodeInfo on Julia 1.12+ (recorded hazard: without it, args pass BY POINTER and the
 # caller's accumulators get stack-demoted).
-@generated function _trsv_reg!(::Val{N}, ::Val{UP}, ::Val{TR}, ::Val{UNIT}, A, x) where {N, UP, TR, UNIT}
+# `rp` is `nothing`, or a pointer to the reciprocals of the diagonal, already screened by the caller:
+# the kernel then reads them and neither divides nor tests.
+@inline _trsv_reg!(vn::Val, vup::Val, vtr::Val, vunit::Val, A, x) = _trsv_reg!(vn, vup, vtr, vunit, A, x, nothing)
+@generated function _trsv_reg!(::Val{N}, ::Val{UP}, ::Val{TR}, ::Val{UNIT}, A, x, rp) where {N, UP, TR, UNIT}
     T = eltype(A)
     sz = sizeof(T)
     xs = [Symbol(:xv_, i) for i in 1:N]
@@ -4415,10 +4718,19 @@ end
     for i in 1:N                                   # x into registers, once
         push!(body.args, :($(xs[i]) = unsafe_load(xp, $i)))
     end
-    if !UNIT                                       # all reciprocals first: independent ⇒ pipelined
+    if !UNIT && rp !== Nothing
         for j in 1:N
-            push!(body.args, :($(rs[j]) = inv(unsafe_load($(cs[j]), $j))))
+            push!(body.args, :($(rs[j]) = unsafe_load(rp, $j)))
         end
+    elseif !UNIT                                   # all reciprocals first: independent ⇒ pipelined
+        # One test per call, off the substitution chain and before the first store: `scr` is the
+        # `_rcp_screen` word.
+        push!(body.args, :(scr = $(typemax(Base.uinttype(T)))))
+        for j in 1:N
+            push!(body.args, :(dg = unsafe_load($(cs[j]), $j)), :($(rs[j]) = inv(dg)))
+            push!(body.args, :(scr = _rcp_screen(scr, dg)))
+        end
+        push!(body.args, :(_rcp_screen_ok(scr) || return false))
     end
     # Transposing solves the opposite triangle, so the sweep direction keys on `eup` rather than `UP`,
     # and the off-diagonal element is `A[j, i]` — column `i` at offset `j`, so both forms read a
@@ -4442,7 +4754,7 @@ end
         @inbounds GC.@preserve A x begin
             $body
         end
-        return x
+        return true
     end
 end
 
@@ -4477,33 +4789,48 @@ const _SCALAR_FPREGS = Sys.ARCH === :x86_64 ? 16 : 32
 const _TRSV_REG_MAX = @load_preference("trsv_reg_max", _SCALAR_FPREGS)::Int
 
 # Runtime n → `Val(n)` ladder, emitted from `_TRSV_REG_MAX` so the generated set tracks the bound and
-# no size is hand-listed. Falls through to `_trsv_simd!` above the unrolled set.
-@generated function _trsv_reg_val!(::Val{UP}, ::Val{TR}, ::Val{UNIT}, n::Int, A, x) where {UP, TR, UNIT}
-    body = :(_trsv_simd!($UP, $TR, $UNIT, n, A, x))
+# no size is hand-listed. `_trsv_simd!` solves what the unrolled set does not: a size above it, and a
+# diagonal the register kernel rejects. The operands arrive as raw pointers and a stride (see
+# `_trsv_reg_n!`) and are wrapped here, inside the inlined kernel. True when x holds the solution;
+# with `fallback` false a rejected diagonal returns false and leaves x as it was.
+@generated function _trsv_reg_val!(::Val{UP}, ::Val{TR}, ::Val{UNIT}, n::Int, Ap::Ptr{T}, lda::Int, xp::Ptr{T}, fallback::Bool) where {UP, TR, UNIT, T}
+    body = false
     for N in _TRSV_REG_MAX:-1:1
-        body = Expr(:if, :(n == $N), :(_trsv_reg!(Val($N), Val($UP), Val($TR), Val($UNIT), A, x)), body)
+        body = Expr(
+            :if, :(n == $N),
+            :(_trsv_reg!(Val($N), Val($UP), Val($TR), Val($UNIT), PtrMatrix{$T}(Ap, $N, $N, lda), PtrVector{$T}(xp, $N))), body
+        )
     end
     return quote
         $(Expr(:meta, :inline))
-        $body
+        ($body) && return true
+        fallback || return false
+        @noinline _trsv_simd!($UP, $TR, $UNIT, n, PtrMatrix{$T}(Ap, n, n, lda), PtrVector{$T}(xp, n))
+        return true
     end
 end
 
 # `up`/`tr`/`unit` reach the generated kernel as type parameters, so each is peeled by an explicit
 # branch: `Val(up)` on a runtime `Bool` would be a dynamic dispatch.
-@inline function _trsv_reg_n!(up::Bool, tr::Bool, unit::Bool, n::Int, A, x)
+# The operands are a raw pointer, a stride and a pointer, not arrays: the unrolled kernel set (8 shapes ×
+# `_TRSV_REG_MAX` sizes) is the largest body in the library, so it is compiled once per element type
+# rather than once per container type. Scalars, because a `PtrMatrix` argument is passed through memory
+# and measured 1-5 ns slower per call at n=4-16. The caller keeps A and x rooted. Each shape is its own
+# non-inlined body (`_trsv_reg_unit!`): one body holding all eight shapes measured 4-6 ns slower per
+# call at n=4-16 with the same instructions on the taken path.
+@inline function _trsv_reg_n!(up::Bool, tr::Bool, unit::Bool, n::Int, Ap::Ptr{T}, lda::Int, xp::Ptr{T}, fallback::Bool = true) where {T}
     return if up
-        tr ? _trsv_reg_unit!(Val(true), Val(true), unit, n, A, x) :
-            _trsv_reg_unit!(Val(true), Val(false), unit, n, A, x)
+        tr ? _trsv_reg_unit!(Val(true), Val(true), unit, n, Ap, lda, xp, fallback) :
+            _trsv_reg_unit!(Val(true), Val(false), unit, n, Ap, lda, xp, fallback)
     else
-        tr ? _trsv_reg_unit!(Val(false), Val(true), unit, n, A, x) :
-            _trsv_reg_unit!(Val(false), Val(false), unit, n, A, x)
+        tr ? _trsv_reg_unit!(Val(false), Val(true), unit, n, Ap, lda, xp, fallback) :
+            _trsv_reg_unit!(Val(false), Val(false), unit, n, Ap, lda, xp, fallback)
     end
 end
 
-@inline function _trsv_reg_unit!(::Val{UP}, ::Val{TR}, unit::Bool, n::Int, A, x) where {UP, TR}
-    return unit ? _trsv_reg_val!(Val(UP), Val(TR), Val(true), n, A, x) :
-        _trsv_reg_val!(Val(UP), Val(TR), Val(false), n, A, x)
+@inline function _trsv_reg_unit!(::Val{UP}, ::Val{TR}, unit::Bool, n::Int, Ap, lda::Int, xp, fallback::Bool) where {UP, TR}
+    return unit ? (@noinline _trsv_reg_val!(Val(UP), Val(TR), Val(true), n, Ap, lda, xp, fallback)) :
+        (@noinline _trsv_reg_val!(Val(UP), Val(TR), Val(false), n, Ap, lda, xp, fallback))
 end
 
 # ── FUSED F=8 PANEL SWEEP FOR THE **T** FORMS ────────────────────────────────────────────────────
@@ -4601,13 +4928,22 @@ const _TRSV_T_F = 8
                         end
                     end
                 end
-                for j in lo:hi                    # F×F triangle: chain is F, not n
-                    cp = Ap + (j - 1) * lda * sz
-                    s = unsafe_load(xp, j)
-                    for i in lo:(j - 1)
-                        s -= unsafe_load(cp, i) * unsafe_load(xp, i)
+                solved = false
+                if REG && hi - lo + 1 == 8
+                    dblk = PtrMatrix{T}(Ap + ((lo - 1) * lda + lo - 1) * sz, 8, 8, lda)
+                    xo = xp + (lo - 1) * sz
+                    solved = unit ? _trsv_reg!(Val(8), Val(true), Val(true), Val(true), dblk, xo) :
+                        _trsv_reg!(Val(8), Val(true), Val(true), Val(false), dblk, xo)
+                end
+                if !solved                        # also a full panel whose diagonal `_trsv_reg!` rejects
+                    for j in lo:hi                # F×F triangle: chain is F, not n
+                        cp = Ap + (j - 1) * lda * sz
+                        s = unsafe_load(xp, j)
+                        for i in lo:(j - 1)
+                            s -= unsafe_load(cp, i) * unsafe_load(xp, i)
+                        end
+                        unsafe_store!(xp, unit ? s : s / unsafe_load(cp + (j - 1) * sz), j)
                     end
-                    unsafe_store!(xp, unit ? s : s / unsafe_load(cp + (j - 1) * sz), j)
                 end
                 lo = hi + 1
             end
@@ -4658,15 +4994,14 @@ const _TRSV_T_F = 8
                         end
                     end
                 end
+                solved = false
                 if REG && hi - lo + 1 == 8
                     dblk = PtrMatrix{T}(Ap + ((lo - 1) * lda + lo - 1) * sz, 8, 8, lda)
                     xo = xp + (lo - 1) * sz
-                    if unit
-                        _trsv_reg!(Val(8), Val(false), Val(true), Val(true), dblk, xo)
-                    else
+                    solved = unit ? _trsv_reg!(Val(8), Val(false), Val(true), Val(true), dblk, xo) :
                         _trsv_reg!(Val(8), Val(false), Val(true), Val(false), dblk, xo)
-                    end
-                else
+                end
+                if !solved                        # also a full panel whose diagonal `_trsv_reg!` rejects
                     for j in hi:-1:lo             # F×F triangle, backward
                         cp = Ap + (j - 1) * lda * sz
                         s = unsafe_load(xp, j)
@@ -4688,14 +5023,17 @@ end
 # loop.
 # The 8×8 diagonal block of an N-form panel, solved by `_trsv_reg!` on the block at `dp` (leading
 # dimension `lda`) and the 8 entries of x at `xo`. Its chain is serial with the panel sweep, which
-# is why it is held in registers rather than walked through memory.
-@inline function _trsv_reg_tri8!(::Val{UP}, unit::Bool, dp::Ptr{T}, lda::Int, xo::Ptr{T}) where {UP, T}
+# is why it is held in registers rather than walked through memory. False when the block is left
+# unsolved (`_trsv_reg!`). `rp` is `nothing` or points to the block's 8 screened reciprocals.
+@inline function _trsv_reg_tri8!(::Val{UP}, unit::Bool, dp::Ptr{T}, lda::Int, xo::Ptr{T}, rp) where {UP, T}
     blk = PtrMatrix{T}(dp, 8, 8, lda)
     return unit ? _trsv_reg!(Val(8), Val(UP), Val(false), Val(true), blk, xo) :
-        _trsv_reg!(Val(8), Val(UP), Val(false), Val(false), blk, xo)
+        _trsv_reg!(Val(8), Val(UP), Val(false), Val(false), blk, xo, rp)
 end
 
-@inline function _trsv_fused8!(::Val{UP}, unit::Bool, n::Int, A, x) where {UP}
+# `rcp` is `nothing`, or the reciprocals of the whole diagonal after `_trsv_rcp_fill!` returned true:
+# the full panels then read them. A ragged panel divides either way, so both forms return the same bits.
+@inline function _trsv_fused8!(::Val{UP}, unit::Bool, n::Int, A, x, rcp = nothing) where {UP}
     up = UP
     T = eltype(A); W = _vwidth(T); V = Vec{W, T}; sz = sizeof(T)
     GC.@preserve A x begin
@@ -4704,9 +5042,9 @@ end
             hi = n
             @inbounds while hi > 0
                 lo = max(1, hi - 7)
-                if hi - lo + 1 == 8               # full panel: x held in registers (see `_trsvt_regtri`)
-                    _trsv_reg_tri8!(Val(true), unit, Ap + ((lo - 1) * lda + lo - 1) * sz, lda, xp + (lo - 1) * sz)
-                else
+                # Full panel: x held in registers (see `_trsvt_regtri`). The dividing loop solves a
+                # ragged panel, and a full one whose diagonal the register solve rejects.
+                if !(hi - lo + 1 == 8 && _trsv_reg_tri8!(Val(true), unit, Ap + ((lo - 1) * lda + lo - 1) * sz, lda, xp + (lo - 1) * sz, _rcp_at(rcp, lo)))
                     for j in hi:-1:lo             # F×F triangle: chain is F, not n
                         cp = Ap + (j - 1) * lda * sz
                         xj = unit ? unsafe_load(xp, j) :
@@ -4766,9 +5104,7 @@ end
             lo = 1
             @inbounds while lo <= n
                 hi = min(n, lo + 7)
-                if hi - lo + 1 == 8
-                    _trsv_reg_tri8!(Val(false), unit, Ap + ((lo - 1) * lda + lo - 1) * sz, lda, xp + (lo - 1) * sz)
-                else
+                if !(hi - lo + 1 == 8 && _trsv_reg_tri8!(Val(false), unit, Ap + ((lo - 1) * lda + lo - 1) * sz, lda, xp + (lo - 1) * sz, _rcp_at(rcp, lo)))
                     for j in lo:hi
                         cp = Ap + (j - 1) * lda * sz
                         xj = unit ? unsafe_load(xp, j) :
@@ -4964,30 +5300,41 @@ end
 # dominates small n (ztrsv n≤256 was 0.65–0.96 vs OB; ztrmv, SAME axpy but NO divide, gates). Precompute
 # r[j]=1/diag up front (all independent → pipelined, throughput-bound) with `_crecip`, then MULTIPLY in
 # the loop.
-# n ≤ _TRI_C_BLK_MIN (256) unblocked / 64-block ⇒ 512 covers it (else fall back to the divide).
+# The buffer holds 512 reciprocals. `_trsv_cmplx!` divides in the loop for a longer unblocked solve
+# (where the vector width is 8 that is n in 513:1024) and for a diagonal with a reciprocal it cannot
+# use (`_crecip_usable`, `_pair_rcp_ok`).
 const _TRSV_RCP64 = Base.OncePerThread{Vector{ComplexF64}}(() -> Vector{ComplexF64}(undef, 512))
 const _TRSV_RCP32 = Base.OncePerThread{Vector{ComplexF32}}(() -> Vector{ComplexF32}(undef, 512))
 @inline _trsv_rcpbuf(::Type{Float64}) = _TRSV_RCP64()
 @inline _trsv_rcpbuf(::Type{Float32}) = _TRSV_RCP32()
 # 1/d as conj(d)/|d|². |d|² underflows or overflows long before 1/d does (ComplexF32: |d| < 1e-19 or
-# > 1e19), and 0·Inf then gives NaN, so outside the normal range of |d|² this falls back to Julia's
-# scaled `inv`. One compare pair per diagonal element; the multiply-only solve loop is unchanged.
+# > 1e19), and 0·Inf then gives NaN, so where |d|² or 1/|d|² is not a normal number this falls back to
+# Julia's scaled `inv`. One compare pair per diagonal element; the multiply-only solve loop is unchanged.
 @inline _crecip_fast(d::Complex) = (r = real(d); i = imag(d); s = inv(muladd(r, r, i * i)); Complex(r * s, -i * s))
-@inline _crecip_inrange(d::Complex) = (r = real(d); i = imag(d); t = muladd(r, r, i * i); floatmin(t) <= t <= floatmax(t))
+@inline _crecip_inrange(d::Complex) = (r = real(d); i = imag(d); t = muladd(r, r, i * i); floatmin(t) <= t <= inv(floatmin(t)))
 @inline _crecip(d::Complex) = _crecip_inrange(d) ? _crecip_fast(d) : inv(d)
+# May the reciprocal `z` stand in for a division? It must be finite and not subnormal: 1/d overflows
+# for a subnormal `d` and is short of bits for a huge one. False for `d == 0`.
+@inline _crecip_usable(z::Complex{T}) where {T} =
+    isfinite(real(z)) & isfinite(imag(z)) & ((abs(real(z)) >= floatmin(T)) | (abs(imag(z)) >= floatmin(T)))
 # rcp[j] = 1/dj(j) for j in 1:n. The loop runs the fast form and only records whether any |d|² left the
 # range; the rare out-of-range entries are redone after it. A per-element branch to `inv` in the loop
 # measured 2.5x slower than this (ComplexF32, n=512: 1475 ns against 636).
+# Returns whether every stored reciprocal is usable; an in-range |d|² always gives one.
 @inline function _crecip_fill!(rcp, n::Int, dj::F) where {F}
     ok = true
     @inbounds for j in 1:n
         d = dj(j); rcp[j] = _crecip_fast(d); ok &= _crecip_inrange(d)
     end
-    ok && return rcp
+    ok && return true
+    ok = true
     @inbounds for j in 1:n
-        d = dj(j); _crecip_inrange(d) || (rcp[j] = inv(d))
+        d = dj(j)
+        if !_crecip_inrange(d)
+            z = inv(d); rcp[j] = z; ok &= _crecip_usable(z)
+        end
     end
-    return rcp
+    return ok
 end
 # The DUAL diagonal reciprocal shares the complex buffer as raw pair storage (dual_l2.md §4.1): 1/(c + dε) =
 # 1/c − (d/c²)ε is stored as the two reals (r, −d·r²) in a Complex slot and read back with `_mkpair` — no complex
@@ -4995,6 +5342,17 @@ end
 @inline function _pair_rcp(::Type{P}, d) where {P}
     v, p = _parts(d); r = inv(v)
     return Complex(r, -p * r * r)
+end
+# May that stored pair stand in for a division? The value reciprocal must be a normal number, and the
+# partial finite: `r * r` overflows where the quotient's own partial is still representable.
+@inline _pair_rcp_ok(z::Complex) = _rcp_ok(real(z)) & isfinite(imag(z))
+# rcp[j] = `_pair_rcp` of dj(j) for j in 1:n; true when every one passes `_pair_rcp_ok`.
+@inline function _pair_rcp_fill!(::Type{P}, rcp, n::Int, dj::F) where {P, F}
+    ok = true
+    @inbounds for j in 1:n
+        z = _pair_rcp(P, dj(j)); rcp[j] = z; ok &= _pair_rcp_ok(z)
+    end
+    return ok
 end
 @inline _rcp_mul(::Type{Complex{T}}, x, z) where {T} = x * z
 @inline _rcp_mul(::Type{P}, x, z) where {P} = x * _mkpair(P, real(z), imag(z))
@@ -5009,18 +5367,13 @@ function _trsv_cmplx!(up::Bool, tr::Bool, cj::Bool, unit::Bool, n::Int, A, x) wh
         djj(j) = (a = unsafe_load(Ap, (j - 1) * ldc + j); cj ? conj(a) : a)
         colp(r, j) = Ap + ((j - 1) * ldc + (r - 1)) * csz
         rcp = _trsv_rcpbuf(T)
-        if userc && P <: Complex                             # r[j] = 1/diag, pipelined
-            tr ? _crecip_fill!(rcp, n, djj) : _crecip_fill!(rcp, n, j -> unsafe_load(Ap, (j - 1) * ldc + j))
+        # r[j] = 1/diag, pipelined. One decision per call (so per diagonal block of the blocked
+        # solve): a fill that reports an unusable reciprocal leaves every column to the division.
+        if userc && P <: Complex
+            userc = tr ? _crecip_fill!(rcp, n, djj) : _crecip_fill!(rcp, n, j -> unsafe_load(Ap, (j - 1) * ldc + j))
         elseif userc
-            if !tr
-                @inbounds for j in 1:n
-                    rcp[j] = _pair_rcp(P, unsafe_load(Ap, (j - 1) * ldc + j))
-                end
-            else
-                @inbounds for j in 1:n
-                    rcp[j] = _pair_rcp(P, djj(j))
-                end
-            end
+            userc = tr ? _pair_rcp_fill!(P, rcp, n, djj) :
+                _pair_rcp_fill!(P, rcp, n, j -> unsafe_load(Ap, (j - 1) * ldc + j))
         end
         if !tr                                               # op = A: column-oriented substitution
             if up                                            # back-substitution (j descending)
@@ -5074,7 +5427,7 @@ end
 # (cache-resident), off-diagonal via the gating complex gemv (reads A once, no re-stream, not serialized).
 @inline function _trmv_cmplx_blk!(up::Bool, tr::Bool, cj::Bool, unit::Bool, n::Int, A, x)
     NB = _TRI_NB
-    n <= _TRI_C_BLK_MIN && return _trmv_cmplx!(up, tr, cj, unit, n, A, x)
+    n <= (tr ? _TRI_C_BLK_MIN : _TRI_C_BLK_MIN_N) && return _trmv_cmplx!(up, tr, cj, unit, n, A, x)
     T = eltype(A)
     @inbounds if !tr && up               # U,N: J ascending; tall scatter UP then diag
         ib = 0
@@ -5114,7 +5467,7 @@ end
 
 @inline function _trsv_cmplx_blk!(up::Bool, tr::Bool, cj::Bool, unit::Bool, n::Int, A, x)
     NB = _TRI_NB
-    (n <= _TRI_C_BLK_MIN || (tr && n <= _fh_tri_c_t_unb())) && return _trsv_cmplx!(up, tr, cj, unit, n, A, x)
+    n <= (tr ? max(_TRI_C_BLK_MIN, _fh_tri_c_t_unb()) : _TRI_C_BLK_MIN_N) && return _trsv_cmplx!(up, tr, cj, unit, n, A, x)
     T = eltype(A)
     @inbounds if !tr && up               # U,N back: J descending; solve diag then tall scatter UP (−)
         ib = (cld(n, NB) - 1) * NB
@@ -5209,24 +5562,30 @@ end
 function _trsv!(up::Bool, tr::Bool, cj::Bool, unit::Bool, n::Integer, A, x, incx::Integer)
     if _l2v_simd_ok(A, x, incx) && eltype(A) <: BlasReal && _strided1(A) && _dense1(x)
         ni = Int(n)
-        ni <= _TRSV_REG_MAX && return @noinline _trsv_reg_n!(up, tr, unit, ni, A, x)
+        if ni <= _TRSV_REG_MAX
+            GC.@preserve A x begin
+                _trsv_reg_n!(up, tr, unit, ni, Ptr{eltype(A)}(pointer(A)), Int(stride(A, 2)), _ptr(x))
+            end
+            return x
+        end
         # T FORMS: the fused F=8 panel sweep (`_trsv_fused8_t!`) is the transpose of what the N forms
-        # have had all along — 8 independent dot accumulators over the already-solved region instead of
-        # 8 fused axpys. Per-pass measurement showed the T form running at ~half the N form's bandwidth
-        # on the same bytes, which is the whole potrsL miss; blocking was measured at only 1.00-1.05 and
-        # is not it. LOWER ONLY, and that restriction is MEASURED, not cautious. Fused-vs-dots by shape
-        # (Zen4):
-        #   n            16     32     64    128    256    512   1024   2048
-        #   L,non-unit  1.03   1.48   1.48   1.53   1.39   1.22   1.23   1.82
-        #   L,unit      1.66   1.85   1.86   1.88   1.66   1.27   1.25   1.97
-        #   U,non-unit  0.95   0.76   0.79   0.87   0.99   1.01   1.04   1.43   <-- LOSES below n=512
-        #   U,unit      0.91   0.96   0.97   1.03   1.03   1.00   1.06   1.44
-        # Applying it to BOTH uplo would have shipped a 13.5% regression on U/non-unit at n=128 — caught
-        # only by timing the shape the change was NOT motivated by. Upper keeps its existing routing.
-        # `potrs` uses the lower form; `getrs(trans='T')` uses the upper form and is left alone.
+        # use — 8 independent dot accumulators over the already-solved region instead of 8 fused
+        # axpys — with each full panel's 8×8 diagonal block solved in registers while the triangle is
+        # L3-resident (`_trsvt_regtri`). Both triangles take it. Fused over the per-column and blocked
+        # kernels, time on Zen4 with the register block:
+        #   n            17     32     64    128    256    512   1024   2100   4096
+        #   U,non-unit  0.70   0.68   0.75   0.80   0.85   0.96   0.93   0.90   1.00
+        #   U,unit      0.75   0.71   0.76   0.81   0.88   0.94   0.95   0.89
+        # With the block solved in memory instead, U,non-unit reads 1.15-1.36 at n = 17 to 128: the
+        # register block is what makes the sweep pay below n = 300.
         # Lower bound is 2F (two panels): the tall region must span at least one full panel beyond the
-        # 8x8 triangle for the fused sweep to amortise it. Measured safe — L wins at n=16 already.
-        if tr && !up && ni >= 2 * _TRSV_T_F
+        # 8x8 triangle for the fused sweep to amortise it.
+        if tr && ni >= 2 * _TRSV_T_F
+            # Where the matrix unit runs the transposed product, the blocked path takes the large
+            # orders: see `_TRSVT_SME_MIN`.
+            if ni >= _TRSVT_SME_MIN && _sme_gemvt_eligible(eltype(A), ni, 1, true, false, A, x, x, 1, 1)
+                return @noinline _trsv_blk!(up, true, unit, ni, A, x)
+            end
             reg = _trsvt_regtri(eltype(A), ni)
             vt = Val(true); vf = Val(false)
             return reg ? (@noinline _trsv_fused8_t!(up, unit, ni, A, x, vt)) :
@@ -5249,6 +5608,25 @@ function _trsv!(up::Bool, tr::Bool, cj::Bool, unit::Bool, n::Integer, A, x, incx
         ni <= _TRI_NB && return @noinline _trsv_simd!(up, tr, unit, ni, A, x)
     end
     return _trsv_any!(up, tr, cj, unit, n, A, x, incx)
+end
+
+# `_trsv!` with `incx = 1` for a caller that must know the diagonal is nonzero before x changes.
+# True: every diagonal entry passed `_rcp_screen_ok` (so none is zero) and x holds the bits `_trsv!`
+# returns. False: x is as it was, and the caller tests the diagonal and calls `_trsv!`. The diagonal
+# is read once: by the register kernel, or here into the reciprocals the panel sweep then uses.
+function _trsv_screened!(up::Bool, tr::Bool, unit::Bool, n::Int, A, x)
+    _l2v_simd_ok(A, x, 1) && eltype(A) <: BlasReal && _strided1(A) && _dense1(x) || return false
+    T = eltype(A)
+    GC.@preserve A x begin
+        Ap = Ptr{T}(pointer(A)); lda = Int(stride(A, 2))
+        n <= _TRSV_REG_MAX && return _trsv_reg_n!(up, tr, unit, n, Ap, lda, _ptr(x), false)
+        (tr || unit || n > _TRSV_RRCP_N) && return false
+        rcp = _trsv_rrcpbuf(T)
+        _trsv_rcp_fill!(rcp, Ap, lda, n) || return false
+        vt = Val(true); vf = Val(false)
+        up ? (@noinline _trsv_fused8!(vt, false, n, A, x, rcp)) : (@noinline _trsv_fused8!(vf, false, n, A, x, rcp))
+    end
+    return true
 end
 
 @noinline function _trsv_any!(up::Bool, tr::Bool, cj::Bool, unit::Bool, n::Integer, A, x, incx::Integer)

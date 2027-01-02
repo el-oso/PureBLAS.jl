@@ -32,8 +32,12 @@ const THREADABLE = ("L1", "L2", "L3", "LP")     # real element types only; see f
 _threadable(lvl) = lvl in THREADABLE
 # Ops whose cells are all flat are not listed one by one — the page would be 900 rows of 1.00. They are
 # summarised as a count, and the ones that are flat BY DESIGN are named in prose.
-const CACHES = sort(filter(f -> startswith(basename(f), "mt_data_") && endswith(f, ".txt"),
-    readdir(@__DIR__; join = true)))
+const CACHES = sort(
+    filter(
+        f -> startswith(basename(f), "mt_data_") && endswith(f, ".txt"),
+        readdir(@__DIR__; join = true)
+    )
+)
 
 fmt(x) = @sprintf("%.2f", x)          # "4.00", not "4.0" — a column of ratios must line up
 # "L3 gemm" -> ("L3", " ", "gemm"), so the level stays plain and only the op name is code-formatted.
@@ -54,11 +58,15 @@ function box_section(io, path)
     rows, st = mt_rows(path)
     println(io, "### ", boxlabel(kv))
     println(io)
-    println(io, "Measured ", get(kv, "time", "?"), " at commit `", get(kv, "commit", "?"),
-        "`, ", get(kv, "cpu", "?"), ", pinned at ", mhz(get(kv, "freq", "?")), " with boost off.")
+    println(
+        io, "Measured ", get(kv, "time", "?"), " at commit `", get(kv, "commit", "?"),
+        "`, ", get(kv, "cpu", "?"), ", pinned at ", mhz(get(kv, "freq", "?")), " with boost off."
+    )
     println(io)
-    @printf(io, "%d cells measured, %d off-lock. Listed below: the threadable ops whose best cell moves further than the %.1f%% noise floor.\n",
-        st.cells, st.offlock, 100 * NOISE_P99)
+    @printf(
+        io, "%d cells measured, %d off-lock. Listed below: the threadable ops whose best cell moves further than the %.1f%% noise floor.\n",
+        st.cells, st.offlock, 100 * NOISE_P99
+    )
     println(io)
 
     rows = [r for r in rows if _threadable(r[3])]        # drop what cannot thread — see NOISE_P99
@@ -146,153 +154,155 @@ function cross_box(io)
 end
 
 function page(io)
-    println(io, """
-# Multi-threading
+    println(
+        io, """
+        # Multi-threading
 
-PureBLAS threads most of BLAS-1 and BLAS-2 and the bulk of BLAS-3: `axpy`, `scal`, `blascopy`,
-`swap`, `dot`, `asum`, `nrm2`, `iamax`; `ger`, `gemv` both ways, `symv`, `gbmv` non-transposed;
-`gemm`, `symm`, `syrk`, `syr2k`, both sides of `trsm`, `trmm` side R; and — through those — `getrf`
-and `potrf`. Threading is **off** until you ask for it:
+        PureBLAS threads most of BLAS-1 and BLAS-2 and the bulk of BLAS-3: `axpy`, `scal`, `blascopy`,
+        `swap`, `dot`, `asum`, `nrm2`, `iamax`; `ger`, `gemv` both ways, `symv`, `gbmv` non-transposed;
+        `gemm`, `symm`, `syrk`, `syr2k`, both sides of `trsm`, `trmm` side R; and — through those — `getrf`
+        and `potrf`. Threading is **off** until you ask for it:
 
 
-```julia
-PureBLAS.set_num_threads(6)     # opt in; same shape as openblas_set_num_threads
-PureBLAS.get_num_threads()
-```
+        ```julia
+        PureBLAS.set_num_threads(6)     # opt in; same shape as openblas_set_num_threads
+        PureBLAS.get_num_threads()
+        ```
 
-## What these numbers are
+        ## What these numbers are
 
-A **scaling** measurement: the same PureBLAS, on the same box, in the same process, with six threads
-instead of one. The gate is a separate, single-threaded criterion.
+        A **scaling** measurement: the same PureBLAS, on the same box, in the same process, with six threads
+        instead of one. The gate is a separate, single-threaded criterion.
 
-## How it is measured
+        ## How it is measured
 
-- **Six threads on every box**, pinned one per *physical* core. The Zen3 part has twelve cores and is
-  capped to six so the three boxes stay comparable, and its six are taken from a single L3 so it matches
-  the single-CCX shape of the other two. A second thread on a core shares the same FMA units, so pinning
-  to logical cores would measure contention rather than parallelism. The sibling numbering differs
-  between parts, so the CPU mask is per box.
-- **`pb` and `pb_mt` are measured in one process, in rotated rounds**, so a speedup divides two windows
-  that saw the same machine state. It is a paired A/B, not two runs compared afterwards.
-- **A separate cache.** The gate sweep is pinned to ONE core on purpose; the mt arm needs six. Since the
-  two cannot share an invocation's affinity, an mt run writes `bench/mt_data_<uarch>_<host>.txt` and
-  never touches the gate cache. The name sits outside the `plots_data_*` glob that the artifact
-  generators and audits use, so these numbers cannot leak into a gate verdict.
-- **Median of per-round medians**, the same estimator the gate uses. The round spread is reported
-  because it is the precision of the thing doing the measuring.
-- Frequency-locked with boost off, verified by achieved clock **under load**.
+        - **Six threads on every box**, pinned one per *physical* core. The Zen3 part has twelve cores and is
+          capped to six so the three boxes stay comparable, and its six are taken from a single L3 so it matches
+          the single-CCX shape of the other two. A second thread on a core shares the same FMA units, so pinning
+          to logical cores would measure contention rather than parallelism. The sibling numbering differs
+          between parts, so the CPU mask is per box.
+        - **`pb` and `pb_mt` are measured in one process, in rotated rounds**, so a speedup divides two windows
+          that saw the same machine state. It is a paired A/B, not two runs compared afterwards.
+        - **A separate cache.** The gate sweep is pinned to ONE core on purpose; the mt arm needs six. Since the
+          two cannot share an invocation's affinity, an mt run writes `bench/mt_data_<uarch>_<host>.txt` and
+          never touches the gate cache. The name sits outside the `plots_data_*` glob that the artifact
+          generators and audits use, so these numbers cannot leak into a gate verdict.
+        - **Median of per-round medians**, the same estimator the gate uses. The round spread is reported
+          because it is the precision of the thing doing the measuring.
+        - Frequency-locked with boost off, verified by achieved clock **under load**.
 
-Reproduce with:
+        Reproduce with:
 
-```bash
-# The mask is one CPU per physical core PLUS one spare for the runtime threads, and CPU numbering
-# differs per box — `bench/plots.jl`'s `_ARM_PB_MT` comment carries the mask for each.
-taskset -c 0,2,4,6,8,10,1 julia --project=bench -t 6 bench/plots.jl bench arms=pb,pb_mt nodraw
-julia --project=bench bench/mt_summary.jl bench/mt_data_*.txt
-```
+        ```bash
+        # The mask is one CPU per physical core PLUS one spare for the runtime threads, and CPU numbering
+        # differs per box — `bench/plots.jl`'s `_ARM_PB_MT` comment carries the mask for each.
+        taskset -c 0,2,4,6,8,10,1 julia --project=bench -t 6 bench/plots.jl bench arms=pb,pb_mt nodraw
+        julia --project=bench bench/mt_summary.jl bench/mt_data_*.txt
+        ```
 
-## What is threaded
+        ## What is threaded
 
-### BLAS-3 and LAPACK
+        ### BLAS-3 and LAPACK
 
-`gemm` splits the columns of C. `syrk`, `syr2k` and `symm`
-reach the kernel below that split point, so they carry their own kind: a triangular output needs a
-flop-balanced column split, since equal widths hand the first worker roughly twice the work of the
-last. `trsm` splits the columns of B on side L and its rows on side R — every column of one and
-every row of the other is an independent solve, so the bands are write-disjoint and need no barrier.
-`getrf` adds one more: it factors the next panel on one worker while the rest apply the current
-panel's update.
+        `gemm` splits the columns of C. `syrk`, `syr2k` and `symm`
+        reach the kernel below that split point, so they carry their own kind: a triangular output needs a
+        flop-balanced column split, since equal widths hand the first worker roughly twice the work of the
+        last. `trsm` splits the columns of B on side L and its rows on side R — every column of one and
+        every row of the other is an independent solve, so the bands are write-disjoint and need no barrier.
+        `getrf` adds one more: it factors the next panel on one worker while the rest apply the current
+        panel's update.
 
-`getrf` and `potrf` reach the pool through those, and `potrf` reaches it at every size — its leaf
-routes its trailing update through the public `syrk!` rather than a private kernel.
+        `getrf` and `potrf` reach the pool through those, and `potrf` reaches it at every size — its leaf
+        routes its trailing update through the public `syrk!` rather than a private kernel.
 
-**A band must route from the unsplit problem's dimensions.** Several kernel choices key on
-`max(m, n, k)`, so a band whose width lands on one of those constants would take a different kernel
-from the call it belongs to, giving a different answer rather than a slower one. The route token
-therefore reaches the kernel switches themselves, which keeps results identical at every thread count.
+        **A band must route from the unsplit problem's dimensions.** Several kernel choices key on
+        `max(m, n, k)`, so a band whose width lands on one of those constants would take a different kernel
+        from the call it belongs to, giving a different answer rather than a slower one. The route token
+        therefore reaches the kernel switches themselves, which keeps results identical at every thread count.
 
-### Reductions: a fixed block grid
+        ### Reductions: a fixed block grid
 
-`dot`, `asum` and `nrm2` cut `n` into blocks whose size is a function of `(n, T)` alone, reduce each
-with the unchanged serial kernel, and have the **driver** fold the partials in index order after the
-join. A worker count therefore decides who computes a partial and never how the partials combine,
-which is what makes the answer identical at every thread count. The blocked form is the only form,
-used at one thread too.
+        `dot`, `asum` and `nrm2` cut `n` into blocks whose size is a function of `(n, T)` alone, reduce each
+        with the unchanged serial kernel, and have the **driver** fold the partials in index order after the
+        join. A worker count therefore decides who computes a partial and never how the partials combine,
+        which is what makes the answer identical at every thread count. The blocked form is the only form,
+        used at one thread too.
 
-`iamax` rides the same grid with a different fold — a strict `>` scan in block order, so ties go to
-the lower index — and every block is seeded from the same `|x[1]|`, which is what preserves netlib's
-NaN contract under a split.
+        `iamax` rides the same grid with a different fold — a strict `>` scan in block order, so ties go to
+        the lower index — and every block is seeded from the same `|x[1]|`, which is what preserves netlib's
+        NaN contract under a split.
 
-### BLAS-2: the partition follows how far the scatter reaches
+        ### BLAS-2: the partition follows how far the scatter reaches
 
-Three shapes, and which one applies is decided by the kernel, not by taste.
+        Three shapes, and which one applies is decided by the kernel, not by taste.
 
-**No scatter.** `ger` writes each `A[i,j]` once, and `gemv` gives each output element its own
-accumulation chain. Bands are write-disjoint already, so only the *route* needs guarding: `gemv-N`
-splits rows and `gemv-T` columns, and both carry the undivided dimension because two of their kernel
-choices read the A byte count — one of them selects a panel width, which re-chunks the chain and so
-changes the arithmetic rather than just the speed.
+        **No scatter.** `ger` writes each `A[i,j]` once, and `gemv` gives each output element its own
+        accumulation chain. Bands are write-disjoint already, so only the *route* needs guarding: `gemv-N`
+        splits rows and `gemv-T` columns, and both carry the undivided dimension because two of their kernel
+        choices read the A byte count — one of them selects a panel width, which re-chunks the chain and so
+        changes the arithmetic rather than just the speed.
 
-**Bounded scatter.** `gbmv` non-transposed writes only within `kl + ku` of its own rows, so output
-row bands are write-disjoint and bit-identical for free. Nothing is folded and no token is needed —
-the arm choice reads `kl + ku + 1`, which a row split cannot move.
+        **Bounded scatter.** `gbmv` non-transposed writes only within `kl + ku` of its own rows, so output
+        row bands are write-disjoint and bit-identical for free. Nothing is folded and no token is needed —
+        the arm choice reads `kl + ku + 1`, which a row split cannot move.
 
-**Full scatter.** `symv` reads each stored element once and uses it twice, so a column block writes
-`y` rows outside its own range. Workers need private `y` vectors folded in block order. That fold is
-the interesting part: a private vector starts at zero, so the folded form rounds differently from an
-unblocked sweep, and since a caller that loses the pool claim runs serially, the blocked form has to
-be the **only** form — at one thread as well. The grid is cut by residency: past roughly twice L3 it
-collapses to one block and `y` is written directly, with no private vector. Below the pool's own
-admission floor it collapses for the same reason.
+        **Full scatter.** `symv` reads each stored element once and uses it twice, so a column block writes
+        `y` rows outside its own range. Workers need private `y` vectors folded in block order. That fold is
+        the interesting part: a private vector starts at zero, so the folded form rounds differently from an
+        unblocked sweep, and since a caller that loses the pool claim runs serially, the blocked form has to
+        be the **only** form — at one thread as well. The grid is cut by residency: past roughly twice L3 it
+        collapses to one block and `y` is written directly, with no private vector. Below the pool's own
+        admission floor it collapses for the same reason.
 
-`trmv`, `trsv` and the packed and banded triangular ops are **not** threaded: a triangular sweep and a
-substitution are sequential. They also reach the
-gemv panel drivers directly rather than through the public entry, which is what keeps their
-per-thread scratch un-forked.
+        `trmv`, `trsv` and the packed and banded triangular ops are **not** threaded: a triangular sweep and a
+        substitution are sequential. They also reach the
+        gemv panel drivers directly rather than through the public entry, which is what keeps their
+        per-thread scratch un-forked.
 
-## Plots
+        ## Plots
 
-One panel per operation, one curve per microarchitecture, against problem size. The dashed line is
-1.00×, the band is the q10–q90 spread of the pooled per-round ratios.
+        One panel per operation, one curve per microarchitecture, against problem size. The dashed line is
+        1.00×, the band is the q10–q90 spread of the pooled per-round ratios.
 
-### The gate, with threads on
+        ### The gate, with threads on
 
-The ratio is **PureBLAS at N threads over whichever THREADED vendor is faster in that cell**,
-`max(OpenBLAS, AOCL)`, chosen per size, so one curve may switch references along its own x-axis. Above
-1.00× is a pass.
+        The ratio is **PureBLAS at N threads over whichever THREADED vendor is faster in that cell**,
+        `max(OpenBLAS, AOCL)`, chosen per size, so one curve may switch references along its own x-axis. Above
+        1.00× is a pass.
 
-Every group appears here, including the ones that do not thread at all, which are measured against a
-vendor that does.
+        Every group appears here, including the ones that do not thread at all, which are measured against a
+        vendor that does.
 
-A cell with no threaded reference arm is dropped.
+        A cell with no threaded reference arm is dropped.
 
-![BLAS-1 — PureBLAS threaded / faster of threaded OpenBLAS and AOCL](assets/perf_mtgate_l1.svg)
-![BLAS-2 — PureBLAS threaded / faster of threaded OpenBLAS and AOCL](assets/perf_mtgate_l2.svg)
-![BLAS-3 — PureBLAS threaded / faster of threaded OpenBLAS and AOCL](assets/perf_mtgate_l3.svg)
-![LAPACK — PureBLAS threaded / faster of threaded OpenBLAS and AOCL](assets/perf_mtgate_lapack.svg)
-![complex BLAS-1 — PureBLAS threaded / faster of threaded OpenBLAS and AOCL](assets/perf_mtgate_cl1.svg)
-![complex BLAS-2 — PureBLAS threaded / faster of threaded OpenBLAS and AOCL](assets/perf_mtgate_cl2.svg)
-![complex BLAS-3 — PureBLAS threaded / faster of threaded OpenBLAS and AOCL](assets/perf_mtgate_cl3.svg)
-![complex LAPACK — PureBLAS threaded / faster of threaded OpenBLAS and AOCL](assets/perf_mtgate_clapack.svg)
+        ![BLAS-1 — PureBLAS threaded / faster of threaded OpenBLAS and AOCL](assets/perf_mtgate_l1.svg)
+        ![BLAS-2 — PureBLAS threaded / faster of threaded OpenBLAS and AOCL](assets/perf_mtgate_l2.svg)
+        ![BLAS-3 — PureBLAS threaded / faster of threaded OpenBLAS and AOCL](assets/perf_mtgate_l3.svg)
+        ![LAPACK — PureBLAS threaded / faster of threaded OpenBLAS and AOCL](assets/perf_mtgate_lapack.svg)
+        ![complex BLAS-1 — PureBLAS threaded / faster of threaded OpenBLAS and AOCL](assets/perf_mtgate_cl1.svg)
+        ![complex BLAS-2 — PureBLAS threaded / faster of threaded OpenBLAS and AOCL](assets/perf_mtgate_cl2.svg)
+        ![complex BLAS-3 — PureBLAS threaded / faster of threaded OpenBLAS and AOCL](assets/perf_mtgate_cl3.svg)
+        ![complex LAPACK — PureBLAS threaded / faster of threaded OpenBLAS and AOCL](assets/perf_mtgate_clapack.svg)
 
-### What threading bought
+        ### What threading bought
 
-Both arms below are PureBLAS, so the panels show N threads over 1 thread, with no vendor in it. A panel
-appears when its routine reaches at least 1.25× somewhere on the fleet.
+        Both arms below are PureBLAS, so the panels show N threads over 1 thread, with no vendor in it. A panel
+        appears when its routine reaches at least 1.25× somewhere on the fleet.
 
-Read the SHAPE, not just the peak: a curve that climbs with `n` is a routine amortising the
-fork-join correctly.
+        Read the SHAPE, not just the peak: a curve that climbs with `n` is a routine amortising the
+        fork-join correctly.
 
-![BLAS-1 — PureBLAS 6 threads / 1 thread](assets/perf_mt_l1.svg)
-![BLAS-2 — PureBLAS 6 threads / 1 thread](assets/perf_mt_l2.svg)
-![BLAS-3 — PureBLAS 6 threads / 1 thread](assets/perf_mt_l3.svg)
-![LAPACK — PureBLAS 6 threads / 1 thread](assets/perf_mt_lapack.svg)
+        ![BLAS-1 — PureBLAS 6 threads / 1 thread](assets/perf_mt_l1.svg)
+        ![BLAS-2 — PureBLAS 6 threads / 1 thread](assets/perf_mt_l2.svg)
+        ![BLAS-3 — PureBLAS 6 threads / 1 thread](assets/perf_mt_l3.svg)
+        ![LAPACK — PureBLAS 6 threads / 1 thread](assets/perf_mt_lapack.svg)
 
-Regenerate both sets with `julia --project=bench bench/plots.jl mtdraw`, which writes
-`perf_mtgate_*.svg` and `perf_mt_*.svg` and exits before the gate rendering.
+        Regenerate both sets with `julia --project=bench bench/plots.jl mtdraw`, which writes
+        `perf_mtgate_*.svg` and `perf_mt_*.svg` and exits before the gate rendering.
 
-## Results
-""")
+        ## Results
+        """
+    )
     isempty(CACHES) && (println(io, "_No mt caches on disk._"); return)
     cross_box(io)
     for p in CACHES
@@ -300,9 +310,11 @@ Regenerate both sets with `julia --project=bench bench/plots.jl mtdraw`, which w
     end
     println(io, "## `gesvd` with threads")
     println(io)
-    println(io, """
-`gesvd` is slower with six threads than with one on all three microarchitectures at the sizes below:
-""")
+    println(
+        io, """
+        `gesvd` is slower with six threads than with one on all three microarchitectures at the sizes below:
+        """
+    )
     # Printed from the caches rather than asserted in prose.
     println(io, "| box | n=256 | n=512 | n=1000 | n=1024 | n=2048 |")
     println(io, "|---|---|---|---|---|---|")

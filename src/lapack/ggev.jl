@@ -138,10 +138,20 @@ function _ggev_normalize_cmplx!(VR::AbstractMatrix{C}, n::Int) where {C <: Compl
     return VR
 end
 
+# The dggev/dgges INFO for a QZ status `h` (hgeqz!'s return): 1..n is passed on (eigenvalues h+1:n are
+# valid), any other failure is n+1.
+@inline _ggev_qzinfo(h::Int, n::Int) = iszero(h) ? 0 : (1 <= h <= n ? h : n + 1)
+
+@noinline _ggev_throw_vec(op::Symbol, what::String, n::Int) =
+    throw(DimensionMismatch(lazy"$op: $what must have length n=$n"))
+@noinline _ggev_throw_job(op::Symbol, what::String, c::Char) =
+    throw(ArgumentError(lazy"$op: $what must be 'N' or 'V', got '$c'"))
+
 # ── ggev core (REAL), IN-PLACE: every output is caller-provided. A/B overwritten (Schur form). ─────────
+# Returns the dggev INFO: 0, 1..n (QZ did not converge; alphar/alphai/beta[info+1:n] are valid), n+1 (other
+# QZ failure) or n+2 (tgevc! failed). No eigenvectors are formed unless it is 0.
 # `VR` doubles as the (unused) Q slot of gghrd!/hgeqz!: both take compq='N', under which `_qz_init_qz!`
-# is a no-op and every Q write is guarded by `ilq`, so the argument is never touched. That removes the
-# three empty placeholder matrices the allocating form used to build, with no workspace field.
+# is a no-op and every Q write is guarded by `ilq`, so the argument is never touched.
 function _ggev_core!(
         jobvl::Char, jobvr::Char, A::AbstractMatrix{T}, B::AbstractMatrix{T},
         alphar::AbstractVector{T}, alphai::AbstractVector{T}, beta::AbstractVector{T},
@@ -150,54 +160,63 @@ function _ggev_core!(
     n = size(A, 1)
     size(A, 2) == n && size(B, 1) == n && size(B, 2) == n ||
         throw(DimensionMismatch("ggev!: A and B must be square and the same size"))
-    jobvl === 'N' || throw(ArgumentError("ggev!: left eigenvectors (jobvl='V') not implemented"))
+    jobvl === 'N' || throw(ArgumentError("ggev!: jobvl must be 'N' (left eigenvectors are not implemented)"))
     (jobvr === 'N' || jobvr === 'V') || throw(ArgumentError("ggev!: jobvr must be 'N' or 'V'"))
     wantvr = jobvr === 'V'
-    n == 0 && return nothing
+    wantvr && _qz_square(:ggev!, "vr", VR, n)
+    iszero(n) && return 0
     backA = _eig_scale!(A); backB = _eig_scale!(B)          # range scaling, as dggev (geev.jl)
+    info = 0
     # `alphaC` is the COMPLEX eigenvalue staging a REAL pencil still needs (hgeqz! reports α complex for
-    # both types), so the borrow is `Complex{T}` — the arena's answer to the field that had to live on
-    # `_l3ws(Complex{T})`. No fill!: hgeqz! assigns alpha[i] for every i in 1:n on every exit, before the
-    # split below reads it back.
+    # both types), so the borrow is `Complex{T}`. No fill!: hgeqz! assigns alpha[i] for every i in 1:n on
+    # every exit, before the split below reads it back.
     # ESCAPE AUDIT: `alphaC` reaches only hgeqz! (qz.jl), which writes it and returns; gghrd!/tgevc! never
     # see it and nothing stores it. The scope has to span the whole pipeline because hgeqz! is what fills
     # alphaC and the alphar/alphai split is what empties it — both are inside, so no handle crosses the
     # closing `end`. `_ggev_qrB!` opens its own nested scope, which is exactly what nesting is for.
     @scope arn begin
         alphaC = borrow!(arn, Complex{T}, n)
-        _ggev_qrB!(A, B, n, 'T')
-        if wantvr
+        fo = !isnothing(_dualV(T))                         # dual numbers: see `_qz_firstorder!` (qz.jl)
+        fo || _ggev_qrB!(A, B, n, 'T')
+        if fo
+            info = _ggev_qzinfo(_gate(_qz_firstorder!, A, B, 1, n, true, alphaC, beta, VR, VR, false, wantvr)::Int, n)
+            if wantvr && iszero(info) && !iszero(tgevc!('R', 'B', A, B, VL, VR))
+                info = n + 2
+            end
+        elseif wantvr
             gghrd!('N', 'I', A, B, VR, VR)
-            hgeqz!('S', 'N', 'V', A, B, alphaC, beta, VR, VR)
-            tgevc!('R', 'B', A, B, VL, VR)
+            info = _ggev_qzinfo(hgeqz!('S', 'N', 'V', A, B, alphaC, beta, VR, VR), n)
+            # tgevc! needs a Schur form, which a failed QZ iteration does not leave.
+            if iszero(info) && !iszero(tgevc!('R', 'B', A, B, VL, VR))
+                info = n + 2
+            end
         else
             gghrd!('N', 'N', A, B, VR, VR)
-            hgeqz!('E', 'N', 'N', A, B, alphaC, beta, VR, VR)
+            info = _ggev_qzinfo(hgeqz!('E', 'N', 'N', A, B, alphaC, beta, VR, VR), n)
         end
         @inbounds for i in 1:n
             alphar[i] = real(alphaC[i]); alphai[i] = imag(alphaC[i])
         end
     end
     _eig_unscale!(alphar, backA); _eig_unscale!(alphai, backA); _eig_unscale!(beta, backB)
-    wantvr && _ggev_normalize_real!(VR, alphai, n)
-    return nothing
+    (wantvr && iszero(info)) && _ggev_normalize_real!(VR, alphai, n)
+    return info
 end
 
-# Allocating form kept verbatim in behaviour and return value — `src/cabi/cabi_lapack.jl:1894` calls it.
+# Allocating form; returns `(alphar, alphai, beta, VR, info)` with `info` as `_ggev_core!` defines it.
 function _ggev_run!(jobvl::Char, jobvr::Char, A::AbstractMatrix{T}, B::AbstractMatrix{T}) where {T <: Real}
     n = size(A, 1)
     size(A, 2) == n && size(B, 1) == n && size(B, 2) == n ||
         throw(DimensionMismatch("ggev!: A and B must be square and the same size"))
-    jobvl === 'N' || throw(ArgumentError("ggev!: left eigenvectors (jobvl='V') not implemented"))
+    jobvl === 'N' || throw(ArgumentError("ggev!: jobvl must be 'N' (left eigenvectors are not implemented)"))
     (jobvr === 'N' || jobvr === 'V') || throw(ArgumentError("ggev!: jobvr must be 'N' or 'V'"))
     alphar = zeros(T, n); alphai = zeros(T, n); beta = zeros(T, n)
     VR = Matrix{T}(undef, n, jobvr === 'V' ? n : 0)
-    n == 0 && return alphar, alphai, beta, VR
-    _ggev_core!(jobvl, jobvr, A, B, alphar, alphai, beta, VR, VR)
-    return alphar, alphai, beta, VR
+    info = _ggev_core!(jobvl, jobvr, A, B, alphar, alphai, beta, VR, VR)
+    return alphar, alphai, beta, VR, info
 end
 
-# ── ggev core (COMPLEX), IN-PLACE. Same VR-as-dummy-Q argument as the real path. ───────────────────────
+# ── ggev core (COMPLEX), IN-PLACE. Same VR-as-dummy-Q argument and the same INFO as the real path. ─────
 function _ggev_core!(
         jobvl::Char, jobvr::Char, A::AbstractMatrix{T}, B::AbstractMatrix{T},
         alpha::AbstractVector{T}, beta::AbstractVector{T},
@@ -206,39 +225,58 @@ function _ggev_core!(
     n = size(A, 1)
     size(A, 2) == n && size(B, 1) == n && size(B, 2) == n ||
         throw(DimensionMismatch("ggev!: A and B must be square and the same size"))
-    jobvl === 'N' || throw(ArgumentError("ggev!: left eigenvectors (jobvl='V') not implemented"))
+    jobvl === 'N' || throw(ArgumentError("ggev!: jobvl must be 'N' (left eigenvectors are not implemented)"))
     (jobvr === 'N' || jobvr === 'V') || throw(ArgumentError("ggev!: jobvr must be 'N' or 'V'"))
     wantvr = jobvr === 'V'
-    n == 0 && return nothing
+    wantvr && _qz_square(:ggev!, "vr", VR, n)
+    iszero(n) && return 0
     backA = _eig_scale!(A); backB = _eig_scale!(B)          # range scaling, as zggev (geev.jl)
-    _ggev_qrB!(A, B, n, 'C')
-    if wantvr
+    info = 0
+    fo = !isnothing(_dualV(real(T)))                       # dual numbers: see `_qz_firstorder!` (qz.jl)
+    fo || _ggev_qrB!(A, B, n, 'C')
+    if fo
+        info = _ggev_qzinfo(_gate(_qz_firstorder!, A, B, 1, n, true, alpha, beta, VR, VR, false, wantvr)::Int, n)
+        if wantvr && iszero(info)
+            if iszero(tgevc!('R', 'B', A, B, VL, VR))
+                _ggev_normalize_cmplx!(VR, n)
+            else
+                info = n + 2
+            end
+        end
+    elseif wantvr
         gghrd!('N', 'I', A, B, VR, VR)
-        hgeqz!('S', 'N', 'V', A, B, alpha, beta, VR, VR)
-        tgevc!('R', 'B', A, B, VL, VR)
-        _ggev_normalize_cmplx!(VR, n)
+        info = _ggev_qzinfo(hgeqz!('S', 'N', 'V', A, B, alpha, beta, VR, VR), n)
+        if iszero(info)
+            if iszero(tgevc!('R', 'B', A, B, VL, VR))
+                _ggev_normalize_cmplx!(VR, n)
+            else
+                info = n + 2
+            end
+        end
     else
         gghrd!('N', 'N', A, B, VR, VR)
-        hgeqz!('E', 'N', 'N', A, B, alpha, beta, VR, VR)
+        info = _ggev_qzinfo(hgeqz!('E', 'N', 'N', A, B, alpha, beta, VR, VR), n)
     end
     _eig_unscale!(alpha, backA); _eig_unscale!(beta, backB)
-    return nothing
+    return info
 end
 
+# Allocating form; returns `(alpha, beta, VR, info)`.
 function _ggev_run!(jobvl::Char, jobvr::Char, A::AbstractMatrix{T}, B::AbstractMatrix{T}) where {T <: Complex}
     n = size(A, 1)
     size(A, 2) == n && size(B, 1) == n && size(B, 2) == n ||
         throw(DimensionMismatch("ggev!: A and B must be square and the same size"))
-    jobvl === 'N' || throw(ArgumentError("ggev!: left eigenvectors (jobvl='V') not implemented"))
+    jobvl === 'N' || throw(ArgumentError("ggev!: jobvl must be 'N' (left eigenvectors are not implemented)"))
     (jobvr === 'N' || jobvr === 'V') || throw(ArgumentError("ggev!: jobvr must be 'N' or 'V'"))
     alpha = zeros(T, n); beta = zeros(T, n)
     VR = Matrix{T}(undef, n, jobvr === 'V' ? n : 0)
-    n == 0 && return alpha, beta, VR
-    _ggev_core!(jobvl, jobvr, A, B, alpha, beta, VR, VR)
-    return alpha, beta, VR
+    info = _ggev_core!(jobvl, jobvr, A, B, alpha, beta, VR, VR)
+    return alpha, beta, VR, info
 end
 
 # ── gges core (jobvsl='V', jobvsr='V'), IN-PLACE: Schur form S,P (A,B overwritten) + VSL,VSR. ──────────
+# Returns the dgges INFO: 0, 1..n (QZ did not converge; (A,B) is not in Schur form, alpha/beta[info+1:n]
+# are valid) or n+1 (other QZ failure).
 function _gges_core!(
         A::AbstractMatrix{T}, B::AbstractMatrix{T}, alpha::AbstractVector{<:Complex},
         beta::AbstractVector{T}, VSL::AbstractMatrix{T}, VSR::AbstractMatrix{T}
@@ -246,14 +284,17 @@ function _gges_core!(
     n = size(A, 1)
     size(A, 2) == n && size(B, 1) == n && size(B, 2) == n ||
         throw(DimensionMismatch("gges!: A and B must be square and the same size"))
-    n == 0 && return nothing
+    _qz_square(:gges!, "vsl", VSL, n); _qz_square(:gges!, "vsr", VSR, n)
+    iszero(n) && return 0
     backA = _eig_scale!(A); backB = _eig_scale!(B)          # range scaling, as dgges (geev.jl)
+    isnothing(_dualV(T)) ||                                # dual numbers: see `_qz_firstorder!` (qz.jl)
+        return _ggev_qzinfo(_gate(_qz_firstorder!, A, B, 1, n, true, alpha, beta, VSL, VSR, true, true)::Int, n)
     _ggev_qrB!(A, B, n, 'T', VSL)                          # VSL starts as Q_B, gghrd/hgeqz post-multiply Q
     gghrd!('V', 'I', A, B, VSL, VSR)
-    hgeqz!('S', 'V', 'V', A, B, alpha, beta, VSL, VSR)
+    info = _ggev_qzinfo(hgeqz!('S', 'V', 'V', A, B, alpha, beta, VSL, VSR), n)
     _eig_unscale!(A, backA); _eig_unscale!(B, backB)         # the generalized Schur forms S and P
     _eig_unscale!(alpha, backA); _eig_unscale!(beta, backB)
-    return nothing
+    return info
 end
 
 function _gges_core!(
@@ -263,27 +304,29 @@ function _gges_core!(
     n = size(A, 1)
     size(A, 2) == n && size(B, 1) == n && size(B, 2) == n ||
         throw(DimensionMismatch("gges!: A and B must be square and the same size"))
-    n == 0 && return nothing
+    _qz_square(:gges!, "vsl", VSL, n); _qz_square(:gges!, "vsr", VSR, n)
+    iszero(n) && return 0
     backA = _eig_scale!(A); backB = _eig_scale!(B)          # range scaling, as zgges (geev.jl)
+    isnothing(_dualV(real(T))) ||                          # dual numbers: see `_qz_firstorder!` (qz.jl)
+        return _ggev_qzinfo(_gate(_qz_firstorder!, A, B, 1, n, true, alpha, beta, VSL, VSR, true, true)::Int, n)
     _ggev_qrB!(A, B, n, 'C', VSL)                          # VSL starts as Q_B (see the real method above)
     gghrd!('V', 'I', A, B, VSL, VSR)
-    hgeqz!('S', 'V', 'V', A, B, alpha, beta, VSL, VSR)
+    info = _ggev_qzinfo(hgeqz!('S', 'V', 'V', A, B, alpha, beta, VSL, VSR), n)
     _eig_unscale!(A, backA); _eig_unscale!(B, backB)         # the generalized Schur forms S and P
     _eig_unscale!(alpha, backA); _eig_unscale!(beta, backB)
-    return nothing
+    return info
 end
 
-# Allocating forms kept verbatim — `src/cabi/cabi_lapack.jl:1968/1990` call these.
+# Allocating forms; each returns `(A, B, alpha, beta, VSL, VSR, info)`.
 function _gges_run!(A::AbstractMatrix{T}, B::AbstractMatrix{T}) where {T <: Real}
     n = size(A, 1)
     size(A, 2) == n && size(B, 1) == n && size(B, 2) == n ||
         throw(DimensionMismatch("gges!: A and B must be square and the same size"))
     beta = zeros(T, n)
     VSL = Matrix{T}(undef, n, n); VSR = Matrix{T}(undef, n, n)
-    n == 0 && return A, B, Complex{T}[], beta, VSL, VSR
     alphaC = Vector{Complex{T}}(undef, n)
-    _gges_core!(A, B, alphaC, beta, VSL, VSR)
-    return A, B, alphaC, beta, VSL, VSR
+    info = _gges_core!(A, B, alphaC, beta, VSL, VSR)
+    return A, B, alphaC, beta, VSL, VSR, info
 end
 
 function _gges_run!(A::AbstractMatrix{T}, B::AbstractMatrix{T}) where {T <: Complex}
@@ -292,19 +335,28 @@ function _gges_run!(A::AbstractMatrix{T}, B::AbstractMatrix{T}) where {T <: Comp
         throw(DimensionMismatch("gges!: A and B must be square and the same size"))
     alpha = zeros(T, n); beta = zeros(T, n)
     VSL = Matrix{T}(undef, n, n); VSR = Matrix{T}(undef, n, n)
-    n == 0 && return A, B, alpha, beta, VSL, VSR
-    _gges_core!(A, B, alpha, beta, VSL, VSR)
-    return A, B, alpha, beta, VSL, VSR
+    info = _gges_core!(A, B, alpha, beta, VSL, VSR)
+    return A, B, alpha, beta, VSL, VSR, info
 end
 
-# Lesson 9 — `vr`/`vsl`/`vsr` are WRITTEN by gghrd!/hgeqz!/tgevc! while A and B are still being READ and
+# `vr`/`vsl`/`vsr` are WRITTEN by gghrd!/hgeqz!/tgevc! while A and B are still being READ and
 # transformed, so an input passed as an output buffer is silent garbage rather than the netlib
-# overwrite-in-place a caller might expect. `vl === vr` / `vsl === vsr` are equally fatal (gghrd!
-# accumulates the LEFT rotations into VSL and the RIGHT ones into VSR simultaneously).
-@inline function _ggev_check_alias(A, B, VL, VR, f::String, nl::String, nr::String)
-    (Base.mightalias(VR, A) || Base.mightalias(VR, B)) && throw(ArgumentError("$f: $nr must not alias A or B"))
-    (Base.mightalias(VL, A) || Base.mightalias(VL, B)) && throw(ArgumentError("$f: $nl must not alias A or B"))
-    Base.mightalias(VL, VR) && throw(ArgumentError("$f: $nl and $nr must be distinct"))
+# overwrite-in-place a caller might expect. `vsl === vsr` is equally fatal (gghrd! accumulates the LEFT
+# rotations into VSL and the RIGHT ones into VSR simultaneously). ggev!'s `vl` is never referenced, so
+# it is not checked.
+@inline function _ggev_check_vr(A, B, VR)
+    (Base.mightalias(VR, A) || Base.mightalias(VR, B)) && throw(ArgumentError("ggev!: vr must not alias A or B"))
+    return nothing
+end
+@inline function _gges_check_alias(A, B, VL, VR)
+    (Base.mightalias(VR, A) || Base.mightalias(VR, B)) && throw(ArgumentError("gges!: vsr must not alias A or B"))
+    (Base.mightalias(VL, A) || Base.mightalias(VL, B)) && throw(ArgumentError("gges!: vsl must not alias A or B"))
+    Base.mightalias(VL, VR) && throw(ArgumentError("gges!: vsl and vsr must be distinct"))
+    return nothing
+end
+@inline function _gges_check_job(jobvsl::AbstractChar, jobvsr::AbstractChar)
+    (jobvsl == 'N' || jobvsl == 'V') || _ggev_throw_job(:gges!, "jobvsl", Char(jobvsl))
+    (jobvsr == 'N' || jobvsr == 'V') || _ggev_throw_job(:gges!, "jobvsr", Char(jobvsr))
     return nothing
 end
 
@@ -321,45 +373,60 @@ eigenvalue pair occupies two consecutive `vr` columns as (real, imag) parts (LAP
 `A` and `B` are overwritten. `vl` is always empty (left vectors unsupported).
 
 The trailing-buffer form writes into the caller's `alphar`/`alphai`/`beta`/`vr` (`alpha`/`beta`/`vr` for
-complex) and allocates nothing; `vl` is accepted and ignored. It throws if `vl`/`vr` alias `A`, `B` or
-each other.
+complex) and allocates nothing; `vl` is accepted and never referenced. It throws `DimensionMismatch`
+unless the eigenvalue vectors have length n and, for `jobvr='V'`, `vr` is n×n, and `ArgumentError` if
+`vr` aliases `A` or `B` or the eigenvalue vectors alias one another.
+
+Throws `LAPACKException(info)`, as `LinearAlgebra.LAPACK.ggev!` does, when the computation fails:
+`1 ≤ info ≤ n` if the QZ iteration did not converge, `n+1` or `n+2` for the other failures of dggev.
+The eigenvalue buffers and `vr` then hold no result.
+
+For a dual element type, real or complex (ForwardDiff, nested or not), the values go through the same
+computation and the partials of `α/β` and of `vr` are the derivatives. `LAPACKException(info)` with
+`1 ≤ info ≤ n` is then also thrown when a repeated eigenvalue has no derivative (its partials couple the
+repeated blocks beyond rounding error). For a complex-conjugate pair `beta` has no partials.
 """
-function ggev!(jobvl::AbstractChar, jobvr::AbstractChar, A::AbstractMatrix{T}, B::AbstractMatrix{T}) where {T <: Real}
+@gated function ggev!(jobvl::AbstractChar, jobvr::AbstractChar, A::AbstractMatrix{T}, B::AbstractMatrix{T}) where {T <: Real}
     Base.require_one_based_indexing(A, B)
-    alphar, alphai, beta, VR = _ggev_run!(Char(jobvl), Char(jobvr), A, B)
+    alphar, alphai, beta, VR, info = _ggev_run!(Char(jobvl), Char(jobvr), A, B)
+    iszero(info) || throw(LAPACKException(info))
     return alphar, alphai, beta, Matrix{T}(undef, size(A, 1), 0), VR
 end
-function ggev!(jobvl::AbstractChar, jobvr::AbstractChar, A::AbstractMatrix{T}, B::AbstractMatrix{T}) where {T <: Complex}
+@gated function ggev!(jobvl::AbstractChar, jobvr::AbstractChar, A::AbstractMatrix{T}, B::AbstractMatrix{T}) where {T <: Complex}
     Base.require_one_based_indexing(A, B)
-    alpha, beta, VR = _ggev_run!(Char(jobvl), Char(jobvr), A, B)
+    alpha, beta, VR, info = _ggev_run!(Char(jobvl), Char(jobvr), A, B)
+    iszero(info) || throw(LAPACKException(info))
     return alpha, beta, Matrix{T}(undef, size(A, 1), 0), VR
 end
 
-function ggev!(
+@gated function ggev!(
         jobvl::AbstractChar, jobvr::AbstractChar, A::AbstractMatrix{T}, B::AbstractMatrix{T},
         alphar::AbstractVector{T}, alphai::AbstractVector{T}, beta::AbstractVector{T},
         vl::AbstractMatrix{T}, vr::AbstractMatrix{T}
     ) where {T <: Real}
     Base.require_one_based_indexing(A, B, alphar, alphai, beta, vl, vr)
-    _ggev_check_alias(A, B, vl, vr, "ggev!", "vl", "vr")
+    _ggev_check_vr(A, B, vr)
     n = size(A, 1)
     (length(alphar) == n && length(alphai) == n && length(beta) == n) ||
-        throw(DimensionMismatch("ggev!: alphar, alphai, beta must have length n"))
-    _ggev_core!(Char(jobvl), Char(jobvr), A, B, alphar, alphai, beta, vl, vr)
+        _ggev_throw_vec(:ggev!, "alphar, alphai and beta", n)
+    (Base.mightalias(alphar, alphai) || Base.mightalias(alphar, beta) || Base.mightalias(alphai, beta)) &&
+        throw(ArgumentError("ggev!: alphar, alphai and beta must be distinct"))
+    info = _ggev_core!(Char(jobvl), Char(jobvr), A, B, alphar, alphai, beta, vl, vr)
+    iszero(info) || throw(LAPACKException(info))
     return alphar, alphai, beta, vl, vr
 end
-function ggev!(
+@gated function ggev!(
         jobvl::AbstractChar, jobvr::AbstractChar, A::AbstractMatrix{T}, B::AbstractMatrix{T},
         alpha::AbstractVector{T}, beta::AbstractVector{T},
         vl::AbstractMatrix{T}, vr::AbstractMatrix{T}
     ) where {T <: Complex}
     Base.require_one_based_indexing(A, B, alpha, beta, vl, vr)
-    _ggev_check_alias(A, B, vl, vr, "ggev!", "vl", "vr")
+    _ggev_check_vr(A, B, vr)
     n = size(A, 1)
-    (length(alpha) == n && length(beta) == n) ||
-        throw(DimensionMismatch("ggev!: alpha and beta must have length n"))
+    (length(alpha) == n && length(beta) == n) || _ggev_throw_vec(:ggev!, "alpha and beta", n)
     Base.mightalias(alpha, beta) && throw(ArgumentError("ggev!: alpha and beta must be distinct"))
-    _ggev_core!(Char(jobvl), Char(jobvr), A, B, alpha, beta, vl, vr)
+    info = _ggev_core!(Char(jobvl), Char(jobvr), A, B, alpha, beta, vl, vr)
+    iszero(info) || throw(LAPACKException(info))
     return alpha, beta, vl, vr
 end
 
@@ -369,47 +436,60 @@ end
 
 Generalized Schur decomposition of the pencil `(A,B)` (LAPACK dgges/zgges): `A`→`S`, `B`→`P` (generalized
 Schur form, `A₀ = vsl·S·vsrᴴ`, `B₀ = vsl·P·vsrᴴ`), `alpha`/`beta` the generalized eigenvalues (`λ=α/β`,
-`alpha` complex), and the Schur vectors `vsl`/`vsr`. Only `jobvsl=jobvsr='V'` is supported (what `schur(A,B)`
-requests); other values fall back to computing both sets of vectors. `A` and `B` are overwritten.
+`alpha` complex), and the Schur vectors `vsl`/`vsr`. `jobvsl`/`jobvsr` must be `'V'` or `'N'` (anything
+else throws `ArgumentError`); both sets of vectors are computed for either letter, `'V'` being what
+`schur(A,B)` requests. `A` and `B` are overwritten.
 
 The trailing-buffer form writes into the caller's `alpha`/`beta`/`vsl`/`vsr` and allocates nothing. It
-throws if `vsl`/`vsr` alias `A`, `B` or each other.
+throws `DimensionMismatch` unless `alpha`/`beta` have length n and `vsl`/`vsr` are n×n, and
+`ArgumentError` if `vsl`/`vsr` alias `A`, `B` or each other.
+
+Throws `LAPACKException(info)`, as `LinearAlgebra.LAPACK.gges!` does, when the QZ iteration fails
+(`1 ≤ info ≤ n`: no convergence, `n+1`: other failure); `A`, `B` are then not in Schur form. For a dual
+element type it is also thrown, with `1 ≤ info ≤ n`, when a repeated eigenvalue has no derivative; in a
+2×2 block of a real dual `S`, `P` is diagonal in value and upper triangular in the partials.
 """
-function gges!(jobvsl::AbstractChar, jobvsr::AbstractChar, A::AbstractMatrix{T}, B::AbstractMatrix{T}) where {T <: Real}
+@gated function gges!(jobvsl::AbstractChar, jobvsr::AbstractChar, A::AbstractMatrix{T}, B::AbstractMatrix{T}) where {T <: Real}
     Base.require_one_based_indexing(A, B)
-    S, P, alphaC, beta, VSL, VSR = _gges_run!(A, B)
+    _gges_check_job(jobvsl, jobvsr)
+    S, P, alphaC, beta, VSL, VSR, info = _gges_run!(A, B)
+    iszero(info) || throw(LAPACKException(info))
     return S, P, alphaC, beta, VSL, VSR
 end
-function gges!(jobvsl::AbstractChar, jobvsr::AbstractChar, A::AbstractMatrix{T}, B::AbstractMatrix{T}) where {T <: Complex}
+@gated function gges!(jobvsl::AbstractChar, jobvsr::AbstractChar, A::AbstractMatrix{T}, B::AbstractMatrix{T}) where {T <: Complex}
     Base.require_one_based_indexing(A, B)
-    S, P, alpha, beta, VSL, VSR = _gges_run!(A, B)
+    _gges_check_job(jobvsl, jobvsr)
+    S, P, alpha, beta, VSL, VSR, info = _gges_run!(A, B)
+    iszero(info) || throw(LAPACKException(info))
     return S, P, alpha, beta, VSL, VSR
 end
 
-function gges!(
+@gated function gges!(
         jobvsl::AbstractChar, jobvsr::AbstractChar, A::AbstractMatrix{T}, B::AbstractMatrix{T},
         alpha::AbstractVector{<:Complex}, beta::AbstractVector{T},
         vsl::AbstractMatrix{T}, vsr::AbstractMatrix{T}
     ) where {T <: Real}
     Base.require_one_based_indexing(A, B, alpha, beta, vsl, vsr)
-    _ggev_check_alias(A, B, vsl, vsr, "gges!", "vsl", "vsr")
+    _gges_check_job(jobvsl, jobvsr)
+    _gges_check_alias(A, B, vsl, vsr)
     n = size(A, 1)
-    (length(alpha) == n && length(beta) == n) ||
-        throw(DimensionMismatch("gges!: alpha and beta must have length n"))
-    _gges_core!(A, B, alpha, beta, vsl, vsr)
+    (length(alpha) == n && length(beta) == n) || _ggev_throw_vec(:gges!, "alpha and beta", n)
+    info = _gges_core!(A, B, alpha, beta, vsl, vsr)
+    iszero(info) || throw(LAPACKException(info))
     return A, B, alpha, beta, vsl, vsr
 end
-function gges!(
+@gated function gges!(
         jobvsl::AbstractChar, jobvsr::AbstractChar, A::AbstractMatrix{T}, B::AbstractMatrix{T},
         alpha::AbstractVector{T}, beta::AbstractVector{T},
         vsl::AbstractMatrix{T}, vsr::AbstractMatrix{T}
     ) where {T <: Complex}
     Base.require_one_based_indexing(A, B, alpha, beta, vsl, vsr)
-    _ggev_check_alias(A, B, vsl, vsr, "gges!", "vsl", "vsr")
+    _gges_check_job(jobvsl, jobvsr)
+    _gges_check_alias(A, B, vsl, vsr)
     n = size(A, 1)
-    (length(alpha) == n && length(beta) == n) ||
-        throw(DimensionMismatch("gges!: alpha and beta must have length n"))
+    (length(alpha) == n && length(beta) == n) || _ggev_throw_vec(:gges!, "alpha and beta", n)
     Base.mightalias(alpha, beta) && throw(ArgumentError("gges!: alpha and beta must be distinct"))
-    _gges_core!(A, B, alpha, beta, vsl, vsr)
+    info = _gges_core!(A, B, alpha, beta, vsl, vsr)
+    iszero(info) || throw(LAPACKException(info))
     return A, B, alpha, beta, vsl, vsr
 end

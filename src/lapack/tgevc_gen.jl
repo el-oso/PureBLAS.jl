@@ -1,7 +1,7 @@
 # LAPACK GENERALIZED eigenvector kernel (companion to qz.jl):
 #   tgevc — generalized eigenvectors of a (quasi-)upper-triangular pencil (S,P) by back-substitution.
 # CORRECTNESS-FIRST port of Reference-LAPACK dtgevc/ztgevc, SIDE='R' (right eigenvectors — the common
-# case, needed by `eigen(A,B)`). Requires qz.jl included first (uses its _lag2/_ladiv/_zladiv/_qz_safmin).
+# case, needed by `eigen(A,B)`). Uses qz.jl's _lag2/_ladiv/_zladiv/_qz_safmin and its argument checks.
 #
 # HOWMNY: 'A' overwrite VR with eigenvectors of the pencil (S,P); 'B' back-transform — VR holds the
 # right generalized Schur vectors Z on input and receives the eigenvectors of the original pencil (Z·x).
@@ -180,6 +180,12 @@ end
 # ═══════════════════════════════════════════════════════════════════════════════════════════════════════
 #  tgevc (REAL) — right generalized eigenvectors (dtgevc, SIDE='R')
 # ═══════════════════════════════════════════════════════════════════════════════════════════════════════
+# y[1:n] := VR[:, 1:nk]·x[1:nk], out of line as trevc.jl's method for a column of VR.
+@noinline function _backtransform!(y::AbstractVector, VR::AbstractMatrix{T}, n::Int, nk::Int, x) where {T}
+    _gemv!(false, false, n, nk, one(T), view(VR, :, 1:nk), x, 1, zero(T), y, 1)
+    return
+end
+
 function _tgevc_right!(
         ilback::Bool, S::AbstractMatrix{R}, P::AbstractMatrix{R},
         VR::AbstractMatrix{R}
@@ -195,9 +201,9 @@ function _tgevc_right!(
     # in live argument slots (dead there for na==1, but an undef borrow would feed uninitialised memory
     # into an argument). Cols 1–2 and 5–6 are written before every read. Exact ld (no anti-aliasing ld:
     # the field it replaces was a plain n×6 `_wsgrow`).
-    # ESCAPE AUDIT: `W` never leaves this frame. The only callees below are `_laln2`, `_lag2`, `_ladiv`
-    # and `_qz_safmin`, and every one of them takes and returns SCALARS (`W[j,3]`, `W[j+1,4]`, …) — no
-    # callee receives the handle, there is no closure or `do` block here, and the result reaches the
+    # ESCAPE AUDIT: `W` never leaves this frame. `_laln2`, `_lag2`, `_ladiv` and `_qz_safmin` take and
+    # return SCALARS (`W[j,3]`, `W[j+1,4]`, …). `_backtransform!` receives views of two columns, reads one, writes
+    # the other and keeps neither. There is no closure or `do` block here, and the result reaches the
     # caller by element-wise stores into `VR`, never by aliasing `W`. The two `return`s inside the scope
     # (`je - 1` and `0`) are `Int`s. So no handle outlives the block.
     @scope arn begin
@@ -370,12 +376,19 @@ function _tgevc_right!(
             # Copy eigenvector to VR (back-transform if ilback)
             ieig -= nw
             if ilback
-                for jw in 0:(nw - 1)
-                    for jr in 1:n
-                        W[jr, 5 + jw] = W[1, 3 + jw] * VR[jr, 1]
+                # W[:, 5+jw] := VR[:, 1:je]·W[1:je, 3+jw]
+                if n > _ROWSUM_MAX
+                    for jw in 0:(nw - 1)
+                        _backtransform!(view(W, :, 5 + jw), VR, n, je, view(W, :, 3 + jw))
                     end
-                    for jc in 2:je, jr in 1:n
-                        W[jr, 5 + jw] += W[jc, 3 + jw] * VR[jr, jc]
+                else
+                    for jw in 0:(nw - 1)
+                        for jr in 1:n
+                            W[jr, 5 + jw] = W[1, 3 + jw] * VR[jr, 1]
+                        end
+                        for jc in 2:je, jr in 1:n
+                            W[jr, 5 + jw] += W[jc, 3 + jw] * VR[jr, jc]
+                        end
                     end
                 end
                 for jw in 0:(nw - 1), jr in 1:n
@@ -414,13 +427,21 @@ end
 # ═══════════════════════════════════════════════════════════════════════════════════════════════════════
 #  tgevc (COMPLEX) — right generalized eigenvectors (ztgevc, SIDE='R')
 # ═══════════════════════════════════════════════════════════════════════════════════════════════════════
+# The diagonal of P is real. For dual numbers it is real in value: where the value is zero, no factor of
+# modulus one makes every partial real, and the whole number is used.
+@inline _tgevc_pdiag(z::Complex{R}) where {R} = _plainfloat(R) ? real(z) : z
 function _tgevc_right!(
         ilback::Bool, S::AbstractMatrix{C}, P::AbstractMatrix{C},
         VR::AbstractMatrix{C}
     ) where {C <: Complex}
     R = real(C); n = size(S, 1)
+    # ztgevc reads only the real part of diag(P), so a complex diagonal would give wrong vectors.
+    for j in 1:n
+        _valzero(imag(P[j, j])) || throw(ArgumentError("tgevc!: the diagonal of a complex P must be real"))
+    end
     ONE = one(R); ZERO = zero(R); CZERO = zero(C); CONE = one(C)
-    cabs1(z) = abs(real(z)) + abs(imag(z))
+    cabs1(z::Real) = abs(z)
+    cabs1(z::Complex) = abs(real(z)) + abs(imag(z))
     safmin = _qz_safmin(R); ulp = eps(R)
     small = safmin * n / ulp; big = ONE / small; bignum = ONE / (safmin * n)
     # No fill! on either borrow, exactly as the accessors had none: `work[1:n]` is written for every jr
@@ -429,8 +450,9 @@ function _tgevc_right!(
     # rwork[n+1] are never read. Exact lds — the fields they replace were plain 2n `_wsgrow`s.
     # `rwork` is REAL-typed and `work` element-typed; two separate borrows can no more alias than the two
     # owner objects they replace did.
-    # ESCAPE AUDIT: neither handle leaves this frame. The only callees reached from the loops below are
-    # `_zladiv` and `_qz_safmin`, both scalar-in/scalar-out; `cabs1` is a local closure defined ABOVE
+    # ESCAPE AUDIT: neither handle leaves this frame. The callees reached from the loops below are
+    # `_zladiv` and `_qz_safmin`, both scalar-in/scalar-out, and `_backtransform!`, which reads the first half of
+    # `work`, writes the second and keeps no handle; `cabs1` is a local closure defined ABOVE
     # this scope over no borrow (it takes its argument by value); nothing is stored in a field or global,
     # and the eigenvectors reach the caller by element-wise stores into `VR`. The single `return 0` is an
     # `Int`. So no handle outlives the block.
@@ -450,29 +472,29 @@ function _tgevc_right!(
         ieig = n + 1
         @inbounds for je in n:-1:1
             ieig -= 1
-            if cabs1(S[je, je]) <= safmin && abs(real(P[je, je])) <= safmin
+            if cabs1(S[je, je]) <= safmin && cabs1(_tgevc_pdiag(P[je, je])) <= safmin
                 for jr in 1:n
                     VR[jr, ieig] = CZERO
                 end
                 VR[ieig, ieig] = CONE
                 continue
             end
-            temp = ONE / max(cabs1(S[je, je]) * ascale, abs(real(P[je, je])) * bscale, safmin)
+            temp = ONE / max(cabs1(S[je, je]) * ascale, cabs1(_tgevc_pdiag(P[je, je])) * bscale, safmin)
             salpha = (temp * S[je, je]) * ascale
-            sbeta = (temp * real(P[je, je])) * bscale
+            sbeta = (temp * _tgevc_pdiag(P[je, je])) * bscale
             acoeff = sbeta * ascale
             bcoeff = salpha * bscale
-            lsa = abs(sbeta) >= safmin && abs(acoeff) < small
+            lsa = cabs1(sbeta) >= safmin && cabs1(acoeff) < small
             lsb = cabs1(salpha) >= safmin && cabs1(bcoeff) < small
             scale = ONE
-            lsa && (scale = (small / abs(sbeta)) * min(anorm, big))
+            lsa && (scale = (small / cabs1(sbeta)) * min(anorm, big))
             lsb && (scale = max(scale, (small / cabs1(salpha)) * min(bnorm, big)))
             if lsa || lsb
-                scale = min(scale, ONE / (safmin * max(ONE, abs(acoeff), cabs1(bcoeff))))
+                scale = min(scale, ONE / (safmin * max(ONE, cabs1(acoeff), cabs1(bcoeff))))
                 acoeff = lsa ? ascale * (scale * sbeta) : scale * acoeff
                 bcoeff = lsb ? bscale * (scale * salpha) : scale * bcoeff
             end
-            acoefa = abs(acoeff); bcoefa = cabs1(bcoeff)
+            acoefa = cabs1(acoeff); bcoefa = cabs1(bcoeff)
             xmax = ONE
             for jr in 1:n
                 work[jr] = CZERO
@@ -510,13 +532,17 @@ function _tgevc_right!(
                     end
                 end
             end
-            if ilback
-                for jr in 1:n
-                    acc = CZERO
-                    for jc in 1:je
-                        acc += VR[jr, jc] * work[jc]
+            if ilback                                # work[n+1:2n] := VR[:, 1:je]·work[1:je]
+                if n > _ROWSUM_MAX
+                    _backtransform!(view(work, (n + 1):(2n)), VR, n, je, work)
+                else
+                    for jr in 1:n
+                        acc = CZERO
+                        for jc in 1:je
+                            acc += VR[jr, jc] * work[jc]
+                        end
+                        work[n + jr] = acc
                     end
-                    work[n + jr] = acc
                 end
                 isrc = n; iend = n
             else
@@ -549,7 +575,12 @@ Generalized eigenvectors of a (quasi-)upper-triangular pencil `(S,P)` (LAPACK dt
 `side='R'` (right eigenvectors) is implemented — the common case for `eigen(A,B)`. `howmny='A'` writes
 the eigenvectors of `(S,P)` into `VR`; `howmny='B'` back-transforms — `VR` must hold the right
 generalized Schur vectors `Z` on entry and receives `Z·x` (eigenvectors of the original pencil).
-Generic over `T` (s/d/c/z). Returns `info` (0 = success). `VL` is accepted but unused (`side='R'`).
+Generic over `T` (s/d/c/z). `VL` is accepted but unused (`side='R'`).
+
+Returns `info`: 0 on success, or for real `S` the index `j` when the 2×2 block `(j, j+1)` of `(S,P)`
+has real eigenvalues, that is, the pencil is not in standardized Schur form; `VR` is then incomplete
+and the caller must test `info`. Throws `DimensionMismatch` unless `S`, `P` and `VR` are n×n. An empty
+pencil returns 0 at once.
 """
 function tgevc!(
         side::AbstractChar, howmny::AbstractChar, S::AbstractMatrix{T}, P::AbstractMatrix{T},
@@ -558,6 +589,37 @@ function tgevc!(
     Base.require_one_based_indexing(S, P, VL, VR)
     side === 'R' || throw(ArgumentError("tgevc!: only side='R' (right eigenvectors) is implemented"))
     (howmny === 'A' || howmny === 'B') || throw(ArgumentError("tgevc!: howmny must be 'A' or 'B'"))
+    n = size(S, 1)
+    _qz_square(:tgevc!, "S", S, n); _qz_square(:tgevc!, "P", P, n); _qz_square(:tgevc!, "VR", VR, n)
+    iszero(n) && return 0
     ilback = howmny === 'B'
+    isnothing(_dualV(real(T))) || return _gate(_tgevc_dual!, ilback, S, P, VR)::Int
     return _tgevc_right!(ilback, S, P, VR)
+end
+
+# Dual numbers: the back-substitution runs on a copy of the pencil, for two reasons. The drivers bring
+# float matrices into the range it is safe in and leave dual ones alone, so the copy is scaled here. And in
+# a 2×2 block of a real pencil P is diagonal in value only (`_qz_firstorder!`, qz.jl), while the
+# back-substitution reads just its diagonal: a multiple of the block's second row, subtracted from the
+# first in both matrices, clears P[j,j+1]. Neither changes the right eigenvectors.
+function _tgevc_dual!(ilback::Bool, S::AbstractMatrix{T}, P::AbstractMatrix{T}, VR::AbstractMatrix{T}) where {T}
+    n = size(S, 1)
+    @scope arn begin
+        Sc = borrow!(arn, T, n, n); Pc = borrow!(arn, T, n, n)
+        fa = convert(real(T), _qzfo_scale(S)); fb = convert(real(T), _qzfo_scale(P))
+        for j in 1:n, i in 1:n
+            Sc[i, j] = S[i, j] * fa; Pc[i, j] = P[i, j] * fb
+        end
+        if T <: Real
+            for j in 1:(n - 1)
+                (_qzfo_two(Sc, j + 1) && !_valzero(Pc[j + 1, j + 1])) || continue
+                f = Pc[j, j + 1] / Pc[j + 1, j + 1]
+                for k in j:n
+                    Sc[j, k] -= f * Sc[j + 1, k]; Pc[j, k] -= f * Pc[j + 1, k]
+                end
+                Pc[j, j + 1] = zero(T)
+            end
+        end
+        return _tgevc_right!(ilback, Sc, Pc, VR)
+    end
 end

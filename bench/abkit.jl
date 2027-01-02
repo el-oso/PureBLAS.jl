@@ -43,13 +43,21 @@ Guarantees, each one earned by a specific failure:
  * ABBA rotation per round; statistic is the median of per-round RATIOS so common-mode drift cancels
    inside each pair instead of being averaged over.
 """
-function ab(; name::AbstractString, arm, setup, work, reset = nothing,
+function ab(;
+        name::AbstractString, arm, setup, work, reset = nothing,
         aa_rounds::Int = 40, min_rounds::Int = 40, samples::Int = 8,
-        target::Union{Nothing, Float64} = nothing, effect_floor::Float64 = 0.02)
+        target::Union{Nothing, Float64} = nothing, effect_floor::Float64 = 0.02
+    )
     isnothing(reset) || reset()                       # reset-at-START
 
-    round_time(v) = (arm(v); tstat(Float64[x.time for x in
-        (@be setup() (p -> work(p)) evals = 1 samples = samples).samples]))
+    round_time(v) = (
+        arm(v); tstat(
+            Float64[
+                x.time for x in
+                    (@be setup() (p -> work(p)) evals = 1 samples = samples).samples
+            ]
+        )
+    )
 
     function paired(a, b, rounds)
         r = Float64[]
@@ -65,8 +73,10 @@ function ab(; name::AbstractString, arm, setup, work, reset = nothing,
     aam, aasd = tstat(aa), std(aa)
     aase = aasd / sqrt(length(aa))
     bias_ok = abs(aam - 1) <= 2 * aase
-    @printf("A/A floor      %.4f  sd %.4f  SE %.4f  n=%d   bias %s\n",
-            aam, aasd, aase, length(aa), bias_ok ? "OK" : "SUSPECT")
+    @printf(
+        "A/A floor      %.4f  sd %.4f  SE %.4f  n=%d   bias %s\n",
+        aam, aasd, aase, length(aa), bias_ok ? "OK" : "SUSPECT"
+    )
 
     n = max(min_rounds, ceil(Int, (4 * aasd / effect_floor)^2))
     n = min(n, 400)                                   # cap: beyond this the box drifts more than we gain
@@ -85,8 +95,10 @@ function ab(; name::AbstractString, arm, setup, work, reset = nothing,
 
     @printf("%-22s %.4f  sd %.4f  SE %.4f  n=%d  => %s\n", "B/A", m, sd, se, length(ab_r), verdict)
     verdict === :dead_or_null &&
-        println("  !! B/A is within BOTH its own SE and the A/A floor. Either a true null, or the arm ",
-                "does NOT change behaviour (wrong flag / not wired). VERIFY THE ARM before believing this.")
+        println(
+        "  !! B/A is within BOTH its own SE and the A/A floor. Either a true null, or the arm ",
+        "does NOT change behaviour (wrong flag / not wired). VERIFY THE ARM before believing this."
+    )
     isnothing(target) ||
         @printf("  target %.4f => %s\n", target, m <= target ? "MET" : "NOT met")
     return (m, se, verdict)
@@ -106,11 +118,19 @@ Here each round visits the values in a ROTATED order (round r starts at value r 
 base ADJACENT to each value, so every ratio is a locally-paired comparison and position within the round
 averages out across rounds. Statistic is the median of per-round ratios.
 """
-function sweep(; name::AbstractString, set, values, setup, work, reset = nothing,
-        rounds::Int = 12, samples::Int = 6, base = first(values))
+function sweep(;
+        name::AbstractString, set, values, setup, work, reset = nothing,
+        rounds::Int = 12, samples::Int = 6, base = first(values)
+    )
     isnothing(reset) || reset()
-    t1(v) = (set(v); tstat(Float64[x.time for x in
-        (@be setup() (p -> work(p)) evals = 1 samples = samples).samples]))
+    t1(v) = (
+        set(v); tstat(
+            Float64[
+                x.time for x in
+                    (@be setup() (p -> work(p)) evals = 1 samples = samples).samples
+            ]
+        )
+    )
     vals = collect(values)
     acc = Dict(v => Float64[] for v in vals)
     for r in 1:rounds
@@ -129,17 +149,21 @@ function sweep(; name::AbstractString, set, values, setup, work, reset = nothing
     for v in vals
         m = tstat(acc[v]); se = std(acc[v]) / sqrt(length(acc[v]))
         v == base || abs(m - 1) > max(4 * se, bias) && (live = true)
-        @printf("  %-10s %.4f   SE %.4f   n=%d%s\n", string(v), m, se, length(acc[v]),
-                v == base ? "   <- base (sanity: must be ~1.000)" : "")
+        @printf(
+            "  %-10s %.4f   SE %.4f   n=%d%s\n", string(v), m, se, length(acc[v]),
+            v == base ? "   <- base (sanity: must be ~1.000)" : ""
+        )
     end
     # ARM LIVENESS, the check sweep() was missing while ab() had it. A knob that is not wired, or whose
     # code path this shape does not route to, produces a flat 1.000 in every row — INDISTINGUISHABLE from
     # a real null. That is not hypothetical: the Zen3 k=32 arm of the trsm pad sweep returned a clean,
     # well-behaved null while `trsm!` was routing to _trsm_dense_L!, which never allocates the buffer the
     # knob pads. Two full sweeps were interpreted before anyone read the routing.
-    live || println("  !! NO value differs from base by more than max(4*SE, bias). Either a true null, or ",
-                    "the knob is DEAD for this SHAPE — operand shape selects the code path. VERIFY THE ",
-                    "ROUTING (read the dispatch, print the cutoff consts) before reporting this as a null.")
+    live || println(
+        "  !! NO value differs from base by more than max(4*SE, bias). Either a true null, or ",
+        "the knob is DEAD for this SHAPE — operand shape selects the code path. VERIFY THE ",
+        "ROUTING (read the dispatch, print the cutoff consts) before reporting this as a null."
+    )
     return Dict(v => tstat(acc[v]) for v in vals)
 end
 

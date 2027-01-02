@@ -120,11 +120,12 @@ mutable struct Arena
     slabs::Vector{Vector{UInt8}}   # slab k+1 is used only once slab k overflowed; kept live until depth 0
     cur::Int                       # index of the slab currently being bumped
     off::Int                       # bytes consumed in slabs[cur]
-    depth::Int                     # scope nesting; coalesce to one slab when it returns to 0
+    @atomic depth::Int             # scope nesting; 0 means free; coalesce to one slab on the way there
     carried::Int                   # bytes already consumed in slabs 1..cur-1 of THIS scope chain
     high::Int                      # peak bytes ever actually demanded, in one contiguous run
+    @atomic owner::Union{Nothing, Task}   # the task inside a scope on this arena; see `_ARENA`
 end
-Arena() = Arena([UInt8[]], 1, 0, 0, 0, 0)
+Arena() = Arena([UInt8[]], 1, 0, 0, 0, 0, nothing)
 
 # The scope token. Only `@scope` constructs one, and the macro forbids it from being stored or passed
 # anywhere except as `borrow!`'s first argument — that is what makes the escape hazard a compile error.
@@ -132,79 +133,93 @@ struct ArenaScope
     a::Arena
     cur::Int
     off::Int
+    carried::Int  # belongs to `cur`: the bytes used in the slabs below it
     depth::Int    # the depth this scope entered AT — see `_arena_exit!` for why it is stored, not counted
 end
 
-# GKH ownership: one const owner, resolved at compile time, no runtime lookup.
+# ONE ARENA PER THREAD, OWNED BY ONE TASK AT A TIME. A scope stays open across every task switch that
+# can happen inside it: the join and the barriers of the threaded driver (gemm.jl), and any `yield` in
+# the arithmetic of a caller's element type or in the indexing of a caller's array type. The bump stack
+# must therefore be private to one task: `_arena_exit!` restores the position absolutely, so on a
+# shared arena a suspended task would rewind below a live borrow of the task that ran meanwhile.
 #
-# ── THREADS ARE ENABLED NOW, AND THIS OWNER DID NOT CHANGE ──────────────────────────────────────────
-# This block used to say multithreading was "deferred by standing rule", that per-task ownership was
-# "thread safety we cannot yet use", and — the claim worth correcting — that the per-task owner is
-# "a PRECONDITION of enabling threads, not an optimisation". M4 shipped opt-in threading
-# (`PureBLAS.set_num_threads`) and `_ARENA` is STILL `OncePerThread`, so that precondition was not
-# met and not needed: a different mechanism took its place. Leaving the old text would tell the next
-# reader the shipped library is unsafe.
+# `_arena_enter!` takes the arena of the current thread when it is free (`depth == 0`) or already
+# belongs to the current task. Otherwise another task is suspended inside a scope on it, and the
+# entering task uses an arena of its own (`_ARENA_TASK`, created on that path only). The token carries
+# its arena, so a task that resumes on another thread borrows from and releases the arena it entered;
+# until then that arena stays owned, and every other task on its thread goes to its own.
 #
-# THE HAZARD IS REAL AND UNCHANGED. Interleave two tasks on one arena and the failure is unbounded
-# where a named field's was bounded: B enters (off=0), A enters (off=0), A borrows 0→128, B borrows
-# 128→256, B EXITS and rewinds off to 0, A borrows again and is handed bytes 0..128 — aliasing its own
-# live handle. With a named field the same race corrupts that one role; here it is arbitrary cross-role
-# aliasing.
+# WHO WRITES WHAT.
+#   * `owner` and a rise of `depth` from 0: only the task running on the arena's thread, in
+#     `_arena_enter!`, which contains no task switch. Two tasks cannot both find `depth == 0`.
+#   * everything else: only the owner, from whichever thread it runs on.
+#   * the outermost exit writes `depth = 0` LAST, as a release store, and entry reads `depth` as an
+#     acquire load: a task that finds the arena free sees every earlier write of the previous owner,
+#     the coalesced slab included.
 #
-# WHAT ACTUALLY PREVENTS IT, all three parts required:
-#   (a) THE ONLY TASK-SWITCH POINTS INSIDE A SCOPE ARE THE THREADED DRIVER'S, and the driver holds the
-#       process-wide claim at both (`test/yield_lint.jl` enforces the lexical half): the join in
-#       `_gemm_threaded!` and the `_pool_barrier` waits of the chunk it runs itself (gemm.jl). By any
-#       other route two tasks cannot interleave *inside* scopes on one thread — the scenario above needs
-#       A to yield while holding borrows. No chunk holds an arena scope or per-thread owner across a
-#       barrier: a chunk's scopes open and close between barriers.
-#   (b) THE DRIVER IS PINNED TO ITS THREAD FOR THAT JOIN (`Task.sticky`, set and restored inside
-#       `_gemm_threaded!`). Unpinned, a yielded task usually resumes on a DIFFERENT thread — measured
-#       78% of yields — and would keep using thread t1's arena from t3 while t1 is free for another
-#       task: measured consequence, concurrent `getrf!` 20/96 wrong. Pinned, it resumes on t1, and the
-#       borrows it holds are still t1's. Base honours the bit at the yield itself (`enq_work` pushes a
-#       sticky task onto its own thread's queue), and bench/probes/sticky_across_join.jl measured it on
-#       the real shape — a task yielding in a loop under competing load — before this was written.
-#       This REPLACED an admission guard, `iszero(_arena().depth)`, that refused to thread inside ANY
-#       live scope. That guard was sound but it silently serialised 16 routines that open a scope and
-#       then call a public L3 entry (gels!, getri!, trtri!, potri!, lauum, gehrd, pbtrf, gbtrf, …),
-#       which measured as near-flat threaded cells misfiled as "nothing threads them".
-#   (c) EVERY OTHER SCOPE ON THAT THREAD IS A NESTED INTERVAL, so the bump stack stays LIFO. While the
-#       driver D is yielded at its join or a barrier, another task E may run on t1 and open a scope on
-#       the SAME arena. E enters at depth d+1 and borrows ABOVE D's live offset, so nothing of D's is
-#       handed out. And E cannot itself be suspended inside its scope: the claim (`_MT_CLAIM`) is ONE
-#       claim for the whole process, shared by the Float64, Float32, ComplexF64 and ComplexF32 pools. D
-#       holds it, so every threaded call E makes, of any element type, loses it and runs serial, and
-#       nothing else inside a scope yields (a). E therefore runs to its scope exit — which restores
-#       `cur`/`off`/`depth` ABSOLUTELY to what D left — before D can resume. A worker chunk is the same
-#       case: a chunk never yields outside a barrier, so a scope it opens on any thread, including t1 on
-#       top of D's, is a nested interval too. At most ONE task in the whole process is ever suspended
-#       mid-scope, and (b) keeps it where its arena is. A claim per pool would allow one suspended
-#       task per element type, and the first to exit would rewind the arena under the others.
+# A task can own several arenas: it entered on one thread, resumed on another and opened a nested
+# scope there. Each token releases its own arena, and scopes are lexical, so the inner arena is
+# released first.
 #
-# So the cost never had to be paid: per-task entry measures 9-12 ns against 2-4, and workspace.jl
-# records +7.5 ns being REJECTED as 7.4% of `trmm!` at n=8. `OncePerTask` remains the one-line drop-in
-# if any part above stops holding — in particular (c) rests on the SINGLE process-wide claim; per-caller
-# pools would let two tasks sit suspended mid-scope on one thread, and then only a per-task arena is sound.
-#
-# NOTE the mechanism is only for the ARENA, whose borrows nest. A wholesale-claimed ROLE handed to the
-# workers as an operand (`_m3ws`, the symm materialize twin) is NOT covered by (c): a task landing on
-# t1 during D's yield claims the same role and overwrites D's live operand. Those stay per-task.
-# THE PER-TASK ALTERNATIVE WAS PRICED, NOT ASSUMED (2026-09-19, bench/probes/arena_owner_ab.jl, Zen4,
-# paired ABBA in one process): `OncePerTask` here costs trmm! n=8 3.5% (B/A 1.0346, SE 0.0041, 72
-# rounds, ~+22 ns/call) and is a null on trmm 32/64, trsm 8/32/64 and gemm 8/32/64. Under the 7.4% bar
-# above, but a real regression on the one cell the bar guards, and the pin costs that cell nothing.
+# A throw through a `@leafscope` skips its exit. The first enclosing `@scope` ON THE SAME ARENA repairs
+# that arena. The three `@leafscope` sites (level3.jl) run for `Float64` and `ComplexF64` only
+# (`_trsm_fusable`, `_cgt_ok`, and the `eltype(B) === Float64` test in `_trsm_right!`), so a task
+# whose element type yields never opens one, and a task of a BLAS type does not change thread inside
+# a scope (the driver is pinned for its join). The enclosing `@scope` can then be on another arena
+# only when it was opened while another task held this thread's arena and that task has released it
+# since. In that case, or with no `@scope` above, the arena keeps `depth > 0` and its owner: the same
+# task entering again nests above the lost scope and the lost bytes stay taken; other tasks on that
+# thread use their own arenas, and the first to enter after the owner has finished takes the arena
+# over, emptied. No result is wrong in any of these cases.
 const _ARENA = Base.OncePerThread{Arena}(Arena)
+const _ARENA_TASK = Base.OncePerTask{Arena}(Arena)
 @inline _arena() = _ARENA()
 
+@inline function _arena_enter!()
+    a = _ARENA()
+    t = current_task()
+    if iszero(@atomic :acquire a.depth)
+        @atomic :release a.owner = t
+    elseif (@atomic :acquire a.owner) !== t
+        a = _arena_contended!(a, t)
+    end
+    return _arena_enter!(a)
+end
+
+# Open a scope on an arena the current task owns.
 @inline function _arena_enter!(a::Arena)
-    d = a.depth + 1
-    a.depth = d
-    return ArenaScope(a, a.cur, a.off, d)
+    d = (@atomic :acquire a.depth) + 1
+    @atomic :release a.depth = d
+    return ArenaScope(a, a.cur, a.off, a.carried, d)
+end
+
+# The arena of this thread is inside a scope of another task. Through `_opt` (workspace.jl), the
+# registered barrier for the first touch of a per-task owner.
+@noinline function _arena_contended!(a::Arena, t::Task)
+    o = @atomic :acquire a.owner
+    (isnothing(o) || !istaskdone(o)) && return _opt(_ARENA_TASK)
+    # The owner finished inside a scope, so none of its borrows is live.
+    a.cur = 1
+    a.off = 0
+    a.carried = 0
+    @atomic :release a.owner = t
+    @atomic :release a.depth = 0
+    return a
 end
 
 @inline function _arena_exit!(s::ArenaScope)
     a = s.a
+    # A grown slab is larger than the borrow that forced it, and later borrows land in its spare part
+    # without a grow. Count them here, or the coalesced slab is too small and the next call grows again.
+    # The first borrow of a slab starts aligned; in one contiguous slab it follows the borrow before it and
+    # needs up to `_ARENA_ALIGN - 1` bytes of padding, hence one `_ARENA_ALIGN` per slab in use.
+    # `carried` only changes together with `cur`, so it is restored on this cold side. Left alone, every
+    # later sibling scope that grows would add the outer offset once more, and `high` would rise with the
+    # number of siblings instead of with the demand.
+    if a.cur > 1
+        a.high = max(a.high, a.carried + a.off + a.cur * _ARENA_ALIGN)
+        a.carried = s.carried
+    end
     a.cur = s.cur
     a.off = s.off
     # ABSOLUTE, not `a.depth -= 1`. `@leafscope` has no exception handler, so a throw passing through one
@@ -213,7 +228,7 @@ end
     # the coalesce below, so one escaped throw would disable coalescing for the life of the process.
     # Writing the depth this scope entered at, minus one, means the first enclosing scope that does run
     # its exit repairs the count as well as the pointer. Costs the same single store.
-    a.depth = s.depth - 1
+    d = s.depth - 1
     # Cold, and only after a call that grew: fold the slab chain into ONE slab of the peak size, so the
     # fresh-slab page offset is TRANSIENT — it exists on the growing call only, and from the next call the
     # layout is contiguous and deterministic per call path. That matters because this library is
@@ -233,10 +248,12 @@ end
     # (`carried + off + need` at each grow, which is exactly the contiguous run the doubling failed to
     # supply), so the fold lands on that. Never shrink below the slab already held: this is a high-water
     # allocator, and re-growing a slab we just released would put an allocation back on a hot path.
-    if a.depth == 0
-        a.carried = 0
+    if iszero(d)
         length(a.slabs) > 1 && _arena_coalesce!(a)
+        @atomic :release a.owner = nothing
     end
+    # LAST: at 0 this store hands the arena to the next task that enters on its thread (see `_ARENA`).
+    @atomic :release a.depth = d
     return nothing
 end
 
@@ -262,10 +279,10 @@ end
 @noinline function _arena_grow!(a::Arena, need::Int)
     # Record the true demand BEFORE switching slabs. `carried + off` is what this scope chain has already
     # consumed, `need` is what would not fit; their sum is the contiguous run the next coalesce must
-    # provide. This is the only place the high-water is updated, and it is the cold path — the hot
-    # `borrow!` bump stays a pointer add with no max() in it.
+    # provide. `_arena_exit!` adds what later borrows took from the slab made here. The hot `borrow!`
+    # bump stays a pointer add with no max() in it.
     a.carried += a.off
-    a.high = max(a.high, a.carried + need)
+    a.high = max(a.high, a.carried + need + a.cur * _ARENA_ALIGN)
     a.cur += 1
     if a.cur > length(a.slabs) || length(a.slabs[a.cur]) < need
         a.cur > length(a.slabs) && push!(a.slabs, UInt8[])
@@ -655,7 +672,7 @@ for the handle cases.
 macro scope(s::Symbol, body)
     _arena_checks(body, s)
     return quote
-        $(esc(s)) = _arena_enter!(_arena())
+        $(esc(s)) = _arena_enter!()
         try
             $(esc(body))
         finally
@@ -733,7 +750,7 @@ macro leafscope(s::Symbol, body)
     rewritten = _arena_rewrite_returns(body, s, rv, GlobalRef(@__MODULE__, :_arena_exit!))
     tv = gensym("arena_tv")
     return quote
-        $(esc(s)) = _arena_enter!(_arena())
+        $(esc(s)) = _arena_enter!()
         local $(esc(tv)) = $(esc(rewritten))
         _arena_exit!($(esc(s)))
         $(esc(tv))

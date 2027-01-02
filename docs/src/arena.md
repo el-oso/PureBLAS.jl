@@ -71,7 +71,7 @@ The joined slab has the size of the **demand**. This keeps the arena at the larg
 - You can index it, take a `view` of it, and pass it to a kernel, as you do with an `Array`.
 - It passes into a function that is not inlined with no heap allocation.
 - A `view` of a `PtrMatrix` is a `PtrMatrix`. A column view is a `PtrVector`.
-- For an element type that is not a fixed-size value, such as `BigFloat`, `borrow!` gives a heap `Matrix`. That result is correct, but it allocates. No gated path uses such a type.
+- For an element type that is not a fixed-size value, such as `BigFloat`, `borrow!` gives a heap `Matrix`. That result is correct, but it allocates on every call. The arithmetic of such a type allocates too, so the promise in [Costs and properties](#Costs-and-properties) does not cover it.
 
 ## The rules `@scope` checks
 
@@ -138,7 +138,7 @@ flowchart TD
 
 For a thrown error, the `@scope` above it gives the memory back. That works because each block sets the position back to an exact recorded value. This is why a `@leafscope` needs a `@scope` above it.
 
-**A missing `@scope` above a `@leafscope` costs more than leaked bytes.** A thrown error leaves `depth` above zero, and a threaded `gemm!` refuses to run while `depth` is above zero (see [Threads](#Threads) below). That thread would then stop threading for the rest of the program.
+**A missing `@scope` above a `@leafscope` costs more than one leaked borrow.** A thrown error then leaves `depth` above zero for the rest of the program. The bytes stay taken, and because no block ends at depth 0 any more, the arena of that thread never joins its slabs again.
 
 ## Fast-path checks on borrowed operands
 
@@ -150,32 +150,34 @@ For a thrown error, the `@scope` above it gives the memory back. That works beca
 
 ## Costs and properties
 
-- **First call at a new largest size:** the routine allocates, because the arena grows. From the second call it allocates 0 bytes.
+- **A `!` function that writes into arrays you pass allocates 0 bytes from the second call on**, at a size not larger than one it has already seen, for the four BLAS types and for `ForwardDiff.Dual`. The same holds for the C entries that `activate()` registers. These calls do allocate:
+    - the first call, and a call at a new largest size, because the arena or another workspace grows;
+    - the first call of a new task, and the first on a thread that has not run the routine yet: some workspaces belong to the task and the others, the arena among them, to the thread;
+    - the first call after `set_num_threads` changed the thread count, because the threaded routes use workspaces of their own;
+    - a call that throws.
+- **A form that returns new arrays allocates those arrays and nothing else.** `getrf!(A)` returns a new pivot vector and `gesvd!(A)` new factors; `getrf!(A, ipiv)` and `gesvd!(A, U, S, Vt)` write into yours. Every such form has one that takes the arrays.
+- The proof is StrictModeTest's: AllocCheck over the entry points registered in `src/verify.jl` ("proof: no allocation" in `test/strict_kernel_tests.jl`), which accepts only the growth of a workspace.
 - **Two borrows in one block never overlap.** Each borrow is its own range, so a routine cannot write over its own scratch.
 - **Each borrow has an exact shape.** Its leading dimension is the value that the call asks for, on every call, whatever earlier calls asked for.
 
 ## Threads
 
-There is one arena per THREAD (`_ARENA` is a `Base.OncePerThread`), and that is safe only because of
-the three facts in the next paragraph.
+**There is one arena per thread, and one task at a time owns it** (`_ARENA` is a `Base.OncePerThread`).
 
-**The threaded driver is pinned to its thread for the join.** The join in `_gemm_threaded!` yields,
-and a yielded task usually resumes on a DIFFERENT thread. A routine that entered holding thread `t1`'s borrow would then finish on `t3` while `t1`'s arena
-was free for any other task to claim the same bytes. So the driver sets `Task.sticky` for the join and
-restores it after; Base requeues a sticky task on its own thread. That join is the only task-switch
-point inside a scope besides the driver's `_pool_barrier` waits (`test/yield_lint.jl`; no chunk holds a
-scope across a barrier), and the claim is ONE for the whole process — shared by the Float64, Float32,
-ComplexF64 and ComplexF32 pools — so at most one task in the process is ever suspended mid-scope. Any
-other task scheduled onto the pinned thread during the yield opens a scope ABOVE the driver's live
-offset, cannot itself be suspended (its own threaded call, of any element type, loses the claim and runs
-serial), and rewinds to exactly the driver's state before the driver resumes — the bump stack stays
-LIFO. The full argument is the threading note in `src/arena.jl`.
+- A task that opens a block while the arena of its thread is free takes it, and keeps it until its outermost block ends.
+- A block may contain a task switch: the join of a threaded routine, or a `yield` in the arithmetic of your element type. The task keeps the arena it took, also when it resumes on another thread.
+- A second task that opens a block on that thread in the meantime gets an arena of its own (`_ARENA_TASK`, a `Base.OncePerTask`). Only such a task pays for a second arena.
+- Two tasks therefore never borrow from the same arena.
+
+A task that ends inside a block, which only a thrown error through a `@leafscope` with no `@scope` above it can cause, loses the arena to the next task that asks for it.
+
+A task that is stopped from outside while a threaded routine waits for its workers (`throwto`, or `schedule(task, err; error = true)`) is not supported: the workers may still read operands that the stopped routine borrowed.
 
 ### Workspaces that are NOT the arena
 
 The pools that are not scopes — `_LU_PAD`, `_QR_WS`, the SVD / eigen / tridiagonal pools, the symm
-materialize twin — are keyed on the TASK (`Base.OncePerTask`), not the thread, for the same migration
-reason.
+materialize twin — are keyed on the TASK (`Base.OncePerTask`), not the thread: a task holds them
+across the join of a threaded routine and may resume on another thread.
 
 **The cost is a one-off per task, not a tax per call.** A brand-new task touches those pools cold and
 allocates its own copies; under thread ownership it inherited whatever its thread already held. The
@@ -184,6 +186,6 @@ short-lived tasks each doing one large factorization pays this repeatedly; one t
 pays it once per worker.
 
 Lookup cost is ~14.7 ns per task-keyed fetch against ~1.51 ns per thread-keyed one. That is why the
-hot small-op owners (`_TRMM_BPF`, the trsv reciprocal caches, the serial `_SYMM_SCR`) stayed
+hot small-op owners (the trsv reciprocal caches, the serial `_SYMM_SCR_*`) stayed
 thread-keyed: they are provably never live across a threaded call, and `test/perthread_lint.jl` holds
 each of those claims in a reviewed baseline.

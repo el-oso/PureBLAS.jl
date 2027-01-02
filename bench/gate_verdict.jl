@@ -69,8 +69,10 @@ end
 # Per-round log ratios for one (cell, ref); caller concatenates across runs before verdicting.
 function roundratios(qref, qpb)
     R = min(length(qref), length(qpb)) ÷ QN
-    return [log(median(view(qref, (r - 1) * QN + 1:r * QN) ./ view(qpb, (r - 1) * QN + 1:r * QN)))
-            for r in 1:R]
+    return [
+        log(median(view(qref, ((r - 1) * QN + 1):(r * QN)) ./ view(qpb, ((r - 1) * QN + 1):(r * QN))))
+            for r in 1:R
+    ]
 end
 
 # Routine verdict = WORST VERDICT over cells × refs, never `min` of the point estimates. "Must hold at
@@ -109,7 +111,7 @@ for path in paths, ln in eachline(path)
         # — 0.9% spread — versus 0.4-0.75% for full-arm. Cached mode is usable for effects above ~2%; the
         # repeats are what turn it into an interval instead of a point.
         mixed = stamp[r] != stamp["pb"]
-        v = cellverdict(roundratios(d[r], d["pb"]); σdrift = (mixed && !NODRIFT) ? 0.010 : 0.0)
+        v = cellverdict(roundratios(d[r], d["pb"]); σdrift = (mixed && !NODRIFT) ? 0.01 : 0.0)
         push!(get!(cells, (op, lvl), NamedTuple[]), merge(v, (size = sz, ref = r, mixed = mixed)))
     end
 end
@@ -119,14 +121,26 @@ for (op, lvl) in sort(collect(keys(cells)))
     cs = cells[(op, lvl)]
     w = cs[argmax([(_ORD[c.verdict], -c.ratio) for c in cs])]
     nmix = count(c -> c.mixed, cs)
-    println(rpad(op, 10), rpad(_ICON[w.verdict], 9),
-            rpad(string(round(w.ratio; digits=3), " [", round(w.lo; digits=3), ", ",
-                        round(w.hi; digits=3), "] n=", w.size, " ", w.ref), 30),
-            rpad(w.R, 4), nmix == 0 ? "-" : "$nmix/$(length(cs)) ⚠")
+    println(
+        rpad(op, 10), rpad(_ICON[w.verdict], 9),
+        rpad(
+            string(
+                round(w.ratio; digits = 3), " [", round(w.lo; digits = 3), ", ",
+                round(w.hi; digits = 3), "] n=", w.size, " ", w.ref
+            ), 30
+        ),
+        rpad(w.R, 4), nmix == 0 ? "-" : "$nmix/$(length(cs)) ⚠"
+    )
 end
-println("\nMedian of per-round ratios; 95% bootstrap CI (4000 resamples), rounds POOLED across every ",
-        "cache given, so between-run variance is included.")
-println("🐰 CI contains or exceeds parity (no evidence of a regression)   ",
-        "🐢 CI entirely below parity   ❓ CI wider than 2% (needs more rounds)")
-println("⚠ = cell mixes a freshly-measured pb arm with a reference arm from an earlier run; its ",
-        "interval is widened by σdrift=1% and it should not decide anything near parity.")
+println(
+    "\nMedian of per-round ratios; 95% bootstrap CI (4000 resamples), rounds POOLED across every ",
+    "cache given, so between-run variance is included."
+)
+println(
+    "🐰 CI contains or exceeds parity (no evidence of a regression)   ",
+    "🐢 CI entirely below parity   ❓ CI wider than 2% (needs more rounds)"
+)
+println(
+    "⚠ = cell mixes a freshly-measured pb arm with a reference arm from an earlier run; its ",
+    "interval is widened by σdrift=1% and it should not decide anything near parity."
+)

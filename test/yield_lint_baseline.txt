@@ -1,12 +1,14 @@
 # Reviewed task-switch points in src/. A line here is allowed to yield because it is NOT inside a kernel
-# and holds no `@scope`: per-thread scratch ownership (see src/arena.jl) only requires that no scope is
-# live across a task switch.
+# and holds no per-thread buffer: per-thread scratch ownership (see test/perthread_lint.jl) requires
+# that no such buffer is held across a task switch.
 #
-#   lbt.jl   — `activate()`/`status` printing, and the `show` of the `RoutingStatus` that `activate` and
+#   lbt.jl   — `activate()`/`status` printing, `activate()`'s warning, and the `show` of the `RoutingStatus` that `activate` and
 #              `deactivate` return. User-facing IO, no scratch, never called from a kernel.
 #   tune.jl  — the calibration driver: it sleeps while waiting for an idle machine and logs progress.
 #              It runs measurements through public entries; each of those opens and closes its own scope
 #              between the log lines, so no scope is ever live across one.
+#              It also writes the per-host store, and `__init__` calls it to warn once when the
+#              store holds only values of other hardware; neither runs inside a kernel.
 #
 #   gemm.jl  — the M4 thread pool, and these five lines are the ONLY yields in a kernel file, so read
 #              the reason carefully before adding a sixth.
@@ -34,27 +36,33 @@
 # the owners to `Base.OncePerTask` (one line each, measured 14.7 ns vs 1.5 ns per lookup) instead.
 lbt.jl:println(io, "  Call PureBLAS.activate() to forward $reg BLAS/LAPACK symbols to PureBLAS.")
 lbt.jl:println(io, " — $live/$reg forwarded symbols currently routed to PureBLAS kernels.")
-lbt.jl:println(io, "  Every high-level LinearAlgebra op (*, \\, mul!, lu, cholesky, qr, svd, eigen, schur,")
-lbt.jl:println(io, "  eigen(A,B), svd(A,B), least-squares, …) dispatches to PureBLAS. Low-level auxiliary")
-lbt.jl:println(io, "  symbols no high-level op reaches (larf, gebrd, hseqr, tgsen, …) remain OpenBLAS-backed;")
-lbt.jl:println(io, "  see the LAPACK/BLAS coverage docs for the exact list.")
 lbt.jl:println(io, "  Note: BLAS.get_config() still lists libopenblas — that is the LOADED library. activate()")
 lbt.jl:println(io, "  overlays per-symbol @cfunction forwards (lbt_set_forward); it does not swap the loaded")
-lbt.jl:println(io, "  library, so get_config cannot report PureBLAS. This status / is_active() is the check.")
+lbt.jl:println(io, "  library. It also lists PureBLAS's package image, loaded so BLAS.set_num_threads reaches")
+lbt.jl:println(io, "  PureBLAS; it does not say which library handles a call. This status / is_active() is the check.")
+lbt.jl:@warn "PureBLAS.activate: no package image of PureBLAS is loaded, so \
 lbt.jl:Base.show(io::IO, ::RoutingStatus) = print(io, "PureBLAS.RoutingStatus(", is_active() ? "active" : "inactive", ")")
 lbt.jl:print(io, "  BLAS.get_config() still lists the loaded library; PureBLAS.status() explains why.")
 lbt.jl:print(io, " — $(_live_count())/$(length(_LBT_REGISTRARS)) BLAS/LAPACK symbols routed to PureBLAS\n")
 lbt.jl:print(io, " — LinearAlgebra uses the loaded BLAS; PureBLAS.activate() reroutes it.")
+lbt.jl:println(io, "    ", join(_LBT_NOT_ROUTED, ", "))
+lbt.jl:println(io, "  *, \\, mul!, dot, lu, cholesky, qr, svd, eigen, schur, eigen(A,B), svd(A,B) and")
+lbt.jl:println(io, "  Some registered routines do not implement every LAPACK option (for example left")
+lbt.jl:println(io, "  eigenvectors in geev); they report info < 0 for those. The README lists them.")
+lbt.jl:println(io, "  least squares run PureBLAS. These symbols that LinearAlgebra can call are not")
+lbt.jl:println(io, "  registered and stay with the loaded library:")
+tune.jl:println(io, fingerprint)
+tune.jl:foreach(k -> println(io, k, "=", d[k]), sort!(collect(keys(d))))
+tune.jl:@warn "PureBLAS: the tuning values in $(dirname(file)) were measured on other hardware and \
 tune.jl:sleep(5)
 tune.jl:@warn "tune!: machine still busy after $(maxsecs)s; the next run may refuse to measure."
-tune.jl:@info "PureBLAS.tune!: $(repeats) independent calibration runs (minutes each)." project
-tune.jl:@warn "tune!: calibration run $k failed ($why); skipping it."
-tune.jl:@warn "tune!: only $(length(results)) of $(repeats) calibration runs produced a result — a " *
-tune.jl:isempty(results) && (@warn "tune!: no calibration run produced a result; defaults retained"; return nothing)
-tune.jl:@info "tune!: `$k` did not agree across runs $(vals) — leaving the default in place."
-tune.jl:@info "tune!: nothing to pin (every knob tied or disagreed). The in-code defaults are adequate \
-tune.jl:@info "PureBLAS.tune!: pinned $(length(agreed)) knob(s)" agreed
-tune.jl:@info "Restart Julia to pick them up. They are read at RUNTIME, so this costs no recompile."
+tune.jl:@info "PureBLAS.tune!(:$level): $(plan.runs) process(es), one after the other, measuring \
+tune.jl:@warn "tune!: calibration run $k of $(plan.runs) gave no result ($r). Nothing is written; \
+tune.jl:isempty(undecided) || @info "tune!: no value reached $(plan.quorum) of $(plan.runs) processes for \
+tune.jl:told || @info "tune!: waiting up to $(cld(maxsecs, 60)) min for an idle machine (1-min load \
+tune.jl:isempty(pins) || @info "tune!: values for knobs that are set by Preferences, not written here:" pins
+tune.jl:isempty(pins) || @info "tune!: wrote $(length(pins)) Preference(s); restart Julia to use them." pins
+tune.jl:@info "PureBLAS.tune!(:$level): measured$(dryrun ? "; dry run, nothing written" : "")." agreed
 blas3/gemm.jl:wait(p.evs[i])
 blas3/gemm.jl:(@atomic p.done) < nwk && yield()
 blas3/gemm.jl:@lock _MT_SETUP_LOCK begin
@@ -97,7 +105,6 @@ blas3/gemm.jl:GC.safepoint(); Base.yield()
 #              strings, and `_SME_ATTRS` remains because the gemv and ger generators in this file
 #              still take the Float64-only constant. All three are the same kind of site: a string
 #              built into an `IOBuffer` while the module loads.
-blas3/sme_kernel.jl:print(io, """
 blas3/sme_kernel.jl:print(io, _SME_ATTRS)
 blas3/sme_kernel.jl:print(io, _sme_attrs(T))
 blas3/sme_kernel.jl:print(io, _sme_decls(T))
@@ -198,7 +205,6 @@ blas3/sme_kernel.jl:println(io, "  call void @llvm.aarch64.sme.fmla.vg1x4.nxv2f6
 # --- 2026-09-28, the BLAS-1 ZA reduction IR generator (`_sme_l1_ir`). Same class as the SME blocks
 #              above: an LLVM IR *generator* writing to an in-memory `IOBuffer`, run once at module
 #              load, holding no `@scope` and reaching no IO lock.
-blas1/sme_l1.jl:print(io, """
 blas1/sme_l1.jl:print(io, _SME_ATTRS)
 blas1/sme_l1.jl:println(io, "    <vscale x 2 x double> %yv$(j)_0, <vscale x 2 x double> %yv$(j)_1,")
 blas1/sme_l1.jl:println(io, "    <vscale x 2 x double> %yv$(j)_2, <vscale x 2 x double> %yv$(j)_3)")
@@ -242,7 +248,8 @@ blas1/sme_l1.jl:println(io, "  %v$(sfx)_$k = extractvalue $T4 %r$sfx, $k")
 blas1/sme_l1.jl:println(io, "  %yv$(sfx)_$k = extractvalue $T4 %ry$sfx, $k")
 blas1/sme_l1.jl:println(io, "  %z$sfx = call $T4 @llvm.aarch64.sme.read.vg1x4.nxv2f64(i32 $g)")
 blas1/sme_l1.jl:println(io, "  call void @llvm.aarch64.sme.fmla.single.vg1x4.nxv2f64(i32 $g,")
-blas1/sme_l1.jl:println(io, "  call void @llvm.aarch64.sve.st1.pn.x4.nxv2f64(<vscale x 2 x double> %q$(sfx)_0, <vscale x 2 x double> %q$(sfx)_1, <vscale x 2 x double> %q$(sfx)_2, <vscale x 2 x double> %q$(sfx)_3, $SC %pn, ptr %py$sfx)")
+blas1/sme_l1.jl:print(
+blas1/sme_l1.jl:return println(io, "  call void @llvm.aarch64.sve.st1.pn.x4.nxv2f64(<vscale x 2 x double> %q$(sfx)_0, <vscale x 2 x double> %q$(sfx)_1, <vscale x 2 x double> %q$(sfx)_2, <vscale x 2 x double> %q$(sfx)_3, $SC %pn, ptr %py$sfx)")
 # --- 2026-09-30, the ZA rank-1 update's IR generator (`_sme_ger_ir`). Same class as every IR block
 #              above: it writes LLVM text to an in-memory `IOBuffer` once at module load, holds no
 #              `@scope` and reaches no IO lock.
@@ -251,7 +258,6 @@ blas3/sme_kernel.jl:println(io, "    <vscale x 2 x double> %av$(sfx)_0, <vscale 
 blas3/sme_kernel.jl:println(io, "    <vscale x 2 x double> %av$(sfx)_2, <vscale x 2 x double> %av$(sfx)_3, <vscale x 2 x double> %one)")
 blas3/sme_kernel.jl:println(io, "    <vscale x 2 x double> %xv0, <vscale x 2 x double> %xv1,")
 blas3/sme_kernel.jl:println(io, "    <vscale x 2 x double> %xv2, <vscale x 2 x double> %xv3, <vscale x 2 x double> %bc$sfx)")
-blas3/sme_kernel.jl:println(io, "  %ac$sfx = getelementptr inbounds double, ptr %a, i64 %cf$sfx")
 blas3/sme_kernel.jl:println(io, "  %av$(sfx)_$k = extractvalue $T4 %ra$sfx, $k")
 blas3/sme_kernel.jl:println(io, "  %bc$sfx = shufflevector <vscale x 2 x double> %be$sfx, <vscale x 2 x double> poison, <vscale x 2 x i32> zeroinitializer")
 blas3/sme_kernel.jl:println(io, "  %be$sfx = insertelement <vscale x 2 x double> poison, double %ya$sfx, i32 0")
@@ -262,7 +268,6 @@ blas3/sme_kernel.jl:println(io, "  %q$(sfx)_$k = extractvalue $T4 %z$sfx, $k")
 blas3/sme_kernel.jl:println(io, "  %ra$sfx = call $T4 @llvm.aarch64.sve.ld1.pn.x4.nxv2f64($SC %pn, ptr %pa$sfx)")
 blas3/sme_kernel.jl:println(io, "  %sa$sfx = getelementptr inbounds double, ptr %ac$sfx, i64 %si$sfx")
 blas3/sme_kernel.jl:println(io, "  %sav$sfx = call <vscale x 2 x double> @llvm.aarch64.sve.ld1.nxv2f64(<vscale x 2 x i1> %sg$sfx, ptr %sa$sfx)")
-blas3/sme_kernel.jl:println(io, "  %sd$sfx = icmp slt i64 %sn$sfx, %m")
 blas3/sme_kernel.jl:println(io, "  %sg$sfx = call <vscale x 2 x i1> @llvm.aarch64.sve.whilelt.nxv2i1.i64(i64 %si$sfx, i64 %m)")
 blas3/sme_kernel.jl:println(io, "  %si$sfx = phi i64 [ %whole, %$pred ], [ %sn$sfx, %$lbl ]")
 blas3/sme_kernel.jl:println(io, "  %sn$sfx = add nsw i64 %si$sfx, %lanes")
@@ -275,7 +280,6 @@ blas3/sme_kernel.jl:println(io, "  %ys$sfx = load double, ptr %yp$sfx, align 8")
 blas3/sme_kernel.jl:println(io, "  %z$sfx = call $T4 @llvm.aarch64.sme.read.vg1x4.nxv2f64(i32 $g)")
 blas3/sme_kernel.jl:println(io, "  br i1 %sdm$g, label %$lbl, label %$nxt")
 blas3/sme_kernel.jl:println(io, "  call void @llvm.aarch64.sve.st1.nxv2f64(<vscale x 2 x double> %sr$sfx, <vscale x 2 x i1> %sg$sfx, ptr %sa$sfx)")
-blas3/sme_kernel.jl:println(io, "  call void @llvm.aarch64.sve.st1.pn.x4.nxv2f64(<vscale x 2 x double> %q$(sfx)_0, <vscale x 2 x double> %q$(sfx)_1, <vscale x 2 x double> %q$(sfx)_2, <vscale x 2 x double> %q$(sfx)_3, $SC %pn, ptr %pa$sfx)")
 blas3/sme_kernel.jl:println(io, "$lbl:")
 
 # --- 2026-10-04, the gemv-T ZA-internal drain generator (`_gemvt_za_ir`). Same generator class as the
@@ -286,4 +290,9 @@ blas3/sme_kernel.jl:println(io, "  call void @llvm.aarch64.sme.add.za64.vg1x4.nx
 blas3/sme_kernel.jl:println(io, "  %$(nm)e$k = extractvalue $T4 %$v, $k")
 blas3/sme_kernel.jl:println(io, "    <vscale x 2 x double> %$(nm)e0, <vscale x 2 x double> %$(nm)e1,")
 blas3/sme_kernel.jl:println(io, "    <vscale x 2 x double> %$(nm)e2, <vscale x 2 x double> %$(nm)e3)")
+blas3/sme_kernel.jl:print(
+blas3/sme_kernel.jl:return print(
+blas3/sme_kernel.jl:return println(io, "  %ac$sfx = getelementptr inbounds double, ptr %a, i64 %cf$sfx")
+blas3/sme_kernel.jl:return println(io, "  %sd$sfx = icmp slt i64 %sn$sfx, %m")
+blas3/sme_kernel.jl:return println(io, "  call void @llvm.aarch64.sve.st1.pn.x4.nxv2f64(<vscale x 2 x double> %q$(sfx)_0, <vscale x 2 x double> %q$(sfx)_1, <vscale x 2 x double> %q$(sfx)_2, <vscale x 2 x double> %q$(sfx)_3, $SC %pn, ptr %pa$sfx)")
 blas3/gemm.jl:yield()

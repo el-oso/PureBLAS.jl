@@ -13,20 +13,22 @@
     #   * prose containing "PDM:" that is NOT a marker (src/ really does contain these).
     #   * a call SPLIT ACROSS LINES (the shape `gemm_mt_work` shipped in, which the physical-line
     #     matcher never saw — the knob was missing from knobs.md and its marker was silently dropped).
-    fx = split("""
-    # PDM: Derived — alpha reason. | tune: n/a
-    const _A = @load_preference("alpha", _L1_BYTES ÷ 2)::Int
-    # PDM: Literal — beta reason. | tune: candidate
-    const _B = @load_preference("beta", 16)::Int
-    const _C = @load_preference("gamma", 32)::Int
-    # PDM: P = `@load_preference`; D = DERIVED — prose, not a marker
-    const _D = @load_preference("delta", 8)::Int
-    # PDM: Measured — epsilon reason. | tune: candidate
-    const _E = @load_preference(
-        "epsilon", _JOIN * _AMORT * _fpc(Float64)
-    )::Int
-    const _F = @load_preference("zeta", 4)::Int
-    """, '\n')
+    fx = split(
+        """
+        # PDM: Derived — alpha reason. | tune: n/a
+        const _A = @load_preference("alpha", _L1_BYTES ÷ 2)::Int
+        # PDM: Literal — beta reason. | tune: candidate
+        const _B = @load_preference("beta", 16)::Int
+        const _C = @load_preference("gamma", 32)::Int
+        # PDM: P = `@load_preference`; D = DERIVED — prose, not a marker
+        const _D = @load_preference("delta", 8)::Int
+        # PDM: Measured — epsilon reason. | tune: candidate
+        const _E = @load_preference(
+            "epsilon", _JOIN * _AMORT * _fpc(Float64)
+        )::Int
+        const _F = @load_preference("zeta", 4)::Int
+        """, '\n'
+    )
     r = bind_knobs(fx)
     @test [x.key for x in r] == ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"]
     @test [x.tier for x in r] == ["Derived", "Literal", "Unaudited", "Unaudited", "Measured", "Unaudited"]
@@ -85,12 +87,13 @@ end
 # same shape `test/knob_registry.jl` already relies on for `src/`.
 @testitem "knob registry: every key calibrate.jl writes is in _TUNABLE_KEYS" begin
     using PureBLAS
-    src = read(joinpath(@__DIR__, "..", "bench", "calibrate.jl"), String)
+    # quick_tune.jl holds the calibrators calibrate.jl includes.
+    src = join(read(joinpath(@__DIR__, "..", "bench", f), String) for f in ("calibrate.jl", "quick_tune.jl"))
     # Only keys inside a `Pair{String, Any}[...]` literal are preference keys. A bare `"name" =>`
     # elsewhere is an A/B ARM label (`"percol" => (c -> ...)`) or a local status flag, not a pin.
     emitted = Set{String}()
     for blk in eachmatch(r"Pair\{String,\s*Any\}\[(.*?)\]"s, src),
-        m in eachmatch(r"\"([a-z][a-z0-9_]*)\"\s*=>", blk.captures[1])
+            m in eachmatch(r"\"([a-z][a-z0-9_]*)\"\s*=>", blk.captures[1])
 
         push!(emitted, m.captures[1])
     end
@@ -109,10 +112,11 @@ end
 # calibrator to exist, which would contradict the deliberate gap documented in test/tuner_tests.jl.
 @testitem "knob registry: every Measured knob's tune: field matches calibrate.jl" begin
     include(joinpath(@__DIR__, "knob_registry.jl"))
-    src = read(joinpath(@__DIR__, "..", "bench", "calibrate.jl"), String)
+    # quick_tune.jl holds the calibrators calibrate.jl includes.
+    src = join(read(joinpath(@__DIR__, "..", "bench", f), String) for f in ("calibrate.jl", "quick_tune.jl"))
     emitted = Set{String}()
     for blk in eachmatch(r"Pair\{String,\s*Any\}\[(.*?)\]"s, src),
-        m in eachmatch(r"\"([a-z][a-z0-9_]*)\"\s*=>", blk.captures[1])
+            m in eachmatch(r"\"([a-z][a-z0-9_]*)\"\s*=>", blk.captures[1])
 
         push!(emitted, m.captures[1])
     end
@@ -132,8 +136,10 @@ end
     @test isempty(stale)
 
     # Declares a cost yet no calibrator writes it: the pin it advertises is unreachable.
-    claimed = [r.key for r in measured if !_kr_orphaned(r.pdm) && !_kr_undeclared(r.pdm) &&
-                                          !(r.key in emitted)]
+    claimed = [
+        r.key for r in measured if !_kr_orphaned(r.pdm) && !_kr_undeclared(r.pdm) &&
+            !(r.key in emitted)
+    ]
     isempty(claimed) || @error "Measured knob(s) whose ` | tune: …` names a cost although \
         bench/calibrate.jl writes no such key. These are ORPHANED — declare `tune: none` and give \
         the hand-sweep handle after it." knobs = claimed

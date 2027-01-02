@@ -1,13 +1,13 @@
-        # THE HISTOGRAM COMPARISON IS ASSERTED ONLY WHERE IT WAS DERIVED. On x86 the two
-        # instantiations compile to the same instructions, which is what "share the SIMD loop"
-        # means and what an ε²-leak would break. On aarch64 they do not: measured here at W=2, the
-        # two loops differ by eight `ext.16b` lane shuffles, and which side carries them is not the
-        # same for every spec. That is a codegen difference this item was not written to adjudicate,
-        # and a weaker stand-in assertion invented for it would claim more than has been established.
-        #
-        # The positive control still runs everywhere, so a spec whose loop disappears is still caught.
-        # What is NOT checked off x86 is the equality itself -- stated rather than silently dropped.
-        strict = Sys.ARCH === :x86_64 || Sys.ARCH === :i686
+# THE HISTOGRAM COMPARISON IS ASSERTED ONLY WHERE IT WAS DERIVED. On x86 the two
+# instantiations compile to the same instructions, which is what "share the SIMD loop"
+# means and what an ε²-leak would break. On aarch64 they do not: measured here at W=2, the
+# two loops differ by eight `ext.16b` lane shuffles, and which side carries them is not the
+# same for every spec. That is a codegen difference this item was not written to adjudicate,
+# and a weaker stand-in assertion invented for it would claim more than has been established.
+#
+# The positive control still runs everywhere, so a spec whose loop disappears is still caught.
+# What is NOT checked off x86 is the equality itself -- stated rather than silently dropped.
+strict = Sys.ARCH === :x86_64 || Sys.ARCH === :i686
 # Dual-number BLAS-1 (docs/src/dual.md). A dense `Dual{Tag,V,1}` vector is byte-identical to a
 # `Complex{V}` one, so it rides the real SIMD kernels where no element×element product occurs and its own
 # `dupEven` kernels for the reductions, through the ForwardDiff extension. Every item here is a correctness
@@ -67,7 +67,7 @@ end
         a = V(1.7)
         @test all(PureBLAS.axpy!(copy(y), a, x) .≃ (y .+ a .* x))
         @test all(PureBLAS.scal!(a, copy(x)) .≃ (a .* x))
-        ad = Dual{Nothing}(V(1.7), V(0.3))                                # dual alpha: generic loop
+        ad = Dual{Nothing}(V(1.7), V(0.3))                                # dual alpha: the pair kernels (_axpy_pair_simd!/_scal_pair_simd!)
         @test all(PureBLAS.axpy!(copy(y), ad, x) .≃ (y .+ ad .* x))
         @test all(PureBLAS.scal!(ad, copy(x)) .≃ (ad .* x))
         @test PureBLAS.blascopy!(similar(x), x) == x
@@ -281,7 +281,7 @@ end
     # holding the most FMAs. Shuffle-class mnemonics are folded into one bucket: swap-adjacent lowers to
     # `vpermilpd`/`vshufpd`, duplicate-even to `vmovddup`/`vunpcklpd` — same port class, different immediate.
     using InteractiveUtils
-    const SHUF = r"^v?(permil|shuf|movddup|movsldup|movshdup|unpck|pshuf|pshufd)"
+    const SHUF = r"^v?(permil|shuf|movddup|movsldup|movshdup|p?unpck|pshuf)"
     function native_labelled(f, types)
         io = IOBuffer(); code_native(io, f, types; debuginfo = :none, syntax = :intel)
         lines = String[]
@@ -322,6 +322,9 @@ end
         h = Dict{String, Int}()
         for l in lines
             op = first(split(l)); occursin(SHUF, op) && (op = "SHUF")
+            # The same full-width load or store has a float and an integer spelling, and which one LLVM
+            # prints depends on the instruction beside it.
+            occursin(r"^vmov(up[sd]|dqu(8|16|32|64)?)$", op) && (op = "vmovu")
             h[op] = get(h, op, 0) + 1
         end
         return h
@@ -356,9 +359,11 @@ end
         # dual loop no longer than the complex one, with no cross-term shuffle, says that directly
         # and is a tighter statement than equality on a machine where equality cannot hold.
         strict = Sys.ARCH === :x86_64 || Sys.ARCH === :i686
-        shuffles(h) = sum(v for (k, v) in h if startswith(k, "ext.") || startswith(k, "vperm") ||
-                                               startswith(k, "vshuf") || startswith(k, "zip") ||
-                                               startswith(k, "uzp") || startswith(k, "trn"); init = 0)
+        shuffles(h) = sum(
+            v for (k, v) in h if startswith(k, "ext.") || startswith(k, "vperm") ||
+                startswith(k, "vshuf") || startswith(k, "zip") ||
+                startswith(k, "uzp") || startswith(k, "trn"); init = 0
+        )
         for (nm, (f, tc, td)) in specs
             lc = DualNative.loop(f, (C, tc...)); ld = DualNative.loop(f, (D, td...))
             @test count(DualNative.isfma, lc) >= 2                       # positive control: a real unrolled FMA loop was found
@@ -497,7 +502,7 @@ end
             Qr = value.(E.vectors); Qv = value.(ZV)
             sg = [sign(dot(Qr[:, j], Qv[:, j])) for j in 1:n]
             @test Qv ≈ Qr .* sg'
-            @test partials.(ZV, 1) ≈ partials.(E.vectors, 1) .* sg' atol = 1e-7 * n * maximum(abs, Ap)
+            @test partials.(ZV, 1) ≈ partials.(E.vectors, 1) .* sg' atol = 1.0e-7 * n * maximum(abs, Ap)
         end
     end
     # DEGENERATE cluster: λ = 1 (×3) — the first-order derivatives of the ascending branches are the
@@ -510,15 +515,15 @@ end
         w, Z, _ = PureBLAS._syev!('V', 'L', DualT.mkd(Av, Ap))
         Qc = eigen(Symmetric(Av)).vectors[:, 1:3]
         blk = eigvals(Symmetric(Qc' * Ap * Qc))
-        @test partials.(w[1:3], 1) ≈ blk rtol = 1e-8
-        h = 1e-6
+        @test partials.(w[1:3], 1) ≈ blk rtol = 1.0e-8
+        h = 1.0e-6
         fd = (eigvals(Symmetric(Av .+ h .* Ap)) .- eigvals(Symmetric(Av))) ./ h
-        @test partials.(w, 1) ≈ fd rtol = 1e-4
+        @test partials.(w, 1) ≈ fd rtol = 1.0e-4
         # the cluster's vectors were rotated onto the block's eigenvectors: they diagonalise the projected A_p
         Qv = value.(Z)[:, 1:3]
-        @test Qv' * Qv ≈ I atol = 1e-12
+        @test Qv' * Qv ≈ I atol = 1.0e-12
         M = Qv' * Ap * Qv
-        @test M ≈ Diagonal(diag(M)) atol = 1e-10
+        @test M ≈ Diagonal(diag(M)) atol = 1.0e-10
     end
 end
 
@@ -830,5 +835,177 @@ end
         @test cs > 0
         @test cf < cs ÷ 100         # planes ride the real gemm; only the O(mn) combine may touch scalars
         @test all(isapprox(rf[i].v, rs[i].v; rtol = 100tol, atol = 100tol) && isapprox(rf[i].p, rs[i].p; rtol = 100tol, atol = 100tol) for i in eachindex(rf))
+    end
+end
+
+@testitem "StrictMode dogfood: dual geev!, ggev!, gges!, symm! are type stable and 0 B once warmed" tags = [:checks] begin
+    using StrictModeTest, StrictMode, PureBLAS, ForwardDiff
+    P = PureBLAS
+    if !StrictMode.checks_enabled()
+        @test_skip StrictMode.checks_enabled()
+    else
+        # No `@test_noalloc`: the arena grows at a new high-water mark, which an all-paths proof counts.
+        n = 40; D = ForwardDiff.Dual{Nothing, Float64, 1}
+        rnd() = ForwardDiff.Dual{Nothing}.(randn(n, n), randn(n, n))
+        A = rnd(); B = rnd(); C = rnd(); V = rnd(); Q = rnd(); VL = zeros(D, n, 0)
+        wr = zeros(D, n); wi = zeros(D, n); be = zeros(D, n); al = zeros(Complex{D}, n)
+        @test_typestable P._symm!(true, true, false, one(D), zero(D), A, B, C)
+        @test_steady_state P.symm!(C, A, B)
+        # In functions: at the top level of an item the keywords and a returned tuple are boxed.
+        right!(C, A, B) = (PureBLAS.symm!(C, A, B; side = 'R', uplo = 'L'); nothing)
+        schur!(A, B, al, be, Q, V) = (PureBLAS.gges!('V', 'V', A, B, al, be, Q, V); nothing)
+        @test_steady_state right!(C, A, B)
+        for v in ('N', 'V')
+            @test_typestable P._geev_info!('B', 'N', v, copy(A), wr, wi, VL, V, zeros(D, n))
+            # A call overwrites its operands, so the later calls of a window get the Schur form.
+            @test_steady_state P.geev!('N', v, copy(A), wr, wi, VL, V, zeros(D, n))
+            @test_typestable P._ggev_core!('N', v, copy(A), copy(B), wr, wi, be, VL, V)
+            @test_steady_state P.ggev!('N', v, copy(A), copy(B), wr, wi, be, VL, V)
+        end
+        @test_typestable P._gges_core!(copy(A), copy(B), al, be, Q, V)
+        @test_steady_state schur!(copy(A), copy(B), al, be, Q, V)
+        # The Schur vectors live in the caller's matrix or in scratch, never in a variable of both types.
+        for Z in (V, view(V, 1:n, 1:n))
+            ci = only(Base.code_typed(P._schur_firstorder!, typeof.((A, 1, n, al, Z, true))))[1]
+            @test !any(t -> t isa Union && !(Nothing <: t), ci.ssavaluetypes)
+        end
+    end
+end
+
+@testitem "symm!/hemm! outside the four BLAS types: both sides and triangles against the dense product" begin
+    using PureBLAS, ForwardDiff, LinearAlgebra, Random
+    using ForwardDiff: Dual, value, partials
+    rng = MersenneTwister(55)
+    parts(x::Real) = x isa Dual ? [value(x); collect(partials(x).values)] : [x]
+    parts(z::Complex) = [parts(real(z)); parts(imag(z))]
+    near(X, Y, n) = all(t -> all(abs.(parts(t[1]) .- parts(t[2])) .<= 1.0e-12 * n), zip(X, Y))
+    rnd(::Val{np}, d...) where {np} = [Dual{Nothing}(randn(rng), ntuple(_ -> randn(rng), np)...) for _ in CartesianIndices(d)]
+    gen = (
+        (d...) -> rnd(Val(1), d...), (d...) -> rnd(Val(3), d...), (d...) -> big.(randn(rng, d...)),
+        (d...) -> complex.(rnd(Val(1), d...), rnd(Val(1), d...)),
+    )
+    for g in gen, (n, m) in ((1, 2), (3, 2), (20, 9), (70, 65)), side in "LR", uplo in "UL", herm in (false, true)
+        T = eltype(g(1, 1))
+        n > 20 && T <: Complex && continue
+        A = g(n, n); B = side == 'L' ? g(n, m) : g(m, n); C = side == 'L' ? g(n, m) : g(m, n)
+        a, b = g(2)
+        # The other triangle, and the imaginary part of a Hermitian diagonal, are not read.
+        t = uplo == 'U' ? triu(A, 1) : tril(A, -1)
+        F = t + (herm ? t' : transpose(t)) + Diagonal(herm ? T.(real.(diag(A))) : diag(A))
+        f! = herm ? PureBLAS.hemm! : PureBLAS.symm!
+        for (al, be) in ((a, b), (one(T), zero(T)))
+            X = f!(copy(C), A, B; side, uplo, alpha = al, beta = be)
+            @test near(X, al * (side == 'L' ? F * B : B * F) + be * C, n * m)
+        end
+    end
+end
+
+@testitem "Dual L3: products inside other routines take the plane route: syr2k!, getrf!, getri!" begin
+    using PureBLAS, ForwardDiff, LinearAlgebra, Random
+    using ForwardDiff: Dual, value, partials
+    P = PureBLAS; rng = MersenneTwister(66)
+    rnd(d...) = Dual{Nothing}.(randn(rng, d...), randn(rng, d...))
+    size_(X) = maximum(x -> max(abs(value(x)), abs(partials(x, 1))), X; init = 0.0)
+    for n in (5, 30, 130), k in (1, 7, 60), trans in "NT", uplo in "UL"
+        A = trans == 'N' ? rnd(n, k) : rnd(k, n); B = similar(A); copyto!(B, rnd(length(B))); C = rnd(n, n)
+        a, b = rnd(2)
+        F = trans == 'N' ? A * transpose(B) + B * transpose(A) : transpose(A) * B + transpose(B) * A
+        X = P.syr2k!(copy(C), A, B; uplo, trans, alpha = a, beta = b)
+        keep = uplo == 'U' ? triu : tril
+        @test size_(keep(X - (a * F + b * C))) <= 1.0e-12 * n * k
+        @test X - keep(X) == C - keep(C)                       # the other triangle is not written
+    end
+    # A row permutation of A equals L·U in value and partials.
+    for (m, n) in ((7, 7), (130, 130), (150, 90), (90, 150))
+        A = rnd(m, n); X = copy(A); ip = zeros(Int, min(m, n))
+        P.getrf!(X, ip)
+        L = tril(X, -1)[:, 1:min(m, n)] + Matrix{eltype(A)}(I, m, min(m, n)); U = triu(X)[1:min(m, n), :]
+        p = collect(1:m); foreach(i -> ((p[i], p[ip[i]]) = (p[ip[i]], p[i])), 1:min(m, n))
+        R = L * U - A[p, :]
+        @test size_(R) <= 1.0e-11 * max(m, n) * (1 + size_(L) * size_(U))
+    end
+    A = rnd(130, 130) + 9I
+    ip = zeros(Int, 130); X = copy(A); P.getrf!(X, ip); P.getri!(X, ip)
+    @test size_(X * A - I) <= 1.0e-9
+end
+
+@testitem "StrictMode dogfood: dual syr2k!, getrf!, pptrf!, sytrf! and gbtrf! are 0 B once warmed" tags = [:checks] begin
+    using StrictModeTest, StrictMode, PureBLAS, ForwardDiff
+    if !StrictMode.checks_enabled()
+        @test_skip StrictMode.checks_enabled()
+    else
+        # An allocating call is an error, so the passes below mean something.
+        @test_throws StrictMode.StrictViolation @test_steady_state zeros(8)
+        for n in (24, 150)
+            rnd() = ForwardDiff.Dual{Nothing}.(randn(n, n), randn(n, n))
+            A = rnd(); B = rnd(); C = rnd(); ip = zeros(Int, n)
+            # In functions: at the top level of an item a returned tuple is boxed.
+            lu!(A, ip) = (PureBLAS.getrf!(A, ip); nothing)
+            r2k!(C, A, B) = (PureBLAS.syr2k!(C, A, B); nothing)
+            @test isnothing(@test_steady_state r2k!(C, A, B))
+            @test isnothing(@test_steady_state lu!(copy(A), ip))
+        end
+        # The blocked drivers, each call on the same matrix.
+        n = 200; kl = 40; ku = 32
+        AP = zeros(ForwardDiff.Dual{Nothing, Float64, 1}, n * (n + 1) ÷ 2)
+        S = ForwardDiff.Dual{Nothing}.(randn(n, n), randn(n, n)); ip = zeros(Int, n)
+        G = ForwardDiff.Dual{Nothing}.(randn(2kl + ku + 1, n), randn(2kl + ku + 1, n))
+        function packed!(AP, n, uplo)
+            fill!(AP, zero(eltype(AP)))
+            for j in 1:n
+                AP[uplo == 'U' ? j * (j + 1) ÷ 2 : (j - 1) * (2n - j + 2) ÷ 2 + 1] = ForwardDiff.Dual{Nothing}(4.0, 1.0)
+            end
+            PureBLAS.pptrf!(AP; uplo)
+            return nothing
+        end
+        bk!(X, S, ip, uplo) = (copyto!(X, S); PureBLAS.sytrf!(X, ip; uplo); nothing)
+        band!(X, G, ip, kl, ku, n) = (copyto!(X, G); PureBLAS.gbtrf!(kl, ku, n, X, ip); nothing)
+        for uplo in ('U', 'L')
+            @test isnothing(@test_steady_state packed!(AP, n, uplo))
+            @test isnothing(@test_steady_state bk!(similar(S), S, ip, uplo))
+        end
+        @test isnothing(@test_steady_state band!(similar(G), G, ip, kl, ku, n))
+    end
+end
+
+@testitem "pptrf!, sytrf! and gbtrf! on dual numbers: blocked factors in value and partials" begin
+    using PureBLAS, ForwardDiff, LinearAlgebra, Random
+    using ForwardDiff: Dual, value, partials
+    P = PureBLAS; rng = MersenneTwister(67)
+    rnd(d...) = Dual{Nothing}.(randn(rng, d...), randn(rng, d...))
+    size_(X) = maximum(x -> max(abs(value(x)), abs(partials(x, 1))), X; init = 0.0)
+    for n in (5, 40, 130), uplo in "UL"
+        M = rnd(n, n)
+        # Packed Cholesky: the product of the factors.
+        A = M * transpose(M) + n * I
+        AP = [A[i, j] for j in 1:n for i in (uplo == 'U' ? (1:j) : (j:n))]
+        P.pptrf!(AP; uplo)
+        F = zeros(eltype(A), n, n); F[[CartesianIndex(i, j) for j in 1:n for i in (uplo == 'U' ? (1:j) : (j:n))]] = AP
+        @test size_((uplo == 'U' ? transpose(F) * F : F * transpose(F)) - A) <= 1.0e-12 * n * size_(A)
+        A[n, n] = -1
+        AP = [A[i, j] for j in 1:n for i in (uplo == 'U' ? (1:j) : (j:n))]
+        @test_throws PosDefException(n) P.pptrf!(AP; uplo)
+        # Bunch-Kaufman of an indefinite matrix: a solve, and the pivots of the float run.
+        S = M + transpose(M); B = rnd(n, 3)
+        X = copy(S); ip = zeros(Int, n); ip0 = zeros(Int, n)
+        @test iszero(P.sytrf!(X, ip; uplo)) && iszero(P.sytrf!(value.(S), ip0; uplo))
+        @test ip == ip0
+        Y = P.sytrs!(X, ip, copy(B); uplo)
+        @test size_(S * Y - B) <= 1.0e-9 * (1 + size_(Y)) * n
+        # A column that is zero in value is singular whatever its partials: the same info as the float run.
+        S[:, 1] .= Dual{Nothing}(0.0, 1.0); S[1, :] .= Dual{Nothing}(0.0, 1.0)
+        @test P.sytrf!(copy(S), ip; uplo) == P.sytrf!(value.(S), ip0; uplo) != 0
+        @test ip == ip0
+    end
+    for (n, kl, ku) in ((60, 3, 5), (200, 40, 33), (200, 70, 20))
+        A = [-ku <= i - j <= kl ? rnd(1)[1] : zero(rnd(1)[1]) for i in 1:n, j in 1:n]
+        band(M) = [1 <= j + r - kl - ku - 1 <= n && r > kl ? M[j + r - kl - ku - 1, j] : zero(eltype(M)) for r in 1:(2kl + ku + 1), j in 1:n]
+        G = band(A); G0 = band(value.(A)); ip = zeros(Int, n); ip0 = zeros(Int, n); B = rnd(n, 2)
+        @test iszero(P.gbtrf!(kl, ku, n, G, ip)[3]) && iszero(P.gbtrf!(kl, ku, n, G0, ip0)[3])
+        @test ip == ip0
+        Y = P.gbtrs!('N', kl, ku, n, G, ip, copy(B))
+        @test size_(A * Y - B) <= 1.0e-8 * (1 + size_(Y)) * n
+        A[:, 1] .= Dual{Nothing}(0.0, 1.0)
+        @test P.gbtrf!(kl, ku, n, band(A), ip)[3] == P.gbtrf!(kl, ku, n, band(value.(A)), ip0)[3] == 1
     end
 end

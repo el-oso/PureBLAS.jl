@@ -1,20 +1,32 @@
-# LAPACK SVD (gesvd) — pure Julia, built on PureBLAS blocks. Three layers (ROADMAP):
+# LAPACK SVD (gesvd) — pure Julia, built on PureBLAS blocks. Three layers:
 #   1. gebrd  — two-sided Householder bidiagonalization  A = Q·B·Pᵀ  (B upper-bidiagonal, m≥n).
-#   2. bdsqr  — implicit-shift QR on the bidiagonal B (Golub-Kahan), accumulating Givens into U,Vᵀ.
-#   3. driver — form Q,Pᵀ from the reflectors and back-transform the bidiagonal singular vectors.
-# Float64 path. Householder = standard LAPACK convention (H = I − τ·v·vᵀ, v[1]=1 implicit) so the
-# back-transform is self-contained. ponytail: m<n handled by transposing; generic/AD SVD deferred.
+#   2. the bidiagonal SVD of B: dqds (`_dlasq1!`, svd_dqds.jl) for singular values alone, divide and
+#      conquer (`bdsdc!`, svd_dc.jl) when vectors are wanted, implicit-shift QR (`bdsqr!`, here) for
+#      element types other than Float64 and as the fallback when dqds reports a failure.
+#   3. driver — back-transform the bidiagonal singular vectors through the reflectors of Q and P.
+# Householder = standard LAPACK convention (H = I − τ·v·vᵀ, v[1]=1 implicit). m<n is handled by
+# transposing. Float64 and complex have values and vectors; any other real type has values only.
 
 # --- Householder generator (LAPACK dlarfg) on a strided segment ---------------------------------
 # x = [α; tail]. Returns (β, τ): the reflector H = I − τ·v·vᵀ with v = [1; x[2:]/(α−β)] zeros the
 # tail, leaving β at x[1]. On return x[2:] holds the essential v; x[1] is left to the caller.
+#
+# A tail whose VALUES are all zero is the identity reflector (τ = 0, β = α) only when the tail is
+# exactly zero. A dual-number tail with zero values and nonzero partials still moves x to first
+# order, so it takes the general formula with ‖tail‖ = 0: β = −α, τ = 2, v = tail/(2α). The
+# partials then reach v, and through it every later column. With α also zero in value the norm of x
+# has no derivative at that point: the identity reflector is returned and x is left as it is, live
+# partials included. A caller that can be reached with dual numbers must not go on from there as if
+# the tail were annihilated; `_larfg_chk` is the test and the error for it.
 @inline function _larfg!(x::AbstractVector{T}) where {T <: Real}
     n = length(x)
     @inbounds begin
         α = x[1]
         n == 1 && return α, zero(T)
         xnorm = _larfg_xnorm(x)
-        xnorm == zero(T) && return α, zero(T)
+        if _valzero(xnorm)
+            (_valzero(α) || _larfg_tail_exactzero(x)) && return α, zero(T)
+        end
         β = -copysign(hypot(α, xnorm), α)
         # dlarfg's rescale: below safmin, 1/(α−β) overflows. Multiply x by 1/safmin (a power of two, so
         # exact) until β is in range, and scale β back at the end; v and τ do not change under the scaling.
@@ -45,7 +57,28 @@
 end
 # dlamch('S')/dlamch('E'): the smallest value whose reciprocal does not overflow, with a margin of 1/eps.
 @inline _larfg_safmin(::Type{T}) where {T} = floatmin(T) / eps(T)
-# ‖x[2:end]‖₂ for `_larfg!`.
+# Is x[2:end] zero in value AND in every partial?
+@inline function _larfg_tail_exactzero(x::AbstractVector)
+    @inbounds for i in 2:length(x)
+        _exactzero(x[i]) || return false
+    end
+    return true
+end
+# To be called right after `β, τ = _larfg!(x)`, with the same x. Throws when `_larfg!` returned the
+# identity for an x that is zero in value but carries partials it could not use (in the tail, or in
+# the imaginary part of a complex α): β = ±‖x‖ has no derivative there, so neither has the factor
+# `op` computes. Never true for a plain floating-point x, where τ = 0 means the tail is exactly zero.
+@inline function _larfg_chk(op::Symbol, what::Symbol, i::Int, τ, x::AbstractVector)
+    _larfg_drops(τ, x) && _throw_larfg_nodiff(op, what, i)
+    return nothing
+end
+@inline _larfg_drops(τ, x::AbstractVector) =
+    _exactzero(τ) && !(_larfg_tail_exactzero(x) && _exactzero(imag(@inbounds x[1])))
+@noinline _throw_larfg_nodiff(op::Symbol, what::Symbol, i::Int) = throw(
+    ArgumentError(lazy"$op: $what $i is zero in value from the pivot on but not in its partials, so the factorization has no derivative at this matrix")
+)
+# ‖x[2:end]‖₂ for `_larfg!`. A tail whose values are all zero returns `zero(T)` itself, never a
+# zero carrying partials: √ has no derivative at 0, and `_larfg!` decides that case from the tail.
 @inline function _larfg_xnorm(x::AbstractVector{T}) where {T <: Real}
     n = length(x)
     @inbounds begin
@@ -63,7 +96,7 @@ end
             for i in 2:n
                 scale = max(scale, abs(x[i]))
             end
-            scale == zero(T) && return zero(T)
+            _valzero(scale) && return zero(T)
             ssum = zero(T)
             for i in 2:n
                 t = x[i] / scale; ssum = muladd(t, t, ssum)
@@ -141,34 +174,17 @@ end
     return C
 end
 
-# Apply H = I − τ·v·vᵀ (v[1]≡1) to C (size nr×len) from the RIGHT:  C := C·H.
-@inline function _house_right!(C::AbstractMatrix{Float64}, v::AbstractVector{Float64}, τ::Float64)
-    τ == 0.0 && return C
-    nr, len = size(C)
-    @inbounds for i in 1:nr
-        w = C[i, 1]
-        for j in 2:len
-            w = muladd(C[i, j], v[j], w)
-        end
-        w *= τ
-        C[i, 1] -= w
-        for j in 2:len
-            C[i, j] -= w * v[j]
-        end
-    end
-    return C
-end
-
 # --- Stage 1: unblocked bidiagonalization (LAPACK dgebd2), m ≥ n → upper bidiagonal -------------
 # Overwrites A: below-diag holds the left reflectors (Q), above-superdiag the right reflectors (Pᵀ).
 # d[1:n] = diagonal, e[1:n-1] = superdiagonal of B. tauq/taup the reflector coefficients.
-function gebd2!(
+@gated function gebd2!(
         A::AbstractMatrix{Float64}, d::AbstractVector{Float64}, e::AbstractVector{Float64},
         tauq::AbstractVector{Float64}, taup::AbstractVector{Float64}
     )
     Base.require_one_based_indexing(A, d, e, tauq, taup)
     m, n = size(A)
     m >= n || _throw_mge_n(:gebd2!, m, n)
+    _gebrd_chklen(:gebd2!, n, d, e, tauq, taup)
     @inbounds for i in 1:n
         xq = view(A, i:m, i)                      # left reflector zeros A[i+1:m, i]
         β, τq = _larfg!(xq)
@@ -182,7 +198,7 @@ function gebd2!(
             β2, τp = _larfg!(xp)
             e[i] = β2; taup[i] = τp
             if i < m
-                _house_right!(view(A, (i + 1):m, (i + 1):n), xp, τp)
+                _larf_right!(view(A, (i + 1):m, (i + 1):n), xp, τp)
             end
             A[i, i + 1] = β2
         else
@@ -193,10 +209,13 @@ function gebd2!(
 end
 
 # ── Complex bidiagonalization (LAPACK zgebd2): real d,e — τ complex, β real. Left applies conj(τq); the
-# right reflector operates on the zlacgv-CONJUGATED row (the phase dance that keeps e real). WIP-debug.
-# ‖x[2:end]‖₂ for the complex `_larfg!`.
+# right reflector operates on the zlacgv-CONJUGATED row (the phase dance that keeps e real).
+# ‖x[2:end]‖₂ for the complex `_larfg!`. As in the real method, a tail whose values are all zero
+# returns `zero(R)` itself; entries that are zero in value are skipped in the scaled recompute, where
+# `abs` of a complex zero has no derivative.
 @inline function _larfg_xnorm(x::AbstractVector{T}) where {T <: Complex}
     R = real(T); n = length(x)
+    n <= 1 && return zero(R)
     @inbounds begin
         ss = zero(R); for i in 2:n
             ss += abs2(x[i])
@@ -206,29 +225,34 @@ end
         # NORMAL but its squares are DENORMAL (|x| ≲ √floatmin), ss < floatmin loses mantissa bits and the
         # reflector goes non-unitary — mirrors the real _larfg! guard (req#6-analogous). This method is shared
         # by the complex SVD path (zgebd2/zgesvd), so the fix reaches there too. Common path UNCHANGED.
-        if !isfinite(xnorm) || (ss < floatmin(R) && n > 1)
+        if !isfinite(xnorm) || ss < floatmin(R)
             scale = zero(R)
             for i in 2:n
+                _valzero(x[i]) && continue
                 scale = max(scale, abs(x[i]))
             end
-            if scale != zero(R)
-                ssum = zero(R)
-                for i in 2:n
-                    t = abs(x[i]) / scale; ssum = muladd(t, t, ssum)
-                end
-                xnorm = scale * sqrt(ssum)
+            _valzero(scale) && return zero(R)
+            ssum = zero(R)
+            for i in 2:n
+                _valzero(x[i]) && continue
+                t = abs(x[i]) / scale; ssum = muladd(t, t, ssum)
             end
+            xnorm = scale * sqrt(ssum)
         end
     end
     return xnorm
 end
+# The zero-valued tail follows the real method: the identity reflector only when the tail is exactly
+# zero and α is exactly real, or when α is zero in value too.
 @inline function _larfg!(x::AbstractVector{T}) where {T <: Complex}
     R = real(T)
     @inbounds begin
         α = x[1]; xnorm = _larfg_xnorm(x)
         # n==1 (empty tail) with imag(α)≠0 still needs the phase rotation (τ≠0, β real) — do NOT early-return
         # on n==1; only the genuinely-trivial α (xnorm=0 AND real α) is τ=0.
-        (xnorm == 0 && imag(α) == 0) && return real(α), zero(T)
+        if _valzero(xnorm)
+            (_valzero(α) || (_exactzero(imag(α)) && _larfg_tail_exactzero(x))) && return real(α), zero(T)
+        end
         β = -copysign(hypot(abs(α), xnorm), real(α))
         # zlarfg's rescale, as in the real `_larfg!`.
         knt = 0
@@ -269,29 +293,17 @@ end
     end
     return C
 end
-@inline function _house_right!(C::AbstractMatrix{T}, v::AbstractVector{T}, τ::T) where {T <: Complex}
-    iszero(τ) && return C
-    nr, len = size(C)
-    @inbounds for i in 1:nr
-        w = C[i, 1]; for j in 2:len
-            w += C[i, j] * v[j]
-        end
-        w *= τ; C[i, 1] -= w
-        for j in 2:len
-            C[i, j] -= w * conj(v[j])
-        end
-    end
-    return C
-end
-function gebd2!(
+@gated function gebd2!(
         A::AbstractMatrix{T}, d::AbstractVector{R}, e::AbstractVector{R},
         tauq::AbstractVector{T}, taup::AbstractVector{T}
     ) where {T <: Complex, R <: Real}
     Base.require_one_based_indexing(A, d, e, tauq, taup)
     m, n = size(A)
     m >= n || _throw_mge_n(:gebd2!, m, n)
+    _gebrd_chklen(:gebd2!, n, d, e, tauq, taup)
     @inbounds for i in 1:n
         β, τq = _larfg!(view(A, i:m, i))
+        _larfg_chk(:gebd2!, :column, i, τq, view(A, i:m, i))
         d[i] = β; tauq[i] = τq
         i < n && _house_left!(view(A, i:m, (i + 1):n), view(A, i:m, i), conj(τq))
         A[i, i] = β
@@ -301,7 +313,8 @@ function gebd2!(
                 xp[j] = conj(xp[j])
             end
             β2, τp = _larfg!(xp); e[i] = β2; taup[i] = τp
-            i < m && _house_right!(view(A, (i + 1):m, (i + 1):n), xp, τp)
+            _larfg_chk(:gebd2!, :row, i, τp, xp)
+            i < m && _larf_right!(view(A, (i + 1):m, (i + 1):n), xp, τp)
             for j in eachindex(xp)
                 xp[j] = conj(xp[j])
             end
@@ -490,7 +503,7 @@ function _labrd_fused!(
         nb::Int, arow::AbstractVector{T}, tmp::AbstractVector{T}
     ) where {T <: Number, R <: Real}
     mm, nn = size(As)
-    o = one(T); z = zero(T)
+    o = one(T); z = zero(T); Rt = real(T)
     # tmp carve — four disjoint nb-slots held simultaneously per column (the ref serializes w1/w2 through
     # Y[1:i-1,i]): tmpc=conj(As[i,1:i]) [ref 325–327], w1=As[i:mm,1:i-1]ᴴ·v [ref 313], w2=X[i:mm,1:i-1]ᴴ·v
     # [ref 315], xr=conj(X[i,1:i-1]) [ref 330–332].
@@ -567,13 +580,20 @@ function _labrd_fused!(
                     X[r, i] = z
                 end
             else
-                pm = abs(β2) * abs(d[i])                                            # scale-guard magnitude proxy
-                if floatmin(R) / eps(R) < pm < floatmax(R) * eps(R)
+                # Scale guard, in the precision of T (d and e may be wider than real(T)). x̂ is a sum of
+                # products of two entries of A, so it can overflow, or fall among the subnormals, where A
+                # itself does not; and 1/(α−β) overflows when the row norm |β2| is below safmin.
+                xm = zero(Rt)
+                for r in (i + 1):mm
+                    xm = max(xm, abs(real(X[r, i])), abs(imag(X[r, i])))
+                end
+                lo = _larfg_safmin(Rt)
+                if abs(β2) > lo && lo < xm < floatmax(Rt) * eps(Rt)                  # false for a NaN xm
                     s = o / (α_raw - β2); k1 = o - s * α_raw                        # X_big = s·x̂ + (1−s·â₁)·col₁
                     for r in (i + 1):mm
                         X[r, i] = s * X[r, i] + k1 * As[r, i + 1]
                     end
-                else                                                               # extreme scale: exact ref recompute
+                elseif mm > i                                                      # extreme scale: exact ref recompute
                     _lgc!(view(X, (i + 1):mm, i), view(As, (i + 1):mm, (i + 1):nn), view(arow, 1:L), o, z, 0)
                 end
                 _lgc!(view(X, 1:i, i), view(Y, (i + 1):nn, 1:i), view(arow, 1:L), o, z, 2)          # [ref 342]
@@ -593,59 +613,178 @@ function _labrd_fused!(
     return As
 end
 
-# Bidiagonalization panel width — PDM **MEASURE** tier (req#8b). It was a literal 16 ("measured optimal
-# across n=256–2048"), and that value went STALE for a reason that is itself the argument for Measure:
-# fixing an unrelated inlining bug (84ffacf) made the panel's gemv ~3× faster, which shifted the
-# panel-vs-trailing balance and made nb=8 beat 16 by 7–13% at EVERY size — including inside the range the
-# old literal claimed to own. An optimum that moves when a DIFFERENT kernel gets faster is by definition
-# not predictable from detected hardware consts, so Derive is the wrong tier: it must be measured on the
-# host. Pin → Derive(candidates+buffer bound) → Measure(selection), mirroring `_ger_np`.
+
+# --- Stage 1c: one-sweep unblocked bidiagonalization, m ≥ n ----------------------------------------
+# Same factorization and storage as `gebd2!` (LAPACK reflectors, real d and e, zgebd2's conjugated row
+# for complex T), with the trailing block read and written ONCE per column instead of four times.
+# Step i leaves its two-sided update pending: with v the column reflector, u the row reflector (held
+# in the conjugated domain, as zgebd2 builds it), y[j] = conj(τq)·(vᴴ·a_j) and z = τp·(D − v·y)·u,
+# the trailing block is owed D ← D − v·y − z·uᴴ. Step i+1 applies that to each column as it visits
+# it, and in the same visit takes the column's product with the new column reflector (which gives the
+# new y[j] and the new row entry) and adds the column times that row entry to an accumulator x̂.
+# The row reflector is generated afterwards, so x̂ holds D·(unnormalized row); with s = 1/(α − β) the
+# product with the normalized u is s·x̂ + (1 − s·α)·D[:, 1].
 #
-# `_BRD_NB_MAX` bounds the CANDIDATES and sizes the GKH-owned workspace buffers, so every candidate fits
-# the owner's allocation — the auto-tune can never pick an nb the buffers can't hold. (Do NOT reach into
-# the workspace to widen it: that is an ownership violation, and the direct-read gemm then reads off the
-# end — how the pre-existing OOB in `_uker_cmplx!` was surfaced.)
+# x̂ sums products of two entries of A, so it can overflow or fall among the subnormals where A does
+# not; `1/(α − β)` overflows when the row norm is below safmin. In either case D·u is recomputed from
+# the normalized u.
+#
+# y, u hold at least n elements and z, xh at least m; all four are scratch.
+function _gebd2_fused!(
+        A::AbstractMatrix{T}, d::AbstractVector, e::AbstractVector, tauq::AbstractVector,
+        taup::AbstractVector, y::AbstractVector{T}, u::AbstractVector{T}, z::AbstractVector{T},
+        xh::AbstractVector{T}
+    ) where {T <: Number}
+    Base.require_one_based_indexing(A, d, e, tauq, taup, y, u, z, xh)
+    m, n = size(A)
+    m >= n || _throw_mge_n(:gebrd!, m, n)
+    (length(y) >= n && length(u) >= n && length(z) >= m && length(xh) >= m) || _throw_brd_ws(m, n, 2)
+    Rt = real(T); o = one(T)
+    pend = false
+    @inbounds for i in 1:n
+        if pend
+            yi = y[i]; ui = conj(u[i])
+            @simd ivdep for r in i:m
+                A[r, i] -= A[r, i - 1] * yi + z[r] * ui
+            end
+        end
+        β, τq = _larfg!(view(A, i:m, i))
+        _larfg_chk(:gebrd!, :column, i, τq, view(A, i:m, i))
+        d[i] = β; tauq[i] = τq
+        if i < n
+            τc = conj(τq)
+            for r in (i + 1):m
+                xh[r] = zero(T)
+            end
+            for j in (i + 1):n
+                w = zero(T)
+                if pend
+                    yj = y[j]; uj = conj(u[j])
+                    a1 = A[i, j] - (A[i, i - 1] * yj + z[i] * uj)
+                    @simd ivdep for r in (i + 1):m
+                        a = A[r, j] - (A[r, i - 1] * yj + z[r] * uj)
+                        A[r, j] = a
+                        w += conj(A[r, i]) * a
+                    end
+                else
+                    a1 = A[i, j]
+                    @simd for r in (i + 1):m
+                        w += conj(A[r, i]) * A[r, j]
+                    end
+                end
+                w = τc * (a1 + w)
+                y[j] = w
+                xp = conj(a1 - w)                      # row i after the column reflector, conjugated
+                u[j] = xp
+                @simd ivdep for r in (i + 1):m
+                    xh[r] += A[r, j] * xp
+                end
+            end
+            xpv = view(u, (i + 1):n)
+            β2, τp = _larfg!(xpv)
+            _larfg_chk(:gebrd!, :row, i, τp, xpv)
+            e[i] = β2; taup[i] = τp
+            α = u[i + 1]; u[i + 1] = o
+            for j in (i + 2):n
+                A[i, j] = conj(u[j])
+            end
+            if iszero(τp)
+                for r in (i + 1):m
+                    z[r] = zero(T)
+                end
+            else
+                yu = zero(T)
+                for j in (i + 1):n
+                    yu += y[j] * u[j]
+                end
+                xm = zero(Rt)
+                for r in (i + 1):m
+                    xm = max(xm, abs(real(xh[r])), abs(imag(xh[r])))
+                end
+                lo = _larfg_safmin(Rt)
+                s = o; k1 = zero(T)
+                if abs(β2) > lo && lo < xm < floatmax(Rt) * eps(Rt)      # false for a NaN xm
+                    s = o / (α - β2); k1 = o - s * α
+                else
+                    for r in (i + 1):m
+                        xh[r] = A[r, i + 1]
+                    end
+                    for j in (i + 2):n
+                        uj = u[j]
+                        for r in (i + 1):m
+                            xh[r] += A[r, j] * uj
+                        end
+                    end
+                end
+                @simd ivdep for r in (i + 1):m
+                    z[r] = τp * (s * xh[r] + k1 * A[r, i + 1] - A[r, i] * yu)
+                end
+            end
+            A[i, i + 1] = β2
+            pend = true
+        else
+            taup[i] = zero(T)
+        end
+        A[i, i] = β
+    end
+    return A
+end
+
+# Which reduction runs on an mm×nn block: the one-sweep unblocked form while the block stays in L1, the
+# blocked panels beyond. The unblocked form writes the block once per column; the blocked form only reads
+# it per column and writes it once per panel, which pays as soon as those writes leave L1. The bound is
+# twice L1, the remaining block averaging a third of the first one, and at most 128 KiB, where the two
+# forms tie on a machine with a 128 KiB L1. The complex form needs at least four numbers per vector: with
+# one per vector it is slower at every size. `PUREBLAS_FORCE_brd_unb` sets the bound in bytes (0 turns the
+# unblocked form off).
+# PDM: Derived — L1 residency of the block over the whole reduction; `_L1_BYTES` is detected.
+@inline _brd_unb_bytes() = (f = _FKR_brd_unb[]; f >= 0 ? f : min(2 * _L1_BYTES, 1 << 17))   # req8-ok: tie measured on a 128 KiB L1
+@inline _brd_fused(::Type{T}) where {T} = !iszero(_brd_unb_bytes()) && (T <: Real || _vwidth(real(T)) >= 8)   # req8-ok: 4 complex per vector
+@inline _brd_unb(mm::Int, nn::Int, ::Type{T}) where {T} = _brd_fused(T) && mm * nn * sizeof(T) <= _brd_unb_bytes()
+# Bidiagonalization panel width.
+#
+# `_BRD_NB_MAX` is the smallest column count the workspace growers give the panel buffers (`gebrd_X`,
+# `gebrd_Y`, `labrd_tmp`). They size for `_brd_cap() = max(_BRD_NB_MAX, _brd_nb())`, so the default
+# width always fits, pinned or forced. `gebrd!` checks the buffers against the width it is asked to
+# run and throws when they are too small. Code outside this file does not widen the workspace
+# itself; it calls `_svd_grow_bidiag!` or `_svd_grow!`.
 const _BRD_NB_MAX = max(16, 2 * _vwidth(Float64))
-const _BRD_NB_CANDS = Tuple(sort!(collect(unique(
-    clamp.((_vwidth(Float64) ÷ 2, _vwidth(Float64), 2 * _vwidth(Float64), _BRD_NB_MAX), 2, _BRD_NB_MAX)
-))))::Tuple{Vararg{Int}}
-# NOTE (2026-09-07): this line used to read `const _BRD_NB = _BRD_NB_MAX`, and line ~559 below then
-# redefined the SAME name as the chosen panel width 8. The second definition won, so the buffer sizing
-# in `_svd_grow_bidiag!`/`_svd_grow!` (`nbb = _BRD_NB`) allocated 8 columns while `_BRD_NB_CANDS` still
-# offered 16 — exactly the invariant the comment above promises cannot break. Sizing now reads
-# `_BRD_NB_MAX` directly, so there is one name per concept and the bound is the bound.
+const _BRD_NB_CANDS = Tuple(
+    sort!(
+        collect(
+            unique(
+                clamp.((_vwidth(Float64) ÷ 2, _vwidth(Float64), 2 * _vwidth(Float64), _BRD_NB_MAX), 2, _BRD_NB_MAX)
+            )
+        )
+    )
+)::Tuple{Vararg{Int}}
+# The width in use: the `brd_nb` preference when set, else the `_FKR_brd_nb` force hook when it is
+# non-negative, else the literal `_BRD_NB`. Nothing is measured at run time.
 # PDM: Literal — machine-invariant 8. | tune: no
 const _BRD_NB_PREF = @load_preference("brd_nb", nothing)
 @static if isnothing(_BRD_NB_PREF)
-    # Measured ONCE per process on first bidiagonalization (no __init__, so a pinned/trimmed .so never
-    # benchmarks at load). TOTAL try/catch: OncePerProcess poisons the whole process if the initializer
-    # throws. n=256 is the probe size — big enough that the panel/trailing balance is the thing being
-    # measured, small enough to cost ~ms. Uses the OWNER's grow entry point; never touches its fields.
-    # Width-derived: 32 ÷ _lanes(hw, Float64) reproduces all three boxes (4 / 4 / 8), each stable in
-    # 6 of 6 fresh processes. See `_at_brd_nb` (cpuinfo.jl) for the caveat about codegen sensitivity.
     @inline _brd_nb() = (f = _FKR_brd_nb[]; f >= 0 ? f : _BRD_NB)
 else
     @inline _brd_nb() = _BRD_NB_PREF::Int
 end
-# Bidiagonalisation panel width. PDM EXEMPT (machine-invariant) — deliberately NOT an `_at_*` function.
-# It briefly was `_at_brd_nb(hw) = 8`, which took a hardware descriptor and IGNORED it: a fake formula,
-# exactly the shape CLAUDE.md's PDM ladder forbids. Same classification as `_BT_NB` below, and for the
-# same kind of reason.
+# Panel-buffer column count the growers allocate: every width `_brd_nb()` can return fits.
+@inline _brd_cap() = max(_BRD_NB_MAX, _brd_nb())
+# Bidiagonalisation panel width. PDM EXEMPT (machine-invariant) — deliberately NOT an `_at_*` function:
+# a function of a hardware descriptor that ignores its argument would be a fake formula. Same
+# classification as `_BT_NB` below.
 #
 # THE EVIDENCE IS THAT IT DOES NOT MOVE. Gate-measured 2026-08-20 by forcing the alternative through
-# bench/plots.jl on every box: 8 wins on Zen3 (AVX2, 4 lanes), Zen4 and Zen5 (AVX-512, 8 lanes) alike —
-#   Zen4  4 -> gesvd 0.988 FAIL  |  8 -> 1.058 PASS   (+7.1%)
-#   Zen5 4 -> gesvd 1.053 PASS  |  8 -> 1.101 PASS   (+4.6%)
-#   Zen3       8 already best
+# bench/plots.jl on an AVX2 part (4 lanes) and two AVX-512 parts (8 lanes): 8 wins on all three —
+#   AVX-512 (a)  4 -> gesvd 0.988 FAIL  |  8 -> 1.058 PASS   (+7.1%)
+#   AVX-512 (b)  4 -> gesvd 1.053 PASS  |  8 -> 1.101 PASS   (+4.6%)
+#   AVX2         8 already best
 # A value that is unchanged across two ISAs and three microarchitectures is not cache- or width-derived;
-# it is structural to the gebrd panel. Deriving it from `_lanes` is what produced the wrong answer: that
-# formula gave 4 on both AVX-512 boxes and shipped a 7% regression, because it faithfully reproduced
-# what the OncePerProcess duel had picked — and the duel was wrong. Reproducing the incumbent is a
-# safety property, not a correctness one.
+# it is structural to the gebrd panel. A formula over the lane count gives 4 on the AVX-512 parts and
+# is 5-7% slower there.
 #
-# CAVEAT that outranks the fit: this knob's optimum once MOVED when an unrelated inlining bug was fixed,
-# so it tracks CODEGEN, not hardware. Re-A/B with PUREBLAS_FORCE_brd_nb after any change to the gebrd
-# panel path — that is a ten-minute check, and it is how this error was found.
+# CAVEAT that outranks the fit: the optimum depends on how fast the panel's gemv runs relative to the
+# trailing gemm, so it tracks CODEGEN, not hardware. Re-A/B with PUREBLAS_FORCE_brd_nb after any change
+# to the gebrd panel path.
 # PDM: Literal — machine-INVARIANT 8 on three boxes and two ISAs.
 const _BRD_NB = 8   # req8-ok: machine-invariant, gate-measured on all three boxes (table above)
 
@@ -661,39 +800,34 @@ const _BT_NB = @load_preference("bt_nb", 32)::Int
 @inline _fh_bt_nb() = (f = _FKR_bt_nb[]; f >= 0 ? f : _BT_NB)
 # Which bidiagonal solver computes the singular VECTORS: `bdsqr!` only for the trivial bidiagonal
 # with no off-diagonal (n ≤ 1, where it runs no QR sweep), divide-and-conquer (`bdsdc!`) for every
-# n ≥ 2. This is a CORRECTNESS rule, not a size to tune: the `bdsqr!` QR sweep FAILS on
-# near-degenerate singular-value clusters (two σ agreeing to relative spread in ~(3e-15,1e-7)) —
-# it either exhausts maxit ("failed to converge", a hard crash on any clustered/rank-deficient
-# input — reachable via gelsd/ggsvd, whose inputs have clustered/zero σ BY DEFINITION) or, worse,
-# SILENTLY drops the largest σ on graded bidiagonals (recon error ~1). The D&C solver (_dc_qr!
-# base) has correct Demmel–Kahan-style deflation and is machine-eps on all these inputs (verified
-# n=2..50, clustered+graded). `bdsqr!` is a simplified port; a size crossover between the two
-# solvers is admissible only once its convergence is fixed (proper relative-accuracy tests +
-# direction-dependent shift, per reference dbdsqr). With the sweep live it measured faster than
-# D&C for n ≤ 96 (1.13-1.42 vs OB gesdd, bench/gesvd_cross.jl) and was numerically unsound there.
+# n ≥ 2. Both solvers handle clustered, graded and rank-deficient bidiagonals (`bdsqr!` is the
+# reference dbdsqr iteration). A size crossover between them is a speed question that has not been
+# measured with this `bdsqr!`; bench/gesvd_cross.jl is the harness for it.
 @inline _svd_vectors_by_qr(n::Int) = n <= 1
 
 # ── SVD scratch: one owned workspace per element type (mirrors L3Workspace/workspace.jl) ────────────
 # Every internal SVD buffer — bidiag arrays, gebrd/labrd panels, bidiagonal singular-vector blocks, the
 # bdsdc D&C staging, the two back-transform accumulators (padded), the compact-WY T/G/W/Y blocks, and the
 # m<n transpose staging — lives here as a concrete field, grown on demand and reused across calls. So a
-# warm `gesvd!` into caller-provided U/S/Vt allocates NOTHING. gesvd is Float64-ONLY (no s/c/z SVD kernel),
-# so unlike L3Workspace there is NO per-type dispatch and NO IdDict fallback: one module-level const,
-# reached by a bare field load (unconditionally trim-safe).
+# warm `gesvd!` into caller-provided U/S/Vt allocates NOTHING. There is one owner per element type with
+# a native kernel (Float64, ComplexF64, ComplexF32), each a module-level const selected by `_svdws(T)`
+# at compile time: no IdDict fallback, and unconditionally trim-safe. The complex drivers take their
+# vector staging from the arena and use only the panel fields here.
 #
-# THREADING: this note used to say "single global ⇒ single-thread only (project's current mode); MT
-# swaps _svdws() for a per-task owner, nothing else." M4 landed and that swap WAS taken — the owners
-# below are `Base.OncePerTask`. It was not optional: `gesvd!` holds this workspace across `gemm!`
-# calls that thread, and the driver's join yields, after which the task usually resumes on a DIFFERENT
-# thread (measured 78% of yields). A per-THREAD owner there hands the same buffer to two live tasks;
-# the same shape measured concurrent `getrf!` wrong 20 times in 96 before its owner was converted.
-# Cost is ~13 ns per lookup, which is nothing against an O(n³) factorization.
+# THREADING: the owners are `Base.OncePerTask`, and must be: `gesvd!` holds this workspace across
+# `gemm!` calls that thread, and the driver's join yields, after which the task usually resumes on a
+# DIFFERENT thread (measured 78% of yields). A per-THREAD owner there hands the same buffer to two
+# live tasks. Cost is ~13 ns per lookup, which is nothing against an O(n³) factorization.
 mutable struct SVDWorkspace{T}
     d::Vector{T}; e::Vector{T}; tauq::Vector{T}; taup::Vector{T}   # bidiagonal + reflector scalars
     gebrd_X::Matrix{T}; gebrd_Y::Matrix{T}                         # dlabrd panels
     labrd_arow::Vector{T}; labrd_tmp::Vector{T}                    # dlabrd contiguous row/col temps
     Lvec::Matrix{T}; Rvec::Matrix{T}                               # B's left/right singular vectors (N×N)
-    dc_diag::Vector{T}; dc_subdiag::Vector{T}; dc_U::Matrix{T}     # bdsdc D&C staging (dc_U is (N+1)²)
+    dc_diag::Vector{T}; dc_subdiag::Vector{T}                      # bdsdc: working copies of d and e
+    dc_z::Vector{T}; dc_dsig::Vector{T}; dc_zw::Vector{T}          # bdsdc merge: z, secular poles, saved z
+    dc_U2::Matrix{T}; dc_V2::Matrix{T}; dc_Q::Matrix{T}            # bdsdc merge: grouped vectors (N×N), secular vectors
+    dc_idxq::Vector{Int}; dc_idxp::Vector{Int}; dc_idxc::Vector{Int}   # bdsdc merge: orderings
+    dc_coltyp::Vector{Int}; dc_col::Vector{Int}                    # bdsdc merge: column type and source column
     UApad::Matrix{T}; VQ::Matrix{T}                                # U back-transform: padded accumulator + Q reflectors
     Vpad::Matrix{T}; VP::Matrix{T}                                 # V back-transform: padded accumulator + P reflectors
     bt_T::Matrix{T}; bt_G::Matrix{T}; bt_W::Matrix{T}; bt_Yb::Matrix{T}   # compact-WY back-transform blocks
@@ -702,10 +836,11 @@ mutable struct SVDWorkspace{T}
     dqds_Z::Vector{Float64}; dqds_st::_DqdsState                  # dqds (dlasq) values path: 4n qd-array + state
 end
 function SVDWorkspace{T}() where {T}
-    ev() = T[]; em() = Matrix{T}(undef, 0, 0)
+    ev() = T[]; em() = Matrix{T}(undef, 0, 0); iv() = Int[]
     return SVDWorkspace{T}(
         ev(), ev(), ev(), ev(), em(), em(), ev(), ev(), em(), em(),
-        ev(), ev(), em(), em(), em(), em(), em(), em(), em(), em(), em(), em(), em(), em(), em(), em(),
+        ev(), ev(), ev(), ev(), ev(), em(), em(), em(), iv(), iv(), iv(), iv(), iv(),
+        em(), em(), em(), em(), em(), em(), em(), em(), em(), em(), em(), em(), em(),
         Float64[], _DqdsState()
     )
 end
@@ -716,45 +851,52 @@ const _SVDWS = Base.OncePerTask{SVDWorkspace{Float64}}(SVDWorkspace{Float64})
 # Type-keyed form of the owner, so generic code can write `_svdws(T)` for real AND complex alike
 # (GKH ownership: resolved at compile time per type, never a runtime lookup).
 @inline _svdws(::Type{Float64}) = _opt(_SVDWS)
-# Complex SVD values path: a separate owned workspace. Only the blocked-bidiag panels (gebrd_X/Y,
-# labrd_arow/tmp) are ever grown/used here — the singular-VECTOR buffers stay empty (vectors are the
-# follow-up). d,e stay real (local to the values entry), so they don't live in this complex workspace.
+# Complex SVD: a separate owned workspace per complex type. The blocked-bidiag panels (gebrd_X/Y,
+# labrd_arow/tmp), the compact-WY blocks (bt_T/G/W) and the C-ABI scratch are grown and used here; the
+# other vector buffers stay empty. d,e are real and are borrowed from the arena by the drivers.
 const _SVDWS_C = Base.OncePerTask{SVDWorkspace{ComplexF64}}(SVDWorkspace{ComplexF64})
 const _SVDWS_C32 = Base.OncePerTask{SVDWorkspace{ComplexF32}}(SVDWorkspace{ComplexF32})
 @inline _svdws(::Type{ComplexF64}) = _opt(_SVDWS_C)
 @inline _svdws(::Type{ComplexF32}) = _opt(_SVDWS_C32)
 
-# Grow only the blocked-bidiag panels (complex values path; vectors buffers untouched).
-@noinline function _svd_grow_bidiag!(ws::SVDWorkspace{T}, M::Int, N::Int) where {T}
-    nbb = _BRD_NB_MAX                # the CANDIDATE bound, so any nb the tuner/force-hook picks fits
+# Grow only the blocked-bidiag panels and the dqds array (vector buffers untouched). `nb` is a panel
+# width the caller will run beyond the default.
+@noinline function _svd_grow_bidiag!(ws::SVDWorkspace{T}, M::Int, N::Int, nb::Int = 0) where {T}
+    nbb = max(_brd_cap(), nb)        # every width `_brd_nb()` returns fits, and so does the one asked for
     ws.gebrd_X = _gm(ws.gebrd_X, M, nbb); ws.gebrd_Y = _gm(ws.gebrd_Y, N, nbb)
     ws.labrd_arow = _gv(ws.labrd_arow, max(N, 1)); ws.labrd_tmp = _gv(ws.labrd_tmp, max(N, 4 * nbb))  # 4·nb: fused _labrd!
     ws.dqds_Z = _gv(ws.dqds_Z, 4 * N + 4)
     return ws
 end
 
-@noinline _gm(b::Matrix{T}, r::Int, c::Int) where {T} = (size(b, 1) < r || size(b, 2) < c) ? Matrix{T}(undef, r, c) : b
+# Grow-only in BOTH dimensions: a buffer too small in one keeps its extent in the other, so calls that
+# alternate between shapes stop reallocating once the largest row and column counts have been seen.
+@noinline _gm(b::Matrix{T}, r::Int, c::Int) where {T} =
+    (size(b, 1) < r || size(b, 2) < c) ? Matrix{T}(undef, max(r, size(b, 1)), max(c, size(b, 2))) : b
 @noinline _gv(b::Vector{T}, n::Int) where {T} = length(b) < n ? Vector{T}(undef, n) : b
 
-# Grow ONLY the divide-and-conquer staging buffers `bdsdc!` reads (`_svd_grow!` also grows them, but it
+# Grow ONLY the divide-and-conquer scratch `bdsdc!` uses (`_svd_grow!` also grows it, but it
 # sizes the whole m≥n vector path — far more than the bidiagonal-SVD entry needs on its own).
 @noinline function _svd_grow_dc!(ws::SVDWorkspace{T}, N::Int) where {T}
     ws.dc_diag = _gv(ws.dc_diag, N); ws.dc_subdiag = _gv(ws.dc_subdiag, N)
-    ws.dc_U = _gm(ws.dc_U, N + 1, N + 1)
+    ws.dc_z = _gv(ws.dc_z, N + 1); ws.dc_dsig = _gv(ws.dc_dsig, N); ws.dc_zw = _gv(ws.dc_zw, N)
+    ws.dc_U2 = _gm(ws.dc_U2, N, N); ws.dc_V2 = _gm(ws.dc_V2, N, N); ws.dc_Q = _gm(ws.dc_Q, N, N)
+    ws.dc_idxq = _gv(ws.dc_idxq, N); ws.dc_idxp = _gv(ws.dc_idxp, N); ws.dc_idxc = _gv(ws.dc_idxc, N)
+    ws.dc_coltyp = _gv(ws.dc_coltyp, N); ws.dc_col = _gv(ws.dc_col, N)
     return ws
 end
 
 # Grow every m≥n-path buffer to fit a reduced M×N problem forming `nu` U-columns. Buffers are pure scratch
 # (fully re-initialized per call), so growth just reallocates when too small — nothing to preserve.
 @noinline function _svd_grow!(ws::SVDWorkspace{T}, M::Int, N::Int, nu::Int) where {T}
-    nbb = _BRD_NB_MAX; nbt = _fh_bt_nb()   # candidate bound, not the chosen width (see _BRD_NB_MAX)
+    nbb = _brd_cap(); nbt = _fh_bt_nb()    # panel-buffer bound, not the chosen width (see _BRD_NB_MAX)
     ldu = M % 256 == 0 ? M + 8 : M
     ldv = N % 256 == 0 ? N + 8 : N
     ws.d = _gv(ws.d, N); ws.e = _gv(ws.e, max(N, 1)); ws.tauq = _gv(ws.tauq, N); ws.taup = _gv(ws.taup, N)
     ws.gebrd_X = _gm(ws.gebrd_X, M, nbb); ws.gebrd_Y = _gm(ws.gebrd_Y, N, nbb)
     ws.labrd_arow = _gv(ws.labrd_arow, N); ws.labrd_tmp = _gv(ws.labrd_tmp, max(N, 4 * nbb))  # 4·nb: fused complex _labrd!
     ws.Lvec = _gm(ws.Lvec, N, N); ws.Rvec = _gm(ws.Rvec, N, N)
-    ws.dc_diag = _gv(ws.dc_diag, N); ws.dc_subdiag = _gv(ws.dc_subdiag, N); ws.dc_U = _gm(ws.dc_U, N + 1, N + 1)
+    _svd_grow_dc!(ws, N)
     ws.UApad = _gm(ws.UApad, ldu, nu); ws.VQ = _gm(ws.VQ, M, N)
     ws.Vpad = _gm(ws.Vpad, ldv, N); ws.VP = _gm(ws.VP, N, max(N - 1, 1))
     ws.bt_T = _gm(ws.bt_T, nbt, nbt); ws.bt_G = _gm(ws.bt_G, nbt, nbt)
@@ -770,15 +912,58 @@ end
 # GKH-owned workspace for `T` instead, so the public signature is (A, d, e, tauq, taup) — exactly what
 # the C-ABI shim already does inline at cabi_lapack2.jl. Still 0-alloc: the owner is a compile-time const
 # and `_svd_grow_bidiag!` only reallocates when a buffer is too small for this shape.
-function gebrd!(
+@gated function gebrd!(
         A::AbstractMatrix{T}, d::AbstractVector, e::AbstractVector,
         tauq::AbstractVector, taup::AbstractVector; nb::Int = _brd_nb()
     ) where {T <: Number}
     Base.require_one_based_indexing(A, d, e, tauq, taup)
     m, n = size(A)
+    _has_brd_kernel(T) || return _gebrd_generic!(A, d, e, tauq, taup)
     ws = _svdws(T)
-    _svd_grow_bidiag!(ws, m, n)
+    _svd_grow_bidiag!(ws, m, n, min(nb, n))
     return gebrd!(A, d, e, tauq, taup, ws; nb = nb)
+end
+
+# Element types with a blocked `gebrd!` kernel on an owned `SVDWorkspace`. Every other real element type
+# (Float32, dual numbers) takes the unblocked reduction, which needs no workspace.
+_has_brd_kernel(::Type) = false
+_has_brd_kernel(::Type{<:Union{Float64, ComplexF64, ComplexF32}}) = true
+function _gebrd_generic!(A::AbstractMatrix, d, e, tauq, taup)
+    m, n = size(A)
+    m >= n || _throw_mge_n(:gebrd!, m, n)
+    _gebrd_chklen(:gebrd!, n, d, e, tauq, taup)
+    _gebrd_unblocked!(A, d, e, tauq, taup)
+    n > 0 && (taup[n] = zero(eltype(taup)))            # no right reflector in the last row
+    # The bidiagonal goes back into A, as `gebd2!` leaves it.
+    for i in 1:n
+        A[i, i] = d[i]
+        i < n && (A[i, i + 1] = e[i])
+    end
+    return A
+end
+
+# Argument checks shared by `gebd2!` and `gebrd!`, made once before the first write. The reduction
+# writes d[1:n], e[1:n-1], tauq[1:n] and taup[1:n].
+@noinline _throw_brd_len(op::Symbol, name::Symbol, need::Int, got::Int) =
+    throw(DimensionMismatch(lazy"$op: $name must have length at least $need, got $got"))
+@inline function _gebrd_chklen(op::Symbol, n::Int, d, e, tauq, taup)
+    length(d) >= n || _throw_brd_len(op, :d, n, length(d))
+    length(e) >= n - 1 || _throw_brd_len(op, :e, n - 1, length(e))
+    length(tauq) >= n || _throw_brd_len(op, :tauq, n, length(tauq))
+    length(taup) >= n || _throw_brd_len(op, :taup, n, length(taup))
+    return nothing
+end
+# The blocked driver indexes the panel buffers without bounds checks, so their capacity for this
+# shape and width is verified here.
+@noinline _throw_brd_ws(m::Int, n::Int, nb::Int) = throw(
+    ArgumentError(lazy"gebrd!: the workspace panels do not hold a $m×$n reduction at nb = $nb; grow them with _svd_grow_bidiag!")
+)
+@inline function _gebrd_chkws(ws::SVDWorkspace, m::Int, n::Int, nb::Int)
+    (
+        size(ws.gebrd_X, 1) >= m && size(ws.gebrd_X, 2) >= nb && size(ws.gebrd_Y, 1) >= n &&
+            size(ws.gebrd_Y, 2) >= nb && length(ws.labrd_arow) >= n && length(ws.labrd_tmp) >= 4 * nb
+    ) || _throw_brd_ws(m, n, nb)
+    return nothing
 end
 
 # ── power-of-two `lda` aliasing in the bidiagonalization ────────────────────────────────────────────
@@ -787,7 +972,7 @@ end
 # the L1 quarter-way stride those column walks collapse onto a few cache sets, exactly as they do in
 # `gehrd` (`_gehrd_needs_pad`, hessenberg.jl) and `potrf`. Same predicate, same remedy.
 #
-# MEASURED (Zen4, bench/probes/gebrd_po2_pad.jl, GF/s of (8/3)n³): PB holds 17.6-18.0 GF at
+# MEASURED (bench/probes/gebrd_po2_pad.jl, GF/s of (8/3)n³): PB holds 17.6-18.0 GF at
 # every non-po2 n from 832 to 1152 and drops to 14.65 @1024, 13.47 @1536, 10.06 @2048. Padding the
 # CALLER'S A recovers +12.4% / +4.3% / +19.2%; padding the `gebrd_X`/`gebrd_Y` workspace instead is a
 # null (−1.5% / −0.1% / +10.1%) and "both" is indistinguishable from "A padded". So it is A's stride,
@@ -829,7 +1014,7 @@ end
 
 # Blocked bidiagonalization driver (LAPACK dgebrd): blocked panels via _labrd! + two gemm! trailing
 # updates, finishing the tail with the unblocked gebd2!. Requires m ≥ n.
-function gebrd!(
+@gated function gebrd!(
         A::AbstractMatrix{Float64}, d::AbstractVector{Float64}, e::AbstractVector{Float64},
         tauq::AbstractVector{Float64}, taup::AbstractVector{Float64}, ws::SVDWorkspace{Float64};
         nb::Int = _brd_nb()
@@ -837,6 +1022,8 @@ function gebrd!(
     Base.require_one_based_indexing(A, d, e, tauq, taup)
     m, n = size(A)
     m >= n || _throw_mge_n(:gebrd!, m, n)
+    _gebrd_chklen(:gebrd!, n, d, e, tauq, taup)
+    (n > nb && nb >= 2) && _gebrd_chkws(ws, m, n, nb)
     if _gebrd_needs_pad(A, m, n)
         return _gebrd_padded!(A, d, e, tauq, taup, ws, nb)
     end
@@ -861,13 +1048,20 @@ function _gebrd_run!(
     m, n = size(A)
     k = n
     nx = nb
+    X = ws.gebrd_X; Y = ws.gebrd_Y
+    # A matrix no wider than one panel. The one-sweep kernel needs n > 2 to have a trailing block to fuse,
+    # and a tall block favors the vectorized reflector applies of `gebd2!`. Zen4, time of `gebd2!` over the
+    # one-sweep kernel: 2×2 0.76, 3×3 1.09, 4×4 1.19, 8×8 1.16, 16×8 1.31, 64×8 0.95.
+    if 2 < k <= nx && m <= 2 * n && _brd_fused(Float64)      # req8-ok: shape rule, no cache or width in it
+        return _gebd2_fused!(A, d, e, tauq, taup, view(Y, 1:n, 1), view(Y, 1:n, 2), view(X, 1:m, 1), view(X, 1:m, 2))
+    end
     if k <= nx || nb < 2
         return gebd2!(A, d, e, tauq, taup)
     end
-    X = ws.gebrd_X; Y = ws.gebrd_Y
     i = 1
     @inbounds while i <= k - nx
         mm = m - i + 1; nn = n - i + 1
+        _brd_unb(mm, nn, Float64) && break
         As = view(A, i:m, i:n)
         di = view(d, i:k); ei = view(e, i:(k - 1)); tqi = view(tauq, i:k); tpi = view(taup, i:k)
         fuse = _brd_fuse(mm, nn, nb, Float64)
@@ -911,20 +1105,30 @@ function _gebrd_run!(
         i += nb
     end
     if i <= k                                  # unblocked tail
-        gebd2!(view(A, i:m, i:n), view(d, i:k), view(e, i:(k - 1)), view(tauq, i:k), view(taup, i:k))
+        mm = m - i + 1; nn = n - i + 1
+        if !_brd_fused(eltype(A))                  # the four-sweep tail
+            gebd2!(view(A, i:m, i:n), view(d, i:k), view(e, i:(k - 1)), view(tauq, i:k), view(taup, i:k))
+        else
+            _gebd2_fused!(
+                view(A, i:m, i:n), view(d, i:k), view(e, i:(k - 1)), view(tauq, i:k), view(taup, i:k),
+                view(Y, 1:nn, 1), view(Y, 1:nn, 2), view(X, 1:mm, 1), view(X, 1:mm, 2)
+            )
+        end
     end
     return A
 end
 
 # Complex blocked bidiagonalization driver (LAPACK zgebrd): zlabrd panels + two gemm trailing updates
 # (the first with transB='C' — the block update is A −= V·Yᴴ − X·Uᴴ), unblocked zgebd2! tail. m ≥ n.
-function gebrd!(
+@gated function gebrd!(
         A::AbstractMatrix{T}, d::AbstractVector{R}, e::AbstractVector{R}, tauq::AbstractVector{T},
         taup::AbstractVector{T}, ws::SVDWorkspace{T}; nb::Int = _brd_nb()
     ) where {T <: Complex, R <: Real}
     Base.require_one_based_indexing(A, d, e, tauq, taup)
     m, n = size(A)
     m >= n || _throw_mge_n(:gebrd!, m, n)
+    _gebrd_chklen(:gebrd!, n, d, e, tauq, taup)
+    (n > nb && nb >= 2) && _gebrd_chkws(ws, m, n, nb)
     k = n; nx = nb
     if k <= nx || nb < 2
         return gebd2!(A, d, e, tauq, taup)
@@ -934,6 +1138,7 @@ function gebrd!(
     i = 1
     @inbounds while i <= k - nx
         mm = m - i + 1; nn = n - i + 1
+        _brd_unb(mm, nn, T) && break
         As = view(A, i:m, i:n)
         _labrd!(
             As, view(d, i:k), view(e, i:(k - 1)), view(tauq, i:k), view(taup, i:k),
@@ -952,33 +1157,37 @@ function gebrd!(
         i += nb
     end
     if i <= k
-        gebd2!(view(A, i:m, i:n), view(d, i:k), view(e, i:(k - 1)), view(tauq, i:k), view(taup, i:k))
+        mm = m - i + 1; nn = n - i + 1
+        if !_brd_fused(eltype(A))                  # the four-sweep tail
+            gebd2!(view(A, i:m, i:n), view(d, i:k), view(e, i:(k - 1)), view(tauq, i:k), view(taup, i:k))
+        else
+            _gebd2_fused!(
+                view(A, i:m, i:n), view(d, i:k), view(e, i:(k - 1)), view(tauq, i:k), view(taup, i:k),
+                view(Y, 1:nn, 1), view(Y, 1:nn, 2), view(X, 1:mm, 1), view(X, 1:mm, 2)
+            )
+        end
     end
     return A
 end
 
-# --- Stage 2: bidiagonal SVD via implicit-shift QR (Golub-Kahan / LAPACK dbdsqr core) -----------
-# Smaller singular value of the 2×2 [[f,g],[0,h]] — the Wilkinson shift. Approximate is fine: the
-# shift only affects convergence speed, never accuracy (the orthogonal sweeps preserve σ exactly).
-# Generic over T<:Real (Float64 codegen unchanged — `zero(Float64) === 0.0`), so the bidiagonal QR stage
-# is reachable by a Dual/Float16/BigFloat SVD. Pure scalar; no pointer path to guard.
-@inline function _svd_2x2_smin(f::T, g::T, h::T) where {T <: Real}
-    fa = abs(f); ga = abs(g); ha = abs(h)
-    s = fa * fa + ga * ga + ha * ha
-    p = fa * ha
-    disc = s * s - 4 * p * p
-    disc = disc < zero(T) ? zero(T) : disc
-    smax2 = (s + sqrt(disc)) / 2
-    iszero(smax2) && return zero(T)
-    return p / sqrt(smax2)
-end
-
+# --- Stage 2: bidiagonal SVD via implicit-shift QR (LAPACK dbdsqr) -------------------------------
 # Givens: (c,s,r) with c·f + s·g = r, −s·f + c·g = 0. r ≥ 0 (sign absorbed by later normalization).
-# Generic over T<:Real (Float64 codegen unchanged); the T-generic form also drives Float32 _steqr!/_stedc!.
+# Generic over T<:Real. Used by the tridiagonal eigensolvers (eigen.jl) and the band reduction
+# (bidiag_band.jl), not by `bdsqr!`, which needs the scaled `_lartg`.
 @inline function _givens(f::T, g::T) where {T <: Real}
-    r = sqrt(f * f + g * g)          # bdsqr! scales the bidiagonal to O(1) ⇒ no overflow; skip Base.hypot
-    r == zero(T) && return one(T), zero(T), zero(T)
+    r2 = f * f + g * g
+    _givens_inrange(r2) || return _givens_scaled(f, g)
+    r = sqrt(r2)
     return f / r, g / r, r
+end
+# c² + s² = 1 holds to rounding only where f² + g² is a normal number with room for its rounding errors.
+@inline _givens_inrange(r2::T) where {T <: AbstractFloat} = floatmin(T) / eps(T) <= r2 <= floatmax(T)
+@inline _givens_inrange(r2::Real) = _givens_inrange(_l1v(r2))
+@noinline function _givens_scaled(f::T, g::T) where {T <: Real}
+    u = _l1v(f) >= _l1v(g) ? abs(f) : abs(g)
+    _valzero(u) && return one(T), zero(T), zero(T)
+    fs = f / u; gs = g / u; rs = sqrt(fs * fs + gs * gs)
+    return fs / rs, gs / rs, rs * u
 end
 
 # M := M·G over columns (j1,j2), G = [[c,−s],[s,c]]: new_col_j1 = c·old_j1 + s·old_j2, etc. The two
@@ -1019,7 +1228,7 @@ end
 # Generic (non-Float64) scalar column rotation — the Float32 _steqr!/_stedc! eigen path (no SIMD
 # fast-path). Float64 dispatches to the more-specific SIMD method above; Float32 lands here.
 @inline function _rot_cols!(M::AbstractMatrix{T}, j1::Int, j2::Int, c::T, s::T) where {T <: Real}
-    s == zero(T) && return M
+    _exactzero(s) && return M      # a zero-valued s with nonzero partials still rotates the partials
     @inbounds for i in 1:size(M, 1)
         a = M[i, j1]; b = M[i, j2]
         M[i, j1] = c * a + s * b; M[i, j2] = c * b - s * a
@@ -1027,49 +1236,29 @@ end
     return M
 end
 
-# One implicit-shift QR sweep on the bidiagonal block d[l:u], e[l:u-1]. Chases the bulge downward,
-# accumulating the right rotations into V columns and the left rotations into U columns.
-# (LAPACK dbdsqr forward recurrence; shift folded as f=(d[l]²−shift²)/d[l], g=e[l].)
-function _bdsqr_sweep!(
-        d::AbstractVector{T}, e::AbstractVector{T}, l::Int, u::Int,
-        shift::T, U::Union{Nothing, AbstractMatrix{T}}, V::Union{Nothing, AbstractMatrix{T}}
-    ) where {T <: Real}
-    @inbounds begin
-        f = iszero(shift) ? d[l] : (d[l] - shift) * (sign(d[l]) + shift / d[l])
-        g = e[l]
-        for k in l:(u - 1)
-            c, s, r = _givens(f, g)                  # right rotation (cols k,k+1)
-            k > l && (e[k - 1] = r)
-            f = c * d[k] + s * e[k]
-            e[k] = c * e[k] - s * d[k]
-            g = s * d[k + 1]
-            d[k + 1] = c * d[k + 1]
-            !isnothing(V) && _rot_cols!(V, k, k + 1, c, s)
-            c, s, r = _givens(f, g)                  # left rotation (rows k,k+1)
-            d[k] = r
-            f = c * e[k] + s * d[k + 1]
-            d[k + 1] = c * d[k + 1] - s * e[k]
-            if k < u - 1
-                g = s * e[k + 1]
-                e[k + 1] = c * e[k + 1]
-            end
-            e[k] = f
-            !isnothing(U) && _rot_cols!(U, k, k + 1, c, s)
-        end
-    end
-    return nothing
+# Column-accumulated operand of the real `bdsqr!`. The shared iteration (`_bdsqr_core!`) rotates ROWS
+# of Vᵀ and COLUMNS of U; a row rotation of Vᵀ is the same column rotation of V. Wrapping a matrix
+# sends both kinds to `_rot_cols!`, which has the SIMD path for Float64.
+struct _ColAcc{M <: AbstractMatrix}
+    M::M
 end
+@inline _colacc(::Nothing) = nothing
+@inline _colacc(M::AbstractMatrix) = _ColAcc(M)
 
-# Bidiagonal SVD: overwrite d with the singular values (descending, ≥0); accumulate left/right
-# rotations into U (cols) and V (cols) if provided, so that B₀ = U·diag(d)·Vᵀ. e is destroyed.
-# GENERIC over `T <: Real` (req#3). This stage is pure scalar Givens work — no pointer, no `vload`, no
-# `unsafe_load` anywhere in the body — so widening is annotations plus literals; `_givens` and
-# `_svd_2x2_smin` were already generic. For T === Float64 the emitted code is unchanged, since
-# `zero(Float64) === 0.0` and `eps(Float64)` is what the old `eps(Float64)` already was.
-# `U`/`V` are NARROWED, not widened (they were bare `::Any`): a caller whose `U` inference has gone
-# abstract now gets a MethodError instead of a silent dynamic dispatch into `_rot_cols!` inside the
-# O(n³) sweep. Every call site is already `Nothing`, a `Matrix{Float64}` or a `SubArray` of one.
-function bdsqr!(
+@noinline _throw_bdsqr_dim(name::Symbol, what::Symbol, need::Int, got::Int) =
+    throw(DimensionMismatch(lazy"bdsqr!: $name must have $what $need, got $got"))
+
+# Real bidiagonal SVD, B upper bidiagonal (diagonal d, superdiagonal e): returns LAPACK's `info`, 0 on
+# success, otherwise the number of superdiagonals that did not converge. On success d holds the
+# singular values (descending, ≥ 0) and e is destroyed. The left rotations are accumulated into the
+# COLUMNS of U and the right rotations into the COLUMNS of V (either may be `nothing`), so with
+# U = V = I on entry B₀ = U·diag(d)·Vᵀ. Generic over `T <: Real`: Float32, BigFloat and dual numbers
+# run the same iteration as Float64.
+#
+# The iteration's deflation threshold has an absolute floor near the underflow threshold, so a
+# bidiagonal whose largest entry is below safmin, or above 1/safmin, is first scaled into range by a
+# power of two and the singular values are scaled back.
+function _bdsqr_info!(
         d::AbstractVector{T}, e::AbstractVector{T}, U::Union{Nothing, AbstractMatrix{T}},
         V::Union{Nothing, AbstractMatrix{T}}
     ) where {T <: Real}
@@ -1077,65 +1266,65 @@ function bdsqr!(
     isnothing(U) || Base.require_one_based_indexing(U)
     isnothing(V) || Base.require_one_based_indexing(V)
     n = length(d)
-    n == 0 && return d
-    mx = zero(T)                                      # scale the bidiagonal to O(1) so _givens is fast+safe
+    length(e) >= n - 1 || _throw_bdsqr_dim(:e, :length, n - 1, length(e))
+    isnothing(U) || size(U, 2) >= n || _throw_bdsqr_dim(:U, :columns, n, size(U, 2))
+    isnothing(V) || size(V, 2) >= n || _throw_bdsqr_dim(:V, :columns, n, size(V, 2))
+    iszero(n) && return 0
+    mx = zero(T)
     @inbounds for i in 1:n
         mx = max(mx, abs(d[i]))
     end
     @inbounds for i in 1:(n - 1)
         mx = max(mx, abs(e[i]))
     end
-    iszero(mx) && return d
-    minv = one(T) / mx
-    @inbounds for i in 1:n
-        d[i] *= minv
-    end
-    @inbounds for i in 1:(n - 1)
-        e[i] *= minv
-    end
-    tol = 8 * eps(T)
-    m = n
-    iter = 0; maxit = 12 * n * n + 100
-    while m > 1
-        iter += 1
-        iter > maxit && error("bdsqr!: failed to converge")
-        @inbounds for i in 1:(m - 1)                      # deflate negligible superdiagonals
-            if abs(e[i]) <= tol * (abs(d[i]) + abs(d[i + 1]))
-                e[i] = zero(T)
-            end
+    sfm = _larfg_safmin(T)
+    up = !_valzero(mx) && mx < sfm                   # both false for a NaN
+    down = mx > inv(sfm)
+    if up || down
+        f = up ? inv(sfm) : sfm
+        @inbounds for i in 1:n
+            d[i] *= f
         end
-        if iszero(e[m - 1])
-            m -= 1
-            continue
-        end
-        l = m - 1                                      # top of the bottom nonzero-e block
-        @inbounds while l >= 2 && !iszero(e[l - 1])
-            l -= 1
-        end
-        shift = @inbounds _svd_2x2_smin(d[m - 1], e[m - 1], d[m])
-        @inbounds iszero(d[l]) && (shift = zero(T))    # avoid /0 in the shift fold
-        _bdsqr_sweep!(d, e, l, m, shift, U, V)
-    end
-    @inbounds for i in 1:n
-        d[i] *= mx
-    end            # unscale the singular values
-    # singular values nonnegative
-    @inbounds for i in 1:n
-        if d[i] < zero(T)
-            d[i] = -d[i]
-            !isnothing(V) && _rot_cols_negate!(V, i)
+        @inbounds for i in 1:(n - 1)
+            e[i] *= f
         end
     end
-    _svd_sort!(d, U, V)                                # descending
+    info = _bdsqr_core!(false, d, e, _colacc(V), _colacc(U), nothing)
+    if up || down
+        g = up ? sfm : inv(sfm)
+        @inbounds for i in 1:n
+            d[i] *= g
+        end
+    end
+    return info
+end
+
+"""
+    bdsqr!(d, e, U, V) -> d
+
+Singular values of the real upper bidiagonal matrix with diagonal `d` and superdiagonal `e`, by the
+implicit-shift QR iteration of LAPACK's `dbdsqr`. `d` is overwritten with the singular values in
+descending order and `e` is destroyed. `U` and `V` are `nothing` or matrices with `length(d)`
+columns whose columns are rotated, so that with `U = V = I` on entry `B = U * Diagonal(d) * V'`.
+
+Throws `LAPACKException(info)` if `info` superdiagonals fail to converge.
+"""
+function bdsqr!(
+        d::AbstractVector{T}, e::AbstractVector{T}, U::Union{Nothing, AbstractMatrix{T}},
+        V::Union{Nothing, AbstractMatrix{T}}
+    ) where {T <: Real}
+    Base.require_one_based_indexing(d, e)
+    info = _bdsqr_info!(d, e, U, V)
+    iszero(info) || throw(LAPACKException(info))
     return d
 end
 
-# ── Complex bidiagonal SVD: LAPACK {c,z}bdsqr (Demmel–Kahan implicit-zero-shift QR). The bidiagonal B
-# is REAL (diag d, off-diag e); the Givens rotations are REAL but accumulate into COMPLEX Vt (right
-# rotations on ROWS), U (left rotations on COLUMNS), C (left rotations on ROWS). This is the ROBUST
-# sweep (correct on clustered/graded σ) — NOT the simplified real bdsqr! above. Control flow mirrors
-# Reference-LAPACK dbdsqr.f (tol>0 relative-accuracy path); reuses _lartg/_lasv2/_qz_safmin (qz.jl) +
-# _swap_cols! (above). Validated bit-identical σ to OpenBLAS {c,z}bdsqr across clustered/graded/scaled.
+# ── The bdsqr iteration: LAPACK {d,z}bdsqr (Demmel–Kahan implicit-zero-shift QR). The bidiagonal B
+# is REAL (diag d, off-diag e); the Givens rotations are REAL and accumulate into Vt (right rotations
+# on ROWS), U (left rotations on COLUMNS), C (left rotations on ROWS), each a real or complex matrix,
+# a `_ColAcc`, or `nothing`. Control flow mirrors Reference-LAPACK dbdsqr.f (tol>0 relative-accuracy
+# path): direction chosen per block, zero-shift sweeps when the shift would lose relative accuracy,
+# convergence tests in both directions. Uses _lartg/_lasv2/_qz_safmin (qz.jl).
 
 # DLAS2: singular values of the 2×2 upper-triangular [f g; 0 h] (overflow/underflow-safe), for the shift.
 @inline function _las2(f::R, g::R, h::R) where {R <: Real}
@@ -1200,10 +1389,43 @@ end
     return M
 end
 
-# bdsqr!(uplo, d, e, Vt, U, C) — the {c,z}bdsqr_64_ entry. d,e REAL; Vt (n×ncvt), U (nru×n), C (n×ncc)
-# COMPLEX, any may be empty (rotations no-op). On exit d holds σ (≥0, DESCENDING), e destroyed; with
-# Vt=U=C=I on entry, B₀ = U·Diagonal(d)·Vt. Returns (d, Vt, U, C).
+# The accumulator operations on an absent operand, and on a column-accumulated one.
+@inline _rot_rows_cx!(::Nothing, ::Int, ::Int, c, s) = nothing
+@inline _rot_cols_cx!(::Nothing, ::Int, ::Int, c, s) = nothing
+@inline _negate_row_cx!(::Nothing, ::Int) = nothing
+@inline _swap_rows_cx!(::Nothing, ::Int, ::Int) = nothing
+@inline _swap_cols!(::Nothing, ::Int, ::Int) = nothing
+@inline _rot_rows_cx!(w::_ColAcc, i1::Int, i2::Int, c, s) = (_rot_cols!(w.M, i1, i2, c, s); nothing)
+@inline _rot_cols_cx!(w::_ColAcc, j1::Int, j2::Int, c, s) = (_rot_cols!(w.M, j1, j2, c, s); nothing)
+@inline _negate_row_cx!(w::_ColAcc, i::Int) = (_rot_cols_negate!(w.M, i); nothing)
+@inline _swap_rows_cx!(w::_ColAcc, i1::Int, i2::Int) = (_swap_cols!(w.M, i1, i2); nothing)
+@inline _swap_cols!(w::_ColAcc, j1::Int, j2::Int) = (_swap_cols!(w.M, j1, j2); nothing)
+
+"""
+    bdsqr!(uplo, d, e, Vt, U, C) -> (d, Vt, U, C)
+
+LAPACK `zbdsqr`/`cbdsqr`: singular values of the real bidiagonal matrix B (`uplo = 'U'` upper or
+`'L'` lower, diagonal `d`, off-diagonal `e`), with the rotations applied to the complex matrices
+`Vt` (n×ncvt, rows), `U` (nru×n, columns) and `C` (n×ncc, rows). An operand is absent when its free
+dimension is zero (`size(Vt, 2)`, `size(U, 1)`, `size(C, 2)`); otherwise its other dimension must be
+`n = length(d)`. On return `d` holds the singular values in descending order and `e` is destroyed;
+with `Vt = U = I` on entry, `B = U * Diagonal(d) * Vt`.
+
+Throws `LAPACKException(info)` if `info` off-diagonals fail to converge.
+"""
 function bdsqr!(
+        uplo::AbstractChar, d::AbstractVector{R}, e::AbstractVector{R},
+        Vt::AbstractMatrix{Complex{R}}, U::AbstractMatrix{Complex{R}},
+        C::AbstractMatrix{Complex{R}}
+    ) where {R <: AbstractFloat}
+    Base.require_one_based_indexing(d, e, Vt, U, C)
+    info = _bdsqr_info!(uplo, d, e, Vt, U, C)
+    iszero(info) || throw(LAPACKException(info))
+    return d, Vt, U, C
+end
+
+# The same, returning LAPACK's `info` instead of throwing on non-convergence (argument errors throw).
+function _bdsqr_info!(
         uplo::AbstractChar, d::AbstractVector{R}, e::AbstractVector{R},
         Vt::AbstractMatrix{Complex{R}}, U::AbstractMatrix{Complex{R}},
         C::AbstractMatrix{Complex{R}}
@@ -1211,20 +1433,29 @@ function bdsqr!(
     Base.require_one_based_indexing(d, e, Vt, U, C)
     n = length(d)
     (uplo == 'U' || uplo == 'L') || throw(ArgumentError("bdsqr!: uplo must be 'U' or 'L'"))
-    length(e) >= n - 1 || throw(DimensionMismatch("bdsqr!: e must have length >= n-1"))
-    !isempty(Vt) && size(Vt, 1) != n && throw(DimensionMismatch("bdsqr!: size(Vt,1) != n"))
-    !isempty(U) && size(U, 2) != n && throw(DimensionMismatch("bdsqr!: size(U,2) != n"))
-    !isempty(C) && size(C, 1) != n && throw(DimensionMismatch("bdsqr!: size(C,1) != n"))
-    n == 0 && return d, Vt, U, C
-    if n == 1
+    length(e) >= n - 1 || _throw_bdsqr_dim(:e, :length, n - 1, length(e))
+    # Absent means the FREE dimension is zero. A 0×k `Vt` is empty too, but its k columns would be
+    # indexed at rows 1:n.
+    (iszero(size(Vt, 2)) || size(Vt, 1) == n) || _throw_bdsqr_dim(:Vt, :rows, n, size(Vt, 1))
+    (iszero(size(U, 1)) || size(U, 2) == n) || _throw_bdsqr_dim(:U, :columns, n, size(U, 2))
+    (iszero(size(C, 2)) || size(C, 1) == n) || _throw_bdsqr_dim(:C, :rows, n, size(C, 1))
+    return _bdsqr_core!(uplo == 'L', d, e, Vt, U, C)
+end
+
+# Returns `info`: 0, or the number of off-diagonals that have not converged once the rotation count
+# passes 6·n². Sizes are the caller's responsibility.
+function _bdsqr_core!(lower::Bool, d::AbstractVector{R}, e::AbstractVector{R}, Vt, U, C) where {R <: Real}
+    n = length(d)
+    iszero(n) && return 0
+    if isone(n)
         @inbounds if d[1] < zero(R)
             d[1] = -d[1]; _negate_row_cx!(Vt, 1)
         end
-        return d, Vt, U, C
+        return 0
     end
     epsv = eps(R) / 2
     unfl = _qz_safmin(R)
-    if uplo == 'L'
+    if lower
         @inbounds for i in 1:(n - 1)
             cs, sn, r = _lartg(d[i], e[i])
             d[i] = r; e[i] = sn * d[i + 1]; d[i + 1] = cs * d[i + 1]
@@ -1241,14 +1472,16 @@ function bdsqr!(
     @inbounds for i in 1:(n - 1)
         smax = max(smax, abs(e[i]))
     end
-    smax == zero(R) && return d, Vt, U, C
+    # Zero tests are on the VALUE (`_valzero`): for a dual number they guard divisions and choose
+    # branches, and a zero value with nonzero partials must take the same branch as an exact zero.
+    _valzero(smax) && return 0
     sminoa = abs(@inbounds d[1])
-    if sminoa != zero(R)
+    if !_valzero(sminoa)
         mu = sminoa
         @inbounds for i in 2:n
             mu = abs(d[i]) * (mu / (mu + abs(e[i - 1])))
             sminoa = min(sminoa, mu)
-            sminoa == zero(R) && break
+            _valzero(sminoa) && break
         end
     end
     sminoa /= sqrt(R(n))
@@ -1259,7 +1492,13 @@ function bdsqr!(
     oldll = -1; oldm = -1; idir = 0
     m = n
     while m > 1
-        iter > maxit && error("bdsqr!: the QR iteration failed to converge")
+        if iter > maxit                                  # dbdsqr: info = number of nonzero off-diagonals
+            info = 0
+            @inbounds for i in 1:(n - 1)
+                _valzero(e[i]) || (info += 1)
+            end
+            return max(info, 1)
+        end
         smax_b = abs(@inbounds d[m]); ll = 0; split = false
         @inbounds for lll in 1:(m - 1)
             llc = m - lll; abse = abs(e[llc])
@@ -1326,7 +1565,7 @@ function bdsqr!(
             sll > zero(R) && (shift / sll)^2 < epsv && (shift = zero(R))
         end
         iter += m - ll
-        if shift == zero(R)
+        if _valzero(shift)
             if idir == 1
                 cs = one(R); oldcs = one(R); sn = zero(R); oldsn = zero(R)
                 @inbounds for i in ll:(m - 1)
@@ -1419,10 +1658,10 @@ function bdsqr!(
             _swap_rows_cx!(Vt, i, k); _swap_cols!(U, i, k); _swap_rows_cx!(C, i, k)
         end
     end
-    return d, Vt, U, C
+    return 0
 end
 
-@inline function _rot_cols_negate!(M::AbstractMatrix{Float64}, j::Int)
+@inline function _rot_cols_negate!(M::AbstractMatrix, j::Int)
     return @inbounds for i in 1:size(M, 1)
         M[i, j] = -M[i, j]
     end
@@ -1452,9 +1691,9 @@ end
     end
 end
 
-# --- Stage 3: driver. A = Q·B·Pᵀ (gebrd) and B = Ub·Σ·Vbᵀ (bdsqr) ⟹ A = (Q·Ub)·Σ·(P·Vb)ᵀ ---------
-# Build Q (m×n) and P (n×n) from the stored reflectors, then let bdsqr accumulate Ub,Vb into them.
-# Returns (U, S, Vt): U is m×n (thin), S length-n descending, Vt is n×n. ponytail: m<n via transpose.
+# --- Stage 3: driver. A = Q·B·Pᵀ (gebrd) and B = Ub·Σ·Vbᵀ (bdsdc) ⟹ A = (Q·Ub)·Σ·(P·Vb)ᵀ ---------
+# Ub and Vb come from the bidiagonal SVD; Q and P are then applied to them as blocked reflectors, never
+# formed. U is m×n (thin) or m×m, S length-n descending, Vt is n×n. m<n goes through the transpose.
 
 # Apply Q = H(1)···H(k) (standard reflectors, columns of Vfull, implicit unit diagonal already made
 # explicit; roff = row offset of reflector i's support below its index) to C from the left, in place:
@@ -1569,10 +1808,44 @@ function _svd_ctranspose!(B::AbstractMatrix{T}, A::AbstractMatrix{T}) where {T <
     return B
 end
 
+# Output-size checks for the in-place drivers, made before anything is written: U at least m×nu,
+# S at least min(m,n), Vt at least nv×n, where nu = m (full_u and m > n) or min(m,n), and nv = n
+# (full_v and n > m) or min(m,n).
+@noinline _throw_svd_dim(name::Symbol, r::Int, c::Int, gr::Int, gc::Int) =
+    throw(DimensionMismatch(lazy"gesvd!: $name must be at least $r×$c, got $gr×$gc"))
+@noinline _throw_svd_len(op::Symbol, need::Int, got::Int) =
+    throw(DimensionMismatch(lazy"$op: S must have length at least $need, got $got"))
+@inline function _gesvd_chk(m::Int, n::Int, U, S, Vt, full_u::Bool, full_v::Bool)
+    mn = min(m, n)
+    nu = (full_u && m > n) ? m : mn
+    nv = (full_v && n > m) ? n : mn
+    (size(U, 1) >= m && size(U, 2) >= nu) || _throw_svd_dim(:U, m, nu, size(U, 1), size(U, 2))
+    length(S) >= mn || _throw_svd_len(:gesvd!, mn, length(S))
+    (size(Vt, 1) >= nv && size(Vt, 2) >= n) || _throw_svd_dim(:Vt, nv, n, size(Vt, 1), size(Vt, 2))
+    return nothing
+end
+# Reference quick return for an A with no rows or no columns: there are no singular values, and a
+# full factor is the identity.
+function _gesvd_empty!(U, Vt, m::Int, n::Int, full_u::Bool, full_v::Bool)
+    if full_u
+        @inbounds for j in 1:m, i in 1:m
+            U[i, j] = i == j
+        end
+    end
+    if full_v
+        @inbounds for j in 1:n, i in 1:n
+            Vt[i, j] = i == j
+        end
+    end
+    return 0
+end
+
 # ── in-place SVD core (m ≥ n) ─────────────────────────────────────────────────────────────────────────
 # Writes into caller U (m×nu), S (length n), Vt (n×n). ALL scratch comes from ws (grown once up front) ⇒
 # 0-alloc steady state. Destroys A. nu = m if full_u&&m>n (form the orthonormal complement of range(A)),
 # else n (=min). full_v is handled one level up (transpose), so here Vt is always n×n.
+# Returns LAPACK's `info`: 0, or > 0 when the bidiagonal SVD did not converge (U, S, Vt are then not
+# written).
 function _gesvd_core!(
         A::AbstractMatrix{Float64}, U::AbstractMatrix{Float64}, S::AbstractVector{Float64},
         Vt::AbstractMatrix{Float64}, ws::SVDWorkspace{Float64}; full_u::Bool = false
@@ -1592,10 +1865,11 @@ function _gesvd_core!(
         @inbounds for i in 1:n
             Lvec[i, i] = 1.0; Rvec[i, i] = 1.0
         end
-        bdsqr!(d, e, Lvec, Rvec)                 # B = Lvec·diag(d)·Rvecᵀ
+        info = _bdsqr_info!(d, e, Lvec, Rvec)    # B = Lvec·diag(d)·Rvecᵀ
     else
-        bdsdc!(d, e, Lvec, Rvec, ws)             # svals→d; Lvec=Vl (left), Rvec=Ul (right)
+        info = _bdsdc_info!(d, e, Lvec, Rvec, ws)   # B = Lvec·diag(d)·Rvecᵀ
     end
+    iszero(info) || return info
     s = d
     # U_A = Q·[Lvec 0; 0 I]. Full-U (m>n): trailing bidiagonal rows are zero ⇒ Ub_full = [Lvec 0; 0 I_{m−n}];
     # the extra unit columns pushed through Q become the orthonormal complement of range(A). ws.UApad's row
@@ -1647,34 +1921,44 @@ function _gesvd_core!(
         U[i, j] = UA[i, j]
     end
     _svd_transpose!(Vt, Vmat)                   # Vt = V_Aᵀ (n×n)
-    return U, S, Vt
+    return 0
 end
 
 # In-place SVD values core (m ≥ n): fill S (length n) with the singular values. 0-alloc steady state.
+# Grows only what this path reads: the gebrd panels, the dqds array and d, e, τ. Returns `info`.
 function _svals_core!(A::AbstractMatrix{Float64}, S::AbstractVector{Float64}, ws::SVDWorkspace{Float64})
     m, n = size(A)
-    _svd_grow!(ws, m, n, n)
+    _svd_grow_bidiag!(ws, m, n)
+    ws.d = _gv(ws.d, n); ws.e = _gv(ws.e, max(n, 1)); ws.tauq = _gv(ws.tauq, n); ws.taup = _gv(ws.taup, n)
     d = view(ws.d, 1:n); e = view(ws.e, 1:max(n - 1, 0))
     tauq = view(ws.tauq, 1:n); taup = view(ws.taup, 1:n)
     gebrd!(A, d, e, tauq, taup, ws)
-    # dqds (dlasq) for singular VALUES — ~1.7× faster than the QR bdsqr!; QR is the rare-failure fallback.
-    _dlasq1!(d, e, ws.dqds_Z, ws.dqds_st) != 0 && bdsqr!(d, e, nothing, nothing)
+    # dqds (dlasq) for singular VALUES; it leaves (|d|, e) intact when it fails, and QR takes over.
+    info = _dlasq1!(d, e, ws.dqds_Z, ws.dqds_st)
+    iszero(info) || (info = _bdsqr_info!(d, e, nothing, nothing))
+    iszero(info) || return info
     @inbounds for i in 1:n
         S[i] = d[i]
     end
-    return S
+    return 0
 end
 
 # ── in-place entries (caller provides the output buffers; 0-alloc steady state) ─────────────────────────
 # Full SVD: writes into U (m×nu / m×m), S (min), Vt (ncv×n / n×n). full_u: U's m×m complement (m>n).
 # full_v: Vt's n×n complement (n>m) — realized via the transpose path (full_v on A ≡ full_u on Aᵀ).
 # m<n: SVD Aᵀ (tall) = Ū·Σ·V̄ᵀ ⟹ A = V̄·Σ·Ūᵀ ⟹ U(A)=V̄=(V̄ᵀ)ᵀ, Vt(A)=Ūᵀ. All staging (Aᵀ, Ū, V̄ᵀ) from ws.
-function gesvd!(
+#
+# `_gesvd_info!` returns LAPACK's `info` (0, or > 0 when the bidiagonal SVD did not converge; the
+# outputs are then not written). `gesvd!` throws `LAPACKException(info)` instead. Undersized outputs
+# throw `DimensionMismatch` from both.
+function _gesvd_info!(
         A::AbstractMatrix{Float64}, U::AbstractMatrix{Float64}, S::AbstractVector{Float64},
         Vt::AbstractMatrix{Float64}; full_u::Bool = false, full_v::Bool = false
     )
     Base.require_one_based_indexing(A, U, S, Vt)
     m, n = size(A)
+    _gesvd_chk(m, n, U, S, Vt, full_u, full_v)
+    iszero(min(m, n)) && return _gesvd_empty!(U, Vt, m, n, full_u, full_v)
     ws = _svdws()
     if m < n
         ws.trbuf = _gm(ws.trbuf, n, m)
@@ -1682,83 +1966,159 @@ function gesvd!(
         nU = (full_v && n > m) ? n : m           # Ū columns (full_v(A) ≡ full_u(Aᵀ)); full_u(A) adds nothing
         ws.Usc = _gm(ws.Usc, n, nU); ws.Vtsc = _gm(ws.Vtsc, m, m)
         Usc = view(ws.Usc, 1:n, 1:nU); Vtsc = view(ws.Vtsc, 1:m, 1:m)
-        _gesvd_core!(At, Usc, S, Vtsc, ws; full_u = full_v)
+        info = _gesvd_core!(At, Usc, S, Vtsc, ws; full_u = full_v)
+        iszero(info) || return info
         _svd_transpose!(U, Vtsc)                 # U(A) = (V̄ᵀ)ᵀ  (m×m)
         _svd_transpose!(Vt, Usc)                 # Vt(A) = Ūᵀ  (nU×n)
-        return U, S, Vt
+        return 0
     end
-    _gesvd_core!(A, U, S, Vt, ws; full_u = full_u)
+    return _gesvd_core!(A, U, S, Vt, ws; full_u)
+end
+@gated function gesvd!(
+        A::AbstractMatrix{Float64}, U::AbstractMatrix{Float64}, S::AbstractVector{Float64},
+        Vt::AbstractMatrix{Float64}; full_u::Bool = false, full_v::Bool = false
+    )
+    Base.require_one_based_indexing(A, U, S, Vt)
+    info = _gesvd_info!(A, U, S, Vt; full_u, full_v)
+    iszero(info) || throw(LAPACKException(info))
     return U, S, Vt
 end
 
-# In-place singular values: fill S (length min(m,n)). 0-alloc steady state.
 # ── GENERIC (T<:Real) SVD: singular VALUES ────────────────────────────────────────────────────────────
-# req#3, so a ForwardDiff.Dual / Float16 / BigFloat matrix can reach SVD at all. Like the generic QR this
-# is assembly from pieces that were already generic, not new numerics:
+# So that a ForwardDiff.Dual / Float32 / Float16 / BigFloat matrix has an SVD. Assembled from generic
+# pieces:
 #   * `_larfg!` (LAPACK τ), `_house_left!`, `_larf_right!` (hessenberg.jl, T<:Number) — the reflectors;
-#   * `bdsqr!`, `_bdsqr_sweep!`, `_svd_2x2_smin`, `_svd_sort!`, `_givens` — the bidiagonal QR stage,
-#     all pure scalar Givens work, widened to T<:Real above (Float64 codegen unchanged).
-# The Float64 path keeps its blocked `gebrd!` + dqds (`_dlasq1!`); this one is UNBLOCKED and skips dqds,
-# because blocking and dqds are performance, not correctness. Float64 remains the more specific method.
+#   * `_bdsqr_info!` — the dbdsqr iteration on the bidiagonal, generic over T<:Real.
+# The Float64 path has a blocked `gebrd!` and dqds (`_dlasq1!`); this one is UNBLOCKED and uses the QR
+# iteration only. Float64 remains the more specific method.
 #
 # Unblocked bidiagonalisation, LAPACK dgebd2, m >= n. `_larfg!` leaves x[1] at α and writes the essential
 # v into x[2:], and both appliers take v[1] ≡ 1 implicitly — so the whole view is passed and α ignored.
+#
+# A column or row that is zero in value from the pivot on, but not in its partials, gets the identity as
+# its reflector and its partials are dropped. The factors then have no derivative, and `strict` throws.
+# The singular values may still have one: in value the bidiagonal splits there, and what was dropped
+# couples vectors of different blocks, which changes a simple nonzero singular value only to second
+# order. With `strict = false` the function returns whether anything was dropped.
 function _gebrd_unblocked!(
         A::AbstractMatrix{T}, d::AbstractVector{T}, e::AbstractVector{T},
-        tauq::AbstractVector{T}, taup::AbstractVector{T}
+        tauq::AbstractVector{T}, taup::AbstractVector{T}; strict::Bool = true
     ) where {T <: Real}
-    m, n = size(A)
+    m, n = size(A); dropped = false
     @inbounds for i in 1:n
         βq, τq = _larfg!(view(A, i:m, i))                       # annihilate below the diagonal
+        if _larfg_drops(τq, view(A, i:m, i))
+            strict && _throw_larfg_nodiff(:gebrd!, :column, i)
+            dropped = true
+        end
         d[i] = βq; tauq[i] = τq
         i < n && _house_left!(view(A, i:m, (i + 1):n), view(A, i:m, i), τq)
         if i < n
             βp, τp = _larfg!(view(A, i, (i + 1):n))             # annihilate right of the superdiagonal
+            if _larfg_drops(τp, view(A, i, (i + 1):n))
+                strict && _throw_larfg_nodiff(:gebrd!, :row, i)
+                dropped = true
+            end
             e[i] = βp; taup[i] = τp
             i < m && _larf_right!(view(A, (i + 1):m, (i + 1):n), view(A, i, (i + 1):n), τp)
         end
     end
-    return A
+    return dropped
 end
-
-function gesvd_vals!(A::AbstractMatrix{T}, S::AbstractVector{T}) where {T <: Real}
-    Base.require_one_based_indexing(A, S)
-    m, n = size(A)
-    min(m, n) == 0 && return S
-    if m < n                                                    # σ(A) = σ(Aᵀ) — reduce to the tall case
-        At = Matrix{T}(undef, n, m)
-        @inbounds for j in 1:n, i in 1:m
-            At[j, i] = A[i, j]
-        end
-        return gesvd_vals!(At, S)
+# A singular value that is zero or repeated has no derivative of its own once partials were dropped.
+function _svals_nodiff_chk(S::AbstractVector, n::Int)
+    tol = n * eps(typeof(_l1v(S[1]))) * _l1v(S[1])
+    for i in 1:n
+        (_l1v(S[i]) <= tol || (i < n && _l1v(S[i] - S[i + 1]) <= tol)) && _throw_svals_nodiff(i)
     end
-    d = zeros(T, n); e = zeros(T, max(n - 1, 0))
-    tauq = zeros(T, n); taup = zeros(T, n)
-    _gebrd_unblocked!(A, d, e, tauq, taup)
-    bdsqr!(d, e, nothing, nothing)
-    @inbounds for i in 1:min(length(S), n)
+    return nothing
+end
+@noinline _throw_svals_nodiff(i::Int) =
+    throw(ArgumentError(lazy"gesvd!: singular value $i is zero or repeated and has no derivative at this matrix"))
+
+# Singular values of a tall (m ≥ n) generic-real A into S[1:n], with caller scratch. Returns `info`.
+function _svals_tall!(A::AbstractMatrix{T}, S::AbstractVector{T}, d, e, tauq, taup) where {T <: Real}
+    n = size(A, 2)
+    dropped = _gebrd_unblocked!(A, d, e, tauq, taup; strict = false)
+    info = _bdsqr_info!(d, e, nothing, nothing)
+    iszero(info) || return info
+    @inbounds for i in 1:n
         S[i] = d[i]
     end
+    dropped && _svals_nodiff_chk(S, n)
+    return 0
+end
+
+# σ(A) = σ(Aᵀ), so a wide A is transposed into scratch and reduced as a tall matrix. The scratch is
+# borrowed from the arena for isbits element types (dual numbers included), which keeps the entry
+# allocation-free; the arena's handles are pointer-backed, so a non-isbits type (BigFloat) uses heap
+# arrays instead.
+function _gesvd_vals_info!(A::AbstractMatrix{T}, S::AbstractVector{T}) where {T <: Real}
+    Base.require_one_based_indexing(A, S)
+    m, n = size(A); mn = min(m, n)
+    length(S) >= mn || _throw_svd_len(:gesvd_vals!, mn, length(S))
+    iszero(mn) && return 0
+    if !isbitstype(T)
+        d = zeros(T, mn); e = zeros(T, mn - 1); tauq = zeros(T, mn); taup = zeros(T, mn)
+        m >= n && return _svals_tall!(A, S, d, e, tauq, taup)
+        Ah = zeros(T, n, m)
+        _svd_ctranspose!(Ah, A)
+        return _svals_tall!(Ah, S, d, e, tauq, taup)
+    end
+    # ESCAPE AUDIT (@scope arn): the five borrows reach `_svals_tall!`, which reads and writes them
+    # elementwise and returns an Int; S is the caller's.
+    @scope arn begin
+        db = borrow!(arn, T, mn); eb = borrow!(arn, T, mn - 1)
+        tq = borrow!(arn, T, mn); tp = borrow!(arn, T, mn)
+        if m < n
+            At = borrow!(arn, T, n, m)
+            _svd_ctranspose!(At, A)
+            return _svals_tall!(At, S, db, eb, tq, tp)
+        end
+        return _svals_tall!(A, S, db, eb, tq, tp)
+    end
+end
+
+"""
+    gesvd_vals!(A, S) -> S
+
+Singular values of `A` (m×n) in descending order into `S[1:min(m,n)]`. `A` is destroyed. Float64 and
+complex `A` use a blocked bidiagonalization and dqds; any other real element type (Float32, BigFloat,
+dual numbers) uses an unblocked bidiagonalization and the QR iteration. Allocation-free at steady
+state for isbits element types.
+
+Throws `DimensionMismatch` if `S` is shorter than `min(m,n)` and `LAPACKException(info)` if the
+bidiagonal iteration does not converge.
+"""
+@gated function gesvd_vals!(A::AbstractMatrix{T}, S::AbstractVector{T}) where {T <: Real}
+    Base.require_one_based_indexing(A, S)
+    info = _gesvd_vals_info!(A, S)
+    iszero(info) || throw(LAPACKException(info))
     return S
 end
 
-function gesvd!(A::AbstractMatrix{T}; want_vectors::Bool = true) where {T <: Real}
+@gated function gesvd!(A::AbstractMatrix{T}; want_vectors::Bool = true) where {T <: Real}
     Base.require_one_based_indexing(A)
     # Singular VECTORS for the generic path would need a generic orgbr (accumulate the bidiagonalisation
     # reflectors into U and Vᵀ) plus vector-carrying bdsqr rotations. Not implemented — and an explicit
     # error is the honest outcome, since silently returning values where vectors were asked for is the
     # worse failure. Float64/complex keep the full driver.
-    want_vectors && throw(ArgumentError(
-        "gesvd!: singular vectors are implemented for Float64 and complex only; " *
-        "for $(T) pass want_vectors=false (singular values are supported)"))
+    want_vectors && throw(
+        ArgumentError(
+            "gesvd!: singular vectors are implemented for Float64 and complex only; " *
+                "for $(T) pass want_vectors=false (singular values are supported)"
+        )
+    )
     S = Vector{T}(undef, min(size(A)...))
     gesvd_vals!(A, S)
     return (S,)
 end
 
-function gesvd_vals!(A::AbstractMatrix{Float64}, S::AbstractVector{Float64})
+function _gesvd_vals_info!(A::AbstractMatrix{Float64}, S::AbstractVector{Float64})
     Base.require_one_based_indexing(A, S)
     m, n = size(A)
+    length(S) >= min(m, n) || _throw_svd_len(:gesvd_vals!, min(m, n), length(S))
+    iszero(min(m, n)) && return 0
     ws = _svdws()
     if m < n                                      # σ(A) = σ(Aᵀ)
         ws.trbuf = _gm(ws.trbuf, n, m)
@@ -1767,10 +2127,16 @@ function gesvd_vals!(A::AbstractMatrix{Float64}, S::AbstractVector{Float64})
     end
     return _svals_core!(A, S, ws)
 end
+@gated function gesvd_vals!(A::AbstractMatrix{Float64}, S::AbstractVector{Float64})
+    Base.require_one_based_indexing(A, S)
+    info = _gesvd_vals_info!(A, S)
+    iszero(info) || throw(LAPACKException(info))
+    return S
+end
 
 # Full SVD of A (Float64), convenience allocating form. want_vectors=false → (S,); true → (U, S, Vᵀ),
 # economy (U m×min, Vᵀ min×n). Allocates the outputs, then calls the 0-alloc in-place entry.
-function gesvd!(A::AbstractMatrix{Float64}; want_vectors::Bool = true)
+@gated function gesvd!(A::AbstractMatrix{Float64}; want_vectors::Bool = true)
     Base.require_one_based_indexing(A)
     m, n = size(A); mn = min(m, n)
     if !want_vectors
@@ -1785,38 +2151,58 @@ function gesvd!(A::AbstractMatrix{Float64}; want_vectors::Bool = true)
     return U, S, Vt
 end
 
-# Complex SVD singular VALUES (zgesvd, want_vectors=false): complex bidiagonalization (gebd2!, real d,e) →
-# the REUSED real-bidiagonal stage 2 (bdsqr! on real d,e). σ(A)=σ(Aᵀ), so m<n transposes to tall. Vectors
-# (the complex back-transform of Q,P onto the real bidiagonal vectors) are the follow-up. ponytail: local
-# d,e,τ scratch (values path only); the SVDWorkspace real/complex split lands with the vectors path.
-function gesvd_vals!(A::AbstractMatrix{T}, S::AbstractVector{<:Real}) where {T <: BlasComplex}
-    Base.require_one_based_indexing(A, S)
+# Complex SVD singular VALUES (zgesvd, want_vectors=false): blocked complex bidiagonalization (real d,e)
+# → dqds on the real bidiagonal, with the QR iteration as the fallback when dqds reports a failure.
+# σ(A)=σ(Aᵀ), so m<n transposes to tall. d and e are Float64 for ComplexF32 too: dqds is a Float64
+# kernel, and σ is rounded into S's element type at the end. All scratch is arena-borrowed.
+function _zsvals_tall!(
+        A::AbstractMatrix{T}, S::AbstractVector{<:Real}, d, e, tauq, taup, ws::SVDWorkspace{T}
+    ) where {T <: BlasComplex}
     m, n = size(A)
-    if m < n                                                  # tall via transpose (σ preserved). Explicit copy
-        At = Matrix{T}(undef, n, m)                            # into a concrete Matrix — permutedims on a PtrMatrix
-        @inbounds for j in 1:n, i in 1:m
-            At[j, i] = A[i, j]
-        end   # yields a non-trim-safe PermutedDimsArray path.
-        return gesvd_vals!(At, S)
-    end
-    ws = _svdws(T)
     _svd_grow_bidiag!(ws, m, n)
-    # Bidiagonal d,e in Float64 unconditionally: bdsqr! is the Float64 implicit-QR core, and the real
-    # bidiagonal of a ComplexF32 A is fine to refine in double (σ then rounded back into S's eltype).
-    d = zeros(Float64, n); e = zeros(Float64, max(n - 1, 0)); tauq = zeros(T, n); taup = zeros(T, n)
+    fill!(d, 0.0); fill!(e, 0.0)
     gebrd!(A, d, e, tauq, taup, ws)                          # blocked zgebrd (zlabrd panels + gemm trailing)
-    # dqds (dlasq) singular VALUES on the real bidiagonal; QR bdsqr! is the rare-failure fallback.
-    _dlasq1!(d, e, ws.dqds_Z, ws.dqds_st) != 0 && bdsqr!(d, e, nothing, nothing)
+    info = _dlasq1!(d, e, ws.dqds_Z, ws.dqds_st)
+    iszero(info) || (info = _bdsqr_info!(d, e, nothing, nothing))
+    iszero(info) || return info
     @inbounds for i in 1:n
         S[i] = d[i]
     end
+    return 0
+end
+function _gesvd_vals_info!(A::AbstractMatrix{T}, S::AbstractVector{<:Real}) where {T <: BlasComplex}
+    Base.require_one_based_indexing(A, S)
+    m, n = size(A); mn = min(m, n)
+    length(S) >= mn || _throw_svd_len(:gesvd_vals!, mn, length(S))
+    iszero(mn) && return 0
+    ws = _svdws(T)
+    # ESCAPE AUDIT (@scope arn): the borrows reach `_zsvals_tall!` and, through it, `gebrd!`, dqds and
+    # the QR iteration, which read and write them and retain nothing; S is the caller's.
+    @scope arn begin
+        db = borrow!(arn, Float64, mn); eb = borrow!(arn, Float64, max(mn - 1, 0))
+        tq = borrow!(arn, T, mn); tp = borrow!(arn, T, mn)
+        if m < n
+            At = borrow!(arn, T, n, m)
+            @inbounds for j in 1:n, i in 1:m
+                At[j, i] = A[i, j]
+            end
+            return _zsvals_tall!(At, S, db, eb, tq, tp, ws)
+        end
+        return _zsvals_tall!(A, S, db, eb, tq, tp, ws)
+    end
+end
+@gated function gesvd_vals!(A::AbstractMatrix{T}, S::AbstractVector{<:Real}) where {T <: BlasComplex}
+    Base.require_one_based_indexing(A, S)
+    info = _gesvd_vals_info!(A, S)
+    iszero(info) || throw(LAPACKException(info))
     return S
 end
 # ── Complex in-place SVD core (m ≥ n), mirrors _gesvd_core! (the _heev! pattern for SVD) ────────────────
 # gebrd! (complex; real d,e + complex tauq/taup) → REAL bidiagonal SVD (bdsqr!/bdsdc! into real Lvec/Rvec)
 # → realify into complex U/V staging → apply complex Q (tauq) / P (taup) back-transforms → Vᴴ = conjugate
-# transpose. B is REAL, so its singular-vector blocks are REAL scratch (allocated here — perf/0-alloc is the
-# follow-up). nu = m when full_u&&m>n (orthonormal complement of range(A)), else n.
+# transpose. B is REAL, so its singular-vector blocks are REAL scratch, borrowed from the arena like the
+# rest. nu = m when full_u&&m>n (orthonormal complement of range(A)), else n. Returns LAPACK's `info`:
+# 0, or > 0 when the bidiagonal SVD did not converge (U, S, Vt are then not written).
 function _zgesvd_core!(
         A::AbstractMatrix{T}, U::AbstractMatrix{T}, S::AbstractVector{R},
         Vt::AbstractMatrix{T}, ws::SVDWorkspace{T}; full_u::Bool = false
@@ -1825,115 +2211,128 @@ function _zgesvd_core!(
     nu = (full_u && m > n) ? m : n
     _svd_grow_bidiag!(ws, m, n)
     # ARENA ESCAPE AUDIT (@scope arn). Nine borrows, all released here; nothing borrowed reaches the
-    # caller. `d`/`e` go into gebrd! and then bdsqr!/bdsdc!, which write them and return them; `s = d` is
+    # caller. `d`/`e` go into gebrd! and then the bidiagonal SVD, which write them; `s = d` is
     # read out element-by-element into the caller's `S`. `Lvec`/`Rvec` are written by the bidiagonal SVD
     # and read into `UA`/`VA`. `UA` is copied into the caller's `U` and `VA` is conjugate-transposed into
-    # the caller's `Vt` — both COPIES, so the returned tuple holds only caller storage. `VQ`/`VP` reach
+    # the caller's `Vt` — both COPIES. `VQ`/`VP` reach
     # only `_zapply_reflectors_left!`, which uses them as reflector panels and returns its `C` argument.
     # `_svd_sort!` permutes in place and returns nothing borrowed.
     #
-    # Every callee takes `AbstractVector`/`AbstractMatrix`, so a PtrMatrix is accepted — and the two
-    # rotation kernels these reach, `_rot_cols!` (this file) and `_jac_right!` (svd_dc.jl), were moved off
-    # `isa StridedMatrix` onto `_strided1` in the stage-3 fast-path audit precisely so this conversion
-    # would not silently drop them to the scalar path. That was written then as a change for a file the
-    # arena had not reached yet; this is the commit that reaches it.
+    # Every callee takes `AbstractVector`/`AbstractMatrix`, so a PtrMatrix is accepted, and the
+    # rotation kernel these reach, `_rot_cols!` (this file), tests
+    # `_strided1` rather than `isa StridedMatrix`, so a PtrMatrix keeps its SIMD path.
     @scope arn begin
-    d = borrow!(arn, Float64, n); fill!(d, 0.0)
-    e = borrow!(arn, Float64, max(n - 1, 0)); fill!(e, 0.0)
-    # `zeros`, not `undef`, in the original — kept. gebrd! writes both, but the zeroing was not verified
-    # dead and an O(n) fill against an O(mn²) reduction is not worth the risk of finding out here.
-    tauq = borrow!(arn, T, n); taup = borrow!(arn, T, n)
-    gebrd!(A, d, e, tauq, taup, ws)                     # complex bidiagonalization (real d,e; complex τ)
-    # REAL bidiagonal SVD: B = Lvec·diag(d)·Rvecᵀ (bdsqr for the trivial n ≤ 1, D&C otherwise — mirror the real
-    # core). Lvec/Rvec are REAL (B is real bidiagonal); the D&C reuses the Float64 global workspace.
-    Lvec = borrow!(arn, Float64, n, n); Rvec = borrow!(arn, Float64, n, n)
-    if _svd_vectors_by_qr(n)
-        fill!(Lvec, 0.0); fill!(Rvec, 0.0)
-        @inbounds for i in 1:n
-            Lvec[i, i] = 1.0; Rvec[i, i] = 1.0
+        d = borrow!(arn, Float64, n); fill!(d, 0.0)
+        e = borrow!(arn, Float64, max(n - 1, 0)); fill!(e, 0.0)
+        # Zero-filled: an O(n) fill, and no reader of d/e then depends on gebrd! writing every entry.
+        tauq = borrow!(arn, T, n); taup = borrow!(arn, T, n)
+        gebrd!(A, d, e, tauq, taup, ws)                     # complex bidiagonalization (real d,e; complex τ)
+        # REAL bidiagonal SVD: B = Lvec·diag(d)·Rvecᵀ (bdsqr for the trivial n ≤ 1, D&C otherwise — mirror the real
+        # core). Lvec/Rvec are REAL (B is real bidiagonal); the D&C reuses the Float64 global workspace.
+        Lvec = borrow!(arn, Float64, n, n); Rvec = borrow!(arn, Float64, n, n)
+        if _svd_vectors_by_qr(n)
+            fill!(Lvec, 0.0); fill!(Rvec, 0.0)
+            @inbounds for i in 1:n
+                Lvec[i, i] = 1.0; Rvec[i, i] = 1.0
+            end
+            info = _bdsqr_info!(d, e, Lvec, Rvec)
+        else
+            rws = _svdws()                                  # the D&C scratch lives on the Float64 workspace
+            _svd_grow_dc!(rws, n)
+            info = _bdsdc_info!(d, e, Lvec, Rvec, rws)
         end
-        bdsqr!(d, e, Lvec, Rvec)
-    else
-        rws = _svdws()                                  # grow the Float64 D&C staging on the real workspace
-        rws.dc_diag = _gv(rws.dc_diag, n); rws.dc_subdiag = _gv(rws.dc_subdiag, n)
-        rws.dc_U = _gm(rws.dc_U, n + 1, n + 1)
-        bdsdc!(d, e, Lvec, Rvec, rws)
-    end
-    s = d
-    nb = _fh_bt_nb()                                          # grow the compact-WY back-transform buffers (complex ws)
-    ws.bt_T = _gm(ws.bt_T, nb, nb); ws.bt_G = _gm(ws.bt_G, nb, nb); ws.bt_W = _gm(ws.bt_W, nb, max(nu, n))
-    # U_A = Q·[Lvec 0; 0 I]: realify Lvec into the complex staging, push the n+1:nu unit columns through Q
-    # (they become the orthonormal complement of range(A) when full_u & m>n). Q applied BLOCKED (zunmbr).
-    UA = borrow!(arn, T, m, nu)
-    fill!(UA, zero(T))
-    @inbounds for j in 1:n, i in 1:n
-        UA[i, j] = T(Lvec[i, j])
-    end
-    @inbounds for j in (n + 1):nu
-        UA[j, j] = one(T)
-    end
-    VQ = borrow!(arn, T, m, n)                           # explicit unit-trapezoid Q panel (un-conjugated essentials)
-    fill!(VQ, zero(T))
-    @inbounds for j in 1:n
-        VQ[j, j] = one(T)
-        for i in (j + 1):m
-            VQ[i, j] = A[i, j]
+        iszero(info) || return info
+        s = d
+        nb = _fh_bt_nb()                                          # grow the compact-WY back-transform buffers (complex ws)
+        ws.bt_T = _gm(ws.bt_T, nb, nb); ws.bt_G = _gm(ws.bt_G, nb, nb); ws.bt_W = _gm(ws.bt_W, nb, max(nu, n))
+        # U_A = Q·[Lvec 0; 0 I]: realify Lvec into the complex staging, push the n+1:nu unit columns through Q
+        # (they become the orthonormal complement of range(A) when full_u & m>n). Q applied BLOCKED (zunmbr).
+        UA = borrow!(arn, T, m, nu)
+        fill!(UA, zero(T))
+        @inbounds for j in 1:n, i in 1:n
+            UA[i, j] = T(Lvec[i, j])
         end
-    end
-    _zapply_reflectors_left!(VQ, tauq, UA, n, nb, 0, ws)
-    # V_A = P·Rvec (realify Rvec, apply the right reflectors BLOCKED; P essentials are CONJUGATED).
-    VA = borrow!(arn, T, n, n)
-    @inbounds for j in 1:n, i in 1:n
-        VA[i, j] = T(Rvec[i, j])
-    end
-    if n > 1
-        VP = borrow!(arn, T, n, n - 1)   # an `if`, not a loop — one borrow per call, which @scope allows
-        fill!(VP, zero(T))
-        @inbounds for j in 1:(n - 1)
-            VP[j + 1, j] = one(T)
-            for r in (j + 2):n
-                VP[r, j] = conj(A[j, r])
+        @inbounds for j in (n + 1):nu
+            UA[j, j] = one(T)
+        end
+        VQ = borrow!(arn, T, m, n)                           # explicit unit-trapezoid Q panel (un-conjugated essentials)
+        fill!(VQ, zero(T))
+        @inbounds for j in 1:n
+            VQ[j, j] = one(T)
+            for i in (j + 1):m
+                VQ[i, j] = A[i, j]
             end
         end
-        _zapply_reflectors_left!(VP, taup, VA, n - 1, nb, 1, ws)
-    end
-    _svd_sort!(s, UA, VA)                                # descending; complement cols n+1:nu untouched
-    @inbounds for i in 1:n
-        S[i] = R(s[i])
-    end
-    @inbounds for j in 1:nu, i in 1:m
-        U[i, j] = UA[i, j]
-    end
-    _svd_ctranspose!(Vt, VA)                             # Vt = V_Aᴴ (CONJUGATE transpose — n×n)
-    return U, S, Vt
+        _zapply_reflectors_left!(VQ, tauq, UA, n, nb, 0, ws)
+        # V_A = P·Rvec (realify Rvec, apply the right reflectors BLOCKED; P essentials are CONJUGATED).
+        VA = borrow!(arn, T, n, n)
+        @inbounds for j in 1:n, i in 1:n
+            VA[i, j] = T(Rvec[i, j])
+        end
+        if n > 1
+            VP = borrow!(arn, T, n, n - 1)   # an `if`, not a loop — one borrow per call, which @scope allows
+            fill!(VP, zero(T))
+            @inbounds for j in 1:(n - 1)
+                VP[j + 1, j] = one(T)
+                for r in (j + 2):n
+                    VP[r, j] = conj(A[j, r])
+                end
+            end
+            _zapply_reflectors_left!(VP, taup, VA, n - 1, nb, 1, ws)
+        end
+        _svd_sort!(s, UA, VA)                                # descending; complement cols n+1:nu untouched
+        @inbounds for i in 1:n
+            S[i] = R(s[i])
+        end
+        @inbounds for j in 1:nu, i in 1:m
+            U[i, j] = UA[i, j]
+        end
+        _svd_ctranspose!(Vt, VA)                             # Vt = V_Aᴴ (CONJUGATE transpose — n×n)
+        return 0
     end                                                  # @scope arn
 end
 
 # Complex full SVD (in-place; caller provides U/S/Vt). m<n via the CONJUGATE transpose: SVD(Aᴴ)=Ū·Σ·V̄ᴴ ⟹
 # A=V̄·Σ·Ūᴴ ⟹ U(A)=V̄=(V̄ᴴ)ᴴ, Vᴴ(A)=Ūᴴ (σ preserved). full_u/full_v mirror the real path (full_v(A)≡full_u(Aᴴ)).
-function gesvd!(
+# `_gesvd_info!` returns `info`; `gesvd!` throws `LAPACKException(info)`, as in the real method.
+function _gesvd_info!(
         A::AbstractMatrix{T}, U::AbstractMatrix{T}, S::AbstractVector{<:Real},
         Vt::AbstractMatrix{T}; full_u::Bool = false, full_v::Bool = false
     ) where {T <: Complex}
     Base.require_one_based_indexing(A, U, S, Vt)
     m, n = size(A)
+    _gesvd_chk(m, n, U, S, Vt, full_u, full_v)
+    iszero(min(m, n)) && return _gesvd_empty!(U, Vt, m, n, full_u, full_v)
     ws = _svdws(T)
-    if m < n
-        At = Matrix{T}(undef, n, m); _svd_ctranspose!(At, A)     # At = Aᴴ (tall, n>m)
-        nU = (full_v && n > m) ? n : m
-        Usc = Matrix{T}(undef, n, nU); Vtsc = Matrix{T}(undef, m, m)
-        _zgesvd_core!(At, Usc, S, Vtsc, ws; full_u = full_v)
+    m >= n && return _zgesvd_core!(A, U, S, Vt, ws; full_u)
+    nU = (full_v && n > m) ? n : m
+    # ESCAPE AUDIT (@scope arn): Aᴴ and the two staging factors reach `_zgesvd_core!`, which retains
+    # nothing, and are copied (conjugate-transposed) into the caller's U and Vt before the block ends.
+    @scope arn begin
+        At = borrow!(arn, T, n, m)                               # At = Aᴴ (tall, n>m)
+        Usc = borrow!(arn, T, n, nU)
+        Vtsc = borrow!(arn, T, m, m)
+        _svd_ctranspose!(At, A)
+        info = _zgesvd_core!(At, Usc, S, Vtsc, ws; full_u = full_v)
+        iszero(info) || return info
         _svd_ctranspose!(U, Vtsc)                                # U(A) = V̄ = (V̄ᴴ)ᴴ  (m×m)
         _svd_ctranspose!(Vt, Usc)                                # Vt(A) = Ūᴴ  (nU×n)
-        return U, S, Vt
+        return 0
     end
-    _zgesvd_core!(A, U, S, Vt, ws; full_u = full_u)
+end
+@gated function gesvd!(
+        A::AbstractMatrix{T}, U::AbstractMatrix{T}, S::AbstractVector{<:Real},
+        Vt::AbstractMatrix{T}; full_u::Bool = false, full_v::Bool = false
+    ) where {T <: Complex}
+    Base.require_one_based_indexing(A, U, S, Vt)
+    info = _gesvd_info!(A, U, S, Vt; full_u, full_v)
+    iszero(info) || throw(LAPACKException(info))
     return U, S, Vt
 end
 
 # Complex full SVD (zgesvd), convenience allocating form. want_vectors=false → (S,); true → (U, S, Vᴴ),
 # economy (U m×min, Vᴴ min×n). Mirrors the Float64 convenience entry.
-function gesvd!(A::AbstractMatrix{T}; want_vectors::Bool = true) where {T <: BlasComplex}
+@gated function gesvd!(A::AbstractMatrix{T}; want_vectors::Bool = true) where {T <: BlasComplex}
     Base.require_one_based_indexing(A)
     m, n = size(A); mn = min(m, n)
     if !want_vectors

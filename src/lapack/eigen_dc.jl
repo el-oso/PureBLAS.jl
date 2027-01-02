@@ -1,192 +1,277 @@
 # Symmetric TRIDIAGONAL eigensolver via Cuppen divide-and-conquer (LAPACK dstedc/dlaed0-4), generic
-# over T<:Real. Mirrors src/svd_dc.jl (validated bidiagonal-SVD D&C) for the recursion tree /
-# bracketed secular-equation root finder, but solves the SIMPLER single-pole eigen secular equation
-# (dlaed4) with a plain dlaed1-style rank-1 tear (no augmented row, ONE Q). The n≤_STEDC_NB base case
+# over T<:Real, with a plain dlaed1-style rank-1 tear (ONE Q).
+# The n≤_STEDC_NB base case
 # recurses to the module's own T-generic _steqr! (src/eigen.jl). Powers M-E2/M-E3 eigenvector paths
 # (_syev!/_heev! jobz='V'); the crossover is algorithm-intrinsic (LAPACK SMLSIZ), not a perf tuning knob.
 #
-# Formulas (deflation tolerance, zhat Löwner product, merge z/rho setup) verified against current
-# Reference-LAPACK dlaed1.f/dlaed2.f/dlaed3.f/dlaed4.f/dlamch.f.
+# The zhat Löwner product and the merge z/rho setup follow Reference-LAPACK dlaed1.f/dlaed2.f/dlaed3.f/
+# dlaed4.f. The deflation tolerance is 8× dlaed2's (see the merge).
 
-# --- generic column rotation (BLAS DROT convention: x←c·x+s·y, y←−s·x+c·y). Kept LOCAL to
-# this D&C (deflation rotations), distinct from svd.jl's _rot_cols! (different sign convention).
-@inline function _drot_cols!(M::AbstractMatrix{T}, j1::Int, j2::Int, c::T, s::T) where {T <: Real}
-    @inbounds @simd for i in 1:size(M, 1)
-        a = M[i, j1]; b = M[i, j2]
-        M[i, j1] = c * a + s * b
-        M[i, j2] = -s * a + c * b
+# ── Secular equation of the symmetric rank-one update (LAPACK dlaed4, dlaed5; dlaed6 is `_laed6` in
+# svd_dc.jl): the roots λ of 1 + rho·Σ z_j²/(d_j − λ) = 0 for d[1] < … < d[n] and rho > 0.
+
+# dlaed4 kernels. With delta_j = d_j − λ and t_j = z_j²/delta_j:
+#   _laed4_sum    Σ t_j over lo:hi at λ = dorg + tau, nothing stored
+#   _laed4_pass!  moves delta over lo:hi to λ = dorg + tau, delta_j = (d_j − dorg) − tau, and returns
+#                 (Σ t_j, Σ (z_j/delta_j)², Σ of the partial sums of t_j)
+# dlaed4 fills DELTA in one loop and sums in a second; here each pole is visited once per step. The
+# sum of partial sums is dlaed4's rounding-error bound ERRETM, formed as a weighted sum so that the
+# loop vectorizes: `up` takes the partial sums upward from lo, otherwise downward from hi.
+@inline function _laed4_sum(z, d, lo::Int, hi::Int, dorg, tau)
+    s = zero(eltype(z))
+    @inbounds @simd for j in lo:hi
+        s += z[j] * z[j] / ((d[j] - dorg) - tau)
     end
-    return M
+    return s
+end
+@inline function _laed4_pass!(z, d, delta, lo::Int, hi::Int, dorg, tau, up::Bool)
+    T = eltype(z)
+    s = zero(T); ds = zero(T); err = zero(T)
+    @inbounds @simd for j in lo:hi
+        dl = (d[j] - dorg) - tau
+        delta[j] = dl
+        t = z[j] / dl
+        zt = z[j] * t
+        s += zt; ds += t * t; err += zt * (up ? hi - j + 1 : j - lo + 1)
+    end
+    return s, ds, err
 end
 
-# --- secular-equation bracketed root finder (ported from svd_dc.jl `_secular_secant`/`_secular_root`,
-# generic in T, taking the equation `sec::F` as a parameter instead of the SVD's paired-pole form).
-function _secular_secant(
-        sec::F, sh::T, left::T, right::T,
-        mu_cur::T, mu_prev::T, f_cur::T, f_prev::T
-    ) where {T <: Real, F}
-    two = T(2); eight = T(8); epsilon = eps(T)
-    if abs(f_prev) < abs(f_cur)
-        f_prev, f_cur = f_cur, f_prev
-        mu_prev, mu_cur = mu_cur, mu_prev
-    end
-    left_cand = T(NaN); right_cand = T(NaN); use_bisection = false
-    sme_sign = (f_prev > 0) == (f_cur > 0)
-    if !sme_sign
-        mn, mx = mu_cur < mu_prev ? (mu_cur, mu_prev) : (mu_prev, mu_cur)
-        left_cand = mn; right_cand = mx
-    end
-    while f_cur != 0 &&
-            abs(mu_cur - mu_prev) > eight * epsilon * max(abs(mu_cur), abs(mu_prev)) &&
-            abs(f_cur - f_prev) > epsilon && !use_bisection
-        a = (f_cur - f_prev) * (mu_prev * mu_cur) / (mu_prev - mu_cur)
-        b = f_cur - a / mu_cur
-        mu_zero = -a / b
-        f_zero = sec(sh, mu_zero)
-        if f_zero < 0
-            left_cand = mu_zero
-        else
-            right_cand = mu_zero
-        end
-        mu_prev = mu_cur; f_prev = f_cur
-        mu_cur = mu_zero; f_cur = f_zero
-        if sh == left && (mu_cur < 0 || mu_cur > right - left)
-            use_bisection = true
-        end
-        if sh == right && (mu_cur > 0 || mu_cur < left - right)
-            use_bisection = true
-        end
-        if abs(f_cur) > abs(f_prev)
-            k = one(T)
-            for _ in 0:3
-                mu_opp = -a / (k * f_zero + b)
-                f_opp = sec(sh, mu_opp)
-                if f_zero < 0 && f_opp >= 0
-                    right_cand = mu_opp; break
-                end
-                if f_zero > 0 && f_opp <= 0
-                    left_cand = mu_opp; break
-                end
-                k *= two
-            end
-            use_bisection = true
-        end
-    end
-    return use_bisection, mu_cur, left_cand, right_cand
+# Moves delta to λ = d[n] + tau and returns the secular function there, for the last root.
+@inline function _laed4_eval_last!(z, d, delta, n::Int, rhoinv, tau)
+    @inbounds dn = d[n]
+    psi, dpsi, erretm = _laed4_pass!(z, d, delta, 1, n - 1, dn, tau, true)
+    erretm = abs(erretm)
+    @inbounds dl = (d[n] - dn) - tau
+    @inbounds delta[n] = dl
+    @inbounds temp = z[n] / dl
+    @inbounds phi = z[n] * temp
+    dphi = temp * temp
+    erretm = 8 * (-phi - psi) + erretm - phi + rhoinv + abs(tau) * (dpsi + dphi)
+    w = rhoinv + phi + psi
+    return w, dpsi, dphi, erretm
 end
 
-function _secular_root(sec::F, left::T, right::T, last::Bool) where {T <: Real, F}
-    two = T(2); half = T(0.5); epsilon = eps(T)
-    mid = left + (right - left) * half
-    f_mid = sec(zero(T), mid)
-    f_mid_left_shift = sec(left, (right - left) * half)
-    f_mid_right_shift = sec(right, (left - right) * half)
-    f_max = last ? sec(left, right - left) : f_mid_left_shift
-    shift, mu = (last || f_mid > 0) ? (left, (right - left) * half) : (right, (left - right) * half)
-    if (f_mid_left_shift <= 0) && (f_mid_right_shift > 0)
-        return shift, mu
-    end
-    if !last
-        if shift == left
-            if f_mid_left_shift < 0
-                shift = right; f_mid = f_mid_right_shift
-            end
-        elseif f_mid_right_shift > 0
-            shift = left; f_mid = f_mid_left_shift
-        end
-    end
-    if shift == left
-        left_shifted = zero(T); f_left = T(-Inf)
-        right_shifted = last ? (right - left) : (right - left) * half
-        f_right = last ? f_max : f_mid
-    else
-        left_shifted = (left - right) * half; f_left = f_mid
-        right_shifted = zero(T); f_right = T(Inf)
-    end
-    f_prev = f_mid
-    half0 = half; half1 = half0 * half0; half2 = half1 * half1; half3 = half2 * half2
-    base = shift == left ? right_shifted : left_shifted
-    mu_values = (base * half3, base * half2, base * half1, base * half0)
-    f_values = (sec(shift, mu_values[1]), sec(shift, mu_values[2]), sec(shift, mu_values[3]), sec(shift, mu_values[4]))
-    if shift == left
-        i = 0
-        for idx in 1:4
-            if f_values[idx] < 0
-                left_shifted = mu_values[idx]; f_left = f_values[idx]; i = idx
-            end
-        end
-        if i < 4
-            right_shifted = mu_values[i + 1]; f_right = f_values[i + 1]
-        end
-    else
-        i = 0
-        for idx in 1:4
-            if f_values[idx] > 0
-                right_shifted = mu_values[idx]; f_right = f_values[idx]; i = idx
-            end
-        end
-        if i < 4
-            left_shifted = mu_values[i + 1]; f_left = f_values[i + 1]
-        end
-    end
-    iteration_count = 0
-    while right_shifted - left_shifted > two * epsilon * max(abs(left_shifted), abs(right_shifted))
-        mid_arith = (left_shifted + right_shifted) * half
-        mid_geom = sqrt(abs(left_shifted)) * sqrt(abs(right_shifted))
-        left_shifted < 0 && (mid_geom = -mid_geom)
-        mid_shifted = mid_geom == 0 ? mid_arith : mid_geom
-        f_m = sec(shift, mid_shifted)
-        if f_m == 0
-            return shift, mid_shifted
-        elseif f_m > 0
-            right_shifted = mid_shifted; f_prev = f_right; f_right = f_m
-        else
-            left_shifted = mid_shifted; f_prev = f_left; f_left = f_m
-        end
-        iteration_count == 0 && break   # faer-style: pre-bisection cap (see svd_dc.jl _SEC_BISECT_CAP)
-        iteration_count += 1
-    end
-    if left_shifted == 0
-        a0, a1, a2, a3 = right_shifted * two, right_shifted, f_prev, f_right
-    elseif right_shifted == 0
-        a0, a1, a2, a3 = left_shifted * two, left_shifted, f_prev, f_left
-    else
-        a0, a1, a2, a3 = left_shifted, right_shifted, f_left, f_right
-    end
-    use_bisection, mu_cur, lc, rc = _secular_secant(sec, shift, left, right, a0, a1, a2, a3)
-    if !isnan(lc) && !isnan(rc) && lc < rc
-        lc > left_shifted && (left_shifted = lc)
-        rc < right_shifted && (right_shifted = rc)
-    end
-    if use_bisection
-        while right_shifted - left_shifted > two * epsilon * max(abs(left_shifted), abs(right_shifted))
-            mid_shifted = (left_shifted + right_shifted) * half
-            f_m = sec(shift, mid_shifted)
-            if f_m == 0
-                break
-            elseif f_m > 0
-                right_shifted = mid_shifted
-            else
-                left_shifted = mid_shifted
-            end
-        end
-        mu_cur = (left_shifted + right_shifted) * half
-    end
-    return shift, mu_cur
+# The same at λ = d[ii] + tau for an interior root. `w0` leaves the term of pole ii out.
+@inline function _laed4_eval!(z, d, delta, ii::Int, n::Int, rhoinv, tau)
+    @inbounds dii = d[ii]
+    psi, dpsi, erretm = _laed4_pass!(z, d, delta, 1, ii - 1, dii, tau, true)
+    erretm = abs(erretm)
+    @inbounds dl = (d[ii] - dii) - tau
+    @inbounds delta[ii] = dl
+    phi, dphi, e2 = _laed4_pass!(z, d, delta, ii + 1, n, dii, tau, false)
+    erretm += e2
+    w0 = rhoinv + phi + psi
+    @inbounds temp = z[ii] / dl
+    dw = dpsi + dphi + temp * temp
+    @inbounds temp = z[ii] * temp
+    w = w0 + temp
+    erretm = 8 * (phi - psi) + erretm + 2 * rhoinv + 3 * abs(temp) + abs(tau) * dw
+    return w, w0, dw, psi, dpsi, phi, dphi, erretm
 end
 
-# Single-pole secular equation (dlaed4): f(λ) = 1 + ρ·Σ zᵢ²/(dᵢ−λ), λ = shift+mu represented via
-# (dᵢ−shift)−mu to avoid catastrophic cancellation near clusters (never form dᵢ−λ directly).
-@inline function _secular_eq_eigen(
-        shift::T, mu::T, w::AbstractVector{T}, dlambda::AbstractVector{T},
-        rho::T, K::Int
+# dlaed5: the 2×2 problem. Returns the i-th root; `delta` receives the normalized EIGENVECTOR (not the
+# differences d[j] − λ), as dlaed5 does.
+function _laed5!(
+        i::Int, d::AbstractVector{T}, z::AbstractVector{T}, delta::AbstractVector{T}, rho::T
     ) where {T <: Real}
-    res = one(T)
-    @inbounds @simd for i in 1:K
-        d = dlambda[i]; zi = w[i]
-        res += rho * (zi * zi) / ((d - shift) - mu)
+    del = d[2] - d[1]
+    zz = z[1] * z[1] + z[2] * z[2]
+    if i == 1 && 1 + 2 * rho * (z[2] * z[2] - z[1] * z[1]) / del > 0
+        b = del + rho * zz
+        c = rho * z[1] * z[1] * del
+        tau = 2 * c / (b + sqrt(abs(b * b - 4 * c)))
+        dlam = d[1] + tau
+        delta[1] = -z[1] / tau
+        delta[2] = z[2] / (del - tau)
+    else
+        b = -del + rho * zz
+        c = rho * z[2] * z[2] * del
+        if i == 1
+            tau = b > 0 ? -2 * c / (b + sqrt(b * b + 4 * c)) : (b - sqrt(b * b + 4 * c)) / 2
+        else
+            tau = b > 0 ? (b + sqrt(b * b + 4 * c)) / 2 : 2 * c / (-b + sqrt(b * b + 4 * c))
+        end
+        dlam = d[2] + tau
+        delta[1] = -z[1] / (del + tau)
+        delta[2] = -z[2] / tau
     end
-    return res
+    temp = sqrt(delta[1] * delta[1] + delta[2] * delta[2])
+    delta[1] /= temp
+    delta[2] /= temp
+    return dlam
+end
+
+# dlaed4: the i-th root, d[i] < λ < d[i+1] (λ > d[n] for i = n), by rational interpolation of the
+# secular function. Returns (λ, info). For n ≥ 3, delta[j] = d[j] − λ, formed from the distance to the
+# nearer pole so that the small differences are accurate; for n = 2 `delta` is the eigenvector and
+# for n = 1 it is 1 (dlaed4's contract). info = 1 when 400 iterations did not converge; every loop is
+# bounded, so a NaN ends there too.
+function _laed4!(
+        n::Int, i::Int, d::AbstractVector{T}, z::AbstractVector{T}, delta::AbstractVector{T}, rho::T
+    ) where {T <: Real}
+    Base.require_one_based_indexing(d, z, delta)
+    length(d) >= n || _throw_dc_len(:d, n, length(d))
+    length(z) >= n || _throw_dc_len(:z, n, length(z))
+    length(delta) >= n || _throw_dc_len(:delta, n, length(delta))
+    (1 <= i <= n) || _throw_dc_root(i, n)
+    if n == 1
+        delta[1] = one(T)
+        return (d[1] + rho * z[1] * z[1], 0)
+    end
+    n == 2 && return (_laed5!(i, d, z, delta, rho), 0)
+    maxit = 400
+    epsv = eps(T) / 2
+    rhoinv = one(T) / rho
+    if i == n
+        dn = d[n]; zn = z[n]; zn1 = z[n - 1]
+        midpt = rho / 2
+        psi = _laed4_sum(z, d, 1, n - 2, dn, midpt)
+        c = rhoinv + psi
+        w = c + zn1 * zn1 / ((d[n - 1] - dn) - midpt) + zn * zn / -midpt
+        del = dn - d[n - 1]
+        tau = rho
+        quad = true
+        if w <= 0
+            temp = zn1 * zn1 / (del + rho) + zn * zn / rho
+            quad = !(c <= temp)
+            dltlb = midpt; dltub = rho
+        else
+            dltlb = zero(T); dltub = midpt
+        end
+        if quad
+            a = -c * del + zn1 * zn1 + zn * zn
+            b = zn * zn * del
+            tau = a < 0 ? 2 * b / (sqrt(a * a + 4 * b * c) - a) : (a + sqrt(a * a + 4 * b * c)) / (2 * c)
+        end
+        w, dpsi, dphi, erretm = _laed4_eval_last!(z, d, delta, n, rhoinv, tau)
+        for niter in 2:maxit
+            abs(w) <= epsv * erretm && return (dn + tau, 0)
+            if w <= 0
+                dltlb = max(dltlb, tau)
+            else
+                dltub = min(dltub, tau)
+            end
+            dn1 = delta[n - 1]; dnn = delta[n]
+            c = w - dn1 * dpsi - dnn * dphi
+            a = (dn1 + dnn) * w - dn1 * dnn * (dpsi + dphi)
+            b = dn1 * dnn * w
+            niter == 2 && c < 0 && (c = abs(c))
+            if niter == 2 && _valzero(c)
+                eta = -w / (dpsi + dphi)
+            elseif a >= 0
+                eta = (a + sqrt(abs(a * a - 4 * b * c))) / (2 * c)
+            else
+                eta = 2 * b / (a - sqrt(abs(a * a - 4 * b * c)))
+            end
+            # eta must be negative when w > 0 and positive when w < 0; otherwise take a Newton step.
+            w * eta > 0 && (eta = -w / (dpsi + dphi))
+            temp = tau + eta
+            if temp > dltub || temp < dltlb
+                eta2 = w < 0 ? (dltub - tau) / 2 : (dltlb - tau) / 2
+                eta = eta2
+                if niter == 2
+                    eta1 = -w / (dpsi + dphi)
+                    temp = tau + eta1
+                    if dltlb <= temp <= dltub
+                        eta = copysign(one(T), eta1) * sqrt(abs(eta1)) * sqrt(abs(eta2))
+                    end
+                end
+            end
+            tau += eta
+            w, dpsi, dphi, erretm = _laed4_eval_last!(z, d, delta, n, rhoinv, tau)
+        end
+        return (dn + tau, 1)
+    end
+
+    ip1 = i + 1
+    di = d[i]; zi = z[i]; zip1 = z[ip1]
+    del = d[ip1] - di
+    midpt = del / 2
+    psi = _laed4_sum(z, d, 1, i - 1, di, midpt)
+    phi = _laed4_sum(z, d, i + 2, n, di, midpt)
+    c = rhoinv + psi + phi
+    w = c + zi * zi / -midpt + zip1 * zip1 / ((d[ip1] - di) - midpt)
+    if w > 0
+        # the root is closer to d[i]: origin at i
+        orgati = true
+        ii = i
+        a = c * del + zi * zi + zip1 * zip1
+        b = zi * zi * del
+        tau = a > 0 ? 2 * b / (a + sqrt(abs(a * a - 4 * b * c))) : (a - sqrt(abs(a * a - 4 * b * c))) / (2 * c)
+        dltlb = zero(T); dltub = midpt
+    else
+        orgati = false
+        ii = ip1
+        a = c * del - zi * zi - zip1 * zip1
+        b = zip1 * zip1 * del
+        tau = a < 0 ? 2 * b / (a - sqrt(abs(a * a + 4 * b * c))) : -(a + sqrt(abs(a * a + 4 * b * c))) / (2 * c)
+        dltlb = -midpt; dltub = zero(T)
+    end
+    dii = d[ii]
+    iim1 = ii - 1; iip1 = ii + 1
+    w, w0, dw, psi, dpsi, phi, dphi, erretm = _laed4_eval!(z, d, delta, ii, n, rhoinv, tau)
+    # Three poles (ii−1, ii, ii+1) when the two outer sums do not bracket the root on their own.
+    swtch3 = (orgati ? w0 < 0 : w0 > 0) && ii != 1 && ii != n
+    swtch = false
+    for niter in 2:maxit
+        abs(w) <= epsv * erretm && return (dii + tau, 0)
+        if w <= 0
+            dltlb = max(dltlb, tau)
+        else
+            dltub = min(dltub, tau)
+        end
+        if !swtch3
+            eta = _lasd4_eta2(
+                swtch, orgati, w, dw, dpsi, dphi, delta[i], delta[ip1], del, zi, zip1, z[ii] / delta[ii]
+            )
+        else
+            dm = delta[iim1]; dp = delta[iip1]
+            temp = rhoinv + psi + phi
+            if swtch
+                c = temp - dm * dpsi - dp * dphi
+                zz1 = dm * dm * dpsi
+                zz3 = dp * dp * dphi
+            elseif orgati
+                temp1 = z[iim1] / dm
+                temp1 *= temp1
+                c = temp - dp * (dpsi + dphi) - (d[iim1] - d[iip1]) * temp1
+                zz1 = z[iim1] * z[iim1]
+                zz3 = dp * dp * ((dpsi - temp1) + dphi)
+            else
+                temp1 = z[iip1] / dp
+                temp1 *= temp1
+                c = temp - dm * (dpsi + dphi) - (d[iip1] - d[iim1]) * temp1
+                zz1 = dm * dm * (dpsi + (dphi - temp1))
+                zz3 = z[iip1] * z[iip1]
+            end
+            eta, info6 = _laed6(niter, orgati, c, dm, delta[ii], dp, zz1, z[ii] * z[ii], zz3, w)
+            iszero(info6) || return (dii + tau, 1)
+        end
+        # eta must have the sign opposite to w; otherwise take a Newton step.
+        w * eta >= 0 && (eta = -w / dw)
+        temp = tau + eta
+        if temp > dltub || temp < dltlb
+            eta2 = w < 0 ? (dltub - tau) / 2 : (dltlb - tau) / 2
+            eta = eta2
+            if niter > 2
+                eta1 = -w / dw
+                temp = tau + eta1
+                if dltlb <= temp <= dltub
+                    eta = copysign(one(T), eta1) * sqrt(abs(eta1)) * sqrt(abs(eta2))
+                end
+            end
+        end
+        prew = w
+        tau += eta
+        w, w0, dw, psi, dpsi, phi, dphi, erretm = _laed4_eval!(z, d, delta, ii, n, rhoinv, tau)
+        if niter == 2
+            swtch = orgati ? -w > abs(prew) / 10 : w > abs(prew) / 10
+        elseif w * prew > 0 && abs(w) > abs(prew) / 10
+            swtch = !swtch
+        end
+    end
+    return (dii + tau, 1)
 end
 
 # PDM: Literal — LAPACK's SMLSIZ: algorithm-intrinsic, machine-independent. tuning.md §4.
@@ -198,7 +283,7 @@ const _STEDC_NB = 25   # req8-ok: LAPACK dstedc SMLSIZ — algorithm-intrinsic b
 # MEASURED at 231 416 B/call at n=64 (75% of `_syev!`'s 308 024 B), which is what kept sygvd!/hegvd! out
 # of the strict contract.
 #
-# ONE workspace serves every recursion level, exactly as `_dc!`/`_DCWork` (svd_dc.jl) does for the SVD
+# ONE workspace serves every recursion level, exactly as the merge scratch of `_lasd1!` (svd_dc.jl) does for the SVD
 # D&C, and for the same structural reason: `_dc_eigen!` recurses on the two halves FIRST and only then
 # touches the merge scratch, so a parent's merge cannot be live while a child runs. The base-case `ec`
 # sits below any recursion. Buffers are therefore sized for the ROOT n and sub-viewed per level. If that
@@ -210,18 +295,18 @@ const _STEDC_NB = 25   # req8-ok: LAPACK dstedc SMLSIZ — algorithm-intrinsic b
 mutable struct _EDCWork{T}
     n::Int
     ec::Vector{T}; z::Vector{T}; dsort::Vector{T}; zsort::Vector{T}
-    dlambda::Vector{T}; w::Vector{T}; lam::Vector{T}; mu::Vector{T}
+    dlambda::Vector{T}; w::Vector{T}; lam::Vector{T}
     zhat::Vector{T}; dtmp::Vector{T}; dout::Vector{T}
     ord::Vector{Int}; coltyp::Vector{Int}; srcmap::Vector{Int}
-    oidx::Vector{Int}; gperm::Vector{Int}; ord2::Vector{Int}; surv::Vector{Int}
+    gperm::Vector{Int}; ord2::Vector{Int}; surv::Vector{Int}
     defl::Vector{Bool}
     Zsort::Matrix{T}; R::Matrix{T}; V::Matrix{T}; B::Matrix{T}; Vg::Matrix{T}; Ztmp::Matrix{T}
 end
 
 _EDCWork{T}() where {T} = _EDCWork{T}(
     0,
-    T[], T[], T[], T[], T[], T[], T[], T[], T[], T[], T[],
-    Int[], Int[], Int[], Int[], Int[], Int[], Int[],
+    T[], T[], T[], T[], T[], T[], T[], T[], T[], T[],
+    Int[], Int[], Int[], Int[], Int[], Int[],
     Bool[],
     Matrix{T}(undef, 0, 0), Matrix{T}(undef, 0, 0), Matrix{T}(undef, 0, 0),
     Matrix{T}(undef, 0, 0), Matrix{T}(undef, 0, 0), Matrix{T}(undef, 0, 0),
@@ -234,10 +319,10 @@ _EDCWork{T}() where {T} = _EDCWork{T}(
     m = max(n, 1)
     fv() = Vector{T}(undef, m); iv() = Vector{Int}(undef, m)
     ws.ec = fv(); ws.z = fv(); ws.dsort = fv(); ws.zsort = fv()
-    ws.dlambda = fv(); ws.w = fv(); ws.lam = fv(); ws.mu = fv()
+    ws.dlambda = fv(); ws.w = fv(); ws.lam = fv()
     ws.zhat = fv(); ws.dtmp = fv(); ws.dout = fv()
     ws.ord = iv(); ws.coltyp = iv(); ws.srcmap = iv()
-    ws.oidx = iv(); ws.gperm = iv(); ws.ord2 = iv(); ws.surv = iv()
+    ws.gperm = iv(); ws.ord2 = iv(); ws.surv = iv()
     ws.defl = Vector{Bool}(undef, m)
     ws.Zsort = Matrix{T}(undef, m, m); ws.R = Matrix{T}(undef, m, m)
     ws.V = Matrix{T}(undef, m, m); ws.B = Matrix{T}(undef, m, m)
@@ -282,12 +367,10 @@ function _dc_eigen!(
         nb::Int, ws::_EDCWork{T}
     ) where {T <: Real}
     n = length(d)
-    if n == 0
-        return
-    end
+    iszero(n) && return 0
     if n == 1
         Z[1, 1] = one(T)
-        return
+        return 0
     end
     if n <= nb
         # in-house T-generic steqr base (compz='I' fills Z=I then accumulates eigenvectors; d ← ascending
@@ -300,8 +383,7 @@ function _dc_eigen!(
         @inbounds for i in 1:(n - 1)
             ec[i] = e[i]
         end
-        _steqr!('I', view(d, 1:n), view(ec, 1:max(n - 1, 0)), view(Z, 1:n, 1:n))
-        return
+        return _steqr!('I', view(d, 1:n), view(ec, 1:max(n - 1, 0)), view(Z, 1:n, 1:n))
     end
 
     k = n ÷ 2
@@ -316,8 +398,9 @@ function _dc_eigen!(
     absr = abs(rho_raw)
     d[k] -= absr
     d[k + 1] -= absr
-    _dc_eigen!(d1, e1, Z1, nb, ws)
-    _dc_eigen!(d2, e2, Z2, nb, ws)
+    info = _dc_eigen!(d1, e1, Z1, nb, ws)
+    info += _dc_eigen!(d2, e2, Z2, nb, ws)
+    info > 0 && return info                     # a base case did not converge: nothing valid to merge
     n2 = n - k
     # EVERYTHING below is merge scratch, and is only reached once BOTH children have returned — that is
     # what makes one shared workspace safe across recursion levels. Do not hoist any of it above.
@@ -373,7 +456,8 @@ function _dc_eigen!(
         coltyp[i] = ord[i] <= k ? 1 : 3
     end
 
-    # deflation tolerance: LAPACK dlaed2 TOL = 64·DLAMCH('E')·max(...), DLAMCH('E')=eps(T)/2 → 32·eps·max.
+    # Deflation tolerance 32·eps·max = 64·DLAMCH('E')·max, with DLAMCH('E') = eps(T)/2. That is dlasd2's
+    # constant; dlaed2's is 8·DLAMCH('E')·max, so this merge deflates 8× more readily than dlaed2.
     dmax = maximum(abs, dsort); zmax = maximum(abs, zsort)
     tol = T(32) * eps(T) * max(dmax, zmax)
 
@@ -399,7 +483,7 @@ function _dc_eigen!(
             if abs(tdiff * cc * ss) <= tol
                 # rule (b): near-equal poles ⇒ Givens-zero pj's z, chain nj forward carrying τ
                 zsort[nj] = tau; zsort[pj] = zero(T)
-                _drot_cols!(Zsort, pj, nj, cc, ss)
+                _rot_cols!(Zsort, pj, nj, cc, ss)
                 if coltyp[pj] != coltyp[nj]
                     coltyp[nj] = 2       # cross-block mix ⇒ survivor nj now dense (dlaed2 type 2)
                 end
@@ -435,43 +519,44 @@ function _dc_eigen!(
             si = survivor_idx[i]
             dlambda[i] = dsort[si]; w[i] = zsort[si]
         end
-        lam = view(ws.lam, 1:K); oidx = view(ws.oidx, 1:K); mu = view(ws.mu, 1:K)
-        sec_ = (shift, mu_) -> _secular_eq_eigen(shift, mu_, w, dlambda, rho, K)
-        wsq = zero(T)
-        @inbounds for i in 1:K
-            wsq += w[i] * w[i]
-        end
-        @inbounds for j in 1:K
-            left = dlambda[j]
-            lastj = (j == K)
-            right = lastj ? dlambda[K] + rho * wsq : dlambda[j + 1]
-            shift, muj = _secular_root(sec_, left, right, lastj)
-            lam[j] = shift + muj
-            oidx[j] = (shift == left) ? j : j + 1
-            mu[j] = muj
-        end
-        # dlaed3 Löwner ẑ (numerically stable via the shift/mu δ representation, never dᵢ−λⱼ directly)
-        delta(i, j) = (i == oidx[j]) ? -mu[j] : (dlambda[i] - dlambda[oidx[j]]) - mu[j]
-        zhat = view(ws.zhat, 1:K)
-        @inbounds for i in 1:K
-            Wi = delta(i, i)
-            for j in 1:K
-                j == i && continue
-                Wi *= delta(i, j) / (dlambda[i] - dlambda[j])
-            end
-            zhat[i] = copysign(sqrt(max(-Wi, zero(T))), w[i])
-        end
-        # dlaed3 eigenvectors of D+ρzzᵀ restricted to survivors: v_j(i) = ẑᵢ/δᵢⱼ, unit-normalized
+        # dlaed3: the roots, with column j of V receiving dlambda[i] − λⱼ from the root finder.
+        lam = view(ws.lam, 1:K)
         V = view(ws.V, 1:K, 1:K)
-        @inbounds for j in 1:K
-            ss = zero(T)
-            for i in 1:K
-                v = zhat[i] / delta(i, j)
-                V[i, j] = v; ss += v * v
+        for j in 1:K
+            lamj, info4 = _laed4!(K, j, dlambda, w, view(V, 1:K, j), rho)
+            iszero(info4) || return 1
+            lam[j] = lamj
+        end
+        # For K ≤ 2 the root finder has already left the eigenvectors in V (1, or dlaed5's 2-vector).
+        if K > 2
+            # ẑ from the computed roots (Gu and Eisenstat): ẑᵢ² = −(dᵢ − λᵢ)·Π_{j≠i} (dᵢ − λⱼ)/(dᵢ − dⱼ).
+            # With ẑ in place of z the vectors below are orthogonal however close the roots are.
+            zhat = view(ws.zhat, 1:K)
+            @inbounds for i in 1:K
+                zhat[i] = V[i, i]
             end
-            ninv = ss == 0 ? zero(T) : one(T) / sqrt(ss)
-            for i in 1:K
-                V[i, j] *= ninv
+            for j in 1:K
+                dj = dlambda[j]
+                @inbounds @simd for i in 1:(j - 1)
+                    zhat[i] *= V[i, j] / (dlambda[i] - dj)
+                end
+                @inbounds @simd for i in (j + 1):K
+                    zhat[i] *= V[i, j] / (dlambda[i] - dj)
+                end
+            end
+            @inbounds for i in 1:K
+                zhat[i] = copysign(sqrt(max(-zhat[i], zero(T))), w[i])
+            end
+            # eigenvectors of D + ρzzᵀ on the survivors: vⱼ(i) = ẑᵢ/(dᵢ − λⱼ), normalized
+            for j in 1:K
+                @inbounds @simd for i in 1:K
+                    V[i, j] = zhat[i] / V[i, j]
+                end
+                nrm = _dc_nrm(view(V, 1:K, j), K)
+                ninv = _valzero(nrm) ? zero(T) : one(T) / nrm
+                @inbounds @simd for i in 1:K
+                    V[i, j] *= ninv
+                end
             end
         end
         # dlaed3 TWO-GEMM combine: survivors grouped by COLTYP as [type1|type2|type3]. Type-1 basis columns
@@ -542,11 +627,13 @@ function _dc_eigen!(
             end
         end
     end
-    return
+    return 0
 end
 
 # Public entry point. d (diag, length n) → eigenvalues ascending; e (subdiag, length n-1) destroyed;
 # Z (n×n) → eigenvectors (columns). Generic over T<:Real (Float64 and Float32).
+# Returns `info`: 0 on success; > 0 when a `_steqr!` base case did not converge (the sum of its counts
+# over the blocks), in which case `d` and `Z` are not eigenpairs.
 #
 # Mirrors LAPACK dstedc: split at negligible off-diagonals into INDEPENDENT submatrices, and DLASCL each
 # unreduced block to UNIT max-norm before the divide-and-conquer, unscaling its eigenvalues after. Without
@@ -561,10 +648,11 @@ function _stedc!(
     n = length(d)
     size(Z) == (n, n) || throw(DimensionMismatch("_stedc!: Z must be n×n"))
     (n == 0 || length(e) >= n - 1) || throw(DimensionMismatch("_stedc!: e too short"))
-    n == 0 && return d, Z
+    iszero(n) && return 0
     ws = _edcws(T); _edc_grow!(ws, n)        # one owned workspace for the whole recursion
     fill!(Z, zero(T))
     epsT = eps(T)
+    info = 0
     lo = 1
     @inbounds while lo <= n
         # find the end of this unreduced submatrix (split at |e[m]| ≤ eps·√(|d[m]·d[m+1]|), dsteqr's test)
@@ -595,7 +683,7 @@ function _stedc!(
                     e[i] /= orgnrm
                 end
             end
-            _dc_eigen!(db, eb, Zb, nb, ws)                       # solve the unit-scaled block (fills Zb)
+            info += _dc_eigen!(db, eb, Zb, nb, ws)               # solve the unit-scaled block (fills Zb)
             if orgnrm != zero(T)
                 for i in lo:hi
                     d[i] *= orgnrm
@@ -632,5 +720,5 @@ function _stedc!(
             Z[r, p] = Ztmp[r, p]
         end
     end
-    return d, Z
+    return info
 end

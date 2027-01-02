@@ -1,90 +1,88 @@
 # The threaded-job claim is ONE claim for the whole process (`_MT_CLAIM`), not one per element-type pool.
 #
-# Three things outside any single pool rely on "one threaded job at a time": the per-thread arena
-# (`src/arena.jl`, part (c)), the shared reduction/argmax partials buffers (`_REDI`, `_red_partials`)
-# and the shared pack buffers. A claim per pool lets a Float64 and a Float32 driver run together: both
-# sit suspended inside an arena scope across their joins and the first to exit rewinds the arena under
-# the other; two argmax reductions write one `_REDI`. These items test the invariant directly and then
-# the failure it prevents.
+# Two things outside any single pool rely on "one threaded job at a time": the shared reduction/argmax
+# partials buffers (`_REDI`, `_red_partials`) and the shared pack buffers. A claim per pool lets a
+# Float64 and a Float32 driver run together, and two argmax reductions then write one `_REDI`. These
+# items test the invariant directly and then the failure it prevents.
 #
 # CI sets `JULIA_NUM_THREADS`; with one thread nothing threads and every item here reports a skip.
 
 @testmodule ClaimHarness begin
-using PureBLAS, Random, LinearAlgebra
-const P = PureBLAS
-export P, ELTYPES, sme, bitsame, njobs, alljobs, cases, getri_input, getri_run!, loop_getri, loop_iamax
+    using PureBLAS, Random, LinearAlgebra
+    const P = PureBLAS
+    export P, ELTYPES, sme, bitsame, njobs, alljobs, cases, getri_input, getri_run!, loop_getri, loop_iamax
 
-const ELTYPES = (Float64, Float32, ComplexF64, ComplexF32)
-bitsame(X, Y) = size(X) == size(Y) && reinterpret(UInt8, vec(collect(X))) == reinterpret(UInt8, vec(collect(Y)))
-njobs(T) = (@atomic P._gemm_pool(T).gen) >> P._MT_NW_SHIFT
-alljobs() = map(njobs, ELTYPES)
+    const ELTYPES = (Float64, Float32, ComplexF64, ComplexF32)
+    bitsame(X, Y) = size(X) == size(Y) && reinterpret(UInt8, vec(collect(X))) == reinterpret(UInt8, vec(collect(Y)))
+    njobs(T) = (@atomic P._gemm_pool(T).gen) >> P._MT_NW_SHIFT
+    alljobs() = map(njobs, ELTYPES)
 
-# Real gemm on an SME host is taken by the coprocessor route before the pool claim, so its products
-# never publish a job or lose the claim; every pool witness below is asked only where the pool route
-# exists.
-sme(T) = (T === Float64 && P._SME_F64) || (T === Float32 && P._SME_F32)
+    # Real gemm on an SME host is taken by the coprocessor route before the pool claim, so its products
+    # never publish a job or lose the claim; every pool witness below is asked only where the pool route
+    # exists.
+    sme(T) = (T === Float64 && P._SME_F64) || (T === Float32 && P._SME_F32)
 
-# One closure per (kind, element type): it builds nothing but fresh outputs from fixed inputs and returns
-# them as a tuple, so the same closure run at one thread and at many is a bitwise comparison.
-function cases(T, n; vectors = true)
-    rng = MersenneTwister(7)
-    A = randn(rng, T, n, n); B = randn(rng, T, n, n)
-    S = A + transpose(A)
-    U = triu(A) ./ T(2n) + T(2) * I          # well conditioned triangular
-    Pd = A * A' + T(n) * I                   # positive definite
-    ipiv0 = zeros(Int, n); LU = copy(A); P.getrf!(LU, ipiv0)
-    out = Pair{String, Function}[]
-    push!(out, "gemm!" => () -> (C = zeros(T, n, n); P.gemm!(C, A, B); (C,)))
-    push!(out, "trsm! L" => () -> (X = copy(B); P.trsm!(X, U; side = 'L', uplo = 'U'); (X,)))
-    push!(out, "trsm! R" => () -> (X = copy(B); P.trsm!(X, U; side = 'R', uplo = 'U'); (X,)))
-    push!(out, "trmm! L" => () -> (X = copy(B); P.trmm!(X, U; side = 'L', uplo = 'U'); (X,)))
-    push!(out, "trmm! R" => () -> (X = copy(B); P.trmm!(X, U; side = 'R', uplo = 'U'); (X,)))
-    push!(out, "syrk!" => () -> (C = zeros(T, n, n); P.syrk!(C, A; uplo = 'L'); (C,)))
-    push!(out, "symm!" => () -> (C = zeros(T, n, n); P.symm!(C, S, B; side = 'L', uplo = 'U'); (C,)))
-    push!(out, "getrf!" => () -> (W = copy(A); ip = zeros(Int, n); P.getrf!(W, ip); (W, ip)))
-    push!(out, "potrf!" => () -> (W = copy(Pd); P.potrf!(W; uplo = 'L'); (W,)))
-    push!(out, "getri!" => () -> (W = copy(LU); P.getri!(W, ipiv0); (W,)))
-    if vectors
-        m = 8200
-        G = randn(rng, T, m, 8); gx = randn(rng, T, 8); gy = randn(rng, T, m)
-        push!(out, "gemv!" => () -> (y = copy(gy); P.gemv!(y, G, gx; alpha = T(0.75), beta = T(2.5)); (y,)))
-        ns = 2048
-        Sy = randn(rng, T, ns, ns); sx = randn(rng, T, ns); sy = randn(rng, T, ns)
-        push!(out, "symv!" => () -> (y = copy(sy); P.symv!(y, Sy, sx; uplo = 'L', alpha = T(0.75), beta = T(2.5)); (y,)))
-        if !(T <: Complex)
-            v = randn(rng, T, 1 << 21); w = randn(rng, T, 1 << 21); v[1_500_000] = T(10)
-            push!(out, "dot" => () -> (T[P.dot(v, w)],))
-            push!(out, "iamax" => () -> (Int[P.iamax(v)],))
+    # One closure per (kind, element type): it builds nothing but fresh outputs from fixed inputs and returns
+    # them as a tuple, so the same closure run at one thread and at many is a bitwise comparison.
+    function cases(T, n; vectors = true)
+        rng = MersenneTwister(7)
+        A = randn(rng, T, n, n); B = randn(rng, T, n, n)
+        S = A + transpose(A)
+        U = triu(A) ./ T(2n) + T(2) * I          # well conditioned triangular
+        Pd = A * A' + T(n) * I                   # positive definite
+        ipiv0 = zeros(Int, n); LU = copy(A); P.getrf!(LU, ipiv0)
+        out = Pair{String, Function}[]
+        push!(out, "gemm!" => () -> (C = zeros(T, n, n); P.gemm!(C, A, B); (C,)))
+        push!(out, "trsm! L" => () -> (X = copy(B); P.trsm!(X, U; side = 'L', uplo = 'U'); (X,)))
+        push!(out, "trsm! R" => () -> (X = copy(B); P.trsm!(X, U; side = 'R', uplo = 'U'); (X,)))
+        push!(out, "trmm! L" => () -> (X = copy(B); P.trmm!(X, U; side = 'L', uplo = 'U'); (X,)))
+        push!(out, "trmm! R" => () -> (X = copy(B); P.trmm!(X, U; side = 'R', uplo = 'U'); (X,)))
+        push!(out, "syrk!" => () -> (C = zeros(T, n, n); P.syrk!(C, A; uplo = 'L'); (C,)))
+        push!(out, "symm!" => () -> (C = zeros(T, n, n); P.symm!(C, S, B; side = 'L', uplo = 'U'); (C,)))
+        push!(out, "getrf!" => () -> (W = copy(A); ip = zeros(Int, n); P.getrf!(W, ip); (W, ip)))
+        push!(out, "potrf!" => () -> (W = copy(Pd); P.potrf!(W; uplo = 'L'); (W,)))
+        push!(out, "getri!" => () -> (W = copy(LU); P.getri!(W, ipiv0); (W,)))
+        if vectors
+            m = 8200
+            G = randn(rng, T, m, 8); gx = randn(rng, T, 8); gy = randn(rng, T, m)
+            push!(out, "gemv!" => () -> (y = copy(gy); P.gemv!(y, G, gx; alpha = T(0.75), beta = T(2.5)); (y,)))
+            ns = 2048
+            Sy = randn(rng, T, ns, ns); sx = randn(rng, T, ns); sy = randn(rng, T, ns)
+            push!(out, "symv!" => () -> (y = copy(sy); P.symv!(y, Sy, sx; uplo = 'L', alpha = T(0.75), beta = T(2.5)); (y,)))
+            if !(T <: Complex)
+                v = randn(rng, T, 1 << 21); w = randn(rng, T, 1 << 21); v[1_500_000] = T(10)
+                push!(out, "dot" => () -> (T[P.dot(v, w)],))
+                push!(out, "iamax" => () -> (Int[P.iamax(v)],))
+            end
         end
+        return out
     end
-    return out
-end
 
-getri_input(T, n) = (rng = MersenneTwister(1); A = randn(rng, T, n, n); ip = zeros(Int, n); P.getrf!(A, ip); (A, ip))
-function getri_run!(W, LU, ip)
-    copyto!(W, LU); P.getri!(W, ip); W
-end
-
-# `n` getri! calls in a task, each followed by a yield so two such tasks on one thread interleave at
-# their joins. Returns how many results differed from the serial reference `ref`.
-function loop_getri(LU, ip, ref, n)
-    W = similar(LU); bad = 0
-    for _ in 1:n
-        getri_run!(W, LU, ip)
-        bitsame(W, ref) || (bad += 1)
-        yield()
+    getri_input(T, n) = (rng = MersenneTwister(1); A = randn(rng, T, n, n); ip = zeros(Int, n); P.getrf!(A, ip); (A, ip))
+    function getri_run!(W, LU, ip)
+        copyto!(W, LU); P.getri!(W, ip); W
     end
-    return bad
-end
 
-function loop_iamax(x, ref, n)
-    bad = 0
-    for _ in 1:n
-        P.iamax(x) == ref || (bad += 1)
-        sleep(1.0e-4)      # leaves the claim free for the other thread's call
+    # `n` getri! calls in a task, each followed by a yield so two such tasks on one thread interleave at
+    # their joins. Returns how many results differed from the serial reference `ref`.
+    function loop_getri(LU, ip, ref, n)
+        W = similar(LU); bad = 0
+        for _ in 1:n
+            getri_run!(W, LU, ip)
+            bitsame(W, ref) || (bad += 1)
+            yield()
+        end
+        return bad
     end
-    return bad
-end
+
+    function loop_iamax(x, ref, n)
+        bad = 0
+        for _ in 1:n
+            P.iamax(x) == ref || (bad += 1)
+            sleep(1.0e-4)      # leaves the claim free for the other thread's call
+        end
+        return bad
+    end
 end
 
 @testitem "claim: while held, every threaded kind of every element type runs serial and publishes nothing" tags = [:checks] setup = [ClaimHarness] begin
@@ -158,7 +156,7 @@ end
             P.set_num_threads(nthreads())
             D[T] = (LU, ip, ref)
         end
-        # Both tasks are sticky to this thread, so each is suspended inside its arena scope while the
+        # Both tasks are sticky to this thread, so each is suspended inside its own arena scope while the
         # other runs.
         pairs = ((Float64, Float32), (Float64, ComplexF64), (Float32, ComplexF32), (ComplexF64, ComplexF32))
         @testset "$A + $B" for (A, B) in pairs

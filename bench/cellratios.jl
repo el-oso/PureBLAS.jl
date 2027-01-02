@@ -28,8 +28,10 @@ for ln in readlines(CACHE)
     r = Dict(a => median(d[a] ./ d[pba]) for a in refs)
     lo = argmin(r)
     col(rs...) = (i = findfirst(x -> haskey(r, x), rs); isnothing(i) ? "-" : round(r[rs[i]]; digits = 3))
-    println(rpad(p[2], 8), rpad(p[3], 6), " gate=", round(r[lo]; digits = 3), " (vs ", lo, ")",
-            "   ob=", col("openblas", "openblas_mt"),
-            " aocl=", col("aocl", "aocl_mt"),
-            " acc=", col("accelerate", "accelerate_mt"))
+    println(
+        rpad(p[2], 8), rpad(p[3], 6), " gate=", round(r[lo]; digits = 3), " (vs ", lo, ")",
+        "   ob=", col("openblas", "openblas_mt"),
+        " aocl=", col("aocl", "aocl_mt"),
+        " acc=", col("accelerate", "accelerate_mt")
+    )
 end

@@ -13,10 +13,10 @@
 # Method (deliberately the same regex+baseline shape as req8_lint.jl / estimator_lint.jl):
 #   1. field names from `mutable struct L3Workspace` in src/workspace.jl;
 #   2. an ACCESSOR is any src/ function whose body mentions `_l3ws(` and `<x>.<field>` — auto-discovered,
-#      so a new accessor is covered without touching this file. `_trmm_bpf` (level3.jl, three module
-#      globals + an IdDict — the 48th role, outside the struct) is declared by hand below;
+#      so a new accessor is covered without touching this file. A role outside the struct is declared by
+#      hand in `_EXTRA_ACCESSORS` below;
 #   3. a name-level call graph over src/**/*.jl. A function name passed as an ARGUMENT is an edge from
-#      the callee to it, which is what puts the `_lacn2!`/`_lacn2_estimate` callbacks in the graph
+#      the callee to it, which is what puts the `_lacn2_estimate` callbacks in the graph
 #      instead of leaving them as an untracked hole;
 #   4. finding = (field, claimant, transitively-reachable re-claimant). Conservative: it does not model
 #      sequential re-claims, if/ternary arms, or claim-once-and-thread-it-down, so legal pairs land in
@@ -24,17 +24,19 @@
 #      baseline entry fails too (so the list cannot rot into a rubber stamp).
 
 const _SRC = normpath(joinpath(@__DIR__, "..", "src"))
-const _EXTRA_ACCESSORS = Dict("_trmm_bpf" => Set(["trmm_bpf"]))   # role outside L3Workspace (level3.jl:1091)
+const _EXTRA_ACCESSORS = Dict{String, Set{String}}()          # accessor => roles outside L3Workspace
 
-# Callback edges, DECLARED not exempted. A `::F` parameter is invisible to a name-level graph, so the two
-# Higham–Hager estimators would otherwise be a silent hole: whatever their caller's closure does runs
-# INSIDE a live claim of lacn*/lacn2*. Declaring the closure names puts every one of them (all methods, all
+# Callback edges, DECLARED not exempted. A `::F` parameter is invisible to a name-level graph, so the
+# Higham–Hager estimator would otherwise be a silent hole: whatever its caller's closure does runs
+# INSIDE a live claim of its scratch. Declaring the closure names puts every one of them (all methods, all
 # callers, name-merged) in the graph. A new callback-taking routine that claims a field must be added here.
 # EVERY NAME HERE MUST RESOLVE TO A DEFINITION IN src/ OR ws_scan() ERRORS — the edges below were silently
 # dropped for their whole existence because `applyf`/`apply!` are anonymous-function assignments that
 # `_bodies` did not record, and a filtered-away edge looks exactly like a working one.
-const _CALLBACK_EDGES = Dict("_lacn2!" => ["applyop!"],                  # gecon.jl:49  ← gecon!/trcon!/pocon!
-                             "_lacn2_estimate" => ["apply!", "applyf"])  # trsen.jl:402 ← trsen!/trrfs!
+const _CALLBACK_EDGES = Dict(
+    # trsen.jl ← trsen!, trrfs!, gecon!/trcon!/pocon!
+    "_lacn2_estimate" => ["apply!", "applyf", "applyop!"]
+)
 
 # `src/verify.jl` is EXCLUDED, and that is a correctness fix, not a convenience. It is a probe harness:
 # `@verify_strict SIMDBackend begin … end` names a few hundred routines SEQUENTIALLY at one nesting level.
@@ -47,20 +49,25 @@ const _CALLBACK_EDGES = Dict("_lacn2!" => ["applyop!"],                  # gecon
 # every following line to it — including the `@strict_contract` member lists, which name every routine
 # in the package. That made `tbsv!` look like it called `gesvd!`. It defines no accessor either.
 const _SKIP = Set(["verify.jl", "contracts.jl"])
-_srcfiles() = sort!([joinpath(r, f) for (r, _, fs) in walkdir(_SRC)
-                     for f in fs if endswith(f, ".jl") && !(f in _SKIP)])
+_srcfiles() = sort!(
+    [
+        joinpath(r, f) for (r, _, fs) in walkdir(_SRC)
+            for f in fs if endswith(f, ".jl") && !(f in _SKIP)
+    ]
+)
 
-# EVERY GKH-owned scratch struct, not just L3Workspace. `SVDWorkspace`, `_DCWork`, `_EDCWork`, `_TRDWork`
+# EVERY GKH-owned scratch struct, not just L3Workspace. `SVDWorkspace`, `_EDCWork`, `_TRDWork`
 # and `_GVDWork` hold reusable buffers with exactly the same self-alias hazard, and covering only
 # L3Workspace left ~70 roles unwatched (kb `gkh-borrow-design`, ranked item #2). Roles are keyed
 # `<Struct>.<field>` because field names COLLIDE across them — n, e, W, Z, tmp all recur — and merging
 # them by bare name would invent findings across unrelated workspaces.
-const _OWNER_CALLS = Dict("L3Workspace" => "_l3ws(",
-                          "SVDWorkspace" => "_svdws(",
-                          "_DCWork" => "_get_dcwork(",
-                          "_EDCWork" => "_edcws(",
-                          "_TRDWork" => "_trdws(",
-                          "_GVDWork" => "_gvdws(")
+const _OWNER_CALLS = Dict(
+    "L3Workspace" => "_l3ws(",
+    "SVDWorkspace" => "_svdws(",
+    "_EDCWork" => "_edcws(",
+    "_TRDWork" => "_trdws(",
+    "_GVDWork" => "_gvdws("
+)
 
 # Struct => its field names. Two traps this must survive, both of them the SILENT-hole class:
 #   * several fields per line (`ec::Vector{T}; z::Vector{T}`) — `_EDCWork` is written that way, and a
@@ -72,8 +79,8 @@ function _ws_fields()
     out = Dict{String, Set{String}}()
     for p in _srcfiles()
         src = read(p, String)
-        # `mutable` and the type parameters are both optional: `_DCWork` is a plain immutable `struct`
-        # with no parameters, and it is exactly the recursion-shared workspace most at risk here.
+        # `mutable` and the type parameters are both optional, so a plain immutable `struct` with no
+        # parameters is matched too.
         for m in eachmatch(r"(?:mutable\s+)?struct (\w+)(?:\{[^{}]*\})?\n(.*?)\nend"s, src)
             name, body = m.captures[1], m.captures[2]
             haskey(_OWNER_CALLS, name) || continue
@@ -155,7 +162,7 @@ function _bodies()
                 # `name = function (args)` and `name = (args) -> begin` are LONG forms that happen to
                 # match the anon-def pattern; their bodies run to an `end`. Clearing `cur` after them
                 # dropped the two Higham-Hager callbacks (`apply!`, `applyf`) entirely, which took the
-                # declared `_lacn2!`/`_lacn2_estimate` edges with them — six baseline entries went stale.
+                # declared `_lacn2_estimate` edges with them — six baseline entries went stale.
                 isshort = !isnothing(x) && !occursin(r"=\s*function\b", s) &&
                     !occursin(r"->\s*(?:begin)?\s*$", s)
                 x
@@ -262,14 +269,21 @@ function ws_scan()
     for (f, gs) in _CALLBACK_EDGES
         f in names || error("workspace lint: declared callback edge source `$f` is not a definition in src/")
         bad = filter(g -> !(g in names), gs)
-        isempty(bad) || error("workspace lint: declared callback edge(s) `$f` -> $bad do not resolve to a " *
-                              "definition in src/ (renamed callback, or a def form _bodies cannot see)")
+        isempty(bad) || error(
+            "workspace lint: declared callback edge(s) `$f` -> $bad do not resolve to a " *
+                "definition in src/ (renamed callback, or a def form _bodies cannot see)"
+        )
         union!(get!(calls, f, Set{String}()), gs)
     end
-    reach(f) = (seen = Set{String}(); st = [f];
-                while !isempty(st); x = pop!(st);
-                    for y in get(calls, x, ()); (y in seen) || (push!(seen, y); push!(st, y)); end
-                end; seen)
+    reach(f) = (
+        seen = Set{String}(); st = [f];
+        while !isempty(st)
+            x = pop!(st)
+            for y in get(calls, x, ())
+                (y in seen) || (push!(seen, y); push!(st, y))
+            end
+        end; seen
+    )
     viols = String[]
     for (f, cs) in claims, fld in cs, g in reach(f)
         haskey(acc, g) && continue                # the accessor itself IS f's claim, not a second one
@@ -283,8 +297,10 @@ _key(s) = strip(split(s, '#')[1])
 
 function ws_lint()
     cur = Set(ws_scan())
-    base = Set(_key(l) for l in (isfile(_BASELINE) ? readlines(_BASELINE) : String[])
-               if !isempty(strip(l)) && !startswith(strip(l), "#"))
+    base = Set(
+        _key(l) for l in (isfile(_BASELINE) ? readlines(_BASELINE) : String[])
+            if !isempty(strip(l)) && !startswith(strip(l), "#")
+    )
     return (new = sort(collect(setdiff(cur, base))), stale = sort(collect(setdiff(base, cur))))
 end
 

@@ -1,37 +1,37 @@
 @testmodule PackBand begin
-using LinearAlgebra
-export l2err, l2tol, packtri_U, packtri_L, packband
-l2err(a, b) = norm(a .- b) / max(norm(b), eps(Float64))
-l2tol(::Type{T}) where {T} = T <: Union{Float32, ComplexF32} ? 1.0e-3 : 1.0e-10
-# Pack a dense triangle into linear packed storage AP (1-based BLAS layout).
-function packtri_U(A, n)
-    AP = zeros(eltype(A), (n * (n + 1)) ÷ 2)
-    for j in 1:n, i in 1:j
-        AP[i + (j * (j - 1)) ÷ 2] = A[i, j]
-    end
-    AP
-end
-function packtri_L(A, n)
-    AP = zeros(eltype(A), (n * (n + 1)) ÷ 2)
-    for j in 1:n, i in j:n
-        AP[i + ((j - 1) * (2n - j)) ÷ 2] = A[i, j]
-    end
-    AP
-end
-# Pack a dense triangular band into AB ((k+1)×n).
-function packband(up, A, n, k)
-    AB = zeros(eltype(A), k + 1, n)
-    if up
-        for j in 1:n, i in max(1, j - k):j
-            AB[k + 1 + i - j, j] = A[i, j]
+    using LinearAlgebra
+    export l2err, l2tol, packtri_U, packtri_L, packband
+    l2err(a, b) = norm(a .- b) / max(norm(b), eps(Float64))
+    l2tol(::Type{T}) where {T} = T <: Union{Float32, ComplexF32} ? 1.0e-3 : 1.0e-10
+    # Pack a dense triangle into linear packed storage AP (1-based BLAS layout).
+    function packtri_U(A, n)
+        AP = zeros(eltype(A), (n * (n + 1)) ÷ 2)
+        for j in 1:n, i in 1:j
+            AP[i + (j * (j - 1)) ÷ 2] = A[i, j]
         end
-    else
-        for j in 1:n, i in j:min(n, j + k)
-            AB[1 + i - j, j] = A[i, j]
-        end
+        AP
     end
-    AB
-end
+    function packtri_L(A, n)
+        AP = zeros(eltype(A), (n * (n + 1)) ÷ 2)
+        for j in 1:n, i in j:n
+            AP[i + ((j - 1) * (2n - j)) ÷ 2] = A[i, j]
+        end
+        AP
+    end
+    # Pack a dense triangular band into AB ((k+1)×n).
+    function packband(up, A, n, k)
+        AB = zeros(eltype(A), k + 1, n)
+        if up
+            for j in 1:n, i in max(1, j - k):j
+                AB[k + 1 + i - j, j] = A[i, j]
+            end
+        else
+            for j in 1:n, i in j:min(n, j + k)
+                AB[1 + i - j, j] = A[i, j]
+            end
+        end
+        AB
+    end
 end
 
 @testitem "spmv/hpmv vs OpenBLAS packed" setup = [PackBand] begin

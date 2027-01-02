@@ -1,9 +1,11 @@
-# LAPACK symmetric eigensolver (M-E1) — REAL Float64. Minimal correct chain:
-#   sytrd (tridiagonalize) → steqr (tridiagonal QL/QR eigensolver) → ormtr (back-transform vectors).
-# Built from three separately-validated kernels; integrated onto PureBLAS BLAS (symv!) and the module's
-# SIMD Givens (_givens/_rot_cols!/_swap_cols! from svd.jl). Routes eigen(Symmetric)/eigvals(Symmetric)
-# after activate() via the C-ABI syev/syevd/syevr shims (cabi_lapack.jl). Complex/Float32 and the O(n²)
-# sterf eigvals path and the divide-and-conquer stedc are LATER milestones (M-E2/M-E3) — out of scope.
+# LAPACK symmetric / Hermitian eigensolvers. Real (`_syev!`, any `T<:Real`) and complex Hermitian
+# (`_heev!`) share one chain:
+#   sytrd/hetrd (tridiagonalize) → tridiagonal solver → ormtr/unmtr (back-transform vectors).
+# The tridiagonal solver is `_sterf!` for values only and `_stedc!` (divide and conquer, eigen_dc.jl)
+# for vectors; `_steqr!` (implicit QL/QR) is the D&C base case and the stev/stegr kernel. Built on
+# PureBLAS BLAS (symv!, syr2k!, gemm!) and the module's Givens (_givens/_rot_cols!/_swap_cols!, svd.jl).
+# Routes eigen(Symmetric)/eigvals(Symmetric) after activate() via the C-ABI syev/syevd/syevr shims
+# (cabi_lapack.jl).
 
 # ── Stage 1: unblocked symmetric tridiagonalization (LAPACK dsytd2, LOWER) ─────────────────────────
 # Reduces the lower triangle of symmetric A to tridiagonal T = QᵀAQ: d = diagonal, e = subdiagonal.
@@ -153,7 +155,9 @@ _TRDWork{T, R}() where {T, R} = _TRDWork{T, R}(0, 0, Matrix{T}(undef, 0, 0), T[]
 
 @noinline function _trd_grow!(ws::_TRDWork{T, R}, n::Int, nb::Int) where {T, R}
     (ws.n >= n && ws.nb >= nb) && return ws
-    m = max(n, 1); b = max(nb, 1)
+    # Grow-only in each dimension: an order that is larger with a panel width that is smaller (or the
+    # reverse) keeps the larger of both, so alternating calls stop reallocating.
+    m = max(n, ws.n, 1); b = max(nb, ws.nb, 1)
     ws.W = Matrix{T}(undef, m, b); ws.tmp = Vector{T}(undef, b)
     ws.n = m; ws.nb = b
     return ws
@@ -291,16 +295,16 @@ end
 # compz ∈ {'N' no vectors, 'V' rotate given Z, 'I' Z := I then eigenvectors}. d[1:n] diag → eigenvalues
 # ascending; e[1:n-1] subdiag → destroyed; Z n×n (unused if 'N'). Wilkinson shift; the module's SIMD
 # Givens (_givens/_rot_cols!/_swap_cols!, svd.jl — verified identical sign convention). Generic over T<:Real.
+# Returns dsteqr's `info`: 0 when every eigenvalue converged; otherwise the number of off-diagonals that
+# did not reach zero within 30·n iterations, with `d`, `e` (and `Z`) left as the unsorted partial
+# reduction — still an orthogonal similarity of the input.
 function _steqr!(
         compz::Char, d::AbstractVector{T}, e::AbstractVector{T},
         Z::Union{AbstractMatrix{T}, Nothing}
     ) where {T <: Real}
     n = length(d)
     wantz = compz == 'V' || compz == 'I'
-    n == 0 && return d
-    if n == 1
-        return d
-    end
+    n <= 1 && return 0
     if compz == 'I' && !isnothing(Z)
         fill!(Z, zero(T))
         @inbounds for i in 1:n
@@ -497,7 +501,14 @@ function _steqr!(
                 e[i] *= f
             end
         end
-        jtot >= nmaxit && break                            # non-convergence guard
+        if jtot >= nmaxit                                  # iteration limit: report what did not deflate
+            info = 0
+            for i in 1:nm1
+                _valzero(e[i]) || (info += 1)
+            end
+            info > 0 && return info
+            break
+        end
     end
 
     # ------ order eigenvalues (and eigenvector columns) ascending -------------------------
@@ -515,7 +526,7 @@ function _steqr!(
             end
         end
     end
-    return d
+    return 0
 end
 
 # ── Stage 3: back-transform eigenvectors by Q from the (LOWER) reduction (LAPACK dormtr) ───────────
@@ -750,12 +761,6 @@ end
 # its reflector is NOT a no-op on other columns of C. Dropping it gives O(1) reconstruction error.
 #   trans='N':  C := Q·C  = H_1·(⋯·(H_{n-1}·C))    → apply i = n-1 … 1  (decreasing)
 #   trans='C':  C := Qᴴ·C = H_{n-1}ᴴ·(⋯·(H_1ᴴ·C))  → apply i = 1 … n-1  (increasing), τ → conj(τ)
-# Q = H_1·H_2·⋯·H_{n-1}, H_i = I − τ_i·v_i·v_iᴴ acts on rows i+1:n.  *** Uses ALL n-1 reflectors ***
-# — unlike REAL _ormtr! (which safely skips i=n-1 because real _larfg! HARDCODES τ=0 for a length-1
-# vector). Complex _larfg! has no such hardcode: tau[n-1] is GENERICALLY nonzero for Hermitian data and
-# its reflector is NOT a no-op on other columns of C. Dropping it gives O(1) reconstruction error.
-#   trans='N':  C := Q·C  = H_1·(⋯·(H_{n-1}·C))    → apply i = n-1 … 1  (decreasing)
-#   trans='C':  C := Qᴴ·C = H_{n-1}ᴴ·(⋯·(H_1ᴴ·C))  → apply i = 1 … n-1  (increasing), τ → conj(τ)
 # Complex compact-WY T factor (zlarft forward): Q = I − V·T·Vᴴ. G = Vᴴ·V via herk (upper), then the
 # same triangular recurrence as `wy_t!` but over the Hermitian Gram. `Tm` written full (lower zeroed).
 function _wy_t_cplx!(
@@ -796,6 +801,21 @@ end
     return C
 end
 
+# Block width of `_unmtr!` for a C of nc columns. Every block costs two complex products of depth or
+# height nb over all of C, whose packing and streaming are a fixed O(m·nc) per product, and a T factor
+# with a triangular product, which are nb/nc of the update. The two shares meet at nb ∝ √nc. Nothing is
+# factored here, so the panel cost that keeps the `_qr_nb` width small does not apply.
+# Measured on Zen5, ComplexF64, square C, time at width 8 over time at nb (`*` = this rule's width):
+#     nc      nb=8    16     24     32     48     64     96    128
+#     64      1.00   1.23*  1.16   1.00   0.82   0.54
+#     128     1.00   1.45   1.44*  1.34   1.17   0.92
+#     256     1.00   1.57   1.62   1.60*  1.53   1.37
+#     512     1.00   1.55   1.66   1.69   1.68*  1.63
+#     1000    1.00   1.27   1.54   1.66   1.81   1.86*
+#     2048 (against 32)             1.00   1.08   1.17   1.22   1.23     (88 by this rule)
+# PDM: Literal — the factor 2 is the measured optimum above; the square root is the cost balance. | tune: candidate
+@inline _unmtr_nb(nc::Int) = max(8, (2 * isqrt(nc) + 4) & ~7)
+
 # BLOCKED zunmtr (side='L', lower): reflectors H_1..H_{n-1} in nb-wide compact-WY blocks (`_wy_t_cplx!`/
 # `_wy_apply_cplx!`) → Level-3, mirroring the real `_ormtr!`. Panel for columns [pc:pc+pb-1] occupies rows
 # [pc+1:n] as a unit-lower-trapezoid. Reverse block order for Q·C, forward for Qᴴ·C.
@@ -808,7 +828,7 @@ function _unmtr!(
     n = size(A, 1); nc = size(C, 2)
     (n <= 1 || nc == 0) && return C           # no reflectors (H_1..H_{n-1} needs n≥2)
     k = n - 1                                  # reflector count (complex: incl. the nontrivial H_{n-1})
-    nb = clamp(_qr_nb(n, nc), 1, k)
+    nb = clamp(_unmtr_nb(nc), 1, k)
     # Arena borrows, the complex mirror of `_ormtr!` above — same four roles (V n×nb, G nb×nb, W nb×nc,
     # Tm nb×nb), same exact ld, same reason G and Tm are two distinct borrows (`_wy_t_cplx!` reads the
     # Hermitian Gram G while writing Tm). The Gram is passed as `ws.G`, which IS the mtrg borrow — the old
@@ -862,7 +882,7 @@ end
 # docstring may be moved back above the definitions if anyone prefers that. Keeping it here is a
 # free-choice style matter, NOT a requirement — the earlier "do not hoist it back" note was true only
 # while the scanner was broken. Fixing the lint also deleted seven phantom self-edges from its baseline.
-function orgtr!(uplo::Char, A::AbstractMatrix{T}, tau::AbstractVector{T}, Q::AbstractMatrix{T}) where {T <: Real}
+@gated function orgtr!(uplo::Char, A::AbstractMatrix{T}, tau::AbstractVector{T}, Q::AbstractMatrix{T}) where {T <: Real}
     Base.require_one_based_indexing(A, tau, Q)
     uplo === 'L' || throw(ArgumentError("orgtr!: only uplo='L' is implemented"))
     n = size(A, 1)
@@ -883,7 +903,7 @@ function orgtr!(uplo::Char, A::AbstractMatrix{T}, tau::AbstractVector{T}, Q::Abs
     _ormtr!(A, tau, Q; side = 'L', trans = 'N')
     return Q
 end
-function ungtr!(uplo::Char, A::AbstractMatrix{T}, tau::AbstractVector{T}, Q::AbstractMatrix{T}) where {T <: Complex}
+@gated function ungtr!(uplo::Char, A::AbstractMatrix{T}, tau::AbstractVector{T}, Q::AbstractMatrix{T}) where {T <: Complex}
     Base.require_one_based_indexing(A, tau, Q)
     uplo === 'L' || throw(ArgumentError("ungtr!: only uplo='L' is implemented"))
     n = size(A, 1)
@@ -916,12 +936,12 @@ with the identity and then swept by the `_ormtr!`/`_unmtr!` trans='N' sweep, so 
 are irrelevant. `A` is NOT overwritten (unlike Netlib dorgtr/zungtr) — the 3-argument form allocates
 the returned `Q` and is otherwise identical; the 4-argument form allocates nothing at all.
 """
-function orgtr!(uplo::Char, A::AbstractMatrix{T}, tau::AbstractVector{T}) where {T <: Real}
+@gated function orgtr!(uplo::Char, A::AbstractMatrix{T}, tau::AbstractVector{T}) where {T <: Real}
     Base.require_one_based_indexing(A, tau)
     n = size(A, 1)
     return orgtr!(uplo, A, tau, Matrix{T}(undef, n, n))
 end
-function ungtr!(uplo::Char, A::AbstractMatrix{T}, tau::AbstractVector{T}) where {T <: Complex}
+@gated function ungtr!(uplo::Char, A::AbstractMatrix{T}, tau::AbstractVector{T}) where {T <: Complex}
     Base.require_one_based_indexing(A, tau)
     n = size(A, 1)
     return ungtr!(uplo, A, tau, Matrix{T}(undef, n, n))
@@ -1171,7 +1191,9 @@ function _syev_core!(
     @inbounds for j in 1:n, i in j:n
         anrm = max(anrm, abs(A[i, j]))                # max abs of the lower triangle
     end
-    rmin = sqrt(floatmin(T)) / eps(T)                 # algorithm constants (req8-ok: LAPACK dsyev scaling band)
+    # req8-ok: algorithm constants. dsyev's band is [√(safmin/eps), √(eps/safmin)]; this one is narrower
+    # by a factor 1/√eps at each end, so a few more matrices are scaled.
+    rmin = sqrt(floatmin(T)) / eps(T)
     rmax = one(T) / rmin
     sigma = one(T)
     if anrm > zero(T) && anrm < rmin
@@ -1193,7 +1215,7 @@ function _syev_core!(
         @inbounds for i in 1:n
             Z[i, i] = one(T)
         end
-        _stedc!(d, e, Z)                              # divide-and-conquer eigenvectors of T (ascending)
+        info = _stedc!(d, e, Z)                       # divide-and-conquer eigenvectors of T (ascending)
         _ormtr!(A, tau, Z; side = 'L', trans = 'N')  # V = Q·Z_T = eigenvectors of A (already ordered)
     else
         info = _sterf!(d, e)                          # O(n²) values-only (dsterf); info>0 = non-convergence
@@ -1213,9 +1235,12 @@ function _syev!(jobz::Char, uplo::Char, A::AbstractMatrix{T}) where {T <: Real}
     if n == 0
         return T[], Matrix{T}(undef, 0, 0), 0
     end
-    _pairT(T) && _strided1(A) && return _syev_pair!(jobz, uplo, A)   # dual pairs: planar, below
     wantz = jobz == 'V'
     d = Vector{T}(undef, n)
+    if _pairT(T)                                      # dual pairs: planar, below
+        Zp = wantz ? Matrix{T}(undef, n, n) : Matrix{T}(undef, 0, 0)
+        return d, Zp, _syev_pair!(jobz, uplo, A, d, Zp)
+    end
     e = Vector{T}(undef, max(n - 1, 1))
     tau = Vector{T}(undef, max(n - 1, 1))
     Z = wantz ? Matrix{T}(undef, n, n) : Matrix{T}(undef, 0, 0)
@@ -1246,57 +1271,76 @@ end
 # 'V' inside a cluster: Q_c is rotated onto M's eigenvectors (the basis the branches actually converge to)
 # and S is zero within the cluster — a within-cluster vector derivative needs second-order data the
 # first-order formula does not carry; ForwardDiff's `_eigen` divides by zero there instead.
-function _syev_pair!(jobz::Char, uplo::Char, A::AbstractMatrix{T}) where {T}
+# Eigenvalues into `wout` and, for jobz = 'V', eigenvectors into `Z`; returns `info`. All scratch is
+# arena-borrowed and reaches only kernels that retain nothing.
+function _syev_pair!(jobz::Char, uplo::Char, A::AbstractMatrix{T}, wout::AbstractVector{T}, Z::AbstractMatrix{T}) where {T}
     R = _pairvT(T); n = size(A, 1)
     wantz = jobz == 'V'
-    Av = Matrix{R}(undef, n, n); Ap = Matrix{R}(undef, n, n)
-    _split2!(Av, Ap, A, n, n)
-    w, Q, info = _syev!('V', uplo, Av)                        # value plane: the real driver, vectors needed
-    B = Matrix{R}(undef, n, n)
-    symm!(B, Ap, Q; side = 'L', uplo)                        # B = A_p·Q — only the `uplo` triangle of A_p is read
-    wp = Vector{R}(undef, n)
-    @inbounds for i in 1:n
-        wp[i] = dot(view(Q, :, i), view(B, :, i))            # λ_p[i] = q_iᵀ A_p q_i (overwritten inside clusters)
-    end
-    cid = Vector{Int}(undef, n)                              # cluster id per eigenvalue (for S below)
-    tol = n * eps(R) * max(abs(w[1]), abs(w[n]))             # w ascending ⇒ max|λ| is an end
-    i = 1
-    @inbounds while i <= n
-        j = i
-        while j < n && w[j + 1] - w[j] <= tol
-            j += 1
-        end
-        cid[i:j] .= i
-        if j > i                                             # degenerate cluster i:j — projected block
-            k = j - i + 1
-            Qc = Q[:, i:j]; Bc = B[:, i:j]
-            M = Matrix{R}(undef, k, k)
-            gemm!(M, transpose(Qc), Bc)                      # M = Q_cᵀ A_p Q_c (symmetric up to rounding)
-            wM, ZM, _ = _syev!(wantz ? 'V' : 'N', 'L', M)
-            wp[i:j] .= wM
-            if wantz                                         # rotate the cluster basis onto M's eigvecs
-                gemm!(view(Q, :, i:j), Qc, ZM); gemm!(view(B, :, i:j), Bc, ZM)
+    @scope arn begin
+        Av = borrow!(arn, R, n, n); Ap = borrow!(arn, R, n, n)
+        if _strided1(A)
+            _split2!(Av, Ap, A, n, n)
+        else
+            @inbounds for j in 1:n, i in 1:n
+                Av[i, j], Ap[i, j] = pair_parts(A[i, j])
             end
         end
-        i = j + 1
+        w = borrow!(arn, R, n); Q = borrow!(arn, R, n, n)
+        e = borrow!(arn, R, max(n - 1, 1)); tau = borrow!(arn, R, max(n - 1, 1))
+        info = _syev_core!('V', uplo, Av, w, e, tau, Q)      # value plane: the real driver, vectors needed
+        B = borrow!(arn, R, n, n)
+        symm!(B, Ap, Q; side = 'L', uplo)                    # B = A_p·Q — only the `uplo` triangle of A_p is read
+        wp = borrow!(arn, R, n)
+        @inbounds for i in 1:n
+            wp[i] = dot(view(Q, :, i), view(B, :, i))        # λ_p[i] = q_iᵀ A_p q_i (overwritten inside clusters)
+        end
+        cid = borrow!(arn, Int, n)                           # cluster id per eigenvalue (for S below)
+        tol = n * eps(R) * max(abs(w[1]), abs(w[n]))         # w ascending ⇒ max|λ| is an end
+        i = 1
+        @inbounds while i <= n
+            j = i
+            while j < n && w[j + 1] - w[j] <= tol
+                j += 1
+            end
+            for l in i:j
+                cid[l] = i
+            end
+            j > i && _syev_pair_cluster!(wantz, view(Q, :, i:j), view(B, :, i:j), view(wp, i:j))
+            i = j + 1
+        end
+        @inbounds for i in 1:n
+            wout[i] = _mkpair(T, w[i], wp[i])
+        end
+        wantz || return info
+        S = borrow!(arn, R, n, n)
+        gemm!(S, Q, B; transA = 'T')                         # C = Qᵀ A_p Q, then S_ij = C_ij / (λ_j − λ_i)
+        @inbounds for j in 1:n, i in 1:n
+            S[i, j] = cid[i] == cid[j] ? zero(R) : S[i, j] / (w[j] - w[i])
+        end
+        Qp = borrow!(arn, R, n, n)
+        gemm!(Qp, Q, S)                                      # Q_p = Q·S
+        @inbounds for j in 1:n, i in 1:n
+            Z[i, j] = _mkpair(T, Q[i, j], Qp[i, j])
+        end
+        return info
     end
-    wout = Vector{T}(undef, n)
-    @inbounds for i in 1:n
-        wout[i] = _mkpair(T, w[i], wp[i])
+end
+# One degenerate cluster, given its columns of Q and B and its slice of wp: wp becomes the ascending
+# eigenvalues of the projected block M, and with `wantz` the columns are rotated onto M's eigenvectors.
+function _syev_pair_cluster!(wantz::Bool, Q::AbstractMatrix{R}, B::AbstractMatrix{R}, wp::AbstractVector{R}) where {R}
+    n, k = size(Q)
+    @scope arn begin
+        Qc = borrow!(arn, R, n, k); Bc = borrow!(arn, R, n, k)
+        copyto!(Qc, Q); copyto!(Bc, B)
+        M = borrow!(arn, R, k, k); ZM = borrow!(arn, R, k, k)
+        e = borrow!(arn, R, k - 1); tau = borrow!(arn, R, k - 1)
+        gemm!(M, Qc, Bc; transA = 'T')                       # M = Q_cᵀ A_p Q_c (symmetric up to rounding)
+        _syev_core!(wantz ? 'V' : 'N', 'L', M, wp, e, tau, ZM)
+        if wantz
+            gemm!(Q, Qc, ZM); gemm!(B, Bc, ZM)
+        end
     end
-    wantz || return wout, Matrix{T}(undef, 0, 0), info
-    S = Matrix{R}(undef, n, n)
-    gemm!(S, transpose(Q), B)                                # C = Qᵀ A_p Q, then S_ij = C_ij / (λ_j − λ_i)
-    @inbounds for j in 1:n, i in 1:n
-        S[i, j] = cid[i] == cid[j] ? zero(R) : S[i, j] / (w[j] - w[i])
-    end
-    Qp = Matrix{R}(undef, n, n)
-    gemm!(Qp, Q, S)                                          # Q_p = Q·S
-    Z = Matrix{T}(undef, n, n)
-    @inbounds for j in 1:n, i in 1:n
-        Z[i, j] = _mkpair(T, Q[i, j], Qp[i, j])
-    end
-    return wout, Z, info
+    return
 end
 
 # ── Engine: _heev!(jobz, uplo, A) → (w, Z, info). COMPLEX Hermitian eigensolver (native). ──────────────
@@ -1345,7 +1389,7 @@ function _heev_core!(
         @inbounds for i in 1:n
             Zr[i, i] = one(R)
         end
-        _stedc!(d, e, Zr)
+        info = _stedc!(d, e, Zr)                      # info>0 = non-convergence
         @inbounds for j in 1:n, i in 1:n
             Z[i, j] = T(Zr[i, j])
         end

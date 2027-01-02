@@ -8,6 +8,11 @@
  *
  * `-ldl` is Linux-only: macOS puts dlopen in libc and has no libdl to link.
  *
+ * Loading the library runs its processor check (cpucheck.c). On a processor without an
+ * instruction-set extension the library was built for, dlopen does not return: the library prints
+ * one line to stderr and calls abort(). PUREBLAS_CPUCHECK_SIMULATE_MISSING=AVX2 in the environment
+ * makes this program show that behavior on any machine.
+ *
  * NOTE: forwarding this .so via BLAS.lbt_forward from INSIDE a running Julia process aborts
  * (double-init of the shared libjulia) — a current juliac limitation. Use the native API
  * (Mode 2) inside Julia; this .so is for non-Julia hosts and trim-compatibility verification.
@@ -32,6 +37,9 @@ typedef void (*dgemv_t)(char *, int64_t *, int64_t *, double *, double *, int64_
 typedef void (*dgesvd_t)(char *, char *, int64_t *, int64_t *, double *, int64_t *, double *,
                          double *, int64_t *, double *, int64_t *, double *, int64_t *, int64_t *,
                          long, long);
+/* dtrsm_64_ (L3): four char args, then by-ref scalars/arrays, then four hidden lengths. */
+typedef void (*dtrsm_t)(char *, char *, char *, char *, int64_t *, int64_t *, double *, double *,
+                        int64_t *, double *, int64_t *, long, long, long, long);
 
 /* The extension is the platform's, matching `build.jl`'s own `DLEXT`. Hardcoding `.so` made this
  * test unrunnable on macOS, where the artifact is a `.dylib` — which went unnoticed because the
@@ -136,6 +144,59 @@ int main(void) {
         printf("dgesvd n=160: info=%lld  S[0]=%.3f S[159]=%.3f  recon|err|=%.2e  ortho|err|=%.2e\n",
                (long long)inf, Sg[0], Sg[Ng-1], rerr2, oerr);   /* info=0, err ~1e-12 */
         free(Ag); free(A0g); free(Ug); free(VTg); free(Sg); free(wk);
+    }
+
+    /* dtrsm at order 64, left and right, lower triangle: a size that a library built for a
+     * matrix coprocessor solves there. Residual of A*X = B and of X*A = B. */
+    {
+        dtrsm_t dtrsm = (dtrsm_t)dlsym(h, "dtrsm_64_");
+        if (!dtrsm) { printf("dlsym dtrsm fail\n"); return 1; }
+        enum { NT = 64 };
+        static double At[NT*NT], Bt[NT*NT], B0t[NT*NT];
+        int64_t nt = NT; char Lc = 'L', Rc = 'R';
+        double res[2] = {0.0, 0.0};
+        for (int j = 0; j < NT; j++)
+            for (int i = 0; i < NT; i++) {
+                At[i + NT*j] = i > j ? (double)((i*7 + j*3) % 11) / 44.0 : i == j ? 2.0 + (double)(i % 3) : 0.0;
+                B0t[i + NT*j] = (double)((i*5 + j*13 + 1) % 17) / 8.0 - 1.0;
+            }
+        for (int s = 0; s < 2; s++) {
+            for (int i = 0; i < NT*NT; i++) Bt[i] = B0t[i];
+            dtrsm(s ? &Rc : &Lc, &Lc, &N, &N, &nt, &nt, &one, At, &nt, Bt, &nt, 1, 1, 1, 1);
+            for (int j = 0; j < NT; j++)
+                for (int i = 0; i < NT; i++) {
+                    double r = 0.0;
+                    for (int k = 0; k < NT; k++)
+                        r += s ? Bt[i + NT*k] * At[k + NT*j] : At[i + NT*k] * Bt[k + NT*j];
+                    double d = fabs(r - B0t[i + NT*j]); if (d > res[s]) res[s] = d;
+                }
+        }
+        printf("dtrsm n=64: left|err|=%.2e right|err|=%.2e\n", res[0], res[1]);   /* ~1e-15 */
+    }
+
+    /* dtrmv at order 256, upper triangle, not transposed: a size that a library built for a
+     * matrix coprocessor multiplies there. Error against the triangular product. */
+    {
+        typedef void (*dtrmv_t)(char *, char *, char *, int64_t *, double *, int64_t *, double *,
+                                int64_t *, size_t, size_t, size_t);
+        dtrmv_t dtrmv = (dtrmv_t)dlsym(h, "dtrmv_64_");
+        if (!dtrmv) { printf("dlsym dtrmv fail\n"); return 1; }
+        enum { NV = 256 };
+        static double Av[NV*NV], xv[NV], x0v[NV];
+        int64_t nv = NV, incv = 1; char Uc = 'U';
+        double err = 0.0;
+        for (int j = 0; j < NV; j++) {
+            x0v[j] = xv[j] = (double)((j*5 + 1) % 17) / 8.0 - 1.0;
+            for (int i = 0; i < NV; i++)
+                Av[i + NV*j] = i <= j ? (double)((i*7 + j*3) % 11) / 44.0 : 0.0;
+        }
+        dtrmv(&Uc, &N, &N, &nv, Av, &nv, xv, &incv, 1, 1, 1);
+        for (int i = 0; i < NV; i++) {
+            double r = 0.0;
+            for (int j = i; j < NV; j++) r += Av[i + NV*j] * x0v[j];
+            double d = fabs(r - xv[i]); if (d > err) err = d;
+        }
+        printf("dtrmv n=256: |err|=%.2e\n", err);   /* ~1e-14 */
     }
     return 0;
 }

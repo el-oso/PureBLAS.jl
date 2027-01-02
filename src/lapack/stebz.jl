@@ -106,14 +106,23 @@ function stebz!(
             Base.mightalias(iblock, isplit)
     ) &&
         throw(ArgumentError("stebz!: `w`, `iblock` and `isplit` must not alias `d`, `e` or each other"))
-    if n == 0
+    if n > 0 && range == 'I' && (il < 1 || il > iu || iu > n)
+        throw(ArgumentError("stebz!: require 1 ≤ il ≤ iu ≤ n"))
+    end
+    return _stebz!(range, order, vl, vu, Int(il), Int(iu), abstol, d, e, w, iblock, isplit)
+end
+# stebz! on checked arguments.
+function _stebz!(
+        range::AbstractChar, order::AbstractChar, vl::T, vu::T, il::Int, iu::Int,
+        abstol::Real, d::AbstractVector{T}, e::AbstractVector{T},
+        w::AbstractVector{T}, iblock::AbstractVector{<:Integer}, isplit::AbstractVector{<:Integer}
+    ) where {T <: Real}
+    n = length(d)
+    if iszero(n)
         return 0, 0, 0
     end
     if range == 'V' && vl >= vu
         return 0, 0, 0
-    end
-    if range == 'I' && (il < 1 || il > iu || iu > n)
-        throw(ArgumentError("stebz!: require 1 ≤ il ≤ iu ≤ n"))
     end
 
     ulp = eps(T)                       # DLAMCH('P') relative machine precision
@@ -183,7 +192,11 @@ function stebz!(
                 nlo = 0; nhi = i2 - i1 + 1
             end
             for kloc in (nlo + 1):nhi
-                λ, ok = _sturm_bisect(d, e2, i1, i2, kloc, gl, gu, pivmin, atoli, rtoli)
+                if i1 == i2                    # 1×1 block: the eigenvalue is the diagonal entry, exactly
+                    λ = d[i1]; ok = true
+                else
+                    λ, ok = _sturm_bisect(d, e2, i1, i2, kloc, gl, gu, pivmin, atoli, rtoli)
+                end
                 mc += 1; w[mc] = λ; iblock[mc] = ok ? jb : -jb   # dstebz flags it with -iblock
                 ncnvrg |= !ok
             end
@@ -394,6 +407,11 @@ labels `iblock` and split boundaries `isplit` from [`stebz!`](@ref)) by inverse 
 restart and modified-Gram-Schmidt reorthogonalization against near eigenvectors within each block.
 Real-only, matching LAPACK (complex Hermitian eigenvectors back-transform these via `unmtr`).
 
+The eigenvalues must be ordered by block and ascending within each block, which is what `stebz!`
+returns for `order = 'B'` (and for `order = 'E'` when the matrix does not split); any other order
+throws an `ArgumentError`. If the inverse iteration does not converge for `k` eigenvectors, a
+`LAPACKException(k)` is thrown.
+
 The six-argument form writes into the caller-provided `Z` (size ≥ n × length(w)) and allocates
 nothing. It ZEROES `Z[1:n, 1:m]` on entry, and that zeroing is load-bearing, not hygiene: only rows
 `b1:bn` of the current split block are ever written, and a tridiagonal eigenvector must be exactly
@@ -409,6 +427,7 @@ function stein!(
     n = length(d)
     m = length(w)
     length(e) >= n - 1 || throw(DimensionMismatch("stein!: e must have length ≥ n-1"))
+    length(iblock) >= m || throw(DimensionMismatch("stein!: iblock must have length ≥ length(w)"))
     (size(Z, 1) >= n && size(Z, 2) >= m) ||
         throw(DimensionMismatch("stein!: Z must be at least n × length(w)"))
     (
@@ -416,10 +435,68 @@ function stein!(
             Base.mightalias(Z, iblock) || Base.mightalias(Z, isplit)
     ) &&
         throw(ArgumentError("stein!: `Z` must not alias `d`, `e`, `w`, `iblock` or `isplit`"))
+    c = _stein_order(w, iblock, isplit, n, false)
+    iszero(c) || throw(ArgumentError(_STEIN_ORDER_MSG[c]))
+    info = _stein_info!(d, e, w, iblock, isplit, Z, nothing)
+    info > 0 && throw(LAPACKException(info))
+    return Z
+end
+
+# The order that `_stein_info!` relies on: it reads d, e and Z under `@inbounds` at positions taken from
+# `iblock` and `isplit`, and finds each block's eigenvalues as one contiguous run of `w`. Returns 0, or
+# the index in `_STEIN_ORDER_MSG` (and `_STEIN_ORDER_INFO`, dstein's `info`) of the first violation.
+# `nanok` is dstein's test of `w`, `w[j] < w[j-1]`, which a NaN passes; `stein!` rejects a NaN.
+function _stein_order(
+        w::AbstractVector, iblock::AbstractVector{<:Integer}, isplit::AbstractVector{<:Integer}, n::Int,
+        nanok::Bool
+    )
+    m = length(w)
+    bprev = 1; send = 0
+    for j in 1:m
+        b = Int(iblock[j])
+        (1 <= b <= length(isplit)) || return 1
+        if j > 1
+            b >= bprev || return 2
+            (b > bprev || (nanok ? !(w[j] < w[j - 1]) : w[j] >= w[j - 1])) || return 3
+        end
+        bprev = b
+    end
+    for b in 1:(m > 0 ? Int(iblock[m]) : 0)
+        s = Int(isplit[b])
+        (send < s <= n) || return 4
+        send = s
+    end
+    return 0
+end
+const _STEIN_ORDER_MSG = (
+    "stein!: iblock entries must name a block of isplit",
+    "stein!: iblock must be non-decreasing (eigenvalues ordered by block, as stebz! returns for order = 'B')",
+    "stein!: w must be ascending within each block",
+    "stein!: isplit must hold increasing block ends, each ≤ length(d)",
+)
+const _STEIN_ORDER_INFO = (-6, -6, -5, -7)
+
+# dstein with its status, on arguments that pass `_stein_order`. Returns `info`: 0, or the number of
+# eigenvectors whose inverse iteration did not meet the stopping criterion within 5 iterations (their
+# columns hold the last iterate). `ifail` is `nothing` or a vector of length ≥ length(w): its first
+# `info` entries receive the indices of those eigenvectors and the rest of its first length(w) entries
+# are zero, as dstein's IFAIL.
+function _stein_info!(
+        d::AbstractVector{T}, e::AbstractVector{T}, w::AbstractVector{T},
+        iblock::AbstractVector{<:Integer}, isplit::AbstractVector{<:Integer},
+        Z::AbstractMatrix{T}, ifail::Union{Nothing, AbstractVector{<:Integer}}
+    ) where {T <: Real}
+    n = length(d)
+    m = length(w)
     @inbounds for j in 1:m, i in 1:n
         Z[i, j] = zero(T)
     end
-    (m == 0 || n == 0) && return Z
+    if !isnothing(ifail)
+        for j in 1:m
+            ifail[j] = 0
+        end
+    end
+    (iszero(m) || iszero(n)) && return 0
 
     epsm = eps(T)                          # DLAMCH('P')
     odm1 = T(1) / 10; odm3 = T(1) / 1000; ten = T(10)
@@ -442,6 +519,7 @@ function stein!(
         rhs = borrow!(arn, T, n)
         inn = borrow!(arn, Int, n)
         seed = _STEIN_SEED0
+        info = 0
 
         j1 = 1
         nblkmax = 0; @inbounds for x in iblock
@@ -500,9 +578,13 @@ function stein!(
                 its = 0; nrmchk = 0
                 while true
                     its += 1
-                    (its > maxits) && break      # nonconvergence — accept last iterate anyway
+                    if its > maxits              # not converged: the last iterate is kept and reported
+                        info += 1
+                        isnothing(ifail) || (ifail[info] = j)
+                        break
+                    end
                     # scale the RHS (dstein SCL) then solve (T−λ)·x = scaled-RHS
-                    jmax = _iamax(r1)
+                    jmax = _iamax(bz, r1, 1)
                     scl = bz * onenrm * max(epsm, abs(av1[bz])) / abs(r1[jmax])
                     @simd for t in 1:bz
                         r1[t] *= scl
@@ -514,13 +596,13 @@ function stein!(
                         (abs(xj - xjm) > ortol) && (gpind = j)
                         if gpind != j
                             for i in gpind:(j - 1)
-                                ztr = -_dot(r1, view(Z, b1:bn, i))
-                                _axpy!(ztr, view(Z, b1:bn, i), r1)
+                                zi = view(Z, b1:bn, i)
+                                _axpy!(bz, -_dotu(bz, r1, 1, zi, 1), zi, 1, r1, 1)
                             end
                         end
                     end
 
-                    jmax = _iamax(r1)
+                    jmax = _iamax(bz, r1, 1)
                     nrm = abs(r1[jmax])
                     (nrm < dtpcrt) && continue   # not yet at stopping criterion
                     nrmchk += 1
@@ -529,8 +611,8 @@ function stein!(
                 end
 
                 # normalize (2-norm 1, sign so the largest component is positive)
-                scl = one(T) / _nrm2(r1)
-                jmax = _iamax(r1)
+                scl = one(T) / _nrm2(bz, r1, 1)
+                jmax = _iamax(bz, r1, 1)
                 (r1[jmax] < zero(T)) && (scl = -scl)
                 @simd for t in 1:bz
                     r1[t] *= scl
@@ -544,7 +626,7 @@ function stein!(
                 j += 1
             end
         end
-        return Z
+        return info
     end
 end
 
@@ -555,33 +637,4 @@ function stein!(
         iblock::AbstractVector{<:Integer}, isplit::AbstractVector{<:Integer}
     ) where {T <: Real}
     return stein!(d, e, w, iblock, isplit, Matrix{T}(undef, length(d), length(w)))
-end
-
-# tiny local BLAS-1 helpers (keeps this file standalone; T<:Real, unit stride)
-@inline function _iamax(x::AbstractVector{T}) where {T <: Real}
-    k = 1; v = abs(x[1])
-    @inbounds for i in 2:length(x)
-        a = abs(x[i]); (a > v) && (v = a; k = i)
-    end
-    return k
-end
-@inline function _dot(x::AbstractVector{T}, y::AbstractVector{T}) where {T <: Real}
-    s = zero(T)
-    @inbounds @simd for i in eachindex(x)
-        s = muladd(x[i], y[i], s)
-    end
-    return s
-end
-@inline function _axpy!(a::T, x::AbstractVector{T}, y::AbstractVector{T}) where {T <: Real}
-    @inbounds @simd for i in eachindex(x)
-        y[i] = muladd(a, x[i], y[i])
-    end
-    return y
-end
-@inline function _nrm2(x::AbstractVector{T}) where {T <: Real}
-    s = zero(T)
-    @inbounds @simd for i in eachindex(x)
-        s = muladd(x[i], x[i], s)
-    end
-    return sqrt(s)
 end

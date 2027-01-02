@@ -33,6 +33,8 @@ for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF
             beta::Ptr{$T}, y::Ptr{$T}, incy::Ptr{Int64}, len_trans::Clong
         )::Cvoid
         tc = _cabi_char(trans); mm = unsafe_load(m); nn = unsafe_load(n)
+        # Reference quick return: y is not referenced, not even scaled by beta.
+        (!_cabi_trans_ok(tc) || mm <= 0 || nn <= 0) && return
         Am = _cabi_mat(A, unsafe_load(lda), mm, nn)          # A is always stored m×n
         ix = unsafe_load(incx); iy = unsafe_load(incy)
         xl = tc == 'N' ? nn : mm; yl = tc == 'N' ? mm : nn
@@ -67,9 +69,12 @@ for (sym, T, cj) in (
 end
 
 # ── symv (s,d) / hemv (c,z): y := α·A·x + β·y  (1 char: uplo) ─────────────────────────────────────
+# csymv/zsymv (complex symmetric, a LAPACK symbol with the same argument list) run `_symv!`'s
+# generic loop, which does not conjugate.
 for (sym, T, kern) in (
         (:ssymv_64_, Float32, :_symv!), (:dsymv_64_, Float64, :_symv!),
         (:chemv_64_, ComplexF32, :_hemv!), (:zhemv_64_, ComplexF64, :_hemv!),
+        (:csymv_64_, ComplexF32, :_symv!), (:zsymv_64_, ComplexF64, :_symv!),
     )
     @eval Base.@ccallable function $sym(
             uplo::Ptr{UInt8}, n::Ptr{Int64}, alpha::Ptr{$T},
@@ -188,6 +193,8 @@ for (p, T) in (("s", Float32), ("d", Float64), ("c", ComplexF32), ("z", ComplexF
         )::Cvoid
         tc = _cabi_char(trans)
         mm = unsafe_load(m); nn = unsafe_load(n); klv = unsafe_load(kl); kuv = unsafe_load(ku)
+        # Reference quick return: y is not referenced, not even scaled by beta.
+        (!_cabi_trans_ok(tc) || mm <= 0 || nn <= 0 || klv < 0 || kuv < 0) && return
         ABm = _cabi_mat(AB, unsafe_load(ldab), klv + kuv + 1, nn)   # band packed (kl+ku+1)×n
         ix = unsafe_load(incx); iy = unsafe_load(incy)
         xl = tc == 'N' ? nn : mm; yl = tc == 'N' ? mm : nn

@@ -40,7 +40,7 @@
     ) where {R <: Real}
     @inbounds if nr == 2
         s = abs(H[r0, r0] - sr2) + abs(si2) + abs(H[r0 + 1, r0])
-        if iszero(s)
+        if _valzero(s)
             v[1] = zero(R); v[2] = zero(R)
         else
             h21s = H[r0 + 1, r0] / s
@@ -49,7 +49,7 @@
         end
     else
         s = abs(H[r0, r0] - sr2) + abs(si2) + abs(H[r0 + 1, r0]) + abs(H[r0 + 2, r0])
-        if iszero(s)
+        if _valzero(s)
             v[1] = zero(R); v[2] = zero(R); v[3] = zero(R)
         else
             h21s = H[r0 + 1, r0] / s
@@ -65,13 +65,14 @@ end
 
 # The vigilant deflation test, used at two points in the sweep. Requires BOTH the traditional
 # small-compared-to-nearby-diagonals criterion AND Ahues & Tisseur (LAWN 122, 1997); dropping either
-# deflates too eagerly and silently loses eigenvalues. Reference-LAPACK verbatim.
+# deflates too eagerly and silently loses eigenvalues. Reference-LAPACK's value tests, plus `_pnegl`
+# (hseqr.jl) on the partials of a dual entry.
 @inline function _vigilant_deflate!(
-        H::AbstractMatrix{R}, k::Int, ktop::Int, kbot::Int, smlnum::R, ulp::R
+        H::AbstractMatrix{R}, k::Int, ktop::Int, kbot::Int, smlnum::Real, ulp::Real
     ) where {R <: Real}
     @inbounds begin
         tst1 = abs(H[k, k]) + abs(H[k + 1, k + 1])
-        if iszero(tst1)
+        if _valzero(tst1)
             k >= ktop + 1 && (tst1 += abs(H[k, k - 1]))
             k >= ktop + 2 && (tst1 += abs(H[k, k - 2]))
             k >= ktop + 3 && (tst1 += abs(H[k, k - 3]))
@@ -79,14 +80,16 @@ end
             k <= kbot - 3 && (tst1 += abs(H[k + 3, k + 1]))
             k <= kbot - 4 && (tst1 += abs(H[k + 4, k + 1]))
         end
-        if abs(H[k + 1, k]) <= max(smlnum, ulp * tst1)
-            h12 = max(abs(H[k + 1, k]), abs(H[k, k + 1]))
-            h21 = min(abs(H[k + 1, k]), abs(H[k, k + 1]))
+        sub = abs(H[k + 1, k])
+        tol = max(smlnum, ulp * tst1)
+        if sub <= tol && _pnegl(sub, tol)
+            h12 = max(sub, abs(H[k, k + 1]))
+            h21 = min(sub, abs(H[k, k + 1]))
             h11 = max(abs(H[k + 1, k + 1]), abs(H[k, k] - H[k + 1, k + 1]))
             h22 = min(abs(H[k + 1, k + 1]), abs(H[k, k] - H[k + 1, k + 1]))
             scl = h11 + h12
             tst2 = h22 * (h11 / scl)
-            if iszero(tst2) || h21 * (h12 / scl) <= max(smlnum, ulp * tst2)
+            if _valzero(tst2) || h21 * (h12 / scl) <= max(smlnum, ulp * tst2)
                 H[k + 1, k] = zero(R)
             end
         end
@@ -147,12 +150,12 @@ function _dlaqr5!(
                 k = krcol + 2 * (m22 - 1)
                 if k == ktop - 1
                     _dlaqr1!(view(V, :, m22), 2, H, k + 1, sr[2 * m22 - 1], si[2 * m22 - 1], sr[2 * m22], si[2 * m22])
-                    τ = _hqr_larfg!(view(V, :, m22), 2)
+                    τ = _hqr_larfg!(view(V, :, m22), 2, H, k + 1, smlnum, ulp)
                     V[1, m22] = τ
                 else
                     V[1, m22] = H[k + 1, k]
                     V[2, m22] = H[k + 2, k]
-                    τ = _hqr_larfg!(view(V, :, m22), 2)
+                    τ = _hqr_larfg!(view(V, :, m22), 2, H, k + 1, smlnum, ulp)
                     β = V[1, m22]
                     V[1, m22] = τ
                     H[k + 1, k] = β
@@ -170,7 +173,7 @@ function _dlaqr5!(
                     H[k + 1, j] -= refsum * t1
                     H[k + 2, j] -= refsum * t2
                 end
-                if k >= ktop && !iszero(H[k + 1, k])
+                if k >= ktop && !_exactzero(H[k + 1, k])
                     _vigilant_deflate!(H, k, ktop, kbot, smlnum, ulp)
                 end
                 kms = k - incol
@@ -185,7 +188,7 @@ function _dlaqr5!(
                 k = krcol + 2 * (m - 1)
                 if k == ktop - 1
                     _dlaqr1!(view(V, :, m), 3, H, ktop, sr[2 * m - 1], si[2 * m - 1], sr[2 * m], si[2 * m])
-                    τ = _hqr_larfg!(view(V, :, m), 3)
+                    τ = _hqr_larfg!(view(V, :, m), 3, H, k + 1, smlnum, ulp)
                     V[1, m] = τ
                 else
                     # Delayed transformation of the row below the m-th bulge.
@@ -198,11 +201,11 @@ function _dlaqr5!(
                     V[1, m] = H[k + 1, k]
                     V[2, m] = H[k + 2, k]
                     V[3, m] = H[k + 3, k]
-                    τ = _hqr_larfg!(view(V, :, m), 3)
+                    τ = _hqr_larfg!(view(V, :, m), 3, H, k + 1, smlnum, ulp)
                     β = V[1, m]
                     V[1, m] = τ
                     # A bulge may collapse through vigilant deflation or destructive underflow.
-                    if !iszero(H[k + 3, k]) || !iszero(H[k + 3, k + 1]) || iszero(H[k + 3, k + 2])
+                    if !_exactzero(H[k + 3, k]) || !_exactzero(H[k + 3, k + 1]) || _exactzero(H[k + 3, k + 2])
                         H[k + 1, k] = β
                         H[k + 2, k] = zero(R)
                         H[k + 3, k] = zero(R)
@@ -210,12 +213,13 @@ function _dlaqr5!(
                         # Collapsed: try restarting the bulge from the shifts, and keep whichever of the
                         # two leaves only negligible fill.
                         _dlaqr1!(vt, 3, H, k + 1, sr[2 * m - 1], si[2 * m - 1], sr[2 * m], si[2 * m])
-                        τv = _hqr_larfg!(vt, 3)
+                        τv = _hqr_larfg!(vt, 3, H, k + 1, smlnum, ulp)
                         vt[1] = τv
                         t1 = vt[1]; t2 = t1 * vt[2]; t3 = t1 * vt[3]
                         refsum = H[k + 1, k] + H[k + 2, k] * vt[2] + H[k + 3, k] * vt[3]
-                        if abs(H[k + 2, k] - refsum * t2) + abs(H[k + 3, k] - refsum * t3) >
-                                ulp * (abs(H[k, k]) + abs(H[k + 1, k + 1]) + abs(H[k + 2, k + 2]))
+                        fillin = abs(H[k + 2, k] - refsum * t2) + abs(H[k + 3, k] - refsum * t3)
+                        ftol = ulp * (abs(H[k, k]) + abs(H[k + 1, k + 1]) + abs(H[k + 2, k + 2]))
+                        if fillin > ftol || !_pnegl(fillin, ftol)
                             H[k + 1, k] = β
                             H[k + 2, k] = zero(R)
                             H[k + 3, k] = zero(R)
@@ -240,7 +244,7 @@ function _dlaqr5!(
                 H[k + 1, k + 1] -= refsum * t1
                 H[k + 2, k + 1] -= refsum * t2
                 H[k + 3, k + 1] -= refsum * t3
-                if k >= ktop && !iszero(H[k + 1, k])
+                if k >= ktop && !_exactzero(H[k + 1, k])
                     _vigilant_deflate!(H, k, ktop, kbot, smlnum, ulp)
                 end
             end
@@ -377,6 +381,26 @@ const _LAQR_KEXNW = 5      # exceptional window growth after this many deflation
 # PDM: Literal — LAPACK dlaqr0 KEXSH, algorithm-intrinsic and machine-independent.
 const _LAQR_KEXSH = 6      # exceptional shifts after this many deflation-free iterations
 
+# Shifts per sweep, recommended deflation window, and the share of that window that must deflate for
+# the next sweep to be skipped: faer 0.24.4's defaults (`SchurParams`, src/linalg/evd/schur/mod.rs, MIT;
+# see THIRD_PARTY_NOTICES.md). Against LAPACK's `iparmq` set above they take 32 shifts for every
+# 150 <= nh < 590, a window of nh/log2(nh) there and of 96 above with no widening past `_LAQR_KNWSWP`,
+# and they skip the sweep only when the window deflated more than half of its recommended size, where
+# LAPACK skips at 14 % of the window it ran. LAPACK's set assumes its own window solver (dlaqr3 hands a
+# window above 75 to dlaqr4); `_aed!` solves every window with `_dlahqr!`, so a window costs more here
+# relative to a sweep and repeating one in place of a sweep pays less often.
+# MEASURED on Zen4, hseqr eigenvalues only on randn(n, n), this set / LAPACK's, 3 seeds each (driver
+# time, `bench/probes/geev_nn_decomp.jl`):   n=256 0.84-0.86 | 512 0.61-0.63 | 1000 0.71-0.73 | 1024 0.94-0.97
+# At n = 1000 LAPACK's set ran 42 windows and 12 sweeps (24 deflations per window), this one 25 windows
+# and 20 sweeps (40 per window). `_EXPINT[18] = 1` restores LAPACK's set for an A/B.
+# PDM: Literal — faer's published shift counts and windows, algorithm-intrinsic and machine-independent. | req8-ok
+@inline _laqr_ns(nh::Int) =
+    nh < 30 ? 2 : nh < 60 ? 4 : nh < 150 ? 12 : nh < 590 ? 32 : nh < 3000 ? 64 : nh < 6000 ? 128 : 256
+@inline _laqr_nw(nh::Int) =
+    nh < 30 ? 2 : nh < 60 ? 4 : nh < 150 ? 10 : nh < 590 ? floor(Int, nh / log2(nh)) : nh < 3000 ? 96 : nh < 6000 ? 192 : 384
+# PDM: Literal — faer's `nibble_threshold`, percent of the recommended window; algorithm-intrinsic and machine-independent. | req8-ok
+const _LAQR_NIBBLE_REC = 50   # req8-ok: faer's published nibble threshold
+
 # ── Aggressive early deflation (dlaqr2 semantics) ────────────────────────────────────────────────────
 # Schur-decompose the trailing `nw`-window, test the spike for negligible tips, deflate what it can, and
 # hand back the undeflated eigenvalues as the next sweep's shifts. Returns `(ns, nd)` — shifts kept and
@@ -403,7 +427,8 @@ function _aed!(
         @inbounds begin
             sr[kwtop] = H[kwtop, kwtop]
             si[kwtop] = zero(R)
-            if abs(s) <= max(smlnum, ulp * abs(H[kwtop, kwtop]))
+            tol = max(smlnum, ulp * abs(H[kwtop, kwtop]))
+            if abs(s) <= tol && _pnegl(abs(s), tol)
                 kwtop > ktop && (H[kwtop, kwtop - 1] = zero(R))
                 return (0, 1)
             end
@@ -427,7 +452,7 @@ function _aed!(
         view(sr, kwtop:(kwtop + jw - 1)), view(si, kwtop:(kwtop + jw - 1)),
         1, jw, view(Vw, 1:jw, 1:jw)
     )
-    # trexc! needs a clean margin near the diagonal.
+    # The block exchange needs a clean margin near the diagonal.
     @inbounds begin
         for j in 1:(jw - 3)
             Tw[j + 2, j] = zero(R)
@@ -436,27 +461,35 @@ function _aed!(
         jw > 2 && (Tw[jw, jw - 2] = zero(R))
     end
     # ---- deflation detection: walk the spike from the bottom ----
+    # A spike entry is dropped on dlaqr2's value test plus `_pnegl` (hseqr.jl) on its partials. An
+    # undeflatable block moves up to `ilst` through `_trexc_dispatch!` (trsen.jl), which returns dtrexc's
+    # `(info, ilst)`: `ilst` is where the block ended, also when a swap was rejected.
     ns = jw
     ilst = infqr + 1
     @inbounds while ilst <= ns
-        bulge = ns == 1 ? false : !iszero(Tw[ns, ns - 1])
+        bulge = ns == 1 ? false : !_exactzero(Tw[ns, ns - 1])
         if !bulge
             foo = abs(Tw[ns, ns])
-            iszero(foo) && (foo = abs(s))
-            if abs(s * Vw[1, ns]) <= max(smlnum, ulp * foo)
+            _valzero(foo) && (foo = abs(s))
+            sp = abs(s * Vw[1, ns])
+            tol = max(smlnum, ulp * foo)
+            if sp <= tol && _pnegl(sp, tol)
                 ns -= 1
             else
-                trexc!('V', view(Tw, 1:jw, 1:jw), view(Vw, 1:jw, 1:jw), ns, ilst)
-                ilst += 1
+                _, il = _trexc_dispatch!(true, view(Tw, 1:jw, 1:jw), view(Vw, 1:jw, 1:jw), ns, ilst)
+                ilst = il + 1
             end
         else
             foo = abs(Tw[ns, ns]) + sqrt(abs(Tw[ns, ns - 1])) * sqrt(abs(Tw[ns - 1, ns]))
-            iszero(foo) && (foo = abs(s))
-            if max(abs(s * Vw[1, ns]), abs(s * Vw[1, ns - 1])) <= max(smlnum, ulp * foo)
+            _valzero(foo) && (foo = abs(s))
+            sp = abs(s * Vw[1, ns])
+            sp2 = abs(s * Vw[1, ns - 1])
+            tol = max(smlnum, ulp * foo)
+            if max(sp, sp2) <= tol && _pnegl(sp, tol) && _pnegl(sp2, tol)
                 ns -= 2
             else
-                trexc!('V', view(Tw, 1:jw, 1:jw), view(Vw, 1:jw, 1:jw), ns, ilst)
-                ilst += 2
+                _, il = _trexc_dispatch!(true, view(Tw, 1:jw, 1:jw), view(Vw, 1:jw, 1:jw), ns, ilst)
+                ilst = il + 2
             end
         end
     end
@@ -469,11 +502,11 @@ function _aed!(
             sorted = true
             kend = i - 1
             i = infqr + 1
-            k = (i == ns || iszero(Tw[i + 1, i])) ? i + 1 : i + 2
+            k = (i == ns || _exactzero(Tw[i + 1, i])) ? i + 1 : i + 2
             while k <= kend
                 evi = (k == i + 1) ? abs(Tw[i, i]) :
                     abs(Tw[i, i]) + sqrt(abs(Tw[i + 1, i])) * sqrt(abs(Tw[i, i + 1]))
-                evk = if k == kend || iszero(Tw[k + 1, k])
+                evk = if k == kend || _exactzero(Tw[k + 1, k])
                     abs(Tw[k, k])
                 else
                     abs(Tw[k, k]) + sqrt(abs(Tw[k + 1, k])) * sqrt(abs(Tw[k, k + 1]))
@@ -482,17 +515,19 @@ function _aed!(
                     i = k
                 else
                     sorted = false
-                    trexc!('V', view(Tw, 1:jw, 1:jw), view(Vw, 1:jw, 1:jw), i, k)
-                    i = k
+                    # The block that sat at `i` now starts at the returned position (dlaqr2: I = ILST),
+                    # which is not `k` when the two blocks differ in size.
+                    ierr, il = _trexc_dispatch!(true, view(Tw, 1:jw, 1:jw), view(Vw, 1:jw, 1:jw), i, k)
+                    i = iszero(ierr) ? il : k
                 end
-                k = (i == kend || iszero(Tw[i + 1, i])) ? i + 1 : i + 2
+                k = (i == kend || _exactzero(Tw[i + 1, i])) ? i + 1 : i + 2
             end
         end
     end
     # ---- read the eigenvalues back out of the (quasi-)triangular window ----
     i = jw
     @inbounds while i >= infqr + 1
-        if i == infqr + 1 || iszero(Tw[i, i - 1])
+        if i == infqr + 1 || _exactzero(Tw[i, i - 1])
             sr[kwtop + i - 1] = Tw[i, i]
             si[kwtop + i - 1] = zero(R)
             i -= 1
@@ -505,13 +540,13 @@ function _aed!(
             i -= 2
         end
     end
-    if ns < jw || iszero(s)
-        if ns > 1 && !iszero(s)
+    if ns < jw || _exactzero(s)
+        if ns > 1 && !_exactzero(s)
             # Reflect the spike back into the lower triangle, then re-reduce to Hessenberg form.
             @inbounds for t in 1:ns
                 wk[t] = Vw[1, t]
             end
-            τ = _hqr_larfg!(view(wk, 1:ns), ns)
+            τ = _hqr_larfg!(view(wk, 1:ns), ns, nothing, 0, smlnum, ulp)   # a row of the orthogonal Vw
             @inbounds wk[1] = one(R)
             @inbounds for c in 1:(jw - 2), r in (c + 2):jw
                 Tw[r, c] = zero(R)
@@ -531,7 +566,7 @@ function _aed!(
                 H[kwtop + j, kwtop + j - 1] = Tw[j + 1, j]
             end
         end
-        if ns > 1 && !iszero(s)
+        if ns > 1 && !_exactzero(s)
             ormhr!('R', 'N', 1, ns, view(Tw, 1:jw, 1:jw), view(wk, 1:max(ns - 1, 1)), view(Vw, 1:jw, 1:jw))
         end
         # ---- apply the window's orthogonal factor to the slabs outside it, as GEMM ----
@@ -573,9 +608,16 @@ function _aed!(
 end
 
 # ── DLAQR0: the multishift + AED driver ──────────────────────────────────────────────────────────────
-# Reference-LAPACK verbatim in structure. Each iteration: locate the active block, size and run the
+# Follows Reference-LAPACK dlaqr0. Each iteration: locate the active block, size and run the
 # deflation window, then — unless AED deflated enough that another sweep would be wasted — pick shifts
 # and run one multishift sweep. Returns LAPACK's `info` (0, or the index at which it gave up).
+#
+# ONE DIFFERENCE FROM dlaqr0: the largest deflation window. dlaqr0 takes NWMAX = min((n−1)/3, LWORK/2),
+# which is (n−1)/3 with the workspace it asks for. Here `nwmax = max(2, min((n−1)÷3, 2·nwr))`, because
+# `nwmax` sizes the `Tw`/`Vw` borrows and the GEMM landing buffers. So the window that grows after
+# `_LAQR_KEXNW` iterations without a deflation stops at twice the recommended size where dlaqr0 lets it
+# reach (n−1)/3, and the sweep-skip test compares against `min(_LAQR_SKIPMIN, nwmax)` with this smaller
+# `nwmax`. Everything else that reads `nwmax` (`nwupbd`, the shrink counter `ndec`) is dlaqr0's logic.
 function _dlaqr0!(
         wantt::Bool, wantz::Bool, H::AbstractMatrix{R}, ilo::Int, ihi::Int,
         wr::AbstractVector{R}, wi::AbstractVector{R}, iloz::Int, ihiz::Int, Z
@@ -594,12 +636,14 @@ function _dlaqr0!(
         H[ihi, ihi - 2] = zero(R)
     end
     nhtot = ihi - ilo + 1
-    nwr = clamp(_iparmq_ns(nhtot), 2, min(nhtot, (n - 1) ÷ 3))
-    nhtot > _LAQR_KNWSWP && (nwr = min(3 * nwr ÷ 2, min(nhtot, (n - 1) ÷ 3)))
-    nsr = _iparmq_ns(nhtot)
+    lap = isone(@inbounds _EXPINT[18])                  # A/B arm: LAPACK's iparmq set and nibble
+    nwr = clamp(lap ? _iparmq_ns(nhtot) : _laqr_nw(nhtot), 2, min(nhtot, (n - 1) ÷ 3))
+    lap && nhtot > _LAQR_KNWSWP && (nwr = min(3 * nwr ÷ 2, min(nhtot, (n - 1) ÷ 3)))
+    nsr = lap ? _iparmq_ns(nhtot) : _laqr_ns(nhtot)
     nsr = min(nsr, (n - 3) ÷ 6, ihi - ilo)
     nsr = max(2, nsr - (nsr % 2))
     nwmax = max(2, min((n - 1) ÷ 3, nwr * 2))
+    skipat = lap ? 0 : _LAQR_NIBBLE_REC * nwr         # 0: LAPACK's test, against the window that ran
     nsmax = max(2, min((n - 3) ÷ 6, nsr))
     nsmax -= nsmax % 2
     kdumax = 4 * (nsmax ÷ 2)
@@ -633,7 +677,7 @@ function _dlaqr0!(
             # ---- locate the active block ----
             ktop = ilo
             @inbounds for k in kbot:-1:(ilo + 1)
-                if iszero(H[k, k - 1])
+                if _exactzero(H[k, k - 1])
                     ktop = k
                     break
                 end
@@ -641,7 +685,7 @@ function _dlaqr0!(
             end
             # ---- select the deflation window size ----
             nh = kbot - ktop + 1
-            nwupbd = min(nh, (n - 1) ÷ 3)
+            nwupbd = min(nh, nwmax)
             nw = ndfl < _LAQR_KEXNW ? min(nwupbd, nwr) : min(nwupbd, 2 * nw)
             if nw < nwmax
                 if nw >= nh - 1
@@ -660,7 +704,6 @@ function _dlaqr0!(
                 nw - ndec < 2 && (ndec = 0)
                 nw -= ndec
             end
-            nw = min(nw, nwmax)
             # ---- aggressive early deflation ----
             ls, ld = _aed!(
                 wantt, wantz, n, ktop, kbot, nw, H, iloz, ihiz, Z, wr, wi,
@@ -669,7 +712,7 @@ function _dlaqr0!(
             kbot -= ld
             ks = kbot - ls + 1
             # ---- skip the sweep when AED deflated enough that another one is likely wasted ----
-            if ld == 0 || (100 * ld <= nw * _LAQR_NIBBLE && kbot - ktop + 1 > min(_LAQR_SKIPMIN, nwmax))
+            if iszero(ld) || (100 * ld <= (lap ? nw * _LAQR_NIBBLE : skipat) && kbot - ktop + 1 > min(_LAQR_SKIPMIN, nwmax))
                 ns = min(nsmax, nsr, max(2, kbot - ktop))
                 ns -= ns % 2
                 if ndfl % _LAQR_KEXSH == 0

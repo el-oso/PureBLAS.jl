@@ -16,7 +16,9 @@ function chol_diag()
     threads = unique((1, PureBLAS.set_num_threads(NT)))        # as in quick_vs_mkl.jl
     rng = MersenneTwister(1)
     @printf("%-8s %6s", "call", "n")
-    for nt in threads; @printf("  %4dt", nt); end
+    for nt in threads
+        @printf("  %4dt", nt)
+    end
     println()
     for n in (1024, 2048)
         A = randn(rng, n, n); S = A' * A + n * I
@@ -37,5 +39,6 @@ function chol_diag()
             println(); flush(stdout)
         end
     end
+    return
 end
 chol_diag()

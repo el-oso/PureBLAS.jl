@@ -75,7 +75,9 @@ function _gelsd_fast!(
             ecp[i] = e[i]
         end
         sv = view(s, 1:n); ev = view(ecp, 1:ne)
-        _dlasq1!(sv, ev, ws.dqds_Z, ws.dqds_st) != 0 && bdsqr!(sv, ev, nothing, nothing)
+        info = _dlasq1!(sv, ev, ws.dqds_Z, ws.dqds_st)
+        iszero(info) || (info = _bdsqr_info!(sv, ev, nothing, nothing))
+        iszero(info) || return 0                  # no singular values: the SVD path reports the failure
         rcnd = (rcond <= 0 || rcond >= 1) ? _gelsd_eps(Float64, n) : Float64(rcond)
         (sv[n] > rcnd * sv[1] && sv[n] > sqrt(eps(Float64)) * sv[1]) || return 0
     end
@@ -107,29 +109,47 @@ end
 
 # Solve min‖A·X − B‖₂ (A m×n). B is size ≥ max(m,n) × nrhs (LAPACK ldb): input rows 1:m hold b,
 # output rows 1:n hold X. rcond thresholds the singular values (∉(0,1) ⇒ machine precision, per
-# dlalsd). Overwrites A and B. Returns (B, rank, s) with s the descending singular values (length
-# min(m,n)).
+# dlalsd). Overwrites B; A is read and left unchanged. Returns (B, rank, s) with s the descending
+# singular values (length min(m,n)).
+#
+# RESIDUAL ROWS. For m > n and rank == n, the sum of squares of B[n+1:m, j] is the residual sum of
+# squares ‖A·x_j − b_j‖₂², as dgelsd documents. The bidiagonal path leaves Qᵀb there; the SVD path
+# writes the residual norm into B[n+1, j] and zeros below it.
 #
 # IN-PLACE FORM (caller-owned `s` last, mirroring getrf!(A, ipiv)): `s` needs length ≥ min(m,n) and
 # holds the descending singular values on exit — EXCEPT when min(m,n)==0, where the routine returns
 # immediately and leaves `s` untouched. `s` must not alias `A` or `B`: gesvd! fills `s` before the
 # `Uᴴ·b` gemm! reads B, so an aliased `s` would destroy the right-hand side (and `A` is copied to
 # workspace first, so that half is only a latent hazard — both are rejected).
-function gelsd!(
+#
+# `gelsd!` throws `LAPACKException(info)` when the SVD does not converge. `_gelsd_info!` returns
+# `(rank, info)` instead, with LAPACK's `info` (0, or > 0 for that failure; B is then not a solution).
+@gated function gelsd!(A::AbstractMatrix{T}, B::AbstractMatrix{T}, rcond::Real, s::AbstractVector{<:Real}) where {T <: BlasFloat}
+    Base.require_one_based_indexing(A, B, s)
+    _gelsd_chk(A, B, s)
+    rank, info = _gelsd_info!(A, B, rcond, s)
+    iszero(info) || throw(LAPACKException(info))
+    return B, rank, s
+end
+@inline function _gelsd_chk(A::AbstractMatrix, B::AbstractMatrix, s::AbstractVector)
+    m, n = size(A)
+    size(B, 1) >= max(m, n) || _throw_brows_mn(:gelsd!, size(B, 1), max(m, n))
+    length(s) >= min(m, n) || throw(ArgumentError("gelsd!: length(s) must be ≥ min(m,n)"))
+    (Base.mightalias(s, A) || Base.mightalias(s, B)) &&
+        throw(ArgumentError("gelsd!: `s` must not alias `A` or `B`"))
+    return nothing
+end
+
+function _gelsd_info!(
         A::AbstractMatrix{T}, B::AbstractMatrix{T}, rcond::Real,
         s::AbstractVector{<:Real}
     ) where {T <: BlasFloat}
-    Base.require_one_based_indexing(A, B, s)
     m, n = size(A); mn = min(m, n); R = real(T); nrhs = size(B, 2)
-    size(B, 1) >= max(m, n) || _throw_brows_mn(:gelsd!, size(B, 1), max(m, n))
-    length(s) >= mn || throw(ArgumentError("gelsd!: length(s) must be ≥ min(m,n)"))
-    (Base.mightalias(s, A) || Base.mightalias(s, B)) &&
-        throw(ArgumentError("gelsd!: `s` must not alias `A` or `B`"))
-    mn == 0 && return B, 0, s
+    iszero(mn) && return 0, 0
     # Full-rank, well-conditioned, real, m ≥ n ⇒ solve the bidiagonal directly and skip both singular
     # vector sets (see `_gelsd_fast!`). It returns 0 — having touched only `s` — when it declines.
     rkf = _gelsd_fast!(A, B, rcond, s)
-    rkf > 0 && return B, rkf, s
+    rkf > 0 && return rkf, 0
     sv = view(s, 1:mn)
     # economy SVD  A = U·diag(s)·Vᴴ  (U m×mn, s descending, Vt = Vᴴ mn×n). All four are borrowed at the
     # exact shape with the default (exact) ld — same criterion as gels!: `_wsgrow` already gives ld =
@@ -140,10 +160,17 @@ function gelsd!(
         Vt = borrow!(arn, T, mn, n)
         C = borrow!(arn, T, mn, nrhs)
         Ac = borrow!(arn, T, m, n)
+        Rm = borrow!(arn, T, m > n ? m : 1, nrhs)   # b, kept for the residual rows (used when m > n)
         @inbounds for j in 1:n, i in 1:m       # gesvd! destroys its A; A itself stays the caller's
             Ac[i, j] = A[i, j]
         end
-        gesvd!(Ac, U, sv, Vt)
+        if m > n
+            @inbounds for j in 1:nrhs, i in 1:m
+                Rm[i, j] = B[i, j]
+            end
+        end
+        info = _gesvd_info!(Ac, U, sv, Vt)
+        iszero(info) || return 0, info
         # effective rank: σ_i ≤ tol treated as zero (dlalsd: rcond∉(0,1) ⇒ rounding unit)
         rcnd = (rcond <= 0 || rcond >= 1) ? _gelsd_eps(R, mn) : R(rcond)
         tol = rcnd * sv[1]
@@ -159,12 +186,21 @@ function gelsd!(
         end
         # X := V·c = (Vᴴ)ᴴ·c  (n × nrhs) → B(1:n)   (C already holds Uᴴb, so overwriting B(1:m) is safe)
         gemm!(view(B, 1:n, :), Vt, C; transA = 'C', alpha = one(T), beta = zero(T))
-        return B, rank, s
+        if m > n && rank == n
+            gemm!(Rm, A, view(B, 1:n, :); alpha = -one(T), beta = one(T))     # r = b − A·X
+            @inbounds for jc in 1:nrhs
+                B[n + 1, jc] = _nrm2(m, view(Rm, :, jc), 1)
+                for i in (n + 2):m
+                    B[i, jc] = zero(T)
+                end
+            end
+        end
+        return rank, 0
     end
 end
 
 # Allocating convenience form — identical behaviour and return value to the pre-workspace gelsd!.
-function gelsd!(A::AbstractMatrix{T}, B::AbstractMatrix{T}, rcond::Real) where {T <: BlasFloat}
+@gated function gelsd!(A::AbstractMatrix{T}, B::AbstractMatrix{T}, rcond::Real) where {T <: BlasFloat}
     Base.require_one_based_indexing(A, B)
     s = Vector{real(T)}(undef, min(size(A, 1), size(A, 2)))
     return gelsd!(A, B, rcond, s)
@@ -179,14 +215,16 @@ end
 # staging share a row count, so `mb = max(m,n)` (B's ldb-mandated rows) sizes both and the A staging is
 # then narrowed to its own m×n leading block. The nested Float64 `gelsd!` below opens its OWN scope
 # inside this one — perfectly nested, so its borrows sit above these and rewind first.
-function gelsd!(A::AbstractMatrix{Float32}, B::AbstractMatrix{Float32}, rcond::Real, s::AbstractVector{<:Real})
+@gated function gelsd!(A::AbstractMatrix{Float32}, B::AbstractMatrix{Float32}, rcond::Real, s::AbstractVector{<:Real})
     Base.require_one_based_indexing(A, B, s)
+    _gelsd_chk(A, B, s)
+    rank, info = _gelsd_info!(A, B, rcond, s)
+    iszero(info) || throw(LAPACKException(info))
+    return B, rank, s
+end
+function _gelsd_info!(A::AbstractMatrix{Float32}, B::AbstractMatrix{Float32}, rcond::Real, s::AbstractVector{<:Real})
     m, n = size(A); mn = min(m, n); nrhs = size(B, 2); mb = max(m, n)
-    size(B, 1) >= mb || _throw_brows_mn(:gelsd!, size(B, 1), mb)
-    length(s) >= mn || throw(ArgumentError("gelsd!: length(s) must be ≥ min(m,n)"))
-    (Base.mightalias(s, A) || Base.mightalias(s, B)) &&
-        throw(ArgumentError("gelsd!: `s` must not alias `A` or `B`"))
-    mn == 0 && return B, 0, s
+    iszero(mn) && return 0, 0
     @scope arn begin
         Ad0 = borrow!(arn, Float64, mb, n)
         Bd = borrow!(arn, Float64, mb, nrhs)
@@ -198,18 +236,22 @@ function gelsd!(A::AbstractMatrix{Float32}, B::AbstractMatrix{Float32}, rcond::R
         @inbounds for j in 1:nrhs, i in 1:mb
             Bd[i, j] = Float64(B[i, j])
         end
-        _, rank, _ = gelsd!(Ad, Bd, rcond, sd)
+        # The default rank cut is resolved here, in the precision of the data: the rounding noise of a
+        # Float32 matrix sits near eps(Float32)·σ₁, far above the Float64 default.
+        rc = (rcond <= 0 || rcond >= 1) ? Float64(_gelsd_eps(Float32, mn)) : Float64(rcond)
+        rank, info = _gelsd_info!(Ad, Bd, rc, sd)
+        iszero(info) || return 0, info
         @inbounds for j in 1:nrhs, i in 1:mb
             B[i, j] = Float32(Bd[i, j])
         end
         @inbounds for i in 1:mn
             s[i] = Float32(sd[i])
         end
-        return B, rank, s
+        return rank, 0
     end
 end
 
-function gelsd!(A::AbstractMatrix{Float32}, B::AbstractMatrix{Float32}, rcond::Real)
+@gated function gelsd!(A::AbstractMatrix{Float32}, B::AbstractMatrix{Float32}, rcond::Real)
     Base.require_one_based_indexing(A, B)
     s = Vector{Float32}(undef, min(size(A, 1), size(A, 2)))
     return gelsd!(A, B, rcond, s)
