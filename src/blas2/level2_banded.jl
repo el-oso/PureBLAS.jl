@@ -168,7 +168,8 @@ end
 # bound by the latency of the multiply-add; here the NV slots are NV independent chains. Apple
 # (two lanes), Float64, kl = ku = 16, time of the convolution kernel over time of this one, order
 # 64 | 128 | 1000 | 2048: 2.0 | 2.8 | 2.9 | 3.0. Not measured at wider vectors, hence the literal.
-const _GBMV_WIN = _vwidth(Float64) == 2   # req8-ok: literal, measured at two lanes only, table above
+# PDM: Literal — on where a Float64 vector has two lanes; measured on one Apple part, table above. It acts on two-lane element types only. | tune: candidate
+const _GBMV_WIN = @load_preference("gbmv_win", _vwidth(Float64) == 2)::Bool
 
 # Widest band of the window kernel: the slots, one broadcast per column of a pass and one product
 # must fit the vector registers, NV + W + 1 <= _NVREG.
@@ -586,7 +587,8 @@ const _SBMV_PAIRS = _vwidth(Float64) == 2   # req8-ok: measured at two lanes onl
 # Apple (two lanes), Float64, upper, time of `_sbmv_pairs!` alone over time of this route: k = 16 at
 # order 34 | 50 | 128 | 1000 | 2048: 1.4 | 1.6 | 2.2 | 2.4 | 2.3; order 1000 at k = 2 | 8 | 24 | 32 |
 # 46: 2.8 | 2.8 | 1.9 | 1.7 | 1.15. Not measured at wider vectors, hence the literal.
-const _SBMV_WIN = _vwidth(Float64) == 2   # req8-ok: literal, measured at two lanes only, table above
+# PDM: Literal — on where a Float64 vector has two lanes; measured on one Apple part, table above. It acts on two-lane element types only. | tune: candidate
+const _SBMV_WIN = @load_preference("sbmv_win", _vwidth(Float64) == 2)::Bool
 
 # Largest k of the window kernel: the slots, a broadcast and two dot accumulators per column of a
 # pass, and the loaded vectors of A and x must fit the vector registers, NV + 3W + 2 <= _NVREG.

@@ -6105,9 +6105,14 @@ end
 #                                           16 337|396 → 237|228
 #   not transposed, dense base | this kernel:   k=6 20|20 → 24|24   8 35|33 → 34|37   12 93|75 → 121|126
 #   Float32 (four lanes), all four forms, dense base or fused leaf | this kernel:   k=12 218…302 → 93…96   16 392…655 → 157…166
+# PDM: Literal — the small-order routing of this block, on where a Float64 vector has two lanes; measured on one Apple part, tables above and below. Off, `trsm!` gives the kernel k <= 2W and the fused leaf every upper solve from `_TRSM_FUSED_MIN`. | tune: candidate
+const _TRSM_SMALL2 = @load_preference("trsm_small_two_lane", _vwidth(Float64) == 2)::Bool
+# PDM: Literal — largest k of the kernel for two lanes and A not transposed: the measured crossover with the dense base, table above. | tune: candidate
+const _TRSM_TINY_N_KMAX = @load_preference("trsm_tiny_n_kmax", 2 * _vwidth(Float64))::Int
 @inline function _trsm_tiny_kmax(::Type{T}, tr::Bool) where {T}
     W = _vwidth(T)
-    return W * ((tr || W != 2) ? _trsm_tiny_hmax(T) : 2)   # req8-ok: the `W != 2` arm is measured, table above
+    _TRSM_SMALL2 || return 2W
+    return (tr || W != 2) ? W * _trsm_tiny_hmax(T) : min(_TRSM_TINY_N_KMAX, W * _trsm_tiny_hmax(T))
 end
 # Whether the small-k branch of `trsm!` gives an upper side-L solve to the fused leaf. With two
 # Float64 lanes the leaf's setup is not repaid there: a transposed solve goes to `_trsm_tiny_L!`
@@ -6116,8 +6121,10 @@ end
 # Measured as above, not transposed, fused leaf | dense base, k×k: k=8 70|35, 16 311|197, 24 764|563,
 # 32 1533|1262; k×2: 8 38|22, 16 77|69, 32 190|305; k×4k (at most 64 columns): 8 261|117,
 # 16 1214|789, 32 3047|2725.
+# PDM: Literal — two lanes, A not transposed: the fused leaf is taken above this k (and only for B narrower than k/2), the measured crossover with the dense base, table above. | tune: candidate
+const _TRSM_FUSED_N_KMIN = @load_preference("trsm_fused_n_kmin", 8 * _vwidth(Float64))::Int
 @inline _trsm_fused_small(k::Int, n::Int, tr::Bool) =
-    _GT_W != 2 || (tr ? k > _trsm_tiny_kmax(Float64, true) : (k > 8 * _GT_W && 2n < k))   # req8-ok: measured, table above
+    !(_TRSM_SMALL2 && _GT_W == 2) || (tr ? k > _trsm_tiny_kmax(Float64, true) : (k > _TRSM_FUSED_N_KMIN && 2n < k))   # req8-ok: the shape bound 2n < k is measured, table above
 
 # Side-L triangular product B := op(A)·B for k ≤ H·W rows, any number of columns, with the layout of
 # `_trsm_tiny_L!`: W columns of B at a time, transposed in registers so that row i of the block is
@@ -6285,9 +6292,12 @@ end
 #     R    3.7 | 5.8   4.4 | 5.7   - | 5.6     1.8 | 1.4   1.8 | 1.7   2.1 | 2.2   1.0 | 0.95
 #
 # Four lanes of Float32 lose at k = 8 with 32 columns (0.80), so the route is two-lane Float64 only.
-const _TRMM_TINY = _vwidth(Float64) == 2   # req8-ok: literal, measured at two lanes only, table above
+# PDM: Literal — on where a Float64 vector has two lanes; measured on one Apple part, table above. | tune: candidate
+const _TRMM_TINY = @load_preference("trmm_tiny", _vwidth(Float64) == 2)::Bool
+# PDM: Literal — largest k of the two kernels, the measured crossover with the tile route, table above; they hold at most 4W rows. | tune: candidate
+const _TRMM_TINY_KMAX = @load_preference("trmm_tiny_kmax", 4 * _vwidth(Float64))::Int
 @inline _trmm_tiny_ok(::Type{T}, k::Int) where {T} =
-    _TRMM_TINY && T === Float64 && k <= 4 * _vwidth(T)   # req8-ok: measured bound, table above
+    _TRMM_TINY && T === Float64 && k <= min(_TRMM_TINY_KMAX, 4 * _vwidth(T))
 @inline function _trmm_tiny!(side_left::Bool, up::Bool, tr::Bool, unit::Bool, A, B)
     T = eltype(B); W = _vwidth(T); k = size(A, 1); lda = stride(A, 2); ldb = stride(B, 2)
     GC.@preserve A B begin
