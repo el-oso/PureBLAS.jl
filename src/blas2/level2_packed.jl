@@ -110,7 +110,6 @@ end
     W = _vwidth(T); V = Vec{W, T}; sz = sizeof(T); mr = MR * W
     body = quote end
     push!(body.args, :(lanes = Vec{$W, Int}($(Expr(:tuple, (0:(W - 1))...)))))
-    push!(body.args, :(zv = zero($V)))
     for c in 1:NB
         push!(body.args, :($(Symbol(:xj, c)) = $V(α * unsafe_load(xp, $c))))
         push!(body.args, :($(Symbol(:d, c)) = zero($V)))
@@ -121,7 +120,7 @@ end
     for c in 1:NB
         push!(body.args, :(acd = vload($V, bc[$c], mblk)))
         push!(body.args, :(yblk = vifelse(lanes >= $(c - 1), muladd($(Symbol(:xj, c)), acd, yblk), yblk)))
-        push!(body.args, :($(Symbol(:d, c)) = muladd(vifelse(lanes > $(c - 1), acd, zv), xblk, $(Symbol(:d, c)))))
+        push!(body.args, :($(Symbol(:d, c)) = vifelse(lanes > $(c - 1), muladd(acd, xblk, $(Symbol(:d, c))), $(Symbol(:d, c)))))
     end
     push!(body.args, :(_vstcb!(y, ybase, yp, 0, $NB, yblk, mblk)))   # diagonal block: NB active rows
     push!(
@@ -157,7 +156,6 @@ end
     W = _vwidth(T); V = Vec{W, T}; sz = sizeof(T); mr = MR * W
     body = quote end
     push!(body.args, :(lanes = Vec{$W, Int}($(Expr(:tuple, (0:(W - 1))...)))))
-    push!(body.args, :(zv = zero($V)))
     push!(body.args, :(dboff = M - $NB))
     for c in 1:NB
         push!(body.args, :($(Symbol(:xj, c)) = $V(α * unsafe_load(xp, dboff + $c))))
@@ -187,7 +185,7 @@ end
     for c in 1:NB
         push!(body.args, :(acd = vload($V, bc[$c] + dboff * $sz, mblk)))
         push!(body.args, :(yblk = vifelse(lanes <= $(c - 1), muladd($(Symbol(:xj, c)), acd, yblk), yblk)))
-        push!(body.args, :($(Symbol(:d, c)) = muladd(vifelse(lanes < $(c - 1), acd, zv), xblk, $(Symbol(:d, c)))))
+        push!(body.args, :($(Symbol(:d, c)) = vifelse(lanes < $(c - 1), muladd(acd, xblk, $(Symbol(:d, c))), $(Symbol(:d, c)))))
     end
     push!(body.args, :(_vstcb!(y, ybase, yp, dboff, $NB, yblk, mblk)))   # diag block at dboff, NB rows
     for c in 1:NB

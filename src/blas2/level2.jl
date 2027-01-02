@@ -3034,7 +3034,7 @@ function _symv_diag_vectors!(body, W, V, sz, NB, up::Bool, r0)
         ymask = up ? :((lanes + $o) <= $(c - 1)) : :((lanes + $o) >= $(c - 1))
         dmask = up ? :((lanes + $o) < $(c - 1)) : :((lanes + $o) > $(c - 1))
         push!(body.args, :($yb = vifelse($ymask, muladd($(Symbol(:xj, c)), acd, $yb), $yb)))
-        push!(body.args, :($d = muladd(vifelse($dmask, acd, zv), $(Symbol(:xb, v)), $d)))
+        push!(body.args, :($d = vifelse($dmask, muladd(acd, $(Symbol(:xb, v)), $d), $d)))
     end
     for v in 1:K
         push!(body.args, :(vstore($(Symbol(:yb, v)), yp + ($r0 + $((v - 1) * W)) * $sz, $(Symbol(:mb, v)))))
@@ -3049,7 +3049,6 @@ end
     W = _vwidth(T); V = Vec{W, T}; sz = sizeof(T); mr = MR * W
     body = quote end
     push!(body.args, :(lanes = Vec{$W, Int}($(Expr(:tuple, (0:(W - 1))...)))))
-    push!(body.args, :(zv = zero($V)))
     for c in 1:NB
         push!(body.args, :($(Symbol(:xj, c)) = $V(α * unsafe_load(xp, $c))))
         push!(body.args, :($(Symbol(:d, c)) = zero($V)))
@@ -3061,7 +3060,7 @@ end
         for c in 1:NB
             push!(body.args, :(acd = vload($V, Ap + $(c - 1) * lda * $sz, mblk)))
             push!(body.args, :(yblk = vifelse(lanes >= $(c - 1), muladd($(Symbol(:xj, c)), acd, yblk), yblk)))
-            push!(body.args, :($(Symbol(:d, c)) = muladd(vifelse(lanes > $(c - 1), acd, zv), xblk, $(Symbol(:d, c)))))
+            push!(body.args, :($(Symbol(:d, c)) = vifelse(lanes > $(c - 1), muladd(acd, xblk, $(Symbol(:d, c))), $(Symbol(:d, c)))))
         end
         push!(body.args, :(vstore(yblk, yp, mblk)))
     else
@@ -3101,7 +3100,6 @@ end
     W = _vwidth(T); V = Vec{W, T}; sz = sizeof(T); mr = MR * W
     body = quote end
     push!(body.args, :(lanes = Vec{$W, Int}($(Expr(:tuple, (0:(W - 1))...)))))
-    push!(body.args, :(zv = zero($V)))
     push!(body.args, :(dboff = M - $NB))
     for c in 1:NB
         push!(body.args, :($(Symbol(:xj, c)) = $V(α * unsafe_load(xp, dboff + $c))))
@@ -3132,7 +3130,7 @@ end
         for c in 1:NB
             push!(body.args, :(acd = vload($V, Ap + (dboff + $(c - 1) * lda) * $sz, mblk)))
             push!(body.args, :(yblk = vifelse(lanes <= $(c - 1), muladd($(Symbol(:xj, c)), acd, yblk), yblk)))
-            push!(body.args, :($(Symbol(:d, c)) = muladd(vifelse(lanes < $(c - 1), acd, zv), xblk, $(Symbol(:d, c)))))
+            push!(body.args, :($(Symbol(:d, c)) = vifelse(lanes < $(c - 1), muladd(acd, xblk, $(Symbol(:d, c))), $(Symbol(:d, c)))))
         end
         push!(body.args, :(vstore(yblk, yp + dboff * $sz, mblk)))
     else
@@ -4244,8 +4242,12 @@ const _TRMV_SME_MIN = @load_preference("trmv_sme_min", _SME_F64 ? 4 * _TRI_NB : 
     # Two routines, one shape, different crossovers — do not unify them.
     # Same predicate, hoisted into `_trmv_fused_min` so it is forceable — see the note above it.
     n < _trmv_fused_min(eltype(A)) && return _trmv_simd!(up, tr, unit, n, A, x)
-    # Upper, not transposed, on the matrix unit: one kernel for the whole triangle.
-    if !tr && up && _sme_trmvu_eligible(eltype(A), n, A, x)
+    # Upper, not transposed, on the matrix unit: one kernel for the whole triangle. It multiplies
+    # the zeros below the diagonal by x as well, and zero times an infinite x[j] is NaN in rows the
+    # triangular product keeps finite, so an x that holds an Inf or a NaN does not take it. The sum
+    # of magnitudes is finite only when every element is; a finite x whose sum overflows takes the
+    # routes below too, which are correct for any x.
+    if !tr && up && _sme_trmvu_eligible(eltype(A), n, A, x) && isfinite(_asum_simd(n, x, Float64))
         return _sme_trmvu!(n, unit, A, x, _ws_grow!(_trmv_accbuf(Float64), n))
     end
     # N forms: the fused F=8 panel sweep (see `_trmv_fused8!`) replaces the blocked

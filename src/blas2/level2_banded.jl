@@ -412,7 +412,10 @@ end
     for c in 0:(W - 1)
         sh = Expr(:tuple, (c:(c + W - 1))...)
         push!(mb.args, :($(Symbol(:a, c)) = vload($V, Ap + (nf + (j + $c - 1) * ldb) * sz, msk)))
-        push!(mb.args, :($(Symbol(:acc, c)) = muladd($(Symbol(:a, c)), shufflevector(sv0, sv1, Val($sh)), $(Symbol(:acc, c)))))
+        # A lane past the band takes zero for x: x there belongs to rows the column does not reach,
+        # and its product with the zero of the masked load is NaN when that x is infinite. The
+        # select sits on x, outside the chain of sums.
+        push!(mb.args, :($(Symbol(:acc, c)) = muladd($(Symbol(:a, c)), vifelse(msk, shufflevector(sv0, sv1, Val($sh)), zero($V)), $(Symbol(:acc, c)))))
     end
     push!(
         body.args, :(
