@@ -47,8 +47,10 @@ TrimCheck = "f940d764-e397-4179-96e0-76ce55cfe39b"
 # Each StrictModeTest release bounds StrictMode to its own minor series (0.5.0 declares
 # `StrictMode = "0.5.0"`), so the two move together and the main Project.toml bound must agree.
 # 0.5.18 (with StrictMode 0.5.20) also registers the keyword-call methods of the listed signatures,
-# which `test/strict_kernel_tests.jl` proves.
-StrictModeTest = "0.5.18"
+# which `test/strict_kernel_tests.jl` proves. From 0.5.26 (with StrictMode 0.5.30) the allocation proof
+# keeps a caught throw behind a generated forward that carries no line number, which the C entries
+# rely on, and it names the call-graph limit in its failure reason.
+StrictModeTest = "0.5.26"
 TrimCheck = "0.1.5"
 Chairmarks = "1"
 
